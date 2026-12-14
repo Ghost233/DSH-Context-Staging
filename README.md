@@ -13,7 +13,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 1. 正常使用工具。当后续模型步骤已收到这份结果并形成结论时，调用 `context_staging_stage`，传入 `conclusion`。省略 `sourceSeq` 会选当前插件实例观察到的最后一份成功纯文本工具结果。指定 `sourceSeq` 可精确选择某条会话结果事件。
 2. 用返回的 `id` 调用 `context_staging_read`。PTC 中直接 `inspect(await tools.context_staging_read({ id }))` 可沿用宿主原有输出渲染和截断规则。
 
-默认开启，SQLite 写在 `DSH_HOME/storages/context-staging/snapshots.sqlite`。把插件行的 `enabled` 设为 `false` 可停止新替换，保留按 ID 回读。配置覆盖整行 `config` 时，请同时保留 `snapshotPath`。插件从本次启用开始观察新结果，回读按当前会话隔离。已保存内容来自最终工具结果的纯文本块，保留块边界和空白。
+默认开启，SQLite 写在 `DSH_HOME/storages/context-staging/snapshots.sqlite`。压缩用 `enabled` 控制，自动召回用独立的 `autoRecall` 控制；把 `enabled` 设为 `false` 可停止新替换，保留按 ID 回读，`autoRecall` 仍可单独工作。配置覆盖整行 `config` 时，请同时保留 `snapshotPath`。插件从本次启用开始观察新结果，回读按当前会话隔离。已保存内容来自最终工具结果的纯文本块，保留块边界和空白。
 
 插件先把卡片和恢复依据写入 SQLite，再通过公开的 `Session.append()` 原位替换单个 `tool/result`。原事件与展示投影逐块一致时，保存该会话的原事件序号和内容校验值。投影与原事件不同时，保存实际被替换的文本块。原有 SQLite 快照仍可直接读取。回读使用当前会话内的记录，定点核对原事件和内容校验值。官方 Spill 预览按展示内容恢复，外置全文仍由宿主管理。
 
@@ -101,6 +101,34 @@ const { id, children, skipped } = await tools.context_staging_merge({
 
 索引与卡片保存在同一插件 SQLite 中，使用 FTS5。写入卡片失败不会阻断暂存；索引表缺失、损坏或插件停用时，仍可按 ID 回读卡片和证据，关键词检索降级为仅扫描当前会话已有卡片元数据，并在下次打开或检索时重建缺失索引。关闭压缩后检索与浏览仍可用。
 
+### 限时自动召回与折叠提示
+
+插件的 `autoRecall` 默认开启，是独立于压缩的开关。每条有检索意义的新用户消息到达时，插件只在当前会话卡片中查找相关线索；单独的短确认（如“继续”“好的”“ok”）以及工具续步、PTC 步骤和插件注入消息都不触发。同一轮内已注入的卡片和同一条消息不会重复召回；新的一轮可以再次召回同一张卡片。
+
+线索只包含卡片 ID、类型、标题和简要结论，不展开证据、不读取或打开官方定位符、不自动调用任何工具。模型需要时再用 `context_staging_read` 按 ID 回读。相关度按用户消息关键词与卡片任务、结论和继承事实的重合度判断，默认至少达到 0.3 且多词消息至少命中两个词。默认最多 3 条，整条提示（含提示头）估算合计不超过 200 Token；预算不足时少给线索，连一条也放不下则不注入。
+
+提示默认折叠语义由消息来源携带：`source` 为 `{ kind: 'context-staging', recall: { collapsed: true, silent, count, usedTokens, clues } }`，正文首行显示线索数量和占用 Token。客户端可据此折叠展示；`recallSilent: true` 时 `silent` 为 `true`，模型仍收到精简线索，与关闭 `autoRecall` 不同。
+
+关键词查询与可选的本地语义查询并行启动，共用可调预算 `recallTimeoutMs`（默认 300 ms）。部分查询超时或失败时使用已完成结果；全部没有结果时跳过，不延长本轮等待，迟到的结果不会在之后注入。每个会话按查询来源记录连续失败：连续 2 次失败后该来源冷却 `recallCooldownMs`（默认 30,000 ms），冷却只跳过该来源，嵌入离线时关键词召回继续工作；冷却状态保存在插件 SQLite 中，重开同一会话仍生效。`recallFailureThreshold` 可调连续失败次数。
+
+提供 `embeddingBaseUrl` 和 `embeddingModel` 时，语义查询只接受本机回环地址，只向本地服务的 `/embeddings` 发请求；非回环地址会被忽略，不会回退到在线服务。存在已建立的本会话向量索引时按余弦距离不超过 0.4 的结果补充线索。未配置或本地服务不可用时只使用关键词结果。
+
+压缩与召回开关都支持全局默认值和 `workspaceOverrides` 按工作区规范绝对路径逐项覆盖；未提供的项继承全局值。可调项包括 `autoRecall`、`recallTimeoutMs`、`recallMaxResults`、`recallTokenBudget`、`recallMinScore`、`recallCooldownMs`、`recallFailureThreshold`、`recallSilent`。
+
+```yaml
+- id: context-staging
+  config:
+    enabled: true
+    autoRecall: true
+    recallTimeoutMs: 300
+    recallMaxResults: 3
+    recallTokenBudget: 200
+    recallSilent: false
+    workspaceOverrides:
+      /path/to/workspace:
+        autoRecall: false
+```
+
 ## 验收
 
 ```sh
@@ -108,6 +136,7 @@ npm test
 node test/acceptance.js --native
 node test/acceptance.js --native --snapshot-review
 node test/acceptance.js --native --search
+node test/recall-acceptance.js
 node test/acceptance.js --native --native-handoff
 node test/acceptance.js --native --native-handoff --real
 node test/acceptance.js --native --session-reference
@@ -141,6 +170,8 @@ PTC 验收在临时 headless overlay 中关闭内层文件沙箱，以兼容运�
 `--session-reference` 在宿主实际替换及官方工具结果裁剪后重开同一会话，核对原事件、显示投影和请求。`--history=10000` 增加合成的仅日志历史，并分开记录宿主重开和定点读取。Spill 测试覆盖实际预览、无预算、无后端、官方保存失败、插件保存失败以及外置文件消失后的回读。记录见 [验收证据](test/EVIDENCE.md)。
 
 `--native --search` 在隔离 headless DSH 的脚本化环回组中验证中文关键词与精确 ID、跨层去重与归属路径、纠正关系筛选、分页与 Token 预算，以及检索后按 ID 回读卡片和证据。
+
+`test/recall-acceptance.js` 在隔离 headless DSH 中通过真实插件接口验证自动召回的外部行为：有意义消息才触发、短确认与工具续步跳过、默认双预算（最多 3 条、200 Token）、全局和工作区组合、关闭与静默、共用 300 ms 超时预算、部分结果、全跳过、迟到不注入以及冷却。默认使用本地环回脚本化 LLM 和嵌入服务，不访问在线模型。加 `--real` 时只把查询转发到本机 `http://127.0.0.1:54841/v1` 的 `gmd/summarymodel`，并用本地 `embeddinggemma-2-f16` 探测嵌入服务（默认 300 ms 预算下超时仍降级为关键词结果）。
 
 `--pressure-check` 验证低于批量门槛的已登记阶段在提前跨线时收起，持续高占用时后续阶段保持原位。`--native-handoff` 使用宿主的官方裁剪和压力摘要，核对下一条实际请求的查询提示及摘要后和重开后的逐字回读。
 
