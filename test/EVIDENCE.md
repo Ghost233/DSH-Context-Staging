@@ -139,6 +139,29 @@
 
 脚本化环回组用于核对真实宿主的请求投影和后续回读，未调用推理服务。真实组只转发到固定环回 GMD 地址并拒绝重定向。传输失败后结束该轮，未回退在线推理。未调用嵌入服务。
 
+## Issue #9 原生压力与压缩后接续
+
+基准 `641ad08`，分支 `issue/9-native-handoff`，安装版 DSH `0.3.0-rc.1`。验收使用普通 `workspace-write`、隔离 headless profile 与合成工具结果。真实模式仅转发到本地 `gmd/summarymodel`，未调用嵌入服务。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern "pressure checks" test/staging.test.js` 红轮 | 1 | 旧插件在有效原生阈值的 80% 处没有提交已登记阶段。有效阈值由 1,000 窗口、200 生成预留、100 余量和 95% 比例计算为 700，提前检查点为 560 |
+| `node --test --test-name-pattern "a marked phase" test/staging.test.js` 红轮 | 1 | 阶段替换前缺少宿主约定的相邻影子价格，原生计量不能按该协议扣减 |
+| `npm test` | 0 | 24 项通过，包含默认与自定义提前比例、回落重触发、宿主压缩锁及引用未覆盖时保留候选 |
+| `node test/acceptance.js --pressure-check` | 0 | `.acceptance-4ZUaSy`。关开组各六条实际出站请求，安装和宿主均退出 0。启用组低于 8,000 批量门槛的第一阶段跨压力线后出现一张卡片，第二阶段在持续高占用时保持原位 |
+| `node test/acceptance.js --native --native-handoff` | 0 | `.acceptance-cTNrp0`。关组六次、开组九次环回请求，安装、宿主及重开均退出 0。捕获官方裁剪与成功的原生摘要事务。摘要后的请求含一条历史查询提示，无卡片正文。启用组按 ID 在压缩及重开后均读到与原始出站一致的 7,340 字节 |
+| `node test/acceptance.js --multi-range --multi-range-prune` | 0 | `.acceptance-s1kzJl`。官方裁剪的 A 保留调用配对，插件只替换独立的 B。第 5 条请求消息从 41,835 降至 39,404 字节 |
+| `node test/acceptance.js --native --session-reference` | 0 | `.acceptance-6W08xB`。官方裁剪与插件替换两条路径的原事件、展示投影和重开读取摘要一致。保存失败组保留原文 |
+| `node test/acceptance.js --batch` | 0 | `.acceptance-VxNsX6`。默认批量行为回归通过，两组各六次出站。第 5 条请求消息从 54,664 降至 38,030 字节 |
+| `node test/acceptance.js --native --native-handoff --real` | 1 | `.acceptance-iYWWSL`。本地 GMD 清单校验通过，关闭组六次 HTTP 200，含一次原生摘要，安装及宿主退出 0。启用组首次宿主运行通过退出检查并取得归档 ID，重开宿主发生 `UND_ERR_SOCKET` 并退出 1。该轮未形成真实推理完整通过证据，无在线回退。失败发生时脚本尚未保存启用组的首次出站捕获，现已修正失败采集顺序 |
+| `node --check index.js`、`node --check test/acceptance.js`、`node --check test/fixture.js`、`git diff --check` | 0 | 源文件语法与补丁空白检查通过 |
+
+成功摘要样本的原始出站展示 SHA-256 为 `6d9645221045211467b10c3ca7ab8b44ce2cf454f90c4eb42541cd9c70dfdfb8`。SQLite 仅保存会话内序号及内容校验值，实际回读从原始 Session 事件取回文本。既有投影差异用例逐块核实必要展示副本，官方 Spill 过期回读沿用 #1 对照。完整摘要样本未模拟投影差异或会话迁移。
+
+已完成简化核查。两种阶段触发共用原有候选复核、SQLite 写入、Session 批量提交和按 ID 查询。按位置替换各自携带一条宿主计量事件。新增的运行态只跟踪压力跨线和宿主摘要事务。有效阈值使用公开配置及路由元数据，安装版的原生阈值求值函数未公开导出。公共计量会生成当前表面测量，提前检查仅在有待处理阶段时调用。
+
+全部脚本化子进程的退出码均已收集。唯一后台任务已结束。系统级 `ps` 被外层沙箱拒绝，额外进程表核验不可用。
+
 ## Issue #5 父卡片与重开追溯
 
 基准 `6a3804c`，分支 `issue/5-merge-cards`，隔离 DSH `0.3.0-rc.1`。使用工作树内的独立 headless profile、既有 PTC overlay 与合成夹具，所有运行均在外层 `workspace-write` 下执行。真实路由只允许预检确认的本地 GMD `summarymodel`，没有调用嵌入服务。
@@ -192,6 +215,21 @@
 | `node test/acceptance.js --merge-cards` | 0 | `.acceptance-OhGuMZ`，共 13 次请求，第 10 次为重开首请求。父卡片逐级回读及原始展示摘要比对通过 |
 | `node test/acceptance.js --multi-range --multi-range-prune` | 0 | `.acceptance-SgSpnn`，两组各 6 次请求。第 5 次请求 44,328 → 41,897 消息字节，宿主裁剪组保留调用配对 |
 
+## PR #35 合并复验
+
+隔离 headless DSH 使用脚本化环回应答。外层权限为普通 `workspace-write`，数据来自合成夹具。
+
+| 命令 | 退出码 | 证据 |
+| --- | ---: | --- |
+| `npm test` | 0 | 30 项通过。提前压力提交的卡片保留 `task` 和 `carry`，可按任务推荐。原生压缩在合并读取期间开始时，提交停止并保留原卡片 |
+| `node test/acceptance.js --pressure-check` | 0 | `.acceptance-p0NxIO`，开关组各 6 次出站。首次跨线提交，持续高占用时第二阶段仍在原处 |
+| `node test/acceptance.js --native --native-handoff` | 0 | `.acceptance-9pkV97`，关闭组 6 次和开启组 9 次出站。摘要后只有一条查询提示，按 ID 读取与重开回读均一致 |
+| `node test/acceptance.js --batch` | 0 | `.acceptance-aooiEb`，第 5 次出站消息 57,156 → 40,522 字节，两张卡片分别回读 |
+| `node test/acceptance.js --retain-lines` | 0 | `.acceptance-VrQE4U`，第 5 次出站消息 57,381 → 41,021 字节，逐字片段及原位配对通过 |
+| `node test/acceptance.js --merge-cards` | 0 | `.acceptance-vhfs1y`，13 次出站。第 10 次为重开首请求，父卡片、子卡片和子证据定点回读通过 |
+| `node test/acceptance.js --multi-range --multi-range-prune` | 0 | `.acceptance-EFYFhT`，官方裁剪的调用保持配对，独立区间仍提交 |
+| `node test/acceptance.js --native --session-reference` | 0 | `.acceptance-StFDfm`，原事件引用、展示校验值与重开回读一致，保存失败时保留原文 |
+
 ## PR #36 合并复验
 
 使用独立 headless DSH 配置与合成夹具，外层权限为普通 `workspace-write`。隔离验收使用脚本化环回响应器。
@@ -204,3 +242,14 @@
 | `node test/acceptance.js --retain-lines` | 0 | `.acceptance-eoS6qu`。两组各 7 次请求，第 5 次请求为 57,741 → 41,381 消息字节，指定片段和逐字回读通过 |
 | `node test/acceptance.js --merge-cards` | 0 | `.acceptance-lkgDI6`。共 13 次请求，第 10 次为重开首请求，按父卡、子卡和原始展示逐层回读通过 |
 | `node test/acceptance.js --multi-range --multi-range-prune` | 0 | `.acceptance-VzVggi`。两组各 6 次请求，第 5 次请求为 44,687 → 42,256 消息字节，官方裁剪后的来源保持调用配对，另一独立区间完成提交 |
+
+## PR #35 与 PR #36 合并复验
+
+在普通 `workspace-write` 下运行隔离 headless DSH，验收使用合成夹具和脚本化环回应答。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `npm test` | 0 | 34 项通过，包含自然结束的自动提交在原生压缩进行时让行 |
+| `node test/acceptance.js --pressure-check` | 0 | `.acceptance-TJFNo0`，两组各 6 次请求，持续越线期间仅首次提交 |
+| `node test/acceptance.js --native --native-handoff` | 0 | `.acceptance-pBseqb`，关闭组 6 次及开启组 9 次请求，单条历史提示及重开回读通过 |
+| `node test/acceptance.js --auto-stage` | 0 | `.acceptance-AxxVUi`，两组各 5 次请求。重开的首个请求为 48,329 → 39,789 消息字节，已确认结论只出现一次，未决范围仍在 |
