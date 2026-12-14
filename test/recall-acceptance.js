@@ -357,6 +357,9 @@ async function main() {
     assert.equal(recallEvents(group, seed.sessionId).length, 2, 'keyword recall still supplies a clue during cooldown')
     assert(recallHints(cooling.requests).at(-1).text.includes(seed.cardId))
     record('timeout', { sessionId: seed.sessionId, partialBudgetWaitMs: waitMs, noneBudgetWaitMs: noneWait, lateResponseAt: embed.respondedAt - embed.time, cooldownEmbedCalls: cooling.run.embeds.length })
+    // Use the timeout group for the real local probes: it already has a stored
+    // scripted 4-dimensional card space to verify automatic recall never resets it.
+    realTarget = { group, sessionId: seed.sessionId }
   }
 
   if (real) {
@@ -378,13 +381,19 @@ async function main() {
     const afterEmbed = recallEvents(group, sessionId)
     assert.equal(afterEmbed.length, events.length + 1, 'local embedding recall still injects the keyword clue')
     assert(recallHints(embedded.requests).at(-1).text.includes('cs-'))
-    const healthDb = new DatabaseSync(join(group.home, 'storages', 'context-staging', 'snapshots.sqlite'))
-    const health = healthDb.prepare("SELECT provider, failures, cooldown_until FROM recall_health WHERE session_id = ? AND provider LIKE 'semantic:%'").all(sessionId)
+    const storageDbPath = join(group.home, 'storages', 'context-staging', 'snapshots.sqlite')
+    const localProvider = 'semantic:' + embedModel + ':http://127.0.0.1:54841/v1/embeddings'
+    const healthDb = new DatabaseSync(storageDbPath)
+    const health = healthDb.prepare('SELECT provider, failures, cooldown_until FROM recall_health WHERE session_id = ? AND provider = ?').all(sessionId, localProvider)
+    const spaceDims = healthDb.prepare("SELECT value FROM vector_meta WHERE key = 'dims'").get()?.value
+    const mappedDims = healthDb.prepare('SELECT dims FROM card_embedding_map WHERE session_id = ?').all(sessionId).map(row => Number(row.dims))
     healthDb.close()
     assert.equal(health.length, 1, 'local embedding provider health was recorded')
-    assert.equal(Number(health[0].failures), 0, 'local embedding endpoint answered with a valid vector')
+    assert.equal(Number(health[0].failures), 1, 'valid local 768-dimensional vector mismatched the scripted 4-dimensional automatic recall space and was recorded as a source fault')
     assert.equal(Number(health[0].cooldown_until), 0)
-    record('real-local-embedding', { sessionId, model: embedModel, provider: health[0].provider, failures: Number(health[0].failures), cooldownUntil: Number(health[0].cooldown_until) })
+    assert.equal(String(spaceDims), '4', 'automatic recall did not reset the existing vector space')
+    assert.deepEqual(mappedDims, [4], 'automatic recall did not schedule a rebuild of existing cards')
+    record('real-local-embedding', { sessionId, model: embedModel, provider: health[0].provider, failures: Number(health[0].failures), cooldownUntil: Number(health[0].cooldown_until), automaticSpaceDims: String(spaceDims), rebuilt: false })
   }
 
   console.log(JSON.stringify({ mode: 'scripted isolated loopback', artifacts: root, scenarios: evidence.length, evidence }))

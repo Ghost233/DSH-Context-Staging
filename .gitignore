@@ -2,3 +2,6 @@
 /test/.probe/
 /test/.staging-*/
 /test/.recall-*/
+/test/.quota-acceptance-*/
+/test/.quota-pause-acceptance-*/
+node_modules/
