@@ -36,7 +36,17 @@ context_staging_phase({
 })
 ```
 
-返回 `registered`、`committed` 或 `skipped`，并列出已替换区间、跳过的区间及原因。一次提交只写一张卡片。跳过位置两侧均有符合条件的组时，较早位置显示同一 ID 的引用，完整结论出现一次。估算节省量使用 DSH Token 计量，只计算本次实际收起的消息和新增卡片文本。保留的消息继续留在原位置。
+阶段工具返回 `registered`、`committed` 或 `skipped`。`registered` 的 `pending` 列出本次登记区间，`estimatedSaved` 是本会话待处理阶段累计的预计净节省量。达到 `threshold` 后复核当前请求中的源区间，再用一次 Session 批量替换提交仍有效的阶段。`committed` 列出整批已替换区间及卡片 ID。每个阶段拥有自己的结论和卡片。一阶段含多个区间时，较早位置显示同一 ID 的引用，完整结论出现一次。
+
+门槛按宿主报告的有效模型窗口计算，默认取 5% 向上取整并限制在 2,000 到 8,000 Token。可在插件 `config` 调整 `batchRatio`、`batchMinTokens`、`batchMaxTokens`。缺少窗口值时先登记，等待后续有容量信息的提交。待处理阶段保存在本次会话的运行内存中。
+
+预计净节省量使用 DSH Token 计量，按可见原件减去卡片、引用与回读说明。要求保留的组继续留在原位。已登记的调用组归属首次登记的阶段，重叠的后续提交只计其余合格组。宿主替换已登记阶段的任一源事件，或后续提交明确要求保留其中的原件时，撤销该阶段的计量。提交前还会复核源事件位置和当前投影。
+
+需要继续使用某段原文时，在提交中加入 `retain`。例如 `retain: [{ sourceSeq: 42, block: 1, startLine: 3, endLine: 5 }]` 选择工具结果事件 42 的第 1 个展示文本块内第 3 至 5 行。块号和行号从 1 开始，行号在每块重新计数，包含端点。省略两个行号可保留整块。片段保留输入中的空白和换行，与结论和卡片 ID 一起进入同一条消息。每段注明 Session 事件号、展示坐标和整份展示内容的 SHA-256。原输出转换后，展示行号只对应转换后的块。
+
+当坐标越界、结果来源无法确认或组内有 `retainSeqs` 指定的整组保留时，相关原交互继续留在请求中。独立的合格区间仍可提交。重复和重叠的选择在同一展示块内合并。可识别的宿主省略和截断提示随片段保留。断开的片段各有自己的坐标。
+
+完整回读如果被宿主的预算再次截断，使用 `context_staging_read({ id, selection: { sourceSeq: 42, block: 1, startLine: 3, endLine: 5 } })` 缩小范围。单份输出卡片可省略 `sourceSeq`，阶段卡片用它定位原工具结果。范围回读会标明本次只请求了部分展示内容。宿主继续负责工具输出预算，回读内容来自原 Session 记录或保存的展示副本。
 
 阶段提交以同一助手消息发起的全部 `run_code` 调用和对应外层结果为一组。配对不完整、结果失败、原文要求保留、宿主已经改变原位置，或调用消息含有普通助手正文时，保留整组。用户消息、有效约束和附加上下文仍由宿主处理。阶段提交只使用 Session 事件引用或必要展示副本及公开的批量 `Session.append()`。回读保留文本块与空白，并用事件序号标注调用及结果。PTC 执行环境、嵌套工具返回值、分发记录和原生压缩流程继续由 DSH 管理。
 
@@ -44,7 +54,26 @@ context_staging_phase({
 
 用 `context_staging_phase({ action: "record", ranges, conclusion })` 登记已有明确结论。`ranges` 只能列出已读、归属明确且允许收起的区间。未填写 `retainSeqs` 时，只检查这些区间。显式传 `retainSeqs` 时，也可用 `startSeq` 和 `endSeq` 指定闭区间。`[]` 表示无需额外保留组，用户消息和失败结果依旧保留。仍有效的约束、重要操作事实及必要证据须继续留在原上下文，或逐项记入结论。
 
-登记返回 `registered`。插件在该轮正常结束后确认区间仍在请求中，然后复用阶段提交。中断、失败或收到新用户消息会放弃该轮未提交的记录。独立的未决材料仍可继续调查。自动检查不推断助手正文或宿主省略通知的含义，也无需额外模型请求。`autoStage: false` 可单独关闭这个行为，主动提交与回读仍可用。
+登记返回 `registered`。插件在该轮正常结束后确认区间仍在请求中，然后复用阶段提交及其净收益门槛。`retain`、`task` 和 `carry` 按主动提交的规则处理。中断、失败或收到新用户消息会放弃该轮未提交的记录。独立的未决材料仍可继续调查。自动检查不推断助手正文或宿主省略通知的含义，也无需额外模型请求。`autoStage: false` 可单独关闭这个行为，主动提交与回读仍可用。
+
+### 合并卡片
+
+为同一任务提交单份输出卡片或阶段卡片时，可以传 `task`。用 `carry` 逐条写入仍有效的约束、失败事实、适用条件、未完成工作和验证缺口。父卡片逐字继承这些条目，重复条目只保留一次。合并旧结论前，用 `view: "card"` 查阅子卡；若旧结论正文含有尚未登记的保留事实，在合并时一并传入 `carry`。
+
+```js
+const { candidates } = await tools.context_staging_merge({ action: "recommend", task: "调查 A" })
+// 查阅候选后明确选择；也可以跳过推荐，直接提供同一任务的 ID。
+const { id, children, skipped } = await tools.context_staging_merge({
+  action: "submit",
+  childIds: [selectedA, selectedB],
+  conclusion: "已定位并验证修复。",
+  carry: ["尚未在生产环境验证。"],
+})
+```
+
+推荐只返回当前会话中该任务仍可合并的 ID。提交会逐张复核当前请求中的位置，跳过宿主已经替换的卡片并返回原因。至少两张合格子卡且父卡片能节省上下文时才提交。父正文出现在最后一张选中卡片的位置，较早的选中位置留下父卡片引用，未选消息保留原位置。可以直接确认没有 `task` 的卡片，提交方须先确认它们属于同一任务。已有任务名不同的卡片不能合并。引入位置元数据前保存的卡片仍可按原 ID 回读。
+
+使用 `context_staging_read({ id, view: "card" })` 查看父卡片及其直接子卡片 ID，按需要逐个查看下层。对有原始证据的卡片使用 `view: "evidence"` 或省略 `view`。回读只读取指定卡片或其证据，恢复后得到的工具结果也可在新阶段收起。
 
 ## 验收
 
@@ -58,10 +87,19 @@ node test/acceptance.js
 node test/acceptance.js --real
 node test/acceptance.js --phase
 node test/acceptance.js --phase --real
+node test/acceptance.js --auto-stage
+node test/acceptance.js --auto-stage --real
 node test/acceptance.js --multi-range
 node test/acceptance.js --multi-range --multi-range-prune
 node test/acceptance.js --multi-range --real
 node test/acceptance.js --multi-range --multi-range-prune --real
+node test/acceptance.js --batch
+node test/acceptance.js --batch --real
+node test/acceptance.js --merge-cards
+node test/acceptance.js --merge-cards --real
+node test/acceptance.js --retain-lines
+node test/acceptance.js --retain-lines --real
+node test/spill-acceptance.js --ranged
 node test/acceptance.js --real --verify test/.acceptance-<capture>
 ```
 
