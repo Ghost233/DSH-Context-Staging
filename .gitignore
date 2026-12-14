@@ -1,3 +1,4 @@
 /test/.acceptance-*/
 /test/.probe/
 /test/.staging-*/
+node_modules/

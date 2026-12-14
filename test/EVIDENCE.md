@@ -292,3 +292,19 @@
 检索索引使用插件自有 SQLite 中的 `card_index` 与 FTS5 虚拟表，仅收录当前会话已保存卡片的结论、任务和继承事实，不读取原始会话日志、官方临时目录或快照证据正文。提交卡片时先写入快照；索引写入失败不阻断暂存。索引表损坏或缺失时，关键词查询降级为仅扫描当前会话插件元数据的子串匹配，按 ID 回读完全走快照/官方接口；缺失索引在后续打开或检索时从插件卡片重建。跨会话验证覆盖单元夹具中的另一会话查询与精确 ID，均不返回其他会话卡片。
 
 本地 GMD 清单 `GET http://127.0.0.1:54841/v1/models` 返回 HTTP 200，仅列出 `embeddinggemma-2-f16`，没有 `gmd/summarymodel`。因此本轮不运行任何真实模型推理实测（包括 `--real` 对照），未回退在线模型，未调用嵌入服务；以上外部行为证据均来自隔离 DSH 的脚本化环回响应器。
+
+## Issue #20 本地向量与全文混合命中
+
+分支 `issue/20-hybrid-search`，基于已合并 #19/#11 的 `4cc12e1`。全部验证在普通 `workspace-write` 下运行，数据为合成夹具；隔离 headless profile、独立 home、工作区与 SQLite 存储，未改动日常 Station。推理请求使用本地脚本化环回响应器，嵌入请求走本地记录代理并只转发到已先验证的本地 GMD `embeddinggemma-2-f16`（768 维），未回退在线服务。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern='hybrid search|missing configuration|non-local embedding|offline or failing|slow embedding|only new reduced' test/staging.test.js` 红轮 | 1 | 6 项失败：混合查询仍为 `fts`，回执缺少向量标注，旧卡缺少目标混合行为 |
+| 同一定向命令绿轮 | 0 | 6 项通过。此后新增阶段卡事务嵌入整理测试，完整套件共 49 项 |
+| `npm_config_cache=/tmp/dsh20-npm-cache npm test` | 0 | 49 项全部通过。覆盖 sqlite-vec v0.1.9 实际加载（原始连接加载扩展后 `vec_version()` 与 `card_vectors` 行数）、RRF 融合使双路命中优先、同义改写仅语义命中且会话隔离、配置缺失/扩展加载失败/服务离线/HTTP 503/慢请求超时均回退 `fts`、超时期间暂存不等待、仅新增卡片精简文本被嵌入且旧卡不补齐、阶段卡事务内仅嵌入精简文本、原始输出与引用不进入嵌入请求、非回环地址被拒绝且不发起请求 |
+| `node test/acceptance.js --native --hybrid` | 0 | `.acceptance-Wti9Az`。安装与宿主均退出 0，四组各 8 次脚本化宿主请求。本地组先核对 GMD 模型清单及嵌入探针（768 个有限值），关键词查询与同义改写查询均为 `hybrid`，`vector.status=used`、`backend=sqlite-vec`、`model=embeddinggemma-2-f16`、`dimensions=768`，同义改写首位命中温度卡片；记录到恰好 5 个嵌入输入（两张新增卡片精简文本、三个查询），原始夹具输出未出现在嵌入请求中。离线、缺少配置、扩展加载失败三组均返回 `fts` 并保留关键词命中；同义查询无全文命中时返回 0 条；缺少配置与扩展加载失败组未向嵌入代理发送任何请求 |
+| `node test/acceptance.js --native --search` | 0 | `.acceptance-QQrnn0`。既有 18 次脚本化宿主请求检索验收回归通过；未配置嵌入时回执标注 `disabled`，原中文关键词、精确 ID、筛选、去重、路径与预算行为不变 |
+| `node test/acceptance.js --native` | 0 | `.acceptance-IFEnFw`。关闭/开启/保存失败三组各 4 次请求，安装与宿主均退出 0 |
+| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-httHv9`。13 次请求观测 `unchanged`、`changed`、`corrected`，历史回读与纠正提示回归通过 |
+
+混合检索只接受回环嵌入地址，拒绝重定向，不自动启动模型或读取外部记忆库。仅新增卡片的任务、结论和继承事实组成精简文本送本地嵌入；不发送原始工具输出、历史快照或外置引用，也不解析引用加载文件。全文与本地向量按 RRF（常数 60）融合，沿用归属路径深浅进行跨层去重；缺配置标注 `vector.status=disabled`，扩展/服务失败标注 `unavailable` 与原因并保持全文查询。sqlite-vec 声明为可选依赖 0.1.9，扩展不可用时插件仍可安装与运行。验收结束后无残留测试服务进程；本地 GMD 的既有服务未启动、停止或修改。
