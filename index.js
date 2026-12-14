@@ -104,6 +104,15 @@ function recoveryContent(event, content) {
   return displayed === JSON.stringify(event.data.message.content) ? { sha256: digest(displayed) } : content
 }
 
+function mapStoredEvidence(saved, map) {
+  if (Array.isArray(saved)) return map(saved)
+  return {
+    ...saved,
+    ...(saved.output && { output: map(saved.output) }),
+    ...(saved.entries && { entries: saved.entries.map(entry => ({ ...entry, content: map(entry.content) })) }),
+  }
+}
+
 function selectPhase(session, events, readSeq, retainSeqs, retainBySeq, pendingSources) {
   const surface = session.surface.nodes
   const skipped = []
@@ -309,13 +318,15 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
   }
   ctx.effect(() => () => database?.close())
 
-  function storageUsage() {
+  const isRunning = (agents, sessionId) => agents.get(sessionId)?.status === 'running'
+
+  function storageUsage(agents) {
     if (!database && (!snapshotPath || !existsSync(snapshotPath))) return { totalBytes: 0, sessions: [] }
     const rows = db().prepare(`
       SELECT session_id AS sessionId, card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes
       FROM storage_usage ORDER BY card_bytes + snapshot_bytes DESC, session_id
     `).all()
-    const sessions = rows.map(row => ({ ...row, indexBytes: 0, vectorBytes: 0 }))
+    const sessions = rows.map(row => ({ ...row, indexBytes: 0, vectorBytes: 0, ...(isRunning(agents, row.sessionId) && { running: true }) }))
     return { totalBytes: sessions.reduce((total, row) => total + row.cardBytes + row.snapshotBytes, 0), sessions }
   }
 
@@ -324,25 +335,76 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
     if (session) sessions.delete(session)
   }
 
-  function deleteStorage(sessionId) {
-    if (!database && (!snapshotPath || !existsSync(snapshotPath))) return
+  function clearEvidence(connection, sessionId) {
+    const updates = []
+    for (const row of connection.prepare('SELECT rowid, id, source_seq, content, card FROM snapshots WHERE session_id = ?').iterate(sessionId)) {
+      // Inline snapshots from older versions and hash references share the
+      // same missing-evidence marker. A future matching hash cannot revive it.
+      let released = false
+      const content = mapStoredEvidence(JSON.parse(row.content), body => {
+        if (!Array.isArray(body) && !body?.snapshotHash) return body
+        released = true
+        return { released: true }
+      })
+      if (released) updates.push({ ...row, content: JSON.stringify(content) })
+    }
+    const remove = connection.prepare('DELETE FROM snapshots WHERE rowid = ?')
+    const insert = connection.prepare('INSERT INTO snapshots (rowid, session_id, id, source_seq, content, card) VALUES (?, ?, ?, ?, ?, ?)')
+    for (const row of updates) {
+      // Use the existing metering triggers and retain insertion order.
+      remove.run(row.rowid)
+      insert.run(row.rowid, sessionId, row.id, row.source_seq, row.content, row.card)
+    }
+  }
+
+  function deleteCard(connection, sessionId, cardId) {
+    const row = connection.prepare('DELETE FROM snapshots WHERE session_id = ? AND id = ? RETURNING content').get(sessionId, cardId)
+    if (!row) return false
+    const saved = JSON.parse(row.content)
+    const evidence = Array.isArray(saved.entries) ? saved.entries.map(entry => entry.content) : [saved.output]
+    const hashes = evidence
+      .map(content => content?.snapshotHash).filter(Boolean)
+    if (!hashes.length) return true
+    connection.prepare(`
+      WITH retained(hash) AS (
+        SELECT json_extract(content, '$.output.snapshotHash') FROM snapshots WHERE session_id = :sessionId
+        UNION ALL
+        SELECT json_extract(entry.value, '$.content.snapshotHash')
+        FROM snapshots AS card, json_each(card.content, '$.entries') AS entry
+        WHERE card.session_id = :sessionId
+      )
+      DELETE FROM snapshot_bodies WHERE session_id = :sessionId
+        AND sha256 IN (SELECT value FROM json_each(:hashes))
+        AND sha256 NOT IN (SELECT hash FROM retained WHERE hash IS NOT NULL)
+    `).run({ sessionId, hashes: JSON.stringify(hashes) })
+    return true
+  }
+
+  function deleteStorage(sessionId, scope, cardId) {
+    if (!database && (!snapshotPath || !existsSync(snapshotPath))) return scope !== 'card'
     const connection = db()
     connection.exec('BEGIN IMMEDIATE')
+    let deleted = true
     try {
-      connection.prepare('DELETE FROM snapshots WHERE session_id = ?').run(sessionId)
-      connection.prepare('DELETE FROM snapshot_bodies WHERE session_id = ?').run(sessionId)
+      if (scope === 'card') deleted = deleteCard(connection, sessionId, cardId)
+      else {
+        if (scope === 'evidence') clearEvidence(connection, sessionId)
+        else connection.prepare('DELETE FROM snapshots WHERE session_id = ?').run(sessionId)
+        connection.prepare('DELETE FROM snapshot_bodies WHERE session_id = ?').run(sessionId)
+      }
       connection.exec('COMMIT')
     } catch (error) {
       connection.exec('ROLLBACK')
       throw error
     }
-    releaseSession(sessionId)
+    if (scope === 'session') releaseSession(sessionId)
+    return deleted
   }
 
   ctx.on('session/disposed', session => { sessions.delete(session) })
   ctx.on('workspace/session-archived', ({ sessionId }) => { releaseSession(sessionId) })
 
-  ctx.inject(['webServer'], child => child.effect(() => child.webServer.register({
+  ctx.inject(['webServer', 'agents'], child => child.effect(() => child.webServer.register({
     kind: 'exact', path: '/api/context-staging/storage', auth: 'required',
     handler(req, res) {
       const reply = (status, body) => {
@@ -351,13 +413,19 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
       }
       try {
         if (req.method === 'DELETE') {
-          const ids = new URL(req.url, 'http://localhost').searchParams.getAll('sessionId')
-          if (ids.length !== 1 || !ids[0] || req.headers['x-context-staging-confirm'] !== 'delete-session') {
+          const params = new URL(req.url, 'http://localhost').searchParams
+          const ids = params.getAll('sessionId')
+          const cards = params.getAll('cardId')
+          const scope = params.get('scope') ?? 'session'
+          if (ids.length !== 1 || !ids[0] || params.getAll('scope').length > 1 ||
+            !['session', 'evidence', 'card'].includes(scope) || req.headers['x-context-staging-confirm'] !== `delete-${scope}` ||
+            (scope === 'card' ? cards.length !== 1 || !cards[0] : cards.length !== 0)) {
             return reply(400, { error: 'confirmation' })
           }
-          deleteStorage(ids[0])
+          if (isRunning(child.agents, ids[0])) return reply(409, { error: 'running' })
+          if (!deleteStorage(ids[0], scope, cards[0])) return reply(404, { error: 'card' })
         } else if (req.method !== 'GET') return reply(405, { error: 'method' })
-        return reply(200, storageUsage())
+        return reply(200, storageUsage(child.agents))
       } catch (error) {
         ctx.logger?.warn('Context staging storage request failed', error)
         return reply(500, { error: 'storage' })
@@ -385,11 +453,7 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
     // A card and its owned bodies commit together, including inside a phase batch.
     connection.exec('SAVEPOINT save_card')
     try {
-      const record = { ...saved }
-      if (record.output) record.output = saveBody(connection, session.id, record.output)
-      if (record.entries) record.entries = record.entries.map(entry => ({
-        ...entry, content: saveBody(connection, session.id, entry.content),
-      }))
+      const record = mapStoredEvidence(saved, content => saveBody(connection, session.id, content))
       connection.prepare('INSERT INTO snapshots (session_id, id, source_seq, content, card) VALUES (?, ?, ?, ?, ?)')
         .run(session.id, id, seq, JSON.stringify(record), card)
       connection.exec('RELEASE save_card')
@@ -401,10 +465,11 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
 
   async function restoreContent(session, seq, type, saved) {
     if (Array.isArray(saved)) return saved
+    if (saved.released) throw new Error('The original display snapshot is missing for this saved ID')
     if (saved.snapshotHash) {
       const row = db().prepare('SELECT content FROM snapshot_bodies WHERE session_id = ? AND sha256 = ?')
         .get(session.id, saved.snapshotHash)
-      if (!row) throw new Error('The displayed snapshot is unavailable for this saved ID')
+      if (!row) throw new Error('The original display snapshot is missing for this saved ID')
       return JSON.parse(row.content)
     }
     const [event] = await session.readEvents(seq, seq + 1)
@@ -987,7 +1052,7 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
       const session = exec.agent?.session
       if (!session) throw new Error('A session is required')
       const row = db().prepare('SELECT source_seq, content, card FROM snapshots WHERE session_id = ? AND id = ?').get(session.id, id)
-      if (!row) throw new Error('Saved output ID not found in this session')
+      if (!row) throw new Error('Saved output ID not found in this session. The historical card may have been deleted.')
       const saved = JSON.parse(row.content)
       if (view === 'card' || (saved.children && selection === undefined)) return [{ type: 'text', text: row.card }]
       if (selection !== undefined) {

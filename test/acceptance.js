@@ -5,13 +5,15 @@ import { access, mkdir, mkdtemp, readFile, stat, writeFile } from 'node:fs/promi
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { delimiter, dirname, join, resolve } from 'node:path'
+import { verifyCleanup } from './cleanup-acceptance.js'
 
 const real = process.argv.includes('--real')
 const native = process.argv.includes('--native')
 const nativeHandoff = process.argv.includes('--native-handoff')
 assert(!nativeHandoff || native, 'Use --native with --native-handoff')
 const references = process.argv.includes('--session-reference')
-const dedup = process.argv.includes('--dedup-snapshots')
+const manualCleanup = process.argv.includes('--manual-cleanup')
+const dedup = manualCleanup || process.argv.includes('--dedup-snapshots')
 assert(!dedup || (native && !real && !references), 'Use --native --dedup-snapshots with the scripted native-tool harness')
 const pressureCheck = process.argv.includes('--pressure-check')
 const batch = pressureCheck || process.argv.includes('--batch')
@@ -257,6 +259,10 @@ async function run(group, enabled, failSave = false) {
       { id: 'agent-default-model', config: { provider: 'gmd', model } },
       { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions', baseURL, headers: { Authorization: 'Bearer loopback-fixture' }, models: [{ id: model, contextWindow: 65536, maxTokens: 2048 }] } } } },
       { insert: [{ id: 'staging-fixture', name: fixturePath, config: { splitBlocks: references && !failSave, phase, multiRange, nativePrune, nativeHandoff, pressureCheck, autoStage } }] },
+      ...(manualCleanup ? [{ insert: [
+        { id: 'cleanup-webserver', name: '@deepseek-ai/dsh-host-webserver', config: { host: '127.0.0.1', port: 0 } },
+        { id: 'staging-cleanup-probe', name: resolve(import.meta.dirname, 'cleanup-probe.js') },
+      ] }] : []),
       ...(nativeHandoff || pressureCheck ? [
         { id: 'compaction-basic', disabled: false, config: { auto: true, thresholdRatio: 0.45, retainTokens: 200, headroomTokens: 4096, maxTokens: 1024, summarizationProvider: 'gmd', summarizationModel: model } },
         { id: 'tool-result-pruner', config: { thresholdChars: 3200, headChars: 800, tailChars: 800 } },
@@ -340,6 +346,28 @@ async function run(group, enabled, failSave = false) {
         assert.equal(foreignCode, 0, foreignError)
         const foreignSession = JSON.parse(foreignOut.split('\n').find(line => line.startsWith('{"type":"session"')) ?? '{}')
         assert(foreignSession.sessionId && foreignSession.sessionId !== sessionId)
+        if (manualCleanup) {
+          await verifyCleanup(snapshotPath, sessionId, savedIds(requests[4]), async (steps, reopen = false) => {
+            resumePrograms = steps
+            resumeRequestIndex = requests.length
+            const probe = spawn(node, [cli, '--profile', 'headless', '--patch', patch, '--json',
+              ...(reopen ? ['--session-id', sessionId] : []), 'Run the scheduled acceptance tools.'],
+              { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000 })
+            let out = ''
+            let err = ''
+            probe.stdout.on('data', text => { out += text })
+            probe.stderr.on('data', text => { err += text })
+            const [code] = await once(probe, 'close')
+            assert.equal(code, 0, err || out)
+            const request = requests.at(-1)
+            if (reopen) {
+              const entry = out.split('\n').find(line => line.startsWith('{"type":"session"'))
+              assert.equal(JSON.parse(entry).sessionId, sessionId)
+              assert.equal(savedIds(request).length, 2)
+            }
+            return request.messages.filter(message => message.role === 'tool').slice(-steps.length).map(message => message.content)
+          })
+        }
       }
     }
     await writeFile(join(root, group, 'stdout.jsonl'), stdout)
@@ -366,6 +394,7 @@ const body = (group, index) => JSON.stringify(group.requests[index].messages)
 const toolMessages = request => request.messages.filter(message => message.role === 'tool')
 const toolCalls = request => request.messages.flatMap(message => message.tool_calls ?? [])
 const results = request => toolMessages(request).map(message => message.content)
+if (manualCleanup) process.exit(0)
 if (dedup) {
   const sources = [1, 3].map(index => toolMessages(on.requests[index]).at(-1))
   const originalText = sources[0].content

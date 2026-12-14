@@ -25,7 +25,13 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 在 Web 的「通用设置 → 数据管理」中查看上下文暂存总占用及各会话的贡献。计量包括自有卡片、引用元数据和展示快照的 UTF-8 内容字节。同会话复用的展示快照只计一次。当前版本的搜索索引与向量为零。SQLite 文件页、空闲页、官方会话历史与 Spill 文件均不计入。
 
-关闭或归档会话会释放插件的会话内运行状态，保留已保存的资料。要回收某个会话的插件资料，在对应行选择「删除插件数据」并确认。确认后该会话的卡片与快照无法通过插件回读，其他会话及官方历史仍可读。释放的 SQLite 页可供插件复用。
+关闭或归档会话会释放插件的会话内运行状态，保留已保存的资料。「通用设置 → 数据管理」按会话提供三种清理操作。运行中的会话禁止清理，操作前会再次核对宿主状态。
+
+- 「释放展示快照」只释放该会话内由插件保存的展示原文。卡片和已校验的宿主原事件引用仍可回读。回读已释放的快照时会提示展示原文缺失。
+- 「删除单张卡片」需要从历史卡片或父卡片复制该卡的 ID。删除会释放它独占的快照。父卡片仍保留原正文和子卡片 ID，回读已删除的 ID 时会提示卡片缺失。
+- 「删除插件数据」释放所选会话的卡片、引用和快照。
+
+清理保留宿主会话、当前文件及官方 Spill 资料。展示快照缺失时，回读以缺失提示结束。释放的 SQLite 页可供插件复用。
 
 ### PTC 阶段
 
@@ -98,6 +104,7 @@ node test/acceptance.js --native --native-handoff
 node test/acceptance.js --native --native-handoff --real
 node test/acceptance.js --native --session-reference
 node test/acceptance.js --native --dedup-snapshots
+node test/acceptance.js --native --manual-cleanup
 node test/acceptance.js --native --session-reference --history=10000
 node test/spill-acceptance.js
 node test/acceptance.js
@@ -126,6 +133,8 @@ node test/acceptance.js --real --verify test/.acceptance-<capture>
 PTC 验收在临时 headless overlay 中关闭内层文件沙箱，以兼容运行验收的外层 `workspace-write`。`--multi-range-prune` 在提交前调用官方裁剪器，让其中一段失效，再核对其余独立区间的提交和下一次请求。
 
 `--session-reference` 在宿主实际替换及官方工具结果裁剪后重开同一会话，核对原事件、显示投影和请求。`--history=10000` 增加合成的仅日志历史，并分开记录宿主重开和定点读取。Spill 测试覆盖实际预览、无预算、无后端、官方保存失败、插件保存失败以及外置文件消失后的回读。记录见 [验收证据](test/EVIDENCE.md)。
+
+`--manual-cleanup` 使用隔离宿主的环回 HTTP 路由尝试清理运行会话，再从其他会话清理已结束会话的插件资产。重开原会话分别核对快照缺失、卡片缺失及宿主历史。
 
 `--pressure-check` 验证低于批量门槛的已登记阶段在提前跨线时收起，持续高占用时后续阶段保持原位。`--native-handoff` 使用宿主的官方裁剪和压力摘要，核对下一条实际请求的查询提示及摘要后和重开后的逐字回读。
 
