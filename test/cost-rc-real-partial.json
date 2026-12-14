@@ -1,0 +1,149 @@
+{
+  "candidate": "ad05d9d093de60c8c9bdbacde9f08cd9c612b06f",
+  "case": "base",
+  "group": "A",
+  "failure": "A/recovery: Local GMD stopped after 60007 ms (aborted)",
+  "samples": [
+    {
+      "phase": "primary",
+      "cliExit": 0,
+      "signal": null,
+      "elapsedMs": 44933,
+      "resources": {
+        "userSeconds": 1.3,
+        "systemSeconds": 0.54,
+        "peakRssBytes": 221757440,
+        "blockReads": 0,
+        "blockWrites": 0,
+        "readBytes": null,
+        "writeBytes": null
+      },
+      "requests": [
+        {
+          "phase": "start",
+          "status": 200,
+          "inputTokens": 10796,
+          "outputTokens": 64,
+          "cachedInputTokens": 10560,
+          "prefillMs": 212.767,
+          "firstTokenMs": 24698.073124999995,
+          "firstTextMs": null,
+          "totalMs": 25220.265625,
+          "correct": false
+        },
+        {
+          "phase": "idle",
+          "status": 200,
+          "inputTokens": 10861,
+          "outputTokens": 64,
+          "cachedInputTokens": 10784,
+          "prefillMs": 111.119,
+          "firstTokenMs": 1990.0917920000065,
+          "firstTextMs": null,
+          "totalMs": 2774.8095840000024,
+          "correct": false
+        },
+        {
+          "phase": "ordinary",
+          "status": 200,
+          "inputTokens": 10933,
+          "outputTokens": 64,
+          "cachedInputTokens": 10848,
+          "prefillMs": 110.609,
+          "firstTokenMs": 626.2116250000108,
+          "firstTextMs": null,
+          "totalMs": 1135.0526250000112,
+          "correct": false
+        },
+        {
+          "phase": "first",
+          "status": 200,
+          "inputTokens": 11749,
+          "outputTokens": 4,
+          "cachedInputTokens": 10912,
+          "prefillMs": 441.113,
+          "firstTokenMs": 5809.837458000009,
+          "firstTextMs": 5809.838250000001,
+          "totalMs": 5810.373292000004,
+          "correct": true
+        },
+        {
+          "phase": "history",
+          "status": 200,
+          "inputTokens": 12565,
+          "outputTokens": 37,
+          "cachedInputTokens": 11744,
+          "prefillMs": 438.847,
+          "firstTokenMs": 1156.656541000004,
+          "firstTextMs": 1705.8394160000025,
+          "totalMs": 1705.9569579999952,
+          "correct": true
+        },
+        {
+          "phase": "before",
+          "status": 200,
+          "inputTokens": 13381,
+          "outputTokens": 33,
+          "cachedInputTokens": 12544,
+          "prefillMs": 432.617,
+          "firstTokenMs": 1542.6013329999987,
+          "firstTextMs": 1852.6321660000103,
+          "totalMs": 1853.3012080000044,
+          "correct": true
+        },
+        {
+          "phase": "after",
+          "status": 200,
+          "inputTokens": 13516,
+          "outputTokens": 64,
+          "cachedInputTokens": 13376,
+          "prefillMs": 171.912,
+          "firstTokenMs": 1527.892458000002,
+          "firstTextMs": null,
+          "totalMs": 2376.236082999996,
+          "correct": false
+        },
+        {
+          "phase": "warm",
+          "status": 200,
+          "inputTokens": 13590,
+          "outputTokens": 64,
+          "cachedInputTokens": 13504,
+          "prefillMs": 115.597,
+          "firstTokenMs": 1345.440666999988,
+          "firstTextMs": 1777.9627919999912,
+          "totalMs": 2133.872207999986,
+          "correct": false
+        }
+      ]
+    },
+    {
+      "phase": "recovery",
+      "cliExit": 1,
+      "signal": null,
+      "elapsedMs": 61391,
+      "resources": {
+        "userSeconds": 0.89,
+        "systemSeconds": 0.41,
+        "peakRssBytes": 224821248,
+        "blockReads": 0,
+        "blockWrites": 0,
+        "readBytes": null,
+        "writeBytes": null
+      },
+      "requests": [
+        {
+          "phase": "reopen",
+          "inputTokens": null,
+          "outputTokens": null,
+          "cachedInputTokens": null,
+          "prefillMs": null,
+          "firstTokenMs": null,
+          "firstTextMs": null,
+          "totalMs": null,
+          "correct": null
+        }
+      ]
+    }
+  ]
+}
