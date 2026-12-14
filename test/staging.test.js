@@ -151,6 +151,16 @@ function fixture(t, config = {}) {
     await route.handler({ method: 'GET', url: path + query, headers: {} }, res)
     return { status: res.status, body }
   }
+  async function evidence(query = '') {
+    const path = '/api/context-staging/evidence'
+    const route = routes.get(path)
+    assert.ok(route, 'The Sidebar evidence route is registered')
+    assert.equal(route.auth, 'required')
+    let body
+    const res = { writeHead(status) { this.status = status }, end(text) { body = text && JSON.parse(text) } }
+    await route.handler({ method: 'GET', url: path + query, headers: {} }, res)
+    return { status: res.status, body }
+  }
   async function quota(method = 'GET', payload) {
     const path = '/api/context-staging/storage/quota'
     const route = routes.get(path)
@@ -196,7 +206,7 @@ function fixture(t, config = {}) {
     }
     return controller
   }
-  return { session, agent, stage, read, readCard, review, search, backfill, seen, observe, event, reopen, phase, merge, preStep, services, storage, quota, cards, addSession, listeners, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath,
+  return { session, agent, stage, read, readCard, review, search, backfill, seen, observe, event, reopen, phase, merge, preStep, services, storage, quota, cards, evidence, addSession, listeners, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath,
     disposeSession: () => listeners.get('session/disposed')(session),
     openSession: () => listeners.get('session/created')?.(session),
     turnStopping: (turn, signal) => listeners.get('agent/turn-stopping')({ agent: { session }, turn, signal }),
@@ -2222,6 +2232,173 @@ test('an invalid display coordinate preserves the entire call group without inje
   assert.equal((await read(id, session, { sourceSeq: safeResult, block: 2 }))[2].text, original[1].text)
   await assert.rejects(read(id, session, { sourceSeq: protectedResult, block: 1 }), /not an archived tool result/i)
   await assert.rejects(read(id, session, { sourceSeq: safeResult, block: 99 }), /out of bounds/i)
+})
+
+test('Sidebar search finds cards in the current session by keyword and filters without exposing evidence text', async t => {
+  const { session, call, result, stage, phase, merge, cards } = phaseFixture(t)
+  const first = call('search-card')
+  const sourceSeq = result(first, 'search-card')
+  call('stage-search-card')
+  const staged = await stage({
+    sourceSeq, title: '温度诊断记录', task: 'temperature', carry: ['未验证：生产环境校准。'],
+    conclusion: 'Stable readings over the selected window.',
+  })
+  const make = async name => {
+    const startSeq = call(name)
+    const endSeq = result(startSeq, name)
+    call('submit-' + name)
+    const receipt = await phase({
+      action: 'submit', startSeq, endSeq, retainSeqs: [], task: 'shared', carry: ['共享约束：保留单位。'],
+      conclusion: name + ' settled conclusion. ' + 'alpha '.repeat(20),
+    })
+    assert.equal(receipt.status, 'committed')
+    return receipt.committed[0].id
+  }
+  const childA = await make('a')
+  const childB = await make('b')
+  const parent = await merge({ action: 'submit', childIds: [childA, childB], title: '合并调查', conclusion: 'Parent settled conclusion. ' + 'beta '.repeat(20) })
+
+  const all = (await cards('?sessionId=' + encodeURIComponent(session.id))).body.cards
+  assert.equal(all.length, 4)
+  const byKeyword = await cards('?sessionId=' + encodeURIComponent(session.id) + '&q=readings')
+  assert.equal(byKeyword.status, 200)
+  assert.deepEqual(byKeyword.body.cards.map(card => card.id), [staged.id])
+  const byCarry = await cards('?sessionId=' + encodeURIComponent(session.id) + '&q=' + encodeURIComponent('生产环境校准'))
+  assert.deepEqual(byCarry.body.cards.map(card => card.id), [staged.id])
+  const byTask = await cards('?sessionId=' + encodeURIComponent(session.id) + '&q=shared')
+  assert.deepEqual(byTask.body.cards.map(card => card.id).sort(), [childA, childB, parent.id].sort())
+  const deepChild = await cards('?sessionId=' + encodeURIComponent(session.id) + '&q=' + encodeURIComponent(childA))
+  assert.ok(deepChild.body.cards.some(card => card.id === childA))
+  assert.ok(deepChild.body.cards.some(card => card.id === parent.id))
+  const exact = await cards('?sessionId=' + encodeURIComponent(session.id) + '&q=' + encodeURIComponent(parent.id))
+  assert.equal(exact.body.cards[0].id, parent.id)
+  const kinds = await cards('?sessionId=' + encodeURIComponent(session.id) + '&kind=parent')
+  assert.deepEqual(kinds.body.cards.map(card => card.id), [parent.id])
+  const missingKeyword = await cards('?sessionId=' + encodeURIComponent(session.id) + '&q=no-such-keyword')
+  assert.deepEqual(missingKeyword.body.cards, [])
+  assert.equal((await cards('?sessionId=' + encodeURIComponent('other-session') + '&q=readings')).body.cards.length, 0)
+  assert.equal((await cards('?sessionId=' + encodeURIComponent(session.id) + '&kind=unknown')).status, 400)
+  assert.doesNotMatch(JSON.stringify(all), /original output|unique-visible-marker/)
+})
+
+test('Sidebar evidence loads a requested line range of a display snapshot and labels official temporary full text', async t => {
+  const harness = phaseFixture(t)
+  const { session, call, result, stage, evidence, snapshotPath } = harness
+  const lines = Array.from({ length: 200 }, (_, index) => `display line ${index + 1} marker ${index * 7}\n`)
+  const notice = '(Omitted 123 bytes. Full formatted result stored at: /synthetic/opaque-spill.txt. Use read with offset/limit, or grep this path to search within it.)\n'
+  const displayed = [{ type: 'text', text: lines.join('') + notice }, { type: 'text', text: 'second displayed block only\n' }]
+  session.deriveEventMessage = event => ({ ...event.data.message, content: displayed })
+  const first = call('sidebar-range')
+  const seq = result(first, 'sidebar-range')
+  call('after-sidebar-range')
+  const { id } = await stage({ sourceSeq: seq, title: '长日志', conclusion: 'Line range retained.' })
+  const logLength = harness.log.length
+  const surface = [...session.surface.nodes]
+  session.readEvents = async () => { throw new Error('A display snapshot needs no event lookup') }
+  session.append = () => { throw new Error('Sidebar browsing must not append to the session') }
+
+  const range = await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id) + '&sourceSeq=' + seq + '&block=1&startLine=51&lines=20')
+  assert.equal(range.status, 200)
+  assert.equal(range.body.origin, 'display-snapshot')
+  assert.equal(range.body.cardId, id)
+  assert.equal(range.body.sourceSeq, seq)
+  assert.equal(range.body.sourceType, 'tool/result')
+  assert.equal(range.body.block, 1)
+  assert.equal(range.body.totalBlocks, 2)
+  assert.equal(range.body.totalLines, 201)
+  assert.equal(range.body.startLine, 51)
+  assert.equal(range.body.endLine, 70)
+  assert.equal(range.body.text, lines.slice(50, 70).join(''))
+  assert.equal(range.body.officialNotice, notice.trim())
+  assert.doesNotMatch(range.body.text, /display line 1 marker|second displayed block/)
+  const secondBlock = await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id) + '&block=2')
+  assert.equal(secondBlock.status, 200)
+  assert.equal(secondBlock.body.block, 2)
+  assert.equal(secondBlock.body.totalBlocks, 2)
+  assert.equal(secondBlock.body.text, 'second displayed block only\n')
+  assert.equal(secondBlock.body.officialNotice, notice.trim())
+  assert.equal((await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id) + '&block=3')).status, 400)
+  assert.equal((await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id) + '&startLine=0')).status, 400)
+  assert.equal((await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id) + '&lines=201')).status, 400)
+  assert.equal((await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id) + '&startLine=202')).status, 400)
+  assert.equal((await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id) + '&sourceSeq=999')).status, 404)
+  assert.equal(harness.log.length, logLength)
+  assert.deepEqual(session.surface.nodes, surface)
+  assert.ok(snapshotPath)
+})
+
+test('Sidebar evidence reads a verified session reference and reports unavailable references honestly', async t => {
+  const { session, stage, read, seen, evidence } = fixture(t)
+  seen()
+  const { id } = await stage({ conclusion: 'Reference card.' })
+  const readEvents = session.readEvents
+  const [originalEvent] = await readEvents(0, 1)
+  const ok = await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id) + '&startLine=1&lines=2')
+  assert.equal(ok.status, 200)
+  assert.equal(ok.body.origin, 'session-reference')
+  assert.equal(ok.body.totalLines, 2)
+  assert.equal(ok.body.text, original[0].text.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g).slice(0, 2).join(''))
+  session.readEvents = async () => []
+  const missing = await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id))
+  assert.equal(missing.status, 410)
+  assert.equal(missing.body.error, 'reference-unavailable')
+  session.readEvents = async () => [{ ...originalEvent, data: { ...originalEvent.data, message: { ...originalEvent.data.message, content: [{ type: 'text', text: 'changed content' }] } } }]
+  const changed = await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id))
+  assert.equal(changed.status, 410)
+  assert.equal(changed.body.error, 'reference-unavailable')
+  session.readEvents = readEvents
+  assert.equal((await read(id))[0].text, original[0].text)
+})
+
+test('Sidebar reports reclaimed cards and missing snapshots without substituting other sources', async t => {
+  const harness = phaseFixture(t)
+  const { session, call, result, stage, cards, evidence, storage, snapshotPath } = harness
+  const displayed = [{ type: 'text', text: 'owned snapshot only\n'.repeat(30) }]
+  session.deriveEventMessage = event => ({ ...event.data.message, content: displayed })
+  const first = call('reclaim')
+  const seq = result(first, 'reclaim')
+  call('after-reclaim')
+  const { id } = await stage({ sourceSeq: seq, conclusion: 'Owned snapshot.' })
+  assert.equal((await evidence('?sessionId=' + encodeURIComponent('other-session') + '&id=' + encodeURIComponent(id))).body.error, 'card-missing')
+  assert.equal((await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=missing-id')).body.error, 'card-missing')
+  const db = new DatabaseSync(snapshotPath)
+  db.prepare('DELETE FROM snapshot_bodies WHERE session_id = ?').run(session.id)
+  db.close()
+  const missingSnapshot = await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id))
+  assert.equal(missingSnapshot.status, 410)
+  assert.equal(missingSnapshot.body.error, 'snapshot-missing')
+  assert.equal((await cards('?sessionId=' + encodeURIComponent(session.id))).body.cards.length, 1)
+  const deleted = await storage('DELETE', '?sessionId=' + encodeURIComponent(session.id), { 'x-context-staging-confirm': 'delete-session' })
+  assert.equal(deleted.status, 200)
+  const gone = await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id))
+  assert.equal(gone.status, 404)
+  assert.equal(gone.body.error, 'card-missing')
+  assert.deepEqual((await cards('?sessionId=' + encodeURIComponent(session.id))).body.cards, [])
+})
+
+test('Sidebar parent cards direct readers to child cards and reject invalid evidence requests', async t => {
+  const { session, call, result, phase, merge, evidence } = phaseFixture(t)
+  const make = async name => {
+    const startSeq = call(name)
+    const endSeq = result(startSeq, name)
+    call('submit-' + name)
+    const receipt = await phase({ action: 'submit', startSeq, endSeq, retainSeqs: [], task: 'parent-task', conclusion: name + ' settled. ' + 'gamma '.repeat(20) })
+    assert.equal(receipt.status, 'committed')
+    return receipt.committed[0].id
+  }
+  const first = await make('one')
+  const second = await make('two')
+  const parent = await merge({ action: 'submit', childIds: [first, second], conclusion: 'Parent conclusion. ' + 'gamma '.repeat(20) })
+  const parentEvidence = await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(parent.id))
+  assert.equal(parentEvidence.status, 404)
+  assert.equal(parentEvidence.body.error, 'no-evidence')
+  const childEvidence = await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(first))
+  assert.equal(childEvidence.status, 200)
+  assert.equal(childEvidence.body.cardId, first)
+  assert.equal((await evidence('')).status, 400)
+  assert.equal((await evidence('?sessionId=' + encodeURIComponent(session.id))).status, 400)
+  assert.equal((await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(first) + '&id=other')).status, 400)
+  assert.equal((await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(first) + '&lines=abc')).status, 400)
 })
 
 const defaultStageKinds = ['archived-evidence', 'archived-cards', 'inactive-evidence']
@@ -5649,4 +5826,63 @@ test('auto recall records a semantic space mismatch as a source fault without re
   const semantic = rows.find(row => row.provider.startsWith('semantic:'))
   assert.equal(Number(semantic.failures), 1)
   assert.equal(Number(semantic.cooldown_until), 0)
+})
+
+test('Sidebar reflects evidence cleanup, card deletion and released snapshots without substituting sources', async t => {
+  const { session, stage, seen, evidence, cards, storage, snapshotPath } = fixture(t)
+  session.deriveEventMessage = event => ({ ...event.data.message, content: [{ type: 'text', text: 'saved display snapshot for cleanup\n' + 'original output '.repeat(40) }] })
+  seen()
+  const { id } = await stage({ title: '可清理卡片', conclusion: 'Cleanup reflects immediately.' })
+  const before = await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id))
+  assert.equal(before.status, 200)
+  assert.equal(before.body.origin, 'display-snapshot')
+  const surface = [...session.surface.nodes]
+  const released = await storage('DELETE', '?sessionId=' + encodeURIComponent(session.id) + '&scope=evidence', { 'x-context-staging-confirm': 'delete-evidence' })
+  assert.equal(released.status, 200)
+  const missing = await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id))
+  assert.equal(missing.status, 410)
+  assert.equal(missing.body.error, 'snapshot-missing')
+  assert.equal((await cards('?sessionId=' + encodeURIComponent(session.id))).body.cards.length, 1)
+  const deleted = await storage('DELETE', '?sessionId=' + encodeURIComponent(session.id) + '&scope=card&cardId=' + encodeURIComponent(id), { 'x-context-staging-confirm': 'delete-card' })
+  assert.equal(deleted.status, 200)
+  const gone = await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id))
+  assert.equal(gone.status, 404)
+  assert.equal(gone.body.error, 'card-missing')
+  assert.deepEqual((await cards('?sessionId=' + encodeURIComponent(session.id))).body.cards, [])
+  assert.deepEqual(session.surface.nodes, surface)
+  assert.ok(snapshotPath)
+})
+
+test('Sidebar evidence and search isolate identical card IDs across sessions', async t => {
+  const { session, stage, seen, evidence, cards, snapshotPath } = fixture(t)
+  session.deriveEventMessage = event => ({ ...event.data.message, content: [{ type: 'text', text: 'session-one private display snapshot\n' + 'original output '.repeat(40) }] })
+  seen()
+  const { id } = await stage({ title: '本次会话卡片', task: 'isolated', conclusion: 'Session one private conclusion.' })
+  const own = await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id))
+  assert.equal(own.status, 200)
+  assert.equal(own.body.origin, 'display-snapshot')
+  const db = new DatabaseSync(snapshotPath)
+  try {
+    db.prepare('INSERT INTO snapshots (session_id, id, source_seq, content, card, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('session-two', id, 17, JSON.stringify({ output: [{ type: 'text', text: 'session-two-private-output' }], title: 'Second session card', conclusion: 'Session two private conclusion.' }), 'Context staging card ' + id + '\nSession two private conclusion.', Date.now())
+  } finally { db.close() }
+  const other = await evidence('?sessionId=session-two&id=' + encodeURIComponent(id))
+  assert.equal(other.status, 200)
+  assert.equal(other.body.origin, 'display-snapshot')
+  assert.match(other.body.text, /session-two-private-output/)
+  assert.doesNotMatch(other.body.text, /original output|unique-visible-marker/)
+  const mine = await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id))
+  assert.equal(mine.status, 200)
+  assert.doesNotMatch(mine.body.text, /session-two-private-output/)
+  const foreign = await evidence('?sessionId=session-three&id=' + encodeURIComponent(id))
+  assert.equal(foreign.status, 404)
+  assert.equal(foreign.body.error, 'card-missing')
+  const searchOther = await cards('?sessionId=session-two')
+  assert.equal(searchOther.status, 200)
+  assert.equal(searchOther.body.cards.length, 1)
+  assert.equal(searchOther.body.cards[0].conclusion, 'Session two private conclusion.')
+  assert.doesNotMatch(JSON.stringify(searchOther.body), /Session one private conclusion/)
+  const searchMine = await cards('?sessionId=' + encodeURIComponent(session.id))
+  assert.equal(searchMine.body.cards.length, 1)
+  assert.doesNotMatch(JSON.stringify(searchMine.body), /Session two private conclusion/)
 })

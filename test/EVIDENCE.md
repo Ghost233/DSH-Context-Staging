@@ -369,6 +369,29 @@ Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过
 
 隔离 Web 中拦截 `/api/context-staging/cards` 后重开同一会话，只出现一条非阻塞错误提示，原生行全部保持可见且没有隐藏规则；解除拦截并刷新后卡片与折叠恢复。浏览操作前清空浏览器网络日志，切换极简、原位展开、收起与跳转后无任何网络请求；同一会话 v4 日志压缩文件的 SHA-256 前后一致。测试后已关闭隔离 Web 进程与测试浏览器会话。
 
+
+## #26 右侧面板搜索并回读长资料
+
+前置 #24（bf41f61）已由根会话合入当前工作树。外层权限为普通 `workspace-write`，DSH `0.3.0-rc.2`。服务端测试使用合成夹具，独立 headless / Web 验收只使用脚本化环回应答和合成数据，没有调用真实模型或嵌入服务，没有连接日常 profile。
+
+| 命令或操作 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern='Sidebar' test/staging.test.js` 红轮 | 1 | 5 项新测试因证据路由未注册或搜索尚未过滤而失败 |
+| `npm test` | 0 | 45 项通过（既有 40 项与新增 5 项）。覆盖当前会话关键词/任务/保留事项/精确 ID/类型筛选且不泄露原文；展示快照按块和行范围读取、官方提示标注且不访问会话日志；已核验会话引用与原文变化提示；已回收卡片、缺失快照与父卡片引导及非法参数 |
+| `node test/acceptance.js --merge-cards` | 0 | `.acceptance-soTSOH`，13 次脚本化请求；重开选择性回读通过 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-lhPgni`，13 次脚本化请求；同源共享快照、重开两次回读与两次跨会话拒绝通过 |
+| `node test/spill-acceptance.js` | 0 | `.acceptance-AdPtxt`，六组和 Spill 重开成功；官方临时文件过期后既有引用/展示快照回读通过 |
+| `node --check index.js`、`node --check client.js`、`node --check test/staging.test.js` | 0 | 语法检查通过 |
+| `npm_config_cache=<工作树缓存> npm pack --dry-run --ignore-scripts` | 0 | 发布清单 8 个文件，包含 Client 入口与文档 |
+
+隔离 Web 探针使用脚本化验收生成的合成会话（`.acceptance-7HBvVz`）复制到忽略目录中的独立 Web profile，并追加合成展示快照、缺失快照、失效引用与临时回收测试行；未执行真实推理或嵌入。复用本机测试 Chrome（CDP 39227）与 agent-browser，报告省略 token、端口与合成会话 ID。
+
+- 聊天卡片「在侧栏查看」打开官方右侧边栏标签「上下文暂存」并定位到对应父卡片；右侧边栏引导页也直接显示「上下文暂存」入口并打开面板。操作前后聊天卡片保持 1 个、原生行保持 25 条，聊天滚动位置保持 123。
+- 搜索 `Investigation A` 显示 2/6（两张阶段卡）；类型筛选「合并卡片」显示 1/6；任务筛选 `fixture-temperature` 显示 3/6；无匹配时显示空结果提示并保留已选卡片详情。
+- 阶段卡 A 选择来源 `21 · tool/result` 后标注「已核验会话记录」；请求第 12 行起 7 行返回「第 12–18 行，共 62 行」及 `record 10…` 内容。证据块分页、自动换行开关与父卡片/子卡片互相跳转均可用；面板自身可从上滚到底部。此前各浏览步骤中聊天滚动位置保持 123。
+- 合成长日志卡标注「展示快照」，并单独显示「官方临时全文」区域、完整官方取回提示及「复制官方提示」按钮（点击后显示「已复制官方提示」）。首屏加载第 1–80 行（共 141 行）；下一段加载第 81–141 行并在末尾显示官方省略提示；切换到第 2/2 块显示 `second block…`。界面明确说明面板不读取定位符、不绕过权限，也不探测或替代过期的官方临时文件。
+- 删除展示快照正文后提示「保存的展示快照已缺失…」；原会话引用失效后提示「原会话记录已变化或不可读…」；删除卡片行并刷新后提示「卡片不存在、已被回收或不属于当前会话…」；均不显示替代正文。拦截卡片索引路由后只出现一条侧栏错误提示和重试按钮，原生聊天卡片仍可见；解除拦截后列表与详情恢复。
+- 浏览操作前清空浏览器网络日志，全程只出现 `GET /api/context-staging/cards` 与 `GET /api/context-staging/evidence` 请求；同一会话 v4 日志压缩文件和插件 SQLite 的 SHA-256 在浏览前后一致（`HASHES_UNCHANGED`）。没有出现模型或嵌入请求，也没有调用插件回读工具。测试后已关闭隔离 Web 进程与测试浏览器会话。
 ## #25 从最高层卡片逐级展开
 
 前置 #24（bf41f61）已合并到当前工作树。隔离 headless 与 Web profile 均在工作树忽略目录内，外层为普通 `workspace-write`，DSH `0.3.0-rc.2`。浏览器验收只读取脚本化环回验收生成的合成嵌套会话与插件 SQLite，没有调用推理或嵌入服务，没有连接日常 profile。
@@ -957,3 +980,37 @@ Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过
 隔离 Web 使用独立临时 HOME/profile，插件以 `link:` 安装到隔离 web profile；合成会话来自脚本化验收工件 `.acceptance-lEcO5e/on` 的副本，未连接日常 profile、未调用真实推理或嵌入服务。验证结束后关闭了隔离 Web 进程、测试 Chrome 会话标签并删除临时 HOME；保留脱敏截图与状态文件。
 
 缺口与边界：仍为合并未暂存/未提交状态（索引中 `client.js`、`package.json`、`test/EVIDENCE.md`、`test/acceptance.js`、`test/fixture.js` 待根会话暂存合并）；未运行真实推理或真实嵌入，Web 未新增模型请求，仅验证脚本化环回与隔离浏览器行为。按 Modern Web Guidance（accessibility/html）复核了现有 `aria-expanded`/`aria-pressed`、`focus({preventScroll:true})` 后 `scrollIntoView` 与 `prefers-reduced-motion` 降级，未新增额外 UI。
+
+
+## PR #53 工作树整合复验：#26 右侧面板并入 #24/#25 及 origin/main
+
+在既有 PR #53 工作树（`issue/26-side-panel`）整合 `origin/main`（d008a10，含 #25 逐级展开及全部主线卡片状态、工作区、清理、检索逻辑）。仅编辑本工作树，未操作 Git 元数据、未提交或推送；合并冲突仍保留在索引中待根会话统一处理。外层权限为普通 `workspace-write`，DSH `0.3.0-rc.2`。服务端与浏览器验收只使用脚本化环回验收生成的合成会话和合成数据，未调用真实模型或嵌入服务，未连接日常 profile。
+
+- `client.js`：保留双方卡片词典；卡片完整节点的「在侧栏查看」控件并入主线子卡片收起/展开与企业卡片控件；保留侧栏面板、证据范围读取和官方临时全文提示。修正面板在切换会话/筛选/证据请求时只展示与当前 sessionId、筛选键、cardId/sourceSeq/block/行范围匹配的响应：卡片、搜索、证据状态均记录请求标识，旧响应即使迟到也不会渲染，响应正文的 cardId/sourceSeq/block 不匹配时按错误提示。`ctx.locale.bind` 在测试及无 bind 宿主下回退到卡片词典，避免面板注册导致原生聊天卡片不可用。
+- `index.js`：保留主线 `saved.released` 清理标记与 `snapshotHash` 去重正文存储，以及 #26 的 `restoreEvidence` 来源判定与错误码；缺失/已释放快照统一为 410 `snapshot-missing`，引用无法核验为 410 `reference-unavailable`，卡片不存在或跨会话为 404 `card-missing`。`restoreContent` 复用同一实现，保持主线错误文本兼容。官方临时全文只解析并展示提示，不读取定位符。
+- `test/staging.test.js`：合并夹具辅助函数（quota/addSession/disposeSession 与 evidence），保留双方测试并新增两项：证据清理/卡片删除后列表、缺失与引用状态如实反馈且不替代来源；相同卡片 ID 在两个会话间证据与搜索隔离。
+- `test/panel.test.js`：新增 3 项客户端回归：切换会话时不渲染旧卡片或旧证据并忽略迟到响应；切换卡片后丢弃旧证据并拒绝响应正文与当前卡片不匹配；缺失快照/缺失卡片提示及重试。测试断言全部请求仅指向 `/api/context-staging/cards` 或 `/api/context-staging/evidence`，无嵌入或模型请求。
+- `package.json`：`npm test` 保留主线三个测试文件并加入 `test/panel.test.js`。
+- 为运行主线向量回归，从只读工作树的本地缓存复制 `sqlite-vec` 0.1.9 与 `sqlite-vec-darwin-arm64` 到本工作树被忽略的 `node_modules/`；未联网安装或更改锁文件。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| 冲突解决后首次 `npm test`（修正前） | 1 | 157 项中 101 通过 / 56 失败：客户端 `ctx.locale.bind` 导致 `client.test.js` 7 项及 `drilldown.test.js` 失败；`restoreEvidence` 错误文本与主线预期的「original display snapshot is missing」不一致；未复制本地 `sqlite-vec` 导致向量与嵌入相关回归失败。随后修正接线并复用本地依赖 |
+| 新客户端守卫红轮（临时移除会话身份守卫后运行 `node --test test/panel.test.js`，其余守卫保留） | 1 | 3 项中 1 失败：`PanelView never renders cards or evidence from a previous session after switching sessions` 失败，其余 2 项通过；恢复源码后文件逐字一致 |
+| 绿轮 `node --test test/panel.test.js` | 0 | 3 项通过、0 失败 |
+| `npm test` | 0 | 165 项通过、0 失败（165 tests / 0 fail）。含主线的清理、配额、逐级展开、检索、混合检索、自动召回与向量回归，以及 #26 侧栏 5 项与新增 2 项、`client.test.js`/`drilldown.test.js` 11 项、`panel.test.js` 3 项 |
+| `node test/acceptance.js --drilldown-cards` | 0 | 工件 `.acceptance-D0VHP8/on`，15 次脚本化环回请求；第 10 次出现中间父卡，第 14 次出现根父卡，仅保留一条根卡片替换，穿插用户指令保持原位 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | 31 次请求；未认证 401、运行中删除 409、释放快照后保留卡片字节、缺失证据与重开宿主历史断言通过 |
+| `node test/acceptance.js --native --search` | 0 | 工件 `.acceptance-CPgTxS/on`，18 次请求；中文关键词、精确 ID、纠正筛选、跨层去重、路径、分页 [2,1] 与 Token 预算通过 |
+| `node test/spill-acceptance.js --ranged` | 0 | 工件 `.acceptance-9zvg8L`，spill 组 stdout/reopened 6/11 次请求，六组通过；官方临时文件过期后既有引用/展示快照与按范围回读仍通过 |
+| `node --check index.js`、`client.js`、`test/staging.test.js`、`test/panel.test.js`、`test/client.test.js`、`test/drilldown.test.js`；`npm pack --dry-run --ignore-scripts`（工作树缓存） | 0 | 语法检查通过；打包清单 8 个文件，包含 `client.js` 与主入口 |
+| 隔离 Web 合成会话回归（测试 Chrome 默认包装后台标签，未显式 `--cdp`、未重启；隔离 home/profile 在工作树忽略目录 `.acceptance-ui-reconcile26`） | 0 | 状态 JSON、脱敏截图与网络记录归档在 `test/.acceptance-ui-reconcile26/screens/`。复用 `.acceptance-D0VHP8/on` 的合成嵌套会话并播种 3 张合成长日志/缺失/失效引用卡片 |
+
+隔离 Web 实际外部行为：
+
+- 聊天卡片「在侧栏查看」打开官方右侧边栏标签「上下文暂存」并定位到对应父卡片；父卡片显示「合并父卡片只保存结论与归属」提示和 2 个子卡片入口，点击子卡片切换到对应卡片并出现「打开父卡片」。列表显示 8/8 张卡片；搜索「缺失」显示 1/8 且只返回缺失快照卡片；类型筛选「合并卡片」显示 2/8；切换卡片时聊天滚动位置保持 500。
+- 长日志卡标注「展示快照」，首屏第 1–80 行（共 141 行），点击「下一段」加载第 81–141 行并显示末尾官方省略提示；输入起始行 12、每段行数 7 后加载第 12–18 行，正文逐行匹配合成内容；「官方临时全文」区域单独展示完整取回提示与「复制官方提示」按钮，并说明不读取定位符、不绕过权限、不探测或替代已过期官方文件。
+- 缺失快照卡显示「保存的展示快照已缺失…」与重试；失效引用卡显示「原会话记录已变化或不可读…」与重试；通过公开存储路由删除选中的待清理卡片后刷新，列表降为 7/7 且详情显示「卡片不存在、已被回收或不属于当前会话…」，不显示替代正文；释放展示证据后刷新，长日志卡仍留在列表，证据区域显示「保存的展示快照已缺失…」。切换新建会话后右侧面板关闭，页面无旧会话卡片或证据文本。
+- 浏览前清空浏览器网络日志后，依次执行选择长日志卡、下一段、自定义行范围、搜索、选择缺失/失效引用/父卡/子卡，网络记录只有 6 条 `GET /api/context-staging/cards` 或 `GET /api/context-staging/evidence`（4 条 200、2 条 410），插件路由之外请求为 0，没有模型或嵌入请求，也没有调用回读工具。浏览前后同一会话 `session.v4.jsonl.zstd` 与插件 `snapshots.sqlite` 的 SHA-256 逐项一致（`diff` 无输出）；截图 `01-long-log-first-range.png` 至 `07-after-evidence-release.png` 与状态 `status-01.json` 至 `status-11-new-session.json` 已保留。测试后关闭隔离 Web 进程与本次测试标签，未重启测试 Chrome。
+
+缺口与边界：Git 索引仍为合并未解决状态（`client.js`、`index.js`、`test/EVIDENCE.md`、`test/staging.test.js` 待根会话暂存与提交）。未运行真实推理或真实嵌入；隔离 Web 只读取合成会话，未发送新消息，因此没有真实模型请求对照。浏览器状态显示为测试 Chrome 当前主题（深色），未改动插件样式。

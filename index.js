@@ -2305,12 +2305,122 @@ export function apply(ctx, config = {}) {
       }
       if (req.method !== 'GET') return reply(405, { error: 'method' })
       try {
-        const ids = new URL(req.url, 'http://localhost').searchParams.getAll('sessionId')
+        const params = new URL(req.url, 'http://localhost').searchParams
+        const ids = params.getAll('sessionId')
         if (ids.length !== 1 || !ids[0]) return reply(400, { error: 'session' })
-        return reply(200, { cards: listCards(ids[0]) })
+        const kinds = params.getAll('kind')
+        if (kinds.length > 1) return reply(400, { error: 'kind' })
+        const kind = kinds[0]
+        if (kind !== undefined && !['output', 'phase', 'parent'].includes(kind)) return reply(400, { error: 'kind' })
+        const taskValues = params.getAll('task')
+        if (taskValues.length > 1) return reply(400, { error: 'task' })
+        const task = taskValues[0]
+        const query = (params.get('q') ?? '').trim().toLowerCase()
+        const tokens = query ? query.split(/\s+/).filter(Boolean) : []
+        let cards = listCards(ids[0])
+        if (kind) cards = cards.filter(card => card.kind === kind)
+        if (task !== undefined) cards = cards.filter(card => card.task === task)
+        if (tokens.length) {
+          cards = cards.filter(card => {
+            const haystack = [card.id, card.kind, card.title ?? '', card.task ?? '', card.conclusion, ...card.carry, ...card.children]
+              .join('\n').toLowerCase()
+            return tokens.every(token => haystack.includes(token))
+          })
+          cards.sort((a, b) => Number(b.id.toLowerCase() === query) - Number(a.id.toLowerCase() === query))
+        }
+        return reply(200, { cards })
       } catch (error) {
         ctx.logger?.warn('Context staging card request failed', error)
         return reply(500, { error: 'cards' })
+      }
+    },
+  })))
+
+  ctx.inject(['webServer'], child => child.effect(() => child.webServer.register({
+    kind: 'exact', path: '/api/context-staging/evidence', auth: 'required',
+    async handler(req, res) {
+      const reply = (status, body) => {
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+        res.end(JSON.stringify(body))
+      }
+      if (req.method !== 'GET') return reply(405, { error: 'method' })
+      const params = new URL(req.url, 'http://localhost').searchParams
+      for (const name of ['sessionId', 'id', 'sourceSeq', 'block', 'startLine', 'lines']) {
+        if (params.getAll(name).length > 1) return reply(400, { error: 'request' })
+      }
+      const sessionId = params.get('sessionId')
+      const id = params.get('id')
+      if (!sessionId || !id) return reply(400, { error: 'request' })
+      function integer(name, fallback, min, max) {
+        const raw = params.get(name)
+        if (raw === null) return fallback
+        if (!/^(?:0|[1-9]\d*)$/.test(raw)) return NaN
+        const value = Number(raw)
+        if (!Number.isSafeInteger(value) || value < min || (max !== undefined && value > max)) return NaN
+        return value
+      }
+      const requestedSource = integer('sourceSeq', undefined, 0)
+      const blockNumber = integer('block', 1, 1)
+      const startLine = integer('startLine', 1, 1)
+      const lineCount = integer('lines', 80, 1, 200)
+      if ([requestedSource, blockNumber, startLine, lineCount].some(value => Number.isNaN(value))) {
+        return reply(400, { error: 'request' })
+      }
+      try {
+        if (!database && (!snapshotPath || !existsSync(snapshotPath))) return reply(404, { error: 'card-missing' })
+        const row = db().prepare('SELECT source_seq, content, card FROM snapshots WHERE session_id = ? AND id = ?').get(sessionId, id)
+        if (!row) return reply(404, { error: 'card-missing' })
+        let parsed
+        try { parsed = JSON.parse(row.content) } catch { return reply(410, { error: 'snapshot-missing' }) }
+        const legacyArray = Array.isArray(parsed)
+        if (!legacyArray && (!parsed || typeof parsed !== 'object')) return reply(410, { error: 'snapshot-missing' })
+        const saved = legacyArray ? {} : parsed
+        const children = Array.isArray(saved.children) ? saved.children.filter(child => typeof child === 'string') : []
+        const entries = Array.isArray(saved.entries)
+          ? saved.entries.filter(entry => entry && Number.isSafeInteger(entry.seq) && entry.content !== undefined)
+          : []
+        if (saved.kind === 'parent' || (children.length > 0 && entries.length === 0 && saved.output === undefined)) {
+          return reply(404, { error: 'no-evidence' })
+        }
+        let sourceSeq, sourceType, sourceContent
+        if (entries.length) {
+          const source = requestedSource === undefined ? entries[0] : entries.find(entry => entry.seq === requestedSource)
+          if (!source) return reply(404, { error: 'source-missing' })
+          sourceSeq = source.seq
+          sourceType = typeof source.type === 'string' ? source.type : 'unknown'
+          sourceContent = source.content
+        } else {
+          if (requestedSource !== undefined && requestedSource !== row.source_seq) return reply(404, { error: 'source-missing' })
+          sourceSeq = row.source_seq
+          sourceType = 'tool/result'
+          sourceContent = legacyArray ? parsed : (saved.output !== undefined ? saved.output : parsed)
+        }
+        const session = ctx.sessions.get(sessionId)
+        const { content, origin } = await restoreEvidence(sessionId, session, sourceSeq, sourceType, sourceContent)
+        const blocks = Array.isArray(content)
+          ? content
+          : [{ type: 'text', text: typeof content === 'string' ? content : JSON.stringify(content ?? '') }]
+        if (!blocks.length || blockNumber > blocks.length) return reply(400, { error: 'block' })
+        const block = blocks[blockNumber - 1]
+        const blockType = block && typeof block === 'object' && typeof block.type === 'string' ? block.type : 'unknown'
+        const rawText = block && typeof block === 'object' && typeof block.text === 'string' ? block.text : JSON.stringify(block ?? null)
+        const blockLines = rawText.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g) ?? ['']
+        const totalLines = blockLines.length
+        if (startLine > totalLines) return reply(400, { error: 'range', totalLines })
+        const endLine = Math.min(totalLines, startLine + lineCount - 1)
+        return reply(200, {
+          cardId: id, sourceSeq, sourceType, origin,
+          block: blockNumber, totalBlocks: blocks.length, blockType,
+          startLine, endLine, totalLines,
+          text: blockLines.slice(startLine - 1, endLine).join(''),
+          officialNotice: officialSpillNotice(blocks),
+        })
+      } catch (error) {
+        if (error?.code === 'snapshot-missing' || error?.code === 'reference-unavailable') {
+          return reply(410, { error: error.code })
+        }
+        ctx.logger?.warn('Context staging sidebar evidence request failed', error)
+        return reply(500, { error: 'evidence' })
       }
     },
   })))
@@ -2470,21 +2580,64 @@ export function apply(ctx, config = {}) {
     return retained
   }
 
-  async function restoreContent(session, seq, type, saved) {
-    if (Array.isArray(saved)) return saved
-    if (saved.released) throw new Error('The original display snapshot is missing for this saved ID')
-    if (saved.snapshotHash) {
-      const row = db().prepare('SELECT content FROM snapshot_bodies WHERE session_id = ? AND sha256 = ?')
-        .get(session.id, saved.snapshotHash)
-      if (!row) throw new Error('The original display snapshot is missing for this saved ID')
-      return JSON.parse(row.content)
+  function unavailableContent(code) {
+    const error = new Error(code === 'snapshot-missing'
+      ? 'The original display snapshot is missing for this saved ID'
+      : 'The original Session output is unavailable for this saved ID')
+    error.code = code
+    return error
+  }
+
+  async function restoreEvidence(sessionId, session, seq, type, saved) {
+    if (Array.isArray(saved)) return { content: saved, origin: 'display-snapshot' }
+    if (saved && typeof saved === 'object' && saved.released) throw unavailableContent('snapshot-missing')
+    if (saved && typeof saved === 'object' && typeof saved.snapshotHash === 'string') {
+      if (!database && (!snapshotPath || !existsSync(snapshotPath))) throw unavailableContent('snapshot-missing')
+      let row
+      try {
+        row = db().prepare('SELECT content FROM snapshot_bodies WHERE session_id = ? AND sha256 = ?')
+          .get(sessionId, saved.snapshotHash)
+      } catch {
+        row = undefined
+      }
+      if (!row) throw unavailableContent('snapshot-missing')
+      try {
+        return { content: JSON.parse(row.content), origin: 'display-snapshot' }
+      } catch {
+        throw unavailableContent('snapshot-missing')
+      }
     }
-    const [event] = await session.readEvents(seq, seq + 1)
+    if (!session || typeof session.readEvents !== 'function') throw unavailableContent('reference-unavailable')
+    let event
+    try {
+      const events = await session.readEvents(seq, seq + 1)
+      event = Array.isArray(events) ? events[0] : undefined
+    } catch {
+      event = undefined
+    }
     if (event?.seq === seq && event.type === type && event.surfaceOp === 'append') {
-      const { content } = event.data.message
-      if (digest(JSON.stringify(content)) === saved.sha256) return content
+      const content = event.data?.message?.content
+      if (Array.isArray(content) && digest(JSON.stringify(content)) === saved?.sha256) {
+        return { content, origin: 'session-reference' }
+      }
     }
-    throw new Error('The original Session output is unavailable for this saved ID')
+    throw unavailableContent('reference-unavailable')
+  }
+
+  async function restoreContent(session, seq, type, saved) {
+    return (await restoreEvidence(session?.id, session, seq, type, saved)).content
+  }
+
+  function officialSpillNotice(blocks) {
+    for (const block of blocks) {
+      if (!block || block.type !== 'text' || typeof block.text !== 'string') continue
+      for (const line of block.text.split(/\r\n|\r|\n/)) {
+        if (/Full (?:formatted |sorted |grep )?result stored at: .*Use read with offset\/limit, or grep this path to search within it\./.test(line)) {
+          return line.trim()
+        }
+      }
+    }
+    return null
   }
 
   function latestCorrection(session, id) {
