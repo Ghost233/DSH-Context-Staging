@@ -100,7 +100,7 @@ function selectPhase(session, events, readSeq, retainSeqs) {
   return { runs, skipped }
 }
 
-export function apply(ctx, { enabled = true, snapshotPath } = {}) {
+export function apply(ctx, { enabled = true, autoStage = true, snapshotPath } = {}) {
   const sessions = new WeakMap()
   let database
   function db() {
@@ -139,7 +139,31 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
       state = { candidates: new Set(), readSeq: -1, firstSeq: event.seq }
       sessions.set(session, state)
     }
-    if (event.type === 'user/message' && event.surfaceOp === 'append') state.userSeq = event.seq
+    if (autoStage && event.type === 'turn/start') state.turn = { id: event.data.turn }
+    if (event.type === 'user/message' && event.surfaceOp === 'append') {
+      state.userSeq = event.seq
+      if (state.turn) state.turn.recorded = undefined
+    }
+    const turn = state.turn
+    if (event.type === 'turn/end' && turn?.id === event.data.turn && !turn.ended) {
+      const recorded = turn.recorded
+      turn.ended = true
+      turn.recorded = undefined
+      if (recorded?.length && event.data.reason.kind === 'completed') {
+        const { userSeq } = state
+        const current = () => state.userSeq === userSeq && state.turn === turn
+        queueMicrotask(async () => {
+          for (const phase of recorded) {
+            if (!current()) break
+            try {
+              await submitPhase(session, state, phase, { current })
+            } catch (error) {
+              ctx.logger?.warn('Context staging automatic submission failed', error)
+            }
+          }
+        })
+      }
+    }
     if (event.type === 'tool/result' && event.surfaceOp === 'append') {
       const { message } = event.data
       if (message.isError || !message.content.length || message.content.some(block => block.type !== 'text')) return
@@ -205,22 +229,135 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
     },
   })
 
+  async function submitPhase(session, state, { action, conclusion, retainSeqs, startSeq, endSeq, ranges }, { signal, current = () => true }) {
+    const explicit = ranges !== undefined
+    if (explicit && (action === 'mark' || startSeq !== undefined || endSeq !== undefined)) {
+      return { status: 'skipped', reason: 'ranges cannot be combined with startSeq or endSeq' }
+    }
+    if (action === 'mark') {
+      state.mark = session.seq
+      return { status: 'registered', startSeq: state.mark }
+    }
+    const recording = action === 'record'
+    if (recording && (!state.turn || state.turn.ended ||
+      (!explicit && (retainSeqs === undefined || startSeq === undefined || endSeq === undefined)))) {
+      return { status: 'skipped', reason: 'Record during an active turn with explicit ranges, or with explicit endpoints and retainSeqs' }
+    }
+    if (typeof conclusion !== 'string' || !conclusion.trim() ||
+      (retainSeqs === undefined ? !recording : !Array.isArray(retainSeqs))) {
+      return { status: 'skipped', reason: 'Submit requires a conclusion and an explicit retainSeqs list' }
+    }
+    const readSeq = state.readSeq
+    const userSeq = state.userSeq
+    const first = startSeq ?? state.mark ?? state.nextStart ?? state.firstSeq
+    const last = endSeq ?? readSeq - 1
+    const selected = explicit ? ranges : [{ startSeq: first, endSeq: last }]
+    if (!Array.isArray(selected) || !selected.length || selected.some(range =>
+      !isSequence(range?.startSeq) || !isSequence(range?.endSeq) || range.endSeq < range.startSeq)) {
+      return { status: 'skipped', reason: 'Select at least one valid inclusive range' }
+    }
+    const ordered = [...selected].sort((a, b) => a.startSeq - b.startSeq)
+    if (ordered.some((range, index) => index > 0 && range.startSeq <= ordered[index - 1].endSeq)) {
+      return { status: 'skipped', reason: 'Selected ranges must not overlap' }
+    }
+    const nextSeq = session.seq
+    const observed = range => range.startSeq >= state.firstSeq && range.endSeq < nextSeq
+    if ((!explicit && !observed(ordered[0])) || retainSeqs?.some(seq => !isSequence(seq) ||
+      !ordered.some(range => seq >= range.startSeq && seq <= range.endSeq))) {
+      return { status: 'skipped', reason: 'Select a valid observed range and keep retention inside it' }
+    }
+    if (recording) {
+      if (ordered.some(range => !observed(range) || range.endSeq >= readSeq)) {
+        return { status: 'skipped', reason: 'Record only observed ranges read by a later assistant step' }
+      }
+      state.turn.recorded ??= []
+      state.turn.recorded.push({ action: 'submit', conclusion, ranges: ordered, retainSeqs: retainSeqs ?? [] })
+      return { status: 'registered' }
+    }
+    const selections = []
+    for (const range of ordered) {
+      const events = observed(range) ? await session.readEvents(range.startSeq, range.endSeq + 1) : undefined
+      signal?.throwIfAborted()
+      if (!current() || state.userSeq !== userSeq) return { status: 'skipped', reason: 'A user message arrived before submission' }
+      selections.push({ range, events })
+    }
+    const runs = []
+    const skipped = []
+    const retained = new Set(retainSeqs)
+    const surface = session.surface.nodes
+    for (const { range, events } of selections) {
+      if (!events) {
+        skipped.push({ ...range, reason: 'Range is outside observed session history' })
+        continue
+      }
+      if (explicit) {
+        const appended = events.filter(event => event.surfaceOp === 'append')
+        const position = surface.indexOf(appended[0]?.seq)
+        if (!appended.length || position < 0 || appended.some((event, index) => surface[position + index] !== event.seq)) {
+          skipped.push({ ...range, reason: 'Range no longer matches the current request surface' })
+          continue
+        }
+      }
+      const selection = selectPhase(session, events, readSeq, retained)
+      runs.push(...selection.runs)
+      skipped.push(...selection.skipped)
+    }
+    if (!runs.length) return { status: 'skipped', reason: 'No complete eligible PTC groups', skipped }
+    const id = `cs-${randomUUID()}`
+    const card = [`Context staging card ${id}`, conclusion, 'Read original with context_staging_read.'].join('\n')
+    const saved = []
+    const committed = []
+    let estimatedSaved = 0
+    const replacements = runs.map(({ entries }, index) => {
+      const seqs = entries.map(({ event }) => event.seq)
+      const startSeq = seqs[0]
+      const endSeq = seqs.at(-1)
+      const content = [{ type: 'text', text: index === runs.length - 1 ? card : `PTC evidence archived with ${id}.` }]
+      const cardMessage = { id: `${id}-${startSeq}`, role: 'user', source: { kind: 'context-staging' }, content }
+      for (const { event, message } of entries) {
+        estimatedSaved += ctx.tokenMeter.estimateMessage(message)
+        saved.push({ seq: event.seq, type: event.type, content: recoveryContent(event, message.content) })
+      }
+      estimatedSaved -= ctx.tokenMeter.estimateMessage(cardMessage)
+      committed.push({ id, startSeq, endSeq })
+      return ['user/message', cardMessage, {
+        surfaceOp: { op: 'replace', startSeq, endSeq }, sourceEventSeqs: seqs,
+      }]
+    })
+    if (estimatedSaved <= 0) return { status: 'skipped', reason: 'The card must use less context than the original phase', skipped }
+    try {
+      save(session, id, saved[0].seq, { entries: saved }, card)
+    } catch (error) {
+      ctx.logger?.warn('Context staging phase snapshot save failed', error)
+      return { status: 'skipped', reason: 'Could not save the snapshot. The original phase remains in context.', skipped }
+    }
+    try {
+      session.append(replacements)
+    } catch (error) {
+      ctx.logger?.warn('Context staging phase replacement failed', error)
+      return { status: 'skipped', reason: 'The Session rejected the phase replacement', skipped }
+    }
+    state.nextStart = Math.max(state.nextStart ?? state.firstSeq, committed.at(-1).endSeq + 1)
+    if (ordered.some(range => state.mark >= range.startSeq && state.mark <= range.endSeq)) state.mark = undefined
+    return { status: 'committed', committed, skipped, estimatedSaved }
+  }
+
   ctx.tools.register({
     name: 'context_staging_phase',
-    description: 'Mark a future phase or submit selected intervals of already-read, complete run_code interactions. Include effective constraints, important operations and unresolved work in the conclusion.',
+    description: 'Mark a future phase, submit a settled phase now, or record a settled phase for normal turn end. Only select complete run_code groups whose original text can safely be replaced. Keep effective constraints, important operations, necessary evidence and unresolved work in context.',
     parameters: {
       type: 'object', required: ['action'], additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['mark', 'submit'] },
+        action: { type: 'string', enum: ['mark', 'submit', 'record'] },
         startSeq: { ...sequence, description: 'Inclusive start. Defaults to the marked start, then the next event after the previous submitted phase, then the first observed event.' },
         endSeq: { ...sequence, description: 'Inclusive end. Defaults to just before the latest completed assistant message.' },
         ranges: {
           type: 'array',
-          description: 'Explicit disjoint inclusive intervals for submit. Use instead of startSeq and endSeq. Each call group must fit within one interval.',
+          description: 'Disjoint inclusive intervals. Required for record with omitted retainSeqs. For record, only select explicitly approved groups and leave unresolved work and necessary evidence outside these intervals or in retainSeqs. Use instead of startSeq and endSeq.',
           items: { type: 'object', required: ['startSeq', 'endSeq'], additionalProperties: false, properties: sequenceRange },
         },
-        conclusion: { type: 'string', description: 'Required for submit. Use a settled conclusion.' },
-        retainSeqs: { type: 'array', items: sequence, description: 'Required for submit. Preserve the entire group containing each listed event. Use [] to confirm no additional groups need to remain.' },
+        conclusion: { type: 'string', description: 'Required for submit and record. Include the settled conclusion and any effective constraints, operations performed and necessary evidence that would otherwise be removed.' },
+        retainSeqs: { type: 'array', items: sequence, description: 'Required for submit. For record, omit to authorize only the explicitly selected safe ranges. Use [] to confirm no additional groups need retention. The listed events preserve their entire call group.' },
       },
     },
     output: {
@@ -237,107 +374,12 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
       },
       render: (_args, receipt) => [{ type: 'text', text: JSON.stringify(receipt) }],
     },
-    async execute({ action, conclusion, retainSeqs, startSeq, endSeq, ranges }, exec) {
-      const session = exec.agent?.session
+    async execute(args, { agent, signal }) {
+      const session = agent?.session
       const state = session && sessions.get(session)
       if (!enabled || !state) return { status: 'skipped', reason: 'No enabled session history' }
-      exec.signal.throwIfAborted()
-      const explicit = ranges !== undefined
-      if (explicit && (action !== 'submit' || startSeq !== undefined || endSeq !== undefined)) {
-        return { status: 'skipped', reason: 'ranges is for submit and cannot be combined with startSeq or endSeq' }
-      }
-      if (action === 'mark') {
-        state.mark = session.seq
-        return { status: 'registered', startSeq: state.mark }
-      }
-      if (typeof conclusion !== 'string' || !conclusion.trim() || !Array.isArray(retainSeqs)) {
-        return { status: 'skipped', reason: 'Submit requires a conclusion and an explicit retainSeqs list' }
-      }
-      const readSeq = state.readSeq
-      const userSeq = state.userSeq
-      const first = startSeq ?? state.mark ?? state.nextStart ?? state.firstSeq
-      const last = endSeq ?? readSeq - 1
-      const selected = explicit ? ranges : [{ startSeq: first, endSeq: last }]
-      if (!Array.isArray(selected) || !selected.length || selected.some(range =>
-        !isSequence(range?.startSeq) || !isSequence(range?.endSeq) || range.endSeq < range.startSeq)) {
-        return { status: 'skipped', reason: 'Select at least one valid inclusive range' }
-      }
-      const ordered = [...selected].sort((a, b) => a.startSeq - b.startSeq)
-      if (ordered.some((range, index) => index > 0 && range.startSeq <= ordered[index - 1].endSeq)) {
-        return { status: 'skipped', reason: 'Selected ranges must not overlap' }
-      }
-      const nextSeq = session.seq
-      const observed = range => range.startSeq >= state.firstSeq && range.endSeq < nextSeq
-      if ((!explicit && !observed(ordered[0])) || retainSeqs.some(seq => !isSequence(seq) ||
-        !ordered.some(range => seq >= range.startSeq && seq <= range.endSeq))) {
-        return { status: 'skipped', reason: 'Select a valid observed range and keep retention inside it' }
-      }
-      const selections = []
-      for (const range of ordered) {
-        const events = observed(range) ? await session.readEvents(range.startSeq, range.endSeq + 1) : undefined
-        exec.signal.throwIfAborted()
-        if (state.userSeq !== userSeq) return { status: 'skipped', reason: 'A user message arrived before submission' }
-        selections.push({ range, events })
-      }
-      const runs = []
-      const skipped = []
-      const retained = new Set(retainSeqs)
-      const surface = session.surface.nodes
-      for (const { range, events } of selections) {
-        if (!events) {
-          skipped.push({ ...range, reason: 'Range is outside observed session history' })
-          continue
-        }
-        if (explicit) {
-          const appended = events.filter(event => event.surfaceOp === 'append')
-          const position = surface.indexOf(appended[0]?.seq)
-          if (!appended.length || position < 0 || appended.some((event, index) => surface[position + index] !== event.seq)) {
-            skipped.push({ ...range, reason: 'Range no longer matches the current request surface' })
-            continue
-          }
-        }
-        const selection = selectPhase(session, events, readSeq, retained)
-        runs.push(...selection.runs)
-        skipped.push(...selection.skipped)
-      }
-      if (!runs.length) return { status: 'skipped', reason: 'No complete eligible PTC groups', skipped }
-      const id = `cs-${randomUUID()}`
-      const card = [`Context staging card ${id}`, conclusion, 'Read original with context_staging_read.'].join('\n')
-      const saved = []
-      const committed = []
-      let estimatedSaved = 0
-      const replacements = runs.map(({ entries }, index) => {
-        const seqs = entries.map(({ event }) => event.seq)
-        const startSeq = seqs[0]
-        const endSeq = seqs.at(-1)
-        const content = [{ type: 'text', text: index === runs.length - 1 ? card : `PTC evidence archived with ${id}.` }]
-        const cardMessage = { id: `${id}-${startSeq}`, role: 'user', source: { kind: 'context-staging' }, content }
-        for (const { event, message } of entries) {
-          estimatedSaved += ctx.tokenMeter.estimateMessage(message)
-          saved.push({ seq: event.seq, type: event.type, content: recoveryContent(event, message.content) })
-        }
-        estimatedSaved -= ctx.tokenMeter.estimateMessage(cardMessage)
-        committed.push({ id, startSeq, endSeq })
-        return ['user/message', cardMessage, {
-          surfaceOp: { op: 'replace', startSeq, endSeq }, sourceEventSeqs: seqs,
-        }]
-      })
-      if (estimatedSaved <= 0) return { status: 'skipped', reason: 'The card must use less context than the original phase', skipped }
-      try {
-        save(session, id, saved[0].seq, { entries: saved }, card)
-      } catch (error) {
-        ctx.logger?.warn('Context staging phase snapshot save failed', error)
-        return { status: 'skipped', reason: 'Could not save the snapshot. The original phase remains in context.', skipped }
-      }
-      try {
-        session.append(replacements)
-      } catch (error) {
-        ctx.logger?.warn('Context staging phase replacement failed', error)
-        return { status: 'skipped', reason: 'The Session rejected the phase replacement', skipped }
-      }
-      state.nextStart = Math.max(state.nextStart ?? state.firstSeq, committed.at(-1).endSeq + 1)
-      if (ordered.some(range => state.mark >= range.startSeq && state.mark <= range.endSeq)) state.mark = undefined
-      return { status: 'committed', committed, skipped, estimatedSaved }
+      signal.throwIfAborted()
+      return submitPhase(session, state, args, { signal })
     },
   })
 

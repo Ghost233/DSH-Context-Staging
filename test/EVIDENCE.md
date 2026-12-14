@@ -108,3 +108,15 @@
 | `node test/acceptance.js --real` | 0 | `.acceptance-XR67cu`，既有单输出路径。两组各四次本地 HTTP 200，第三次请求 12,128 → 9,601 输入 tokens，逐字回读通过 |
 
 隔离脚本在发出请求前仅验证本地 GMD 清单中由 `ghostmodeldeck` 提供的 `summarymodel`，转发固定环回地址并拒绝重定向。上述数字各来自单次对照，作为本轮请求与功能证据。测试工具注入的用户指令是合成 Session 事件。
+## Issue #7 自然结束时复用明确结论
+
+分支 `issue/7-auto-stage`，基准 `6a3804c`。沿用 `context_staging_phase` 增加 `record` 登记动作（明确结论 + 显式允许区间 + 可选保留列表），在公开 `turn/end` 正常结束事件复用既有提交路径；普通助手正文与官方省略提示不推断为结论。执行子代理因上游 `RATE_LIMIT` 中断，由根会话复跑并补齐本记录。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `npm test` | 0 | 18 项通过，覆盖正常结束复用、明确空保留列表保护约束/失败操作/证据、无归属/停用/中止/失败不自动读取或替换 |
+| `node test/acceptance.js --auto-stage` | 0 | `.acceptance-9MzIqB`，回环双组各 5 次请求，安装、宿主及续跑均退出 0。续跑比较请求 45,701 → 37,149 消息字节，结论卡片一次，未决范围原样保留 |
+| `node test/acceptance.js --auto-stage --real` | 1 | 本地 GMD 模型目录预检通过，流式请求报 `UND_ERR_SOCKET`，按约束停止，未回退在线模型 |
+| `node test/acceptance.js --phase`、`--multi-range --multi-range-prune` | 0 | 既有阶段与跨区间裁剪共存回归通过 |
+
+隔离验收沿用临时 overlay 关闭内层 PTC 沙箱以兼容外层 `workspace-write`，外层沙箱未放宽，无额外提权。

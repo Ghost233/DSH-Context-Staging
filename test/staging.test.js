@@ -423,3 +423,72 @@ test('stale and split groups stay in place while an independent range commits', 
   assert.deepEqual(session.surface.nodes.slice(0, -2), [stale, modified, neighbour, neighbourResult, split, splitFirst, splitSecond])
   assert.equal(session.surface.nodes.at(-1), active)
 })
+
+test('a normal turn end reuses an explicitly recorded conclusion for only its selected range', async t => {
+  const { session, append, call, result, phase, log, read } = phaseFixture(t)
+  append('turn/start', { turn: 1 }, {})
+  const undecided = call('undecided')
+  const undecidedResult = result(undecided, 'undecided')
+  const settled = call('settled')
+  const settledResult = result(settled, 'settled')
+  const recording = call('record')
+  const conclusion = 'Settled by checking the synthetic fixture.'
+  const receipt = await phase({ action: 'record', ranges: [{ startSeq: settled, endSeq: settledResult }], conclusion })
+  assert.equal(receipt.status, 'registered')
+  result(recording, 'record')
+  const final = append('assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] } })
+  append('turn/end', { turn: 1, reason: { kind: 'completed' } }, {})
+  assert(session.surface.nodes.includes(settledResult))
+  await new Promise(resolve => setImmediate(resolve))
+  const [keptCall, keptResult, card, , , keptFinal] = session.surface.nodes
+  assert.deepEqual([keptCall, keptResult, keptFinal], [undecided, undecidedResult, final])
+  assert.equal(log[card].sourceEventSeqs.join(','), [settled, settledResult].join(','))
+  assert.match(log[card].data.content[0].text, /Settled by checking the synthetic fixture/)
+  const id = log[card].data.id.match(/cs-[a-f0-9-]{36}/)[0]
+  assert((await read(id)).some(block => block.text === original[0].text))
+  append('turn/end', { turn: 1, reason: { kind: 'completed' } }, {})
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(log.filter(event => event.data.source?.kind === 'context-staging').length, 1)
+})
+
+test('an explicit empty retention list keeps user constraints, failed operations and evidence in the conclusion', async t => {
+  const { session, append, call, result, phase, log } = phaseFixture(t)
+  const user = append('user/message', { role: 'user', content: [{ type: 'text', text: 'Keep the source files unchanged.' }] })
+  append('turn/start', { turn: 1 }, {})
+  const failure = call('failed')
+  const failureResult = result(failure, 'failed', true)
+  const good = call('confirmed')
+  const endSeq = result(good, 'confirmed')
+  call('record')
+  const conclusion = 'Read fixture only. No files were changed. Checksum evidence: 7c643ea1.'
+  const args = { action: 'record', startSeq: user, endSeq, conclusion }
+  assert.equal((await phase(args)).status, 'skipped')
+  assert.equal((await phase({ ...args, retainSeqs: [] })).status, 'registered')
+  append('turn/end', { turn: 1, reason: { kind: 'completed' } }, {})
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(session.surface.nodes.slice(0, 3), [user, failure, failureResult])
+  assert.match(log[session.surface.nodes[3]].data.content[0].text, /No files were changed. Checksum evidence: 7c643ea1./)
+})
+
+test('unowned, disabled, aborted and failed phases produce no automatic reads or replacements', async t => {
+  for (const scenario of ['unrecorded', 'unowned', 'disabled', 'aborted', 'error', 'blocked', 'new-user']) {
+    const { session, append, call, result, phase } = phaseFixture(t, { autoStage: scenario !== 'disabled' })
+    append('turn/start', { turn: 1 }, {})
+    const startSeq = call('official-omission')
+    const endSeq = result(startSeq, 'official-omission')
+    call('record')
+    const status = ['unowned', 'disabled'].includes(scenario) ? 'skipped' : 'registered'
+    if (scenario !== 'unrecorded') {
+      const ranges = scenario === 'unowned' ? undefined : [{ startSeq, endSeq }]
+      assert.equal((await phase({ action: 'record', ranges, conclusion: 'Investigation confirmed.' })).status, status)
+    }
+    const kind = ['aborted', 'error', 'blocked'].includes(scenario) ? scenario : 'completed'
+    let reads = 0
+    session.readEvents = async () => { reads++; return [] }
+    append('turn/end', { turn: 1, reason: { kind } }, {})
+    if (scenario === 'new-user') append('user/message', { role: 'user', content: [{ type: 'text', text: 'Switch task.' }] })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(reads, 0, scenario)
+    assert(session.surface.nodes.includes(endSeq), scenario)
+  }
+})
