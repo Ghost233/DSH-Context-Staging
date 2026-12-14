@@ -91,6 +91,120 @@ function cardText(id, conclusion, carry, childIds) {
   ].join('\n')
 }
 
+const cjkChar = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
+const wordChar = /[\p{L}\p{N}_]/u
+const clipText = (text, max) => {
+  const flat = String(text).replace(/\s+/g, ' ').trim()
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
+}
+
+function excerptAround(text, terms, max) {
+  const flat = String(text).replace(/\s+/g, ' ').trim()
+  if (flat.length <= max) return flat
+  const lower = flat.normalize('NFKC').toLowerCase()
+  let found = -1
+  for (const term of terms) {
+    const index = lower.indexOf(term)
+    if (index >= 0 && (found < 0 || index < found)) found = index
+  }
+  let start = Math.max(0, (found < 0 ? 0 : found) - Math.floor(max / 3))
+  if (start + max > flat.length) start = flat.length - max
+  return `${start > 0 ? '…' : ''}${flat.slice(start, start + max)}${start + max < flat.length ? '…' : ''}`
+}
+
+function textTokens(text) {
+  const tokens = []
+  let word = ''
+  const flush = () => { if (word) { tokens.push(word); word = '' } }
+  for (const char of String(text).normalize('NFKC').toLowerCase()) {
+    if (cjkChar.test(char)) { flush(); tokens.push(char) }
+    else if (wordChar.test(char)) word += char
+    else flush()
+  }
+  flush()
+  return tokens
+}
+
+function searchTokens(text) {
+  return textTokens(text).join(' ')
+}
+
+function queryTerms(query) {
+  return String(query).normalize('NFKC').toLowerCase().split(/[\s\p{P}]+/u).filter(Boolean)
+}
+
+function ftsQuery(query) {
+  const terms = queryTerms(query)
+  const expressions = []
+  for (const term of terms) {
+    const tokens = textTokens(term)
+    if (!tokens.length) continue
+    if (cjkChar.test(term)) expressions.push(`"${tokens.join(' ')}"`)
+    else for (const token of tokens) expressions.push(`"${token}"*`)
+  }
+  return expressions.join(' AND ')
+}
+
+function searchRecord(id, saved, card) {
+  const lines = card.split(/\r?\n/)
+  const conclusionLines = []
+  const retained = []
+  const carry = Array.isArray(saved.carry) ? saved.carry.filter(item => typeof item === 'string') : []
+  let section = 'conclusion'
+  for (let index = 1; index < lines.length; index++) {
+    const line = lines[index]
+    if (line.startsWith('Retained excerpts')) { section = 'retained'; continue }
+    if (section === 'conclusion' && (line === 'Keep:' || line === 'Read original with context_staging_read.' ||
+      line.startsWith('Child cards:'))) {
+      section = 'marker'
+      continue
+    }
+    if (section === 'conclusion') conclusionLines.push(line)
+    else if (section === 'retained' && !line.startsWith('Session event ')) retained.push(line)
+  }
+  const conclusion = conclusionLines.join('\n').trim()
+  const children = Array.isArray(saved.children) ? saved.children.filter(item => typeof item === 'string') : []
+  const corrects = card.match(/^Corrects (cs-[A-Za-z0-9-]+)/m)?.[1] ?? null
+  const kind = children.length ? 'parent' : Array.isArray(saved.entries) ? 'phase' : corrects ? 'correction' : 'stage'
+  const source = kind === 'parent' ? 'merge' : kind === 'phase' ? 'phase' : kind === 'correction' ? 'review' : 'tool'
+  const task = typeof saved.task === 'string' && saved.task.trim() ? saved.task : null
+  const firstLine = conclusion.split('\n').find(line => line.trim())?.trim() || id
+  const refs = [...new Set([...children, corrects].filter(Boolean))]
+  const searchText = [task ?? '', conclusion, ...carry, ...retained].join('\n').normalize('NFKC').toLowerCase()
+  return {
+    kind, source, task, title: clipText(task ?? firstLine, 60), conclusion, carry, refs, corrects,
+    searchText, segments: [task, conclusion, ...carry].filter(segment => typeof segment === 'string' && segment.trim()),
+  }
+}
+
+function parseTimeBound(value, label) {
+  if (value === undefined) return undefined
+  let time
+  if (typeof value === 'number') time = value
+  else {
+    const text = String(value).trim()
+    time = /^-?\d+$/.test(text) ? Number(text) : Date.parse(text)
+  }
+  if (!Number.isFinite(time)) throw new Error(`Invalid ${label} time`)
+  return time
+}
+
+const cardTypeAliases = {
+  stage: 'stage', tool: 'stage', 'tool-result': 'stage', 'tool/result': 'stage', output: 'stage',
+  phase: 'phase', parent: 'parent', merge: 'parent', correction: 'correction', review: 'correction',
+}
+const cardSourceAliases = {
+  tool: 'tool', 'tool-result': 'tool', 'tool/result': 'tool', stage: 'tool',
+  phase: 'phase', merge: 'merge', parent: 'merge', review: 'review', correction: 'review',
+}
+
+function normalizeFilter(value, aliases, label) {
+  if (value === undefined) return undefined
+  const normalized = aliases[String(value).normalize('NFKC').toLowerCase()]
+  if (!normalized) throw new Error(`Unknown card ${label}: ${value}`)
+  return normalized
+}
+
 function replaceAt(seq) {
   return { surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] }
 }
@@ -228,7 +342,7 @@ function nativeThreshold(config, header, info) {
     Number.isSafeInteger(retained) && retained >= 0 && retained < threshold) return threshold
 }
 
-export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, batchRatio = 0.05, batchMinTokens = 2000, batchMaxTokens = 8000, nativePressureRatio = 0.8 } = {}) {
+export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, batchRatio = 0.05, batchMinTokens = 2000, batchMaxTokens = 8000, nativePressureRatio = 0.8, searchPageSize = 5, searchTokenBudget = 1000 } = {}) {
   if (!Number.isFinite(batchRatio) || batchRatio <= 0 || batchRatio > 1 ||
     !Number.isSafeInteger(batchMinTokens) || batchMinTokens < 1 ||
     !Number.isSafeInteger(batchMaxTokens) || batchMaxTokens < batchMinTokens) {
@@ -237,8 +351,28 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
   if (!Number.isFinite(nativePressureRatio) || nativePressureRatio <= 0 || nativePressureRatio > 1) {
     throw new Error('Invalid context staging native pressure ratio')
   }
+  if (!Number.isSafeInteger(searchPageSize) || searchPageSize < 1 || searchPageSize > 50 ||
+    !Number.isSafeInteger(searchTokenBudget) || searchTokenBudget < 1) {
+    throw new Error('Invalid context staging search defaults')
+  }
   const sessions = new WeakMap()
   let database
+  function ensureSearchSchema(connection) {
+    connection.exec(`
+      CREATE TABLE IF NOT EXISTS card_index (
+        session_id TEXT NOT NULL, id TEXT NOT NULL, created_at INTEGER NOT NULL,
+        kind TEXT NOT NULL, source TEXT NOT NULL, source_seq INTEGER NOT NULL,
+        task TEXT, title TEXT NOT NULL, conclusion TEXT NOT NULL, carry TEXT NOT NULL,
+        search_text TEXT NOT NULL, refs TEXT NOT NULL, corrects TEXT,
+        PRIMARY KEY (session_id, id)
+      ) STRICT;
+    `)
+    try {
+      connection.exec("CREATE VIRTUAL TABLE IF NOT EXISTS card_fts USING fts5(tokens, tokenize = 'unicode61')")
+    } catch (error) {
+      ctx.logger?.warn('Context staging full-text index unavailable', error)
+    }
+  }
   function db() {
     if (database) return database
     if (typeof snapshotPath !== 'string' || !isAbsolute(snapshotPath)) {
@@ -259,6 +393,7 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
           PRIMARY KEY (session_id, card_id)
         ) STRICT;
       `)
+      ensureSearchSchema(connection)
     } catch (error) {
       connection.close()
       throw error
@@ -269,8 +404,64 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
   ctx.effect(() => () => database?.close())
 
   function save(session, id, seq, saved, card) {
-    db().prepare('INSERT INTO snapshots (session_id, id, source_seq, content, card) VALUES (?, ?, ?, ?, ?)')
+    const connection = db()
+    connection.prepare('INSERT INTO snapshots (session_id, id, source_seq, content, card) VALUES (?, ?, ?, ?, ?)')
       .run(session.id, id, seq, JSON.stringify(saved), card)
+    try {
+      indexRecord(connection, session.id, id, seq, saved, card)
+    } catch (error) {
+      ctx.logger?.warn('Context staging search index update failed', error)
+    }
+  }
+
+  function indexRecord(connection, sessionId, id, seq, saved, card, createdAt = Date.now()) {
+    const record = searchRecord(id, saved, card)
+    const values = [createdAt, record.kind, record.source, seq, record.task, record.title, record.conclusion,
+      JSON.stringify(record.carry), record.searchText, JSON.stringify(record.refs), record.corrects]
+    const existing = connection.prepare('SELECT rowid FROM card_index WHERE session_id = ? AND id = ?').get(sessionId, id)
+    let rowid
+    if (existing) {
+      rowid = Number(existing.rowid)
+      connection.prepare(`
+        UPDATE card_index SET created_at = ?, kind = ?, source = ?, source_seq = ?, task = ?, title = ?,
+          conclusion = ?, carry = ?, search_text = ?, refs = ?, corrects = ? WHERE rowid = ?
+      `).run(...values, rowid)
+    } else {
+      const result = connection.prepare(`
+        INSERT INTO card_index (session_id, id, created_at, kind, source, source_seq, task, title, conclusion,
+          carry, search_text, refs, corrects) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(sessionId, id, ...values)
+      rowid = Number(result.lastInsertRowid)
+    }
+    try {
+      connection.prepare('DELETE FROM card_fts WHERE rowid = ?').run(rowid)
+      connection.prepare('INSERT INTO card_fts (rowid, tokens) VALUES (?, ?)').run(rowid, searchTokens(record.searchText))
+    } catch (error) {
+      ctx.logger?.warn('Context staging full-text index update failed', error)
+    }
+  }
+
+  function syncSearchIndex(sessionId) {
+    const connection = db()
+    ensureSearchSchema(connection)
+    const indexed = new Set(connection.prepare('SELECT id FROM card_index WHERE session_id = ?').all(sessionId)
+      .map(row => row.id))
+    for (const row of connection.prepare('SELECT id, source_seq, content, card FROM snapshots WHERE session_id = ? ORDER BY rowid').iterate(sessionId)) {
+      if (indexed.has(row.id)) continue
+      try {
+        indexRecord(connection, sessionId, row.id, row.source_seq, JSON.parse(row.content), row.card)
+      } catch (error) {
+        ctx.logger?.warn('Context staging search index rebuild failed', error)
+      }
+    }
+    for (const row of connection.prepare('SELECT rowid, search_text FROM card_index WHERE session_id = ?').iterate(sessionId)) {
+      try {
+        const rowid = Number(row.rowid)
+        if (!connection.prepare('SELECT rowid FROM card_fts WHERE rowid = ?').get(rowid)) {
+          connection.prepare('INSERT INTO card_fts (rowid, tokens) VALUES (?, ?)').run(rowid, searchTokens(row.search_text))
+        }
+      } catch { /* Full-text index may be unavailable; exact IDs and scans still work. */ }
+    }
   }
 
   function latestCorrection(session, id) {
@@ -927,6 +1118,300 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
         connection.exec('ROLLBACK')
         throw error
       }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'context_staging_search',
+    description: 'Search saved cards in the current session by exact ID or keywords. Returns concise clues first, including the ownership path; read a card or its evidence separately by ID.',
+    parameters: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        id: { type: 'string', description: 'Exact card ID in the current session.' },
+        query: { type: 'string', description: 'Keywords in Chinese or other languages. An exact card ID is also accepted.' },
+        page: { type: 'integer', description: 'One-based page number. Defaults to 1.' },
+        pageSize: { type: 'integer', description: 'Maximum results per page. Defaults to 5 and can be lowered.' },
+        offset: { type: 'integer', description: 'Optional zero-based result offset that overrides page.' },
+        maxTokens: { type: 'integer', description: 'Maximum estimated total output tokens. Defaults to 1000 and can be lowered.' },
+        type: { type: 'string', description: 'Card type: stage, phase, parent or correction.' },
+        source: { type: 'string', description: 'Card source: tool, phase, merge or review.' },
+        task: { type: 'string', description: 'Exact shared task name.' },
+        sourceSeq: { type: 'integer', description: 'Original Session result event sequence.' },
+        from: { type: 'string', description: 'Inclusive earliest creation time as ISO 8601 or epoch milliseconds.' },
+        to: { type: 'string', description: 'Inclusive latest creation time as ISO 8601 or epoch milliseconds.' },
+        updated: { type: 'boolean', description: 'Filter cards with (true) or without (false) a confirmed correction.' },
+        corrects: { type: 'string', description: 'Correction cards that correct this historical card ID.' },
+        reference: { type: 'string', description: 'Find cards connected by a stored evidence or correction reference to this card ID.' },
+        referenceDirection: { type: 'string', description: 'For reference: any (default), referencing (cards that reference it), or referenced (cards it references).' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          results: { type: 'array', items: { type: 'object' } },
+          total: { type: 'integer' }, page: { type: 'integer' }, pageSize: { type: 'integer' },
+          returned: { type: 'integer' }, hasMore: { type: 'boolean' }, nextOffset: { type: 'integer' },
+          tokenBudget: { type: 'integer' }, usedTokens: { type: 'integer' }, truncatedByTokens: { type: 'boolean' },
+          searchMode: { type: 'string' },
+        },
+      },
+      render: (_args, receipt) => [{ type: 'text', text: JSON.stringify(receipt) }],
+    },
+    async execute(args, exec) {
+      const session = exec.agent?.session
+      if (!session) throw new Error('A session is required')
+      exec.signal?.throwIfAborted()
+      const { page = 1, pageSize = searchPageSize, offset, maxTokens = searchTokenBudget } = args ?? {}
+      if (!Number.isSafeInteger(page) || page < 1) throw new Error('page must be a positive integer')
+      if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 50) throw new Error('pageSize must be between 1 and 50')
+      if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) throw new Error('offset must be a non-negative integer')
+      if (!Number.isSafeInteger(maxTokens) || maxTokens < 1) throw new Error('maxTokens must be a positive integer')
+      const explicitId = typeof args?.id === 'string' && args.id.trim() ? args.id.trim() : undefined
+      const trimmedQuery = typeof args?.query === 'string' ? args.query.trim() : ''
+      const typeFilter = normalizeFilter(args?.type, cardTypeAliases, 'type')
+      const sourceFilter = normalizeFilter(args?.source, cardSourceAliases, 'source')
+      const taskFilter = args?.task
+      if (taskFilter !== undefined && typeof taskFilter !== 'string') throw new Error('task must be a string')
+      if (args?.updated !== undefined && typeof args.updated !== 'boolean') throw new Error('updated must be a boolean')
+      const correctsFilter = args?.corrects
+      if (correctsFilter !== undefined && typeof correctsFilter !== 'string') throw new Error('corrects must be a card ID')
+      const referenceFilter = args?.reference
+      if (referenceFilter !== undefined && typeof referenceFilter !== 'string') throw new Error('reference must be a card ID')
+      const referenceDirection = args?.referenceDirection ?? 'any'
+      if (!['any', 'referencing', 'referenced'].includes(referenceDirection)) {
+        throw new Error('referenceDirection must be any, referencing or referenced')
+      }
+      const sourceSeqFilter = args?.sourceSeq
+      if (sourceSeqFilter !== undefined && !isSequence(sourceSeqFilter)) throw new Error('sourceSeq must be a non-negative integer')
+      const from = parseTimeBound(args?.from, 'from')
+      const to = parseTimeBound(args?.to, 'to')
+      if (from !== undefined && to !== undefined && from > to) throw new Error('from must not be later than to')
+      syncSearchIndex(session.id)
+      const connection = db()
+      const selectRows = `SELECT card_index.rowid AS idx_rowid, card_index.* FROM card_index`
+      let rows
+      let searchMode = 'scan'
+      const exactLookup = async cardId => connection.prepare(`${selectRows} WHERE card_index.session_id = ? AND card_index.id = ?`).all(session.id, cardId)
+      if (explicitId) rows = await exactLookup(explicitId)
+      else if (trimmedQuery && /^cs-[\w-]+$/i.test(trimmedQuery)) rows = await exactLookup(trimmedQuery)
+      else if (trimmedQuery) {
+        const expression = ftsQuery(trimmedQuery)
+        if (expression) {
+          try {
+            rows = connection.prepare(`
+              SELECT card_index.rowid AS idx_rowid, card_index.* FROM card_fts
+              JOIN card_index ON card_index.rowid = card_fts.rowid
+              WHERE card_fts MATCH ? AND card_index.session_id = ?
+              ORDER BY bm25(card_fts), card_index.created_at DESC, card_index.rowid DESC
+            `).all(expression, session.id)
+            searchMode = 'fts'
+          } catch (error) {
+            ctx.logger?.warn('Context staging full-text query failed; using card scan', error)
+          }
+        } else rows = []
+        if (!rows) {
+          const terms = queryTerms(trimmedQuery)
+          rows = connection.prepare(`${selectRows} WHERE card_index.session_id = ? ORDER BY card_index.created_at DESC, card_index.rowid DESC`)
+            .all(session.id).filter(row => terms.every(term => row.search_text.includes(term)))
+        }
+      } else {
+        rows = connection.prepare(`${selectRows} WHERE card_index.session_id = ? ORDER BY card_index.created_at DESC, card_index.rowid DESC`).all(session.id)
+      }
+      exec.signal?.throwIfAborted()
+      const corrections = new Map(connection.prepare('SELECT card_id, correction_id FROM corrections WHERE session_id = ?')
+        .all(session.id).map(row => [row.card_id, row.correction_id]))
+      let targetRefs
+      if (referenceFilter !== undefined && referenceDirection !== 'referencing') {
+        const target = connection.prepare('SELECT refs FROM card_index WHERE session_id = ? AND id = ?').get(session.id, referenceFilter)
+        targetRefs = new Set(target ? JSON.parse(target.refs) : [])
+      }
+      rows = rows.filter(row => {
+        if (typeFilter !== undefined && row.kind !== typeFilter) return false
+        if (sourceFilter !== undefined && row.source !== sourceFilter) return false
+        if (taskFilter !== undefined && row.task !== taskFilter) return false
+        if (sourceSeqFilter !== undefined && row.source_seq !== sourceSeqFilter) return false
+        if (from !== undefined && row.created_at < from) return false
+        if (to !== undefined && row.created_at > to) return false
+        if (args?.updated !== undefined && Boolean(corrections.get(row.id)) !== args.updated) return false
+        if (correctsFilter !== undefined && row.corrects !== correctsFilter) return false
+        if (referenceFilter !== undefined) {
+          const refs = JSON.parse(row.refs)
+          const referencing = refs.includes(referenceFilter)
+          const referenced = targetRefs?.has(row.id) ?? false
+          if (referenceDirection === 'referencing' && !referencing) return false
+          if (referenceDirection === 'referenced' && !referenced) return false
+          if (referenceDirection === 'any' && !referencing && !referenced) return false
+        }
+        return true
+      })
+      const allRows = connection.prepare(`${selectRows} WHERE card_index.session_id = ? ORDER BY card_index.rowid`).all(session.id)
+      const metaById = new Map(allRows.map(row => {
+        const refs = JSON.parse(row.refs)
+        return [row.id, {
+          id: row.id, kind: row.kind, source: row.source, task: row.task, title: row.title,
+          conclusion: row.conclusion, carry: JSON.parse(row.carry), refs, corrects: row.corrects,
+          children: refs.filter(ref => ref !== row.corrects), createdAt: row.created_at,
+        }]
+      }))
+      const parentOf = new Map()
+      for (const meta of metaById.values()) {
+        for (const child of meta.children) {
+          if (!metaById.has(child)) continue
+          const parents = parentOf.get(child) ?? []
+          parents.push(meta.id)
+          parentOf.set(child, parents)
+        }
+      }
+      for (const parents of parentOf.values()) parents.sort((left, right) =>
+        (metaById.get(left)?.createdAt ?? 0) - (metaById.get(right)?.createdAt ?? 0) || left.localeCompare(right))
+      const pathCache = new Map()
+      const ownershipPath = (id, visiting = new Set()) => {
+        if (pathCache.has(id)) return pathCache.get(id)
+        if (visiting.has(id)) return [id]
+        const meta = metaById.get(id)
+        if (!meta) return [id]
+        const nextVisiting = new Set(visiting).add(id)
+        const parent = parentOf.get(id)?.[0]
+        let path
+        if (parent) path = [...ownershipPath(parent, nextVisiting), id]
+        else if (meta.corrects && metaById.has(meta.corrects)) {
+          const correctedPath = ownershipPath(meta.corrects, nextVisiting)
+          path = [...correctedPath.slice(0, -1), id]
+        } else path = [id]
+        pathCache.set(id, path)
+        return path
+      }
+      const adjacency = new Map(allRows.map(row => [row.id, new Set()]))
+      const connect = (left, right) => {
+        if (!adjacency.has(left) || !adjacency.has(right)) return
+        adjacency.get(left).add(right)
+        adjacency.get(right).add(left)
+      }
+      for (const meta of metaById.values()) {
+        for (const child of meta.children) connect(meta.id, child)
+        if (meta.corrects) connect(meta.id, meta.corrects)
+      }
+      for (const [cardId, correctionId] of corrections) connect(cardId, correctionId)
+      const familyOf = new Map()
+      let familyCount = 0
+      for (const id of [...adjacency.keys()].sort()) {
+        if (familyOf.has(id)) continue
+        const familyId = `family-${familyCount++}`
+        const stack = [id]
+        familyOf.set(id, familyId)
+        while (stack.length) {
+          const current = stack.pop()
+          for (const next of adjacency.get(current) ?? []) {
+            if (!familyOf.has(next)) { familyOf.set(next, familyId); stack.push(next) }
+          }
+        }
+      }
+      const isKeywordSearch = Boolean(trimmedQuery) && !explicitId && !/^cs-[\w-]+$/i.test(trimmedQuery)
+      const terms = queryTerms(trimmedQuery)
+      const matchedSnippets = meta => {
+        const segments = [meta.task, meta.conclusion, ...meta.carry]
+          .filter(segment => typeof segment === 'string' && segment.trim())
+        const seen = new Set()
+        const matches = []
+        for (const segment of segments) {
+          const normalized = segment.normalize('NFKC').toLowerCase()
+          if (!terms.some(term => normalized.includes(term))) continue
+          const flat = segment.replace(/\s+/g, ' ').trim()
+          const key = flat.normalize('NFKC').toLowerCase()
+          if (seen.has(key)) continue
+          seen.add(key)
+          matches.push({ key, text: excerptAround(flat, terms, 140) })
+        }
+        return matches
+      }
+      const ordered = rows.map((row, index) => ({ row, index })).sort((left, right) =>
+        ownershipPath(left.row.id).length - ownershipPath(right.row.id).length || left.index - right.index)
+      const emitted = []
+      const seenByFamily = new Map()
+      for (const { row, index } of ordered) {
+        const meta = metaById.get(row.id) ?? {
+          id: row.id, task: row.task, title: row.title, conclusion: row.conclusion,
+          carry: JSON.parse(row.carry), corrects: row.corrects,
+          children: JSON.parse(row.refs).filter(ref => ref !== row.corrects),
+        }
+        const correctionId = corrections.get(row.id)
+        let summary
+        let uniqueMatches = []
+        const familyId = familyOf.get(row.id) ?? row.id
+        const seen = seenByFamily.get(familyId) ?? new Map()
+        seenByFamily.set(familyId, seen)
+        if (isKeywordSearch) {
+          const matches = matchedSnippets(meta)
+          if (matches.length) {
+            uniqueMatches = matches.filter(match => !seen.has(match.key))
+            if (!uniqueMatches.length) {
+              for (const owner of new Set(matches.map(match => seen.get(match.key)).filter(Boolean))) {
+                owner.related ??= []
+                if (!owner.related.includes(row.id)) owner.related.push(row.id)
+              }
+              continue
+            }
+            summary = clipText(uniqueMatches.slice(0, 2).map(match => match.text).join(' … '), 180)
+          }
+        }
+        const item = {
+          id: row.id, type: row.kind, source: row.source,
+          ...(row.task ? { task: row.task } : {}),
+          title: row.title,
+          summary: summary ?? clipText(row.conclusion || row.title, 160),
+          path: ownershipPath(row.id),
+          createdAt: new Date(row.created_at).toISOString(),
+          ...(row.corrects ? { corrects: row.corrects } : {}),
+          ...(correctionId ? { correctionId } : {}),
+          ...(meta.children.length ? { children: meta.children } : {}),
+        }
+        for (const match of uniqueMatches) seen.set(match.key, item)
+        emitted.push({ item, index })
+      }
+      const items = emitted.sort((left, right) => left.index - right.index).map(entry => entry.item)
+      const total = items.length
+      const start = offset ?? (page - 1) * pageSize
+      const pageItems = items.slice(start, start + pageSize)
+      const measure = receipt => {
+        try {
+          const used = ctx.tokenMeter?.estimateMessage?.({
+            role: 'tool', content: [{ type: 'text', text: JSON.stringify(receipt) }],
+          })
+          if (Number.isFinite(used)) return used
+        } catch { /* Fall back to a fixed-density estimate. */ }
+        return Math.ceil(JSON.stringify(receipt).length / 4)
+      }
+      const buildReceipt = (results, truncatedByTokens, hasMore) => {
+        const receipt = {
+          ...(trimmedQuery ? { query: trimmedQuery } : {}),
+          ...(explicitId ? { id: explicitId } : {}),
+          page, pageSize, total, returned: results.length, hasMore,
+          ...(hasMore ? { nextOffset: start + results.length } : {}),
+          tokenBudget: maxTokens, usedTokens: 0, truncatedByTokens, searchMode, results,
+        }
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const used = measure(receipt)
+          if (receipt.usedTokens === used) break
+          receipt.usedTokens = used
+        }
+        return receipt
+      }
+      const results = []
+      let truncatedByTokens = false
+      for (const item of pageItems) {
+        const trial = buildReceipt([...results, item], false, start + results.length + 1 < total)
+        if (trial.usedTokens > maxTokens) {
+          truncatedByTokens = true
+          break
+        }
+        results.push(item)
+      }
+      const hasMore = start + results.length < total
+      if (!results.length && pageItems.length) truncatedByTokens = true
+      const receipt = buildReceipt(results, truncatedByTokens, hasMore)
+      if (receipt.usedTokens > maxTokens) throw new Error('Search token budget is too small for the response envelope')
+      return receipt
     },
   })
 

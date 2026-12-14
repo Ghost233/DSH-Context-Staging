@@ -270,3 +270,25 @@
 | `node --test test/cost-benchmark.test.js` | 0 | 1 项通过 |
 
 本地 GMD 模型目录返回 HTTP 200，确认 `summarymodel` 由 `ghostmodeldeck` 提供。最小本地推理探测在 15 秒预算内超时，退出 1。本轮停在该探测，隔离宿主的行为证据来自脚本化响应。未回退到在线服务，未调用嵌入服务。
+
+## Issue #19 会话内卡片检索
+
+分支 `issue/19-fts-search`，工作树已合并 `#5` 合并卡片与 `#11` 快照复核。全部验证在普通 `workspace-write` 下使用工作树内隔离 headless profile、独立 home/工作区和合成夹具；未改动日常 Station。实际安装的 DSH 为 `0.3.0-rc.2`，按负责人确认把 `engines.dsh` 更新为 `0.3.0-rc.1 || 0.3.0-rc.2`，未使用 `allow-version` 绕过。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `npm test` 首红 | 1 | 注册表缺少 `context_staging_search`，新检索调用入口不存在 |
+| `node --test --test-name-pattern='search filters' test/staging.test.js` 红轮 | 1 | 任务筛选尚未生效，返回了两张卡片 |
+| `node --test --test-name-pattern='deduplicates inherited' test/staging.test.js` 红轮 | 1 | 归属路径仍只有本卡 ID，未连接到父层路径 |
+| `npm test` 最终绿轮 | 0 | 42 项全部通过。检索用例覆盖中文关键词与多词查询、精确 ID、当前会话隔离、类型/来源/任务/时间/事件号/引用/确认纠正筛选、跨层去重与独有证据路径、默认 5 条与分页预算、沿 `nextOffset` 缩预算无遗漏续读、索引表损坏时回退扫描及按 ID 回读/重建 |
+| `node test/acceptance.js --native --search` 首次 | 1 | 安装被 rc.2 兼容性检查拒绝：`requirements {"engines.dsh":"0.3.0-rc.1"}`；未绕过安装检查 |
+| `node test/acceptance.js --native --search`（更新 engines 后） | 0 | `.acceptance-89TbCZ`。18 次脚本化宿主请求，安装与宿主退出均为 0。中文关键词、精确 ID、纠正筛选、跨层去重、父到子归属路径通过；第二页 `total=2, returned=1`；温度检索回执 `396/1000` Token；检索后按 ID 读回子卡和原始展示文本 |
+| `node test/acceptance.js --native` | 0 | `.acceptance-JebMXV`。关闭、开启、保存失败三组各 4 次请求，安装与宿主均退出 0 |
+| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-LDuAJQ`。13 次请求观测 `unchanged`、`changed`、`corrected`，确认前后回读与提示通过 |
+| `node test/acceptance.js --merge-cards` | 0 | `.acceptance-21lcxx`。13 次请求含重开首请求，父/子/证据逐层回读通过 |
+| `node test/acceptance.js --native --session-reference` | 0 | `.acceptance-sckc5q`。关闭/开启组各 9 次请求并重开，保存失败组 4 次；原事件与临时文件失效后回读一致 |
+| `node test/acceptance.js --phase` | 0 | `.acceptance-6FQTCY`。关闭/开启/保存失败各 6 次请求，比较消息 51,712 → 42,715 字节，原配对与回读一致 |
+
+检索索引使用插件自有 SQLite 中的 `card_index` 与 FTS5 虚拟表，仅收录当前会话已保存卡片的结论、任务和继承事实，不读取原始会话日志、官方临时目录或快照证据正文。提交卡片时先写入快照；索引写入失败不阻断暂存。索引表损坏或缺失时，关键词查询降级为仅扫描当前会话插件元数据的子串匹配，按 ID 回读完全走快照/官方接口；缺失索引在后续打开或检索时从插件卡片重建。跨会话验证覆盖单元夹具中的另一会话查询与精确 ID，均不返回其他会话卡片。
+
+本地 GMD 清单 `GET http://127.0.0.1:54841/v1/models` 返回 HTTP 200，仅列出 `embeddinggemma-2-f16`，没有 `gmd/summarymodel`。因此本轮不运行任何真实模型推理实测（包括 `--real` 对照），未回退在线模型，未调用嵌入服务；以上外部行为证据均来自隔离 DSH 的脚本化环回响应器。

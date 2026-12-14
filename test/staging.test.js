@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { apply } from '../index.js'
 
@@ -26,7 +27,7 @@ test('the installed DSH registry accepts every staging tool definition', { skip:
     } },
     effect() {},
   }, { enabled: false })
-  assert.deepEqual(registered, ['context_staging_stage', 'context_staging_phase', 'context_staging_merge', 'context_staging_review', 'context_staging_read'])
+  assert.deepEqual(registered, ['context_staging_stage', 'context_staging_phase', 'context_staging_merge', 'context_staging_review', 'context_staging_search', 'context_staging_read'])
 })
 
 const original = [
@@ -102,7 +103,10 @@ function fixture(t, config = {}) {
     agent: { session: owner }, signal: new AbortController().signal,
   })
   const readCard = id => tools.get('context_staging_read').execute({ id, view: 'card' }, { agent: { session } })
-  return { session, stage, read, readCard, review, seen, observe, event, reopen, phase, merge, preStep, services, meter: ctx.tokenMeter }
+  const search = (args = {}, owner = session) => tools.get('context_staging_search').execute(args, {
+    agent: { session: owner }, signal: new AbortController().signal,
+  })
+  return { session, stage, read, readCard, review, search, seen, observe, event, reopen, phase, merge, preStep, services, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath }
 }
 
 test('a read result is replaced in position and its exact text can be read by ID', async t => {
@@ -1065,4 +1069,187 @@ test('an invalid display coordinate preserves the entire call group without inje
   assert.equal((await read(id, session, { sourceSeq: safeResult, block: 2 }))[2].text, original[1].text)
   await assert.rejects(read(id, session, { sourceSeq: protectedResult, block: 1 }), /not an archived tool result/i)
   await assert.rejects(read(id, session, { sourceSeq: safeResult, block: 99 }), /out of bounds/i)
+})
+
+test('search finds Chinese keywords and exact IDs only within the current session', async t => {
+  const { session, stage, search, seen } = fixture(t)
+  seen()
+  const { id } = await stage({ conclusion: '温度记录确认传感器稳定。', task: '温度排查' })
+  const keyword = await search({ query: '温度' })
+  assert.equal(keyword.total, 1)
+  assert.equal(keyword.results[0].id, id)
+  assert.equal(keyword.results[0].type, 'stage')
+  assert.equal(keyword.results[0].task, '温度排查')
+  assert.equal(keyword.results[0].title, '温度排查')
+  assert.deepEqual(keyword.results[0].path, [id])
+  assert(!JSON.stringify(keyword).includes('unique-visible-marker'))
+  assert.equal((await search({ query: 'unique-visible-marker' })).total, 0)
+  assert.deepEqual((await search({ id })).results.map(item => item.id), [id])
+  assert.deepEqual((await search({ query: id })).results.map(item => item.id), [id])
+  const foreign = { ...session, id: 'session-two' }
+  assert.deepEqual((await search({ query: '温度' }, foreign)).results, [])
+  assert.deepEqual((await search({ id }, foreign)).results, [])
+})
+
+test('search filters by type, source, task, time, references and confirmed corrections', async t => {
+  const { stage, result, call, review, phase, search } = phaseFixture(t)
+  const firstSeq = result(call('first'), 'first')
+  call('stage-first')
+  const first = await stage({ sourceSeq: firstSeq, conclusion: 'Alpha 温度校准 记录', task: 'task-alpha' })
+  const firstRecordedAt = Date.now()
+  await new Promise(resolve => setTimeout(resolve, 8))
+  const secondSeq = result(call('second'), 'second')
+  call('stage-second')
+  const second = await stage({ sourceSeq: secondSeq, conclusion: 'Beta 压力检查 记录', task: 'task-beta' })
+  const phaseStart = call('phase-work')
+  const phaseEnd = result(phaseStart, 'phase-work')
+  call('submit-phase')
+  const stagedPhase = await phase({ action: 'submit', startSeq: phaseStart, endSeq: phaseEnd, conclusion: 'Delta 阶段结论 温度复核', retainSeqs: [], task: 'task-gamma' })
+  assert.equal(stagedPhase.status, 'committed')
+  const phaseId = stagedPhase.committed[0].id
+  const currentSeq = result(call('current'), 'current', false, [{ type: 'text', text: 'Current alpha evidence.' }])
+  call('ready')
+  const corrected = await review({ id: first.id, currentSeq, correction: { conclusion: '纠正后的温度结论 已更新', change: '读数增加。' } })
+  assert.equal(corrected.status, 'corrected')
+  const searchIds = async args => (await search({ maxTokens: 10000, ...args })).results.map(item => item.id).sort()
+  assert.deepEqual(await searchIds({ task: 'task-alpha' }), [first.id])
+  assert.deepEqual(await searchIds({ type: 'phase' }), [phaseId])
+  assert.deepEqual(await searchIds({ type: 'correction' }), [corrected.correctionId])
+  assert.deepEqual(await searchIds({ source: 'review' }), [corrected.correctionId])
+  assert.deepEqual(await searchIds({ source: 'phase' }), [phaseId])
+  assert.deepEqual(await searchIds({ updated: true }), [first.id])
+  assert(!(await searchIds({ updated: false })).includes(first.id))
+  assert.deepEqual(await searchIds({ corrects: first.id }), [corrected.correctionId])
+  assert.deepEqual(await searchIds({ reference: first.id, referenceDirection: 'referencing' }), [corrected.correctionId])
+  assert.deepEqual(await searchIds({ reference: corrected.correctionId, referenceDirection: 'referenced' }), [first.id])
+  assert.deepEqual(await searchIds({ query: '温度', type: 'stage', task: 'task-alpha' }), [first.id])
+  assert.deepEqual(await searchIds({ query: 'alpha 温度' }), [first.id])
+  assert.deepEqual(await searchIds({ sourceSeq: firstSeq }), [first.id])
+  assert(!(await searchIds({ from: new Date(firstRecordedAt + 1).toISOString() })).includes(first.id))
+  assert((await searchIds({ from: new Date(firstRecordedAt + 1).toISOString() })).includes(second.id))
+  assert.deepEqual(await searchIds({ to: new Date(firstRecordedAt).toISOString() }), [first.id])
+  await assert.rejects(search({ type: 'unknown' }), /type/i)
+})
+
+test('search deduplicates inherited text across layers and keeps unique evidence with paths', async t => {
+  const { phase, merge, search, append, call, result } = phaseFixture(t)
+  async function make(name, task, carry, conclusion) {
+    const startSeq = call(name)
+    const endSeq = result(startSeq, name)
+    call(`confirm-${name}`)
+    const receipt = await phase({ action: 'submit', startSeq, endSeq, conclusion, retainSeqs: [], task, carry })
+    assert.equal(receipt.status, 'committed')
+    return receipt.committed[0].id
+  }
+  const a = await make('A', 'merge-task', ['Unverified: restart behavior.'], 'Alpha 独有证据。'.repeat(18))
+  const b = await make('B', 'merge-task', ['Failure: calibration failed.'], 'Beta 独有证据。'.repeat(18))
+  const c = await make('C', 'merge-task', [], 'Gamma 独有证据。'.repeat(18))
+  const parent = await merge({ action: 'submit', childIds: [a, b], conclusion: 'Parent 汇总结论。'.repeat(12) })
+  const root = await merge({ action: 'submit', childIds: [parent.id, c], conclusion: 'Root 最高层 综合。'.repeat(12) })
+  const unique = await search({ query: '独有证据', maxTokens: 10000 })
+  assert.deepEqual(unique.results.map(item => item.id).sort(), [a, b, c].sort())
+  assert.deepEqual(unique.results.find(item => item.id === a).path, [root.id, parent.id, a])
+  assert.deepEqual(unique.results.find(item => item.id === b).path, [root.id, parent.id, b])
+  assert.deepEqual(unique.results.find(item => item.id === c).path, [root.id, c])
+  const shared = await search({ query: 'restart', maxTokens: 10000 })
+  assert.equal(shared.total, 1)
+  assert.equal(shared.results[0].id, root.id)
+  assert.deepEqual(shared.results[0].path, [root.id])
+  assert.deepEqual([...shared.results[0].related].sort(), [a, parent.id].sort())
+  assert.equal((JSON.stringify(shared).match(/restart behavior/g) ?? []).length, 1)
+  const childOnly = await search({ query: 'Alpha', maxTokens: 10000 })
+  assert.equal(childOnly.total, 1)
+  assert.equal(childOnly.results[0].id, a)
+  assert.deepEqual(childOnly.results[0].path, [root.id, parent.id, a])
+  const parentView = await search({ id: parent.id, maxTokens: 10000 })
+  assert.deepEqual(parentView.results[0].children, [a, b])
+  assert.deepEqual(parentView.results[0].path, [root.id, parent.id])
+})
+
+test('search paginates with default page size and continues through smaller token budgets', async t => {
+  const { stage, call, result, search } = phaseFixture(t, { batchMinTokens: 1, batchMaxTokens: 1, searchTokenBudget: 10000 })
+  const ids = []
+  for (let index = 0; index < 7; index++) {
+    const sourceSeq = result(call(`item-${index}`), `item-${index}`)
+    call(`stage-${index}`)
+    const { id } = await stage({ sourceSeq, conclusion: `分页检索条目${index}`, task: 'paging' })
+    ids.push(id)
+  }
+  const first = await search({ query: '分页检索' })
+  assert.equal(first.pageSize, 5)
+  assert.equal(first.tokenBudget, 10000)
+  assert.equal(first.total, 7)
+  assert.equal(first.returned, 5)
+  assert.equal(first.results.length, 5)
+  assert.equal(first.hasMore, true)
+  assert.equal(first.nextOffset, 5)
+  const second = await search({ query: '分页检索', page: 2 })
+  assert.equal(second.returned, 2)
+  assert.equal(second.hasMore, false)
+  assert.deepEqual([...first.results, ...second.results].map(item => item.id).sort(), [...ids].sort())
+  const small = await search({ query: '分页检索', pageSize: 2 })
+  assert.equal(small.results.length, 2)
+  assert.equal(small.hasMore, true)
+  assert.equal(small.nextOffset, 2)
+  const viaOffset = await search({ query: '分页检索', offset: small.nextOffset, pageSize: 2 })
+  assert.equal(viaOffset.results.length, 2)
+  assert(!small.results.some(left => viaOffset.results.some(right => left.id === right.id)))
+  const limited = await search({ query: '分页检索', pageSize: 5, maxTokens: 800 })
+  assert(limited.usedTokens <= 800, `used ${limited.usedTokens} exceeds 800`)
+  assert.equal(limited.truncatedByTokens, true)
+  assert.equal(limited.hasMore, true)
+  assert(limited.results.length >= 1 && limited.results.length < 5)
+  const seen = []
+  let cursor = { query: '分页检索', pageSize: 5, maxTokens: 800 }
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const page = await search(cursor)
+    seen.push(...page.results.map(item => item.id))
+    if (!page.hasMore) break
+    cursor = { ...cursor, offset: page.nextOffset }
+  }
+  assert.deepEqual(seen.sort(), [...ids].sort())
+  const defaults = phaseFixture(t)
+  const sourceSeq = defaults.result(defaults.call('default-budget'), 'default-budget')
+  defaults.call('stage-default')
+  const { id } = await defaults.stage({ sourceSeq, conclusion: '默认预算检索', task: 'budget' })
+  const receipt = await defaults.search({ query: '默认预算检索' })
+  assert.equal(receipt.tokenBudget, 1000)
+  assert(receipt.usedTokens <= 1000)
+  assert.equal(receipt.results[0].id, id)
+})
+
+test('index failure keeps ID readback and browsing, then rebuilds from the session cards', async t => {
+  const { stage, read, readCard, search, seen, reopen, snapshotPath } = fixture(t)
+  seen()
+  const { id } = await stage({ conclusion: '索引故障时的中文卡片', task: 'resilience' })
+  const originalCard = (await readCard(id))[0].text
+  const raw = new DatabaseSync(snapshotPath)
+  raw.exec('DROP TABLE card_fts; CREATE TABLE card_fts (broken TEXT);')
+  raw.close()
+  assert.deepEqual(await read(id), original)
+  assert.equal((await readCard(id))[0].text, originalCard)
+  const scanned = await search({ query: '故障' })
+  assert.equal(scanned.searchMode, 'scan')
+  assert.equal(scanned.results[0].id, id)
+  const byId = await search({ id })
+  assert.equal(byId.results[0].id, id)
+  assert.deepEqual(await read(id), original)
+  reopen(false)
+  const disabled = await search({ query: '中文卡片' })
+  assert.equal(disabled.results[0].id, id)
+  assert.equal(disabled.searchMode, 'scan')
+  assert.deepEqual(await read(id), original)
+  const repair = new DatabaseSync(snapshotPath)
+  repair.exec('DROP TABLE card_fts')
+  repair.close()
+  reopen(true)
+  const rebuilt = await search({ query: '中文卡片' })
+  assert.equal(rebuilt.searchMode, 'fts')
+  assert.equal(rebuilt.results[0].id, id)
+  const missingIndex = new DatabaseSync(snapshotPath)
+  missingIndex.exec('DROP TABLE card_index')
+  missingIndex.close()
+  assert.deepEqual(await read(id), original)
+  const afterDrop = await search({ query: '中文卡片' })
+  assert.equal(afterDrop.results[0].id, id)
 })

@@ -89,12 +89,25 @@ const { id, children, skipped } = await tools.context_staging_merge({
 
 复核确认需要纠正旧结论时，用相同的事件号再次调用，加入 `correction: { conclusion, change }`，写下更新后的结论和修改依据。返回的 `correctionId` 可单独回读。旧卡的正文和证据原样返回，并附一条指向最新明确纠正的提示。普通引用和父卡阅读按各自的卡片内容显示。
 
+### 会话内检索
+
+用 `context_staging_search({ query })` 在当前会话的插件卡片中查找，中文按连续字词匹配，其他语言不区分大小写并支持词前缀。传 `id` 或直接把卡片 ID 作为 `query` 可精确定位。只索引当前会话的卡片结论、任务和继承事实，不索引原始工具输出或历史快照；查原始文件内容继续使用宿主原生工具。
+
+可用条件包括 `type`（`stage`、`phase`、`parent`、`correction`）、`source`（`tool`、`phase`、`merge`、`review`）、`task`、`sourceSeq`、`from`/`to`（ISO 8601 或毫秒时间戳，包含边界）、`updated`（是否已有确认纠正）、`corrects`（纠正目标卡 ID）以及 `reference` 与 `referenceDirection`（`any`、`referencing`、`referenced`）。条件可与 `query` 组合。
+
+每条线索先返回 ID、类型、标题、简要结论、创建时间、简短归属路径 `path`（从最高层父卡到本卡）及引用关系；`related` 列出因跨层继承内容重复而合并的卡片 ID，子卡独有结论仍单独命中。检索不会展开卡片证据。
+
+默认每页最多 5 条且整个回执估算不超过 1,000 Token；可用 `page`、`pageSize`、`offset` 和 `maxTokens` 调整或请求更少。Token 预算不足时返回 `truncatedByTokens`、`hasMore` 和 `nextOffset`，沿 `nextOffset` 继续可无遗漏读取。插件配置 `searchPageSize`、`searchTokenBudget` 可改默认值。
+
+索引与卡片保存在同一插件 SQLite 中，使用 FTS5。写入卡片失败不会阻断暂存；索引表缺失、损坏或插件停用时，仍可按 ID 回读卡片和证据，关键词检索降级为仅扫描当前会话已有卡片元数据，并在下次打开或检索时重建缺失索引。关闭压缩后检索与浏览仍可用。
+
 ## 验收
 
 ```sh
 npm test
 node test/acceptance.js --native
 node test/acceptance.js --native --snapshot-review
+node test/acceptance.js --native --search
 node test/acceptance.js --native --native-handoff
 node test/acceptance.js --native --native-handoff --real
 node test/acceptance.js --native --session-reference
@@ -126,6 +139,8 @@ node test/acceptance.js --real --verify test/.acceptance-<capture>
 PTC 验收在临时 headless overlay 中关闭内层文件沙箱，以兼容运行验收的外层 `workspace-write`。`--multi-range-prune` 在提交前调用官方裁剪器，让其中一段失效，再核对其余独立区间的提交和下一次请求。
 
 `--session-reference` 在宿主实际替换及官方工具结果裁剪后重开同一会话，核对原事件、显示投影和请求。`--history=10000` 增加合成的仅日志历史，并分开记录宿主重开和定点读取。Spill 测试覆盖实际预览、无预算、无后端、官方保存失败、插件保存失败以及外置文件消失后的回读。记录见 [验收证据](test/EVIDENCE.md)。
+
+`--native --search` 在隔离 headless DSH 的脚本化环回组中验证中文关键词与精确 ID、跨层去重与归属路径、纠正关系筛选、分页与 Token 预算，以及检索后按 ID 回读卡片和证据。
 
 `--pressure-check` 验证低于批量门槛的已登记阶段在提前跨线时收起，持续高占用时后续阶段保持原位。`--native-handoff` 使用宿主的官方裁剪和压力摘要，核对下一条实际请求的查询提示及摘要后和重开后的逐字回读。
 
