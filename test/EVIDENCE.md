@@ -108,3 +108,20 @@
 | `node test/acceptance.js --real` | 0 | `.acceptance-XR67cu`，既有单输出路径。两组各四次本地 HTTP 200，第三次请求 12,128 → 9,601 输入 tokens，逐字回读通过 |
 
 隔离脚本在发出请求前仅验证本地 GMD 清单中由 `ghostmodeldeck` 提供的 `summarymodel`，转发固定环回地址并拒绝重定向。上述数字各来自单次对照，作为本轮请求与功能证据。测试工具注入的用户指令是合成 Session 事件。
+
+## Issue #8 按预计净收益批量收起
+
+基准 `6a3804c`，分支 `issue/8-batch-threshold`。隔离 DSH `0.3.0-rc.1` 在普通 `workspace-write` 下运行，沿用独立 headless overlay 和合成夹具。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern 'phase batching accumulates' test/staging.test.js` 红轮 | 1 | 旧实现把门槛以下的阶段立即标为 `committed` |
+| `npm test` | 0 | 22 项通过。覆盖门槛默认及可调上下界、略低与恰好达标、完全及部分重叠、独立阶段同批、提交前投影复核、原生替换撤销计量、后续明确保留和新消息中断 |
+| `node test/acceptance.js --batch` | 0 | `.acceptance-m1iKgF`。两组安装和宿主均退出 0，各六次请求。有效窗口 65,536 Token，默认门槛 3,277。第一份提交后两份原结果仍在开启组请求，第二份达标后下一请求包含两张不同卡片，可按 ID 分别回读。第 5 次请求从 54,665 降至 38,031 消息字节 |
+| `node test/acceptance.js --multi-range --multi-range-prune` | 0 | `.acceptance-nuQswc`。两组各六次请求。原生裁剪区间保留配对，独立区间正常收起 |
+| `node test/acceptance.js --phase` | 0 | `.acceptance-dG1fUE`。关闭、开启、保存失败三组各六次请求，保存失败组保留原文 |
+| `node test/acceptance.js --native --session-reference` | 0 | `.acceptance-g2q0sj`。开启和关闭组均重开成功，官方原生裁剪和插件替换后的逐字回读通过 |
+| `node test/acceptance.js --batch --real` | 1 | `.acceptance-cZ0Y1z/off`。本地 GMD 清单预检通过。关闭组首个请求转发后宿主报 `UND_ERR_SOCKET` 并退出 1。捕获一次出站、零条完成 usage，开启组未开始，未得到真实推理对照 |
+| `node --check index.js`、`node --check test/acceptance.js`、`git diff --check` | 0 | 语法及补丁空白检查通过 |
+
+脚本化环回组用于核对真实宿主的请求投影和后续回读，未调用推理服务。真实组只转发到固定环回 GMD 地址并拒绝重定向。传输失败后结束该轮，未回退在线推理。未调用嵌入服务。

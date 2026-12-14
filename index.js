@@ -16,6 +16,11 @@ const sequenceRange = { startSeq: sequence, endSeq: sequence }
 const isSequence = seq => Number.isSafeInteger(seq) && seq >= 0
 const isText = block => block.type === 'text'
 
+function surfacePosition(session, surface, seq) {
+  // A node can have at most one later surface node per later log event.
+  return surface.indexOf(seq, Math.max(0, surface.length - (session.seq - seq)))
+}
+
 function recoveryContent(event, content) {
   const displayed = JSON.stringify(content)
   return displayed === JSON.stringify(event.data.message.content) ? { sha256: digest(displayed) } : content
@@ -31,7 +36,7 @@ async function restoreContent(session, seq, type, saved) {
   throw new Error('The original Session output is unavailable for this saved ID')
 }
 
-function selectPhase(session, events, readSeq, retainSeqs) {
+function selectPhase(session, events, readSeq, retainSeqs, pendingSources) {
   const surface = session.surface.nodes
   const skipped = []
   const runs = []
@@ -48,12 +53,13 @@ function selectPhase(session, events, readSeq, retainSeqs) {
     const last = entries.at(-1).event.seq
     const nextPosition = run ? run.position + run.entries.length : -1
     if (surface[nextPosition] !== first) run = undefined
-    const position = run ? nextPosition : surface.indexOf(first)
+    const position = run ? nextPosition : surfacePosition(session, surface, first)
     const current = position >= 0 && entries.every(({ event }, index) => surface[position + index] === event.seq)
     const ineligible = reason
       || (pending.size ? 'Incomplete PTC call group' : undefined)
       || (last >= readSeq ? 'PTC results have not been read by a later assistant step' : undefined)
       || (entries.some(({ event }) => retainSeqs.has(event.seq)) ? 'Requested original retention' : undefined)
+      || (entries.some(({ event }) => pendingSources.has(event.seq)) ? 'PTC group is already registered in a pending phase' : undefined)
     if (ineligible) skip(first, last, ineligible)
     else if (!current) skip(first, last, 'PTC group changed on the current request surface')
     else {
@@ -100,7 +106,12 @@ function selectPhase(session, events, readSeq, retainSeqs) {
   return { runs, skipped }
 }
 
-export function apply(ctx, { enabled = true, snapshotPath } = {}) {
+export function apply(ctx, { enabled = true, snapshotPath, batchRatio = 0.05, batchMinTokens = 2000, batchMaxTokens = 8000 } = {}) {
+  if (!Number.isFinite(batchRatio) || batchRatio <= 0 || batchRatio > 1 ||
+    !Number.isSafeInteger(batchMinTokens) || batchMinTokens < 1 ||
+    !Number.isSafeInteger(batchMaxTokens) || batchMaxTokens < batchMinTokens) {
+    throw new Error('Invalid context staging batch ratio or token bounds')
+  }
   const sessions = new WeakMap()
   let database
   function db() {
@@ -133,10 +144,19 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
       .run(session.id, id, seq, JSON.stringify(saved), card)
   }
 
+  function removePhase(state, candidate) {
+    state.pendingPhases.delete(candidate)
+    state.pendingTokens -= candidate.estimatedSaved
+    for (const { seq } of candidate.saved) state.pendingSources.delete(seq)
+  }
+
   if (enabled) ctx.on('session/event', (session, event) => {
     let state = sessions.get(session)
     if (!state) {
-      state = { candidates: new Set(), readSeq: -1, firstSeq: event.seq }
+      state = {
+        candidates: new Set(), readSeq: -1, firstSeq: event.seq,
+        pendingPhases: new Set(), pendingSources: new Map(), pendingTokens: 0,
+      }
       sessions.set(session, state)
     }
     if (event.type === 'user/message' && event.surfaceOp === 'append') state.userSeq = event.seq
@@ -148,7 +168,11 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
     } else if (event.type === 'assistant/message' && !event.data.interrupted) {
       state.readSeq = event.seq
     } else if (event.surfaceOp?.op === 'replace') {
-      for (const seq of event.sourceEventSeqs) state.candidates.delete(seq)
+      for (const seq of event.sourceEventSeqs) {
+        state.candidates.delete(seq)
+        const candidate = state.pendingSources.get(seq)
+        if (candidate) removePhase(state, candidate)
+      }
     }
   })
 
@@ -207,7 +231,7 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
 
   ctx.tools.register({
     name: 'context_staging_phase',
-    description: 'Mark a future phase or submit selected intervals of already-read, complete run_code interactions. Include effective constraints, important operations and unresolved work in the conclusion.',
+    description: 'Mark a future phase or register selected intervals of already-read, complete run_code interactions. Pending phases are staged together once their net savings reach the batch threshold. Include effective constraints, important operations and unresolved work in the conclusion.',
     parameters: {
       type: 'object', required: ['action'], additionalProperties: false,
       properties: {
@@ -231,6 +255,8 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
           startSeq: sequence,
           reason: { type: 'string' },
           estimatedSaved: { type: 'number' },
+          threshold: { type: 'number' },
+          pending: { type: 'array', items: { type: 'object', properties: sequenceRange } },
           committed: { type: 'array', items: { type: 'object', properties: { ...sequenceRange, id: { type: 'string' } } } },
           skipped: { type: 'array', items: { type: 'object', properties: { ...sequenceRange, reason: { type: 'string' } } } },
         },
@@ -282,6 +308,12 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
       const runs = []
       const skipped = []
       const retained = new Set(retainSeqs)
+      for (const seq of retained) {
+        const pending = state.pendingSources.get(seq)
+        if (pending && ordered.some(range => observed(range) && seq >= range.startSeq && seq <= range.endSeq)) {
+          removePhase(state, pending)
+        }
+      }
       const surface = session.surface.nodes
       for (const { range, events } of selections) {
         if (!events) {
@@ -290,13 +322,13 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
         }
         if (explicit) {
           const appended = events.filter(event => event.surfaceOp === 'append')
-          const position = surface.indexOf(appended[0]?.seq)
+          const position = appended.length ? surfacePosition(session, surface, appended[0].seq) : -1
           if (!appended.length || position < 0 || appended.some((event, index) => surface[position + index] !== event.seq)) {
             skipped.push({ ...range, reason: 'Range no longer matches the current request surface' })
             continue
           }
         }
-        const selection = selectPhase(session, events, readSeq, retained)
+        const selection = selectPhase(session, events, readSeq, retained, state.pendingSources)
         runs.push(...selection.runs)
         skipped.push(...selection.skipped)
       }
@@ -323,21 +355,70 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
         }]
       })
       if (estimatedSaved <= 0) return { status: 'skipped', reason: 'The card must use less context than the original phase', skipped }
+      const candidate = { id, saved, card, committed, replacements, estimatedSaved, runs }
+      state.pendingPhases.add(candidate)
+      state.pendingTokens += estimatedSaved
+      for (const { seq } of saved) state.pendingSources.set(seq, candidate)
+
+      const { contextWindow } = session.requestContext() ?? {}
+      const threshold = Number.isFinite(contextWindow) && contextWindow > 0
+        ? Math.min(batchMaxTokens, Math.max(batchMinTokens, Math.ceil(contextWindow * batchRatio)))
+        : undefined
+      if (threshold !== undefined && state.pendingTokens >= threshold) {
+        for (const pending of state.pendingPhases) {
+          const current = pending.runs.every(({ entries }) => {
+            const position = surfacePosition(session, surface, entries[0].event.seq)
+            return position >= 0 && entries.every(({ event, message }, index) =>
+              surface[position + index] === event.seq &&
+              JSON.stringify(session.deriveEventMessage(event)) === JSON.stringify(message))
+          })
+          if (current) continue
+          removePhase(state, pending)
+          for (const { startSeq, endSeq } of pending.committed) {
+            skipped.push({ startSeq, endSeq, reason: 'Pending phase changed on the current request surface' })
+          }
+        }
+      }
+      if (!state.pendingPhases.has(candidate)) return { status: 'skipped', reason: 'Phase changed before submission', skipped }
+      if (threshold === undefined || state.pendingTokens < threshold) {
+        state.nextStart = Math.max(state.nextStart ?? state.firstSeq, committed.at(-1).endSeq + 1)
+        if (ordered.some(range => state.mark >= range.startSeq && state.mark <= range.endSeq)) state.mark = undefined
+        return {
+          status: 'registered', estimatedSaved: state.pendingTokens, skipped,
+          pending: committed.map(({ startSeq, endSeq }) => ({ startSeq, endSeq })),
+          ...(threshold === undefined ? { reason: 'The current route does not report its context window' } : { threshold }),
+        }
+      }
+      const batch = [...state.pendingPhases]
+      const batchTokens = state.pendingTokens
+      state.pendingPhases.clear()
+      state.pendingSources.clear()
+      state.pendingTokens = 0
       try {
-        save(session, id, saved[0].seq, { entries: saved }, card)
+        const connection = db()
+        connection.exec('BEGIN')
+        try {
+          for (const pending of batch) {
+            save(session, pending.id, pending.saved[0].seq, { entries: pending.saved }, pending.card)
+          }
+          connection.exec('COMMIT')
+        } catch (error) {
+          connection.exec('ROLLBACK')
+          throw error
+        }
       } catch (error) {
         ctx.logger?.warn('Context staging phase snapshot save failed', error)
         return { status: 'skipped', reason: 'Could not save the snapshot. The original phase remains in context.', skipped }
       }
       try {
-        session.append(replacements)
+        session.append(batch.flatMap(pending => pending.replacements))
       } catch (error) {
         ctx.logger?.warn('Context staging phase replacement failed', error)
         return { status: 'skipped', reason: 'The Session rejected the phase replacement', skipped }
       }
       state.nextStart = Math.max(state.nextStart ?? state.firstSeq, committed.at(-1).endSeq + 1)
       if (ordered.some(range => state.mark >= range.startSeq && state.mark <= range.endSeq)) state.mark = undefined
-      return { status: 'committed', committed, skipped, estimatedSaved }
+      return { status: 'committed', committed: batch.flatMap(pending => pending.committed), skipped, estimatedSaved: batchTokens, threshold }
     },
   })
 

@@ -165,9 +165,10 @@ test('a projection that differs from its raw event is preserved as the displayed
   assert.deepEqual(await read(id), displayed)
 })
 
-function phaseFixture(t, config) {
+function phaseFixture(t, config = { batchMinTokens: 1, batchMaxTokens: 1 }, contextWindow = 40_000) {
   const base = fixture(t, config)
   const { session, observe } = base
+  session.requestContext = () => ({ contextWindow })
   const log = []
   session.seq = 0
   session.surface.nodes = []
@@ -192,9 +193,9 @@ function phaseFixture(t, config) {
       role: 'assistant', content: ids.map(id => ({ type: 'tool-call', id, name: 'run_code', arguments: `CODE-${id}` })),
     } })
   }
-  function result(startSeq, callId, isError = false) {
+  function result(startSeq, callId, isError = false, content = original) {
     return append('tool/result', { turn: 1, step: startSeq, message: {
-      role: 'tool', source: { callId }, toolCallId: callId, isError, content: original,
+      role: 'tool', source: { callId }, toolCallId: callId, isError, content,
     } })
   }
   return { ...base, append, call, result, log }
@@ -274,7 +275,7 @@ test('retroactive submit skips a partial group, errors, user messages and retain
 })
 
 test('stage storage failure leaves every source event in place', async t => {
-  const { session, call, result, phase } = phaseFixture(t, { snapshotPath: import.meta.dirname })
+  const { session, call, result, phase } = phaseFixture(t, { snapshotPath: import.meta.dirname, batchMinTokens: 1, batchMaxTokens: 1 })
   const startSeq = call('one')
   result(startSeq, 'one')
   call('submit')
@@ -422,4 +423,143 @@ test('stale and split groups stay in place while an independent range commits', 
   assert.match(receipt.skipped[3].reason, /outside observed/i)
   assert.deepEqual(session.surface.nodes.slice(0, -2), [stale, modified, neighbour, neighbourResult, split, splitFirst, splitSecond])
   assert.equal(session.surface.nodes.at(-1), active)
+})
+
+function batchPhase(harness, name, netTokens) {
+  const { call, result, phase } = harness
+  const startSeq = call(name)
+  const conclusion = `Checked ${name}.`
+  // The fixture meter counts serialized block characters. Include call and card overhead.
+  const endSeq = result(startSeq, name, false, [{ type: 'text', text: 'x'.repeat(netTokens + 45 - name.length) }])
+  call('submit')
+  return { startSeq, endSeq, submit: () => phase({ action: 'submit', startSeq, endSeq, conclusion, retainSeqs: [] }) }
+}
+
+test('phase batching accumulates to the default minimum and gives independent tasks separate cards', async t => {
+  const harness = phaseFixture(t, {}, 20_000)
+  const { session, read } = harness
+  const first = batchPhase(harness, 'alpha', 1999)
+  const waiting = await first.submit()
+  assert.equal(waiting.status, 'registered')
+  assert.equal(waiting.threshold, 2000)
+  assert.equal(waiting.estimatedSaved, 1999)
+  assert(session.surface.nodes.includes(first.endSeq))
+  const duplicate = await first.submit()
+  assert.equal(duplicate.status, 'skipped')
+  assert(session.surface.nodes.includes(first.endSeq))
+  const second = batchPhase(harness, 'bravo', 1)
+  const receipt = await second.submit()
+  assert.equal(receipt.status, 'committed')
+  assert.equal(receipt.estimatedSaved, 2000)
+  assert.equal(receipt.committed.length, 2)
+  const [a, b] = receipt.committed
+  assert.notEqual(a.id, b.id)
+  assert.match(JSON.stringify(await read(a.id)), /CODE-alpha/)
+  assert.doesNotMatch(JSON.stringify(await read(a.id)), /CODE-bravo/)
+  assert.match(JSON.stringify(await read(b.id)), /CODE-bravo/)
+})
+
+test('the effective route window sets the ratio threshold within both configured bounds', async t => {
+  for (const [window, options, threshold] of [
+    [1_000_000, {}, 8000],
+    [80_000, {}, 4000],
+    [10, { batchRatio: 0.1, batchMinTokens: 50, batchMaxTokens: 300 }, 50],
+    [2500, { batchRatio: 0.1, batchMinTokens: 50, batchMaxTokens: 300 }, 250],
+    [5000, { batchRatio: 0.1, batchMinTokens: 50, batchMaxTokens: 300 }, 300],
+  ]) {
+    const harness = phaseFixture(t, options, window)
+    const phase = batchPhase(harness, 'alpha', threshold - 1)
+    const receipt = await phase.submit()
+    assert.equal(receipt.status, 'registered')
+    assert.equal(receipt.threshold, threshold)
+    assert.equal(receipt.estimatedSaved, threshold - 1)
+    assert.equal((await batchPhase(harness, 'bravo', 1).submit()).status, 'committed')
+  }
+})
+
+test('partial overlap registers only the unclaimed group and rereads no queued range at commit', async t => {
+  const harness = phaseFixture(t, {})
+  const { session, phase } = harness
+  const first = batchPhase(harness, 'alpha', 1000)
+  assert.equal((await first.submit()).estimatedSaved, 1000)
+  const second = batchPhase(harness, 'bravo', 1000)
+  const reads = []
+  const read = session.readEvents
+  session.readEvents = async (start, end) => {
+    reads.push([start, end])
+    return read(start, end)
+  }
+  const receipt = await phase({
+    action: 'submit', conclusion: 'Checked bravo.', retainSeqs: [],
+    ranges: [first, second].map(({ startSeq, endSeq }) => ({ startSeq, endSeq })),
+  })
+  assert.equal(receipt.estimatedSaved, 2000)
+  assert.equal(receipt.committed.length, 2)
+  assert.match(receipt.skipped[0].reason, /already registered/)
+  assert.deepEqual(reads, [[first.startSeq, first.endSeq + 1], [second.startSeq, second.endSeq + 1]])
+})
+
+test('a native replacement revokes queued savings before a later submission', async t => {
+  const harness = phaseFixture(t, {})
+  const { append, session } = harness
+  const first = batchPhase(harness, 'alpha', 1999)
+  assert.equal((await first.submit()).status, 'registered')
+  const pruned = append('tool/result', { message: { role: 'tool', content: [{ type: 'text', text: 'Native preview' }] } }, {
+    surfaceOp: { op: 'replace', startSeq: first.endSeq, endSeq: first.endSeq }, sourceEventSeqs: [first.endSeq],
+  })
+  const next = batchPhase(harness, 'bravo', 1)
+  assert.equal((await next.submit()).estimatedSaved, 1)
+  const last = batchPhase(harness, 'third', 1999)
+  const receipt = await last.submit()
+  assert.deepEqual(receipt.committed.map(item => item.startSeq), [next.startSeq, last.startSeq])
+  assert(session.surface.nodes.includes(pruned))
+  assert(session.surface.nodes.includes(first.startSeq))
+})
+
+test('a queued phase whose visible projection changes loses its savings at the commit check', async t => {
+  const harness = phaseFixture(t, {})
+  const { session } = harness
+  const first = batchPhase(harness, 'alpha', 1999)
+  assert.equal((await first.submit()).status, 'registered')
+  const derive = session.deriveEventMessage
+  session.deriveEventMessage = event => event.seq === first.endSeq
+    ? { ...derive(event), content: [{ type: 'text', text: 'Projected preview' }] } : derive(event)
+  const second = batchPhase(harness, 'bravo', 1)
+  const waiting = await second.submit()
+  assert.equal(waiting.status, 'registered')
+  assert.equal(waiting.estimatedSaved, 1)
+  assert.match(waiting.skipped[0].reason, /changed on the current request surface/)
+  assert(session.surface.nodes.includes(first.endSeq))
+  assert(session.surface.nodes.includes(second.endSeq))
+})
+
+test('a user message during selected reads cancels that phase without counting it', async t => {
+  const harness = phaseFixture(t, {})
+  const { append, session } = harness
+  const first = batchPhase(harness, 'alpha', 1999)
+  const read = session.readEvents
+  session.readEvents = async (start, end) => {
+    const events = await read(start, end)
+    append('user/message', { role: 'user', content: [{ type: 'text', text: 'Wait for my correction.' }] })
+    return events
+  }
+  assert.match((await first.submit()).reason, /user message arrived/)
+  session.readEvents = read
+  const second = batchPhase(harness, 'bravo', 1)
+  assert.equal((await second.submit()).estimatedSaved, 1)
+  assert(session.surface.nodes.includes(first.endSeq))
+})
+
+test('a later explicit retention protects an earlier queued phase source', async t => {
+  const harness = phaseFixture(t, {})
+  const { phase, session } = harness
+  const first = batchPhase(harness, 'alpha', 1999)
+  assert.equal((await first.submit()).status, 'registered')
+  const second = batchPhase(harness, 'bravo', 1)
+  const receipt = await phase({
+    action: 'submit', conclusion: 'Checked bravo.', retainSeqs: [first.endSeq],
+    ranges: [first, second].map(({ startSeq, endSeq }) => ({ startSeq, endSeq })),
+  })
+  assert.equal(receipt.status, 'registered')
+  assert(session.surface.nodes.includes(first.endSeq))
 })

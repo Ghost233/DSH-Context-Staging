@@ -36,7 +36,11 @@ context_staging_phase({
 })
 ```
 
-返回 `registered`、`committed` 或 `skipped`，并列出已替换区间、跳过的区间及原因。一次提交只写一张卡片。跳过位置两侧均有符合条件的组时，较早位置显示同一 ID 的引用，完整结论出现一次。估算节省量使用 DSH Token 计量，只计算本次实际收起的消息和新增卡片文本。保留的消息继续留在原位置。
+阶段工具返回 `registered`、`committed` 或 `skipped`。`registered` 的 `pending` 列出本次登记区间，`estimatedSaved` 是本会话待处理阶段累计的预计净节省量。达到 `threshold` 后复核当前请求中的源区间，再用一次 Session 批量替换提交仍有效的阶段。`committed` 列出整批已替换区间及卡片 ID。每个阶段拥有自己的结论和卡片。一阶段含多个区间时，较早位置显示同一 ID 的引用，完整结论出现一次。
+
+门槛按宿主报告的有效模型窗口计算，默认取 5% 向上取整并限制在 2,000 到 8,000 Token。可在插件 `config` 调整 `batchRatio`、`batchMinTokens`、`batchMaxTokens`。缺少窗口值时先登记，等待后续有容量信息的提交。待处理阶段保存在本次会话的运行内存中。
+
+预计净节省量使用 DSH Token 计量，按可见原件减去卡片、引用与回读说明。要求保留的组继续留在原位。已登记的调用组归属首次登记的阶段，重叠的后续提交只计其余合格组。宿主替换已登记阶段的任一源事件，或后续提交明确要求保留其中的原件时，撤销该阶段的计量。提交前还会复核源事件位置和当前投影。
 
 阶段提交以同一助手消息发起的全部 `run_code` 调用和对应外层结果为一组。配对不完整、结果失败、原文要求保留、宿主已经改变原位置，或调用消息含有普通助手正文时，保留整组。用户消息、有效约束和附加上下文仍由宿主处理。阶段提交只使用 Session 事件引用或必要展示副本及公开的批量 `Session.append()`。回读保留文本块与空白，并用事件序号标注调用及结果。PTC 执行环境、嵌套工具返回值、分发记录和原生压缩流程继续由 DSH 管理。
 
@@ -56,6 +60,8 @@ node test/acceptance.js --multi-range
 node test/acceptance.js --multi-range --multi-range-prune
 node test/acceptance.js --multi-range --real
 node test/acceptance.js --multi-range --multi-range-prune --real
+node test/acceptance.js --batch
+node test/acceptance.js --batch --real
 node test/acceptance.js --real --verify test/.acceptance-<capture>
 ```
 

@@ -9,9 +9,10 @@ import { delimiter, dirname, join, resolve } from 'node:path'
 const real = process.argv.includes('--real')
 const native = process.argv.includes('--native')
 const references = process.argv.includes('--session-reference')
-const multiRange = process.argv.includes('--multi-range')
+const batch = process.argv.includes('--batch')
+const multiRange = batch || process.argv.includes('--multi-range')
 const nativePrune = process.argv.includes('--multi-range-prune')
-assert(!nativePrune || multiRange, 'Use --multi-range-prune with --multi-range')
+assert(!nativePrune || (multiRange && !batch), 'Use --multi-range-prune with --multi-range')
 const phase = multiRange || process.argv.includes('--phase')
 assert(!phase || !native, 'Phase acceptance requires the built-in PTC runtime')
 const history = Number(process.argv.find(value => value.startsWith('--history='))?.split('=')[1] ?? 0)
@@ -38,7 +39,14 @@ const inspectProgram = 'const item = await tools.staging_fixture({}); inspect(it
 const stageProgram = "var stagingId = null; try { const result = await tools.context_staging_stage({ conclusion: 'The fixture contains temperature records.' }); stagingId = result.id; inspect(result); } catch (e) { inspect(e.message); }"
 const readProgram = 'if (stagingId) inspect(await tools.context_staging_read({ id: stagingId })); else inspect("baseline");'
 const submit = { action: 'submit', conclusion: 'The phase verified the fixture records.', retainSeqs: [] }
-const phasePrograms = multiRange ? [
+const batchConclusions = ['Investigation A confirmed its fixture records.', 'Investigation B confirmed its fixture records.']
+const phasePrograms = batch ? [
+  "inspect('staging-segment:A'); inspect((await tools.staging_fixture({})).visible);",
+  "inspect('staging-segment:B'); inspect((await tools.staging_fixture({})).visible);",
+  ...batchConclusions.map((conclusion, index) =>
+    `const ranges = await tools.staging_range_fixture({}); const receipt = await tools.context_staging_phase({ ...${JSON.stringify({ ...submit, conclusion })}, ranges: [ranges[${index}]] }); ${index ? 'var batchIds = receipt.committed?.map(item => item.id); ' : ''}inspect(JSON.stringify(receipt));`),
+  'if (batchIds) { const recovered = []; for (const id of batchIds) { const blocks = await tools.context_staging_read({ id }); recovered.push(["A", "B"].filter(segment => blocks.some(block => block.text.includes("staging-segment:" + segment)))); } inspect(JSON.stringify(recovered)); }',
+] : multiRange ? [
   "var phaseValue = 42; inspect('staging-segment:A'); inspect((await tools.staging_fixture({})).visible);",
   "inspect((await tools.bash({ description: 'Read the isolated repository status', command: 'git --no-optional-locks status --short --branch' })).stdout.text);",
   "inspect('staging-segment:B'); inspect((await tools.staging_fixture({})).visible.slice(0, 2400));",
@@ -53,7 +61,7 @@ const phasePrograms = multiRange ? [
 ]
 const phaseSibling = 'inspect("fixture-paired-sibling");'
 const prompt = (phase ? [
-  'Use five separate run_code steps exactly as shown below. Never repeat inspected output in your reasoning or final response. Continue the sequence if a step reports skipped.',
+  `Use ${phasePrograms.length} separate run_code steps exactly as shown below. Never repeat inspected output in your reasoning or final response. Continue the sequence if a step reports skipped.`,
   ...phasePrograms.map((program, index) => `${index + 1}. ${program}`),
   'Then respond only DONE.',
 ] : native ? [
@@ -179,7 +187,10 @@ async function run(group, enabled, failSave = false) {
         { insert: [{ id: 'staging-reference-probe', name: resolve(import.meta.dirname, 'reference-probe.js'), config: { history } }] },
         { id: 'tool-result-pruner', config: { thresholdChars: 900, headChars: 400, tailChars: 400 } },
       ] : []),
-      ...(!enabled || failSave ? [{ id: 'context-staging', config: { enabled, snapshotPath: failSave ? home : join(home, 'disabled.sqlite') } }] : []),
+      ...(!enabled || failSave || (phase && !batch) ? [{ id: 'context-staging', config: {
+        enabled, snapshotPath: failSave ? home : join(home, 'storages', 'context-staging', 'snapshots.sqlite'),
+        ...(phase && !batch ? { batchMinTokens: 1, batchMaxTokens: 1 } : {}),
+      } }] : []),
     ], null, 2))
     const started = performance.now()
     const child = spawn(node, [cli, '--profile', 'headless', '--patch', patch, '--json', prompt], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000 })
@@ -229,9 +240,38 @@ const toolMessages = request => request.messages.filter(message => message.role 
 const toolCalls = request => request.messages.flatMap(message => message.tool_calls ?? [])
 const results = request => toolMessages(request).map(message => message.content)
 if (phase) {
-  if (multiRange) verifyMultiRange()
+  if (batch) verifyBatch()
+  else if (multiRange) verifyMultiRange()
   else verifyPhase()
   process.exit(0)
+}
+
+function verifyBatch() {
+  const receipt = (request, status) => toolMessages(request).find(result => result.content.includes(`"status":"${status}"`))
+  const at = (group, status) => group.requests.findIndex(request => receipt(request, status))
+  const waiting = at(on, 'registered')
+  const staged = at(on, 'committed')
+  const control = at(off, 'skipped') + 1
+  assert(waiting > 0 && staged === waiting + 1 && control > 1, 'Expected registration followed by one batch commit')
+  assert.match(receipt(on.requests[waiting], 'registered').content, /"threshold":3277/)
+  const after = on.requests[staged]
+  for (const segment of ['A', 'B']) {
+    const original = resultFor(on.requests[waiting], 'staging_fixture', call => call.function.arguments.includes(`staging-segment:${segment}`))
+    assert(original?.content.includes(visible))
+    assert(!toolCalls(after).some(call => call.id === original.tool_call_id))
+    assert(!toolMessages(after).some(result => result.tool_call_id === original.tool_call_id || result.content.includes(`staging-segment:${segment}`)))
+  }
+  const cards = after.messages.filter(message => message.role === 'user' && JSON.stringify(message.content).includes(card))
+  assert.equal(cards.length, 2)
+  for (const [index, message] of cards.entries()) assert(JSON.stringify(message.content).includes(batchConclusions[index]))
+  assert(on.requests.slice(staged + 1).some(request => results(request).some(text => text.includes('[["A"],["B"]]'))))
+  assert(body(on, staged).length < body(off, control).length)
+  if (real) {
+    assert.equal(on.responses[staged]?.status, 200)
+    assert.equal(off.responses[control]?.status, 200)
+    assert(on.responses[staged]?.usage?.prompt_tokens < off.responses[control]?.usage?.prompt_tokens)
+  }
+  console.log(JSON.stringify({ batch, mode: real ? 'gmd/summarymodel' : 'scripted loopback responder', off: totals(off, control), on: totals(on, staged) }))
 }
 
 function verifyMultiRange() {
