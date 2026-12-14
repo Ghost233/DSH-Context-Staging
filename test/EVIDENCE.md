@@ -292,3 +292,20 @@
 Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过隔离启动链接换取一次测试浏览器登录。报告省略启动令牌、会话 ID 及请求原文。首次探针因绝对路径夹具被识别为同一 Client 包而退出 1，改用独立夹具 package 后通过。初次 Web CLI 帮助探测在准备日常 profile 时被 `workspace-write` 拒绝，后续启动均使用隔离 profile。
 
 存储报告使用自有 SQLite 行的 UTF-8 内容负载，释放后的数据库页可复用。当前插件无全文索引和向量资产，两列为 0。宿主没有公开的永久会话删除事件，设置中的确认动作负责删除插件资料。本轮没有调用嵌入服务。
+
+## #24 在原位置折叠并跳转
+
+前置 #15（3c7317d）已合并到当前工作树。隔离 headless 与 Web profile 均在工作树忽略目录内，外层权限为普通 `workspace-write`，DSH `0.3.0-rc.2`。UI 验收只读取脚本化环回验收生成的合成会话与插件 SQLite，没有调用真实模型或嵌入服务，没有连接日常 profile。
+
+| 命令或操作 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern='Chat card metadata|merged cards report' test/staging.test.js` 红轮 | 1 | 两项均因卡片路由尚未注册失败 |
+| `npm test` | 0 | 40 项通过。新增两项覆盖单输出与合并卡片的摘要、范围、条目、子项数、各自当次收益、无原始输出泄露、会话隔离与缺少参数 400 |
+| `node test/acceptance.js --merge-cards` | 0 | `.acceptance-8jp4y5`，13 次脚本化请求；既有父卡片、重开及逐级回读断言全部通过 |
+| `node test/acceptance.js --multi-range` | 0 | `.acceptance-rUCoEV`，开关两组各 6 次请求；既有跨区间保留与排除断言通过 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-OaBP0q`，13 次脚本化请求；既有同源共享快照、重开回读及跨会话拒绝通过 |
+| `node --check index.js`、`node --check client.js`、`node --check test/staging.test.js` | 0 | 语法检查通过 |
+
+隔离 Web 验收使用脚本化验收生成的三份合成会话（`.acceptance-OrLR0Q`、`.acceptance-i9d4Co`、`.acceptance-SkwHWY`），在临时 Web profile 中安装本工作树插件，复用测试 Chrome（CDP 39227）查看合成会话。父卡片会显示标题、ID、结论、3 条风险与未决、预计 400 → 128 Token、节省 272（68%）及子项 2；子卡片不再重复展示。多区间阶段只显示一张完整卡片和较早位置的一条折叠条，ID 为 `cs-9ac7c98b-4d75-4cc4-8e0b-734d6fa2075d`；卡片显示预计 2,753 → 69 Token、节省 2,684（97.5%）及子项 0。被收起的仅是对应的两段调用，穿插的用户指令与 Git 调用保持可见和原顺序。点击折叠条后焦点落到完整卡片节点；极简模式切换为单行摘要；原记录加卡片模式下折叠条消失、原生内容与卡片同时显示；恢复折叠或原位展开会分别恢复或移除两条隐藏规则。两张独立工具输出卡片各自只隐藏自己的工具结果，并分别显示 1,843 → 43 与 1,843 → 44 Token 的本卡片收益。
+
+隔离 Web 中拦截 `/api/context-staging/cards` 后重开同一会话，只出现一条非阻塞错误提示，原生行全部保持可见且没有隐藏规则；解除拦截并刷新后卡片与折叠恢复。浏览操作前清空浏览器网络日志，切换极简、原位展开、收起与跳转后无任何网络请求；同一会话 v4 日志压缩文件的 SHA-256 前后一致。测试后已关闭隔离 Web 进程与测试浏览器会话。

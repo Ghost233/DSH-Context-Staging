@@ -115,8 +115,85 @@ function fixture(t, config = {}) {
     await route.handler({ method, url: path + query, headers }, res)
     return { status: res.status, body }
   }
-  return { session, stage, read, seen, observe, event, reopen, phase, merge, preStep, services, storage, listeners, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath }
+  async function cards(query = '') {
+    const path = '/api/context-staging/cards'
+    const route = routes.get(path)
+    assert.ok(route, 'The Chat cards route is registered')
+    assert.equal(route.auth, 'required')
+    let body
+    const res = { writeHead(status) { this.status = status }, end(text) { body = text && JSON.parse(text) } }
+    await route.handler({ method: 'GET', url: path + query, headers: {} }, res)
+    return { status: res.status, body }
+  }
+  return { session, stage, read, seen, observe, event, reopen, phase, merge, preStep, services, storage, cards, listeners, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath }
 }
+
+test('Chat card metadata reports summary fields and this card benefit without original evidence', async t => {
+  const { session, call, result, stage, cards, log } = phaseFixture(t)
+  const first = call('chat-card')
+  const sourceSeq = result(first, 'chat-card')
+  call('stage-chat-card')
+  const staged = await stage({
+    sourceSeq, title: '温度检查', task: 'temperature', carry: ['Unverified: production calibration.'],
+    conclusion: 'Stable readings.\nNo outlier found.',
+  })
+  const report = await cards('?sessionId=' + encodeURIComponent(session.id))
+  assert.equal(report.status, 200)
+  const [card] = report.body.cards
+  assert.equal(card.id, staged.id)
+  assert.equal(card.kind, 'output')
+  assert.equal(card.title, '温度检查')
+  assert.equal(card.conclusion, 'Stable readings.\nNo outlier found.')
+  assert.equal(card.task, 'temperature')
+  assert.deepEqual(card.carry, ['Unverified: production calibration.'])
+  assert.deepEqual(card.children, [])
+  assert.equal(card.childCount, 0)
+  assert.deepEqual(card.ranges, [{ startSeq: sourceSeq, endSeq: sourceSeq }])
+  assert.deepEqual(card.entries, [{ seq: sourceSeq, type: 'tool/result' }])
+  assert.ok(card.benefit.before > card.benefit.after && card.benefit.after > 0)
+  assert.equal(card.benefit.saved, card.benefit.before - card.benefit.after)
+  assert.equal(card.benefit.ratio, card.benefit.saved / card.benefit.before)
+  assert.doesNotMatch(JSON.stringify(report.body), /original output|unique-visible-marker/)
+  assert.equal((await cards('?sessionId=missing-session')).body.cards.length, 0)
+  assert.equal((await cards('')).status, 400)
+  assert.equal((await cards('?sessionId=' + encodeURIComponent('other-session'))).body.cards.length, 0)
+  assert.ok(log.length > 0)
+})
+
+test('merged cards report child counts, aggregated ranges, and their own non-cumulative benefit', async t => {
+  const { session, call, result, phase, merge, cards } = phaseFixture(t)
+  const make = async name => {
+    const startSeq = call(name)
+    const endSeq = result(startSeq, name)
+    call('submit-' + name)
+    const receipt = await phase({
+      action: 'submit', startSeq, endSeq, retainSeqs: [], task: 'shared', carry: ['Constraint: keep units.'],
+      conclusion: name + ' settled. '.repeat(10),
+    })
+    assert.equal(receipt.status, 'committed')
+    return { id: receipt.committed[0].id, startSeq, endSeq }
+  }
+  const a = await make('a')
+  const b = await make('b')
+  const parent = await merge({ action: 'submit', childIds: [a.id, b.id], title: '合并结论', conclusion: 'Parent settled. '.repeat(10) })
+  const report = await cards('?sessionId=' + encodeURIComponent(session.id))
+  const cardA = report.body.cards.find(card => card.id === a.id)
+  const cardB = report.body.cards.find(card => card.id === b.id)
+  const cardP = report.body.cards.find(card => card.id === parent.id)
+  assert.equal(cardA.kind, 'phase')
+  assert.deepEqual(cardA.ranges, [{ startSeq: a.startSeq, endSeq: a.endSeq }])
+  assert.ok(cardA.benefit.saved > 0)
+  assert.ok(cardB.benefit.saved > 0)
+  assert.equal(cardP.kind, 'parent')
+  assert.equal(cardP.title, '合并结论')
+  assert.deepEqual(cardP.children, [a.id, b.id])
+  assert.equal(cardP.childCount, 2)
+  assert.ok(cardP.benefit.saved > 0)
+  assert.ok(cardP.benefit.before !== cardA.benefit.before + cardB.benefit.before || cardP.benefit.after !== cardA.benefit.after + cardB.benefit.after)
+  assert.deepEqual(cardP.ranges, [...cardA.ranges, ...cardB.ranges])
+  assert.deepEqual(cardP.entries, [...cardA.entries, ...cardB.entries])
+  assert.equal(cardP.carry.includes('Constraint: keep units.'), true)
+})
 
 test('Settings reports plugin bytes for a Session reference without reading official storage', async t => {
   const { session, stage, seen, storage, reopen } = fixture(t)

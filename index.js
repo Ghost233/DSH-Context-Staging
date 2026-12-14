@@ -76,10 +76,27 @@ function extractDisplay(sourceSeq, content, selections) {
 }
 
 const cardFields = {
+  title: { type: 'string', description: 'Short display title for the card in the chat interface.' },
   task: { type: 'string', description: 'Shared task name for cards that may be combined.' },
   carry: { type: 'array', items: { type: 'string' }, description: 'Effective constraints, failures, applicability, unfinished work and verification gaps to keep verbatim in parent cards.' },
 }
 const archiveLabel = id => `PTC evidence archived with ${id}.`
+
+function cardBenefit(before, after) {
+  const saved = before - after
+  return { before, after, saved, ratio: before > 0 ? saved / before : null }
+}
+
+function legacyCardText(card, id) {
+  const lines = String(card).split('\n')
+  if (lines[0] === `Context staging card ${id}`) lines.shift()
+  const conclusion = []
+  for (const line of lines) {
+    if (line === 'Keep:' || line.startsWith('Child cards: ') || line.startsWith('Read original with ') || line === 'Retained excerpts (displayed coordinates, other text may be omitted):') break
+    conclusion.push(line)
+  }
+  return conclusion.join('\n').trim()
+}
 
 function cardText(id, conclusion, carry, childIds) {
   return [
@@ -365,6 +382,103 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
     },
   })))
 
+  function listCards(sessionId) {
+    if (typeof sessionId !== 'string' || !sessionId) return []
+    if (!database && (!snapshotPath || !existsSync(snapshotPath))) return []
+    const connection = db()
+    const rows = connection.prepare('SELECT id, source_seq, content, card FROM snapshots WHERE session_id = ? ORDER BY rowid').all(sessionId)
+    const records = new Map()
+    for (const row of rows) {
+      let saved
+      try { saved = JSON.parse(row.content) } catch { continue }
+      if (!saved || typeof saved !== 'object' || Array.isArray(saved)) continue
+      records.set(row.id, { row, saved })
+    }
+    const evidenceCache = new Map()
+    function evidence(id, stack = new Set()) {
+      if (evidenceCache.has(id)) return evidenceCache.get(id)
+      const record = records.get(id)
+      if (!record || stack.has(id)) return { entries: [], ranges: [] }
+      stack.add(id)
+      const { row, saved } = record
+      let entries = Array.isArray(saved.entries)
+        ? saved.entries.filter(entry => entry && Number.isSafeInteger(entry.seq))
+          .map(entry => ({ seq: entry.seq, type: typeof entry.type === 'string' ? entry.type : 'unknown' }))
+        : null
+      let ranges = Array.isArray(saved.ranges)
+        ? saved.ranges.filter(range => range && Number.isSafeInteger(range.startSeq) && Number.isSafeInteger(range.endSeq) && range.endSeq >= range.startSeq)
+          .map(range => ({ startSeq: range.startSeq, endSeq: range.endSeq }))
+        : null
+      const children = Array.isArray(saved.children) ? saved.children.filter(child => typeof child === 'string') : []
+      if (children.length && (!entries || !ranges)) {
+        const childEvidence = children.map(child => evidence(child, stack))
+        entries ??= childEvidence.flatMap(item => item.entries)
+        ranges ??= childEvidence.flatMap(item => item.ranges)
+      }
+      if (!entries) entries = [{ seq: row.source_seq, type: 'tool/result' }]
+      if (!ranges) {
+        const seqs = entries.map(entry => entry.seq)
+        ranges = seqs.length
+          ? [{ startSeq: Math.min(...seqs), endSeq: Math.max(...seqs) }]
+          : [{ startSeq: row.source_seq, endSeq: row.source_seq }]
+      }
+      entries.sort((a, b) => a.seq - b.seq)
+      entries = entries.filter((entry, index) => index === 0 || entry.seq !== entries[index - 1].seq)
+      ranges.sort((a, b) => a.startSeq - b.startSeq || a.endSeq - b.endSeq)
+      const result = { entries, ranges }
+      stack.delete(id)
+      evidenceCache.set(id, result)
+      return result
+    }
+    const cards = []
+    for (const [id, { row, saved }] of records) {
+      const children = Array.isArray(saved.children) ? saved.children.filter(child => typeof child === 'string') : []
+      const kind = saved.kind === 'parent' || saved.kind === 'phase' || saved.kind === 'output'
+        ? saved.kind : children.length ? 'parent' : Array.isArray(saved.entries) ? 'phase' : 'output'
+      const { entries, ranges } = evidence(id)
+      const rawBenefit = saved.benefit
+      const benefit = rawBenefit && [rawBenefit.before, rawBenefit.after, rawBenefit.saved].every(Number.isFinite)
+        ? {
+          before: rawBenefit.before, after: rawBenefit.after, saved: rawBenefit.saved,
+          ratio: Number.isFinite(rawBenefit.ratio) ? rawBenefit.ratio
+            : rawBenefit.before > 0 ? rawBenefit.saved / rawBenefit.before : null,
+        } : null
+      const carry = Array.isArray(saved.carry) ? saved.carry.filter(fact => typeof fact === 'string') : []
+      cards.push({
+        id, kind,
+        title: typeof saved.title === 'string' && saved.title.trim() ? saved.title.trim()
+          : typeof saved.task === 'string' && saved.task.trim() ? saved.task.trim() : null,
+        task: typeof saved.task === 'string' && saved.task ? saved.task : null,
+        conclusion: typeof saved.conclusion === 'string' ? saved.conclusion : legacyCardText(row.card, id),
+        carry, children, childCount: children.length,
+        ranges, entries,
+        positions: Array.isArray(saved.positions) ? saved.positions.filter(Number.isSafeInteger) : [],
+        benefit,
+      })
+    }
+    cards.sort((a, b) => (a.ranges[0]?.startSeq ?? 0) - (b.ranges[0]?.startSeq ?? 0) || a.id.localeCompare(b.id))
+    return cards
+  }
+
+  ctx.inject(['webServer'], child => child.effect(() => child.webServer.register({
+    kind: 'exact', path: '/api/context-staging/cards', auth: 'required',
+    handler(req, res) {
+      const reply = (status, body) => {
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+        res.end(JSON.stringify(body))
+      }
+      if (req.method !== 'GET') return reply(405, { error: 'method' })
+      try {
+        const ids = new URL(req.url, 'http://localhost').searchParams.getAll('sessionId')
+        if (ids.length !== 1 || !ids[0]) return reply(400, { error: 'session' })
+        return reply(200, { cards: listCards(ids[0]) })
+      } catch (error) {
+        ctx.logger?.warn('Context staging card request failed', error)
+        return reply(500, { error: 'cards' })
+      }
+    },
+  })))
+
   function saveBody(connection, sessionId, content) {
     // Only necessary copies are arrays. Verified Session references stay as-is.
     if (!Array.isArray(content)) return content
@@ -457,6 +571,9 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
           }
           save(session, pending.id, pending.saved[0].seq, {
             entries: pending.saved, positions, task: pending.task, carry: pending.carry,
+            kind: 'phase', title: pending.title, conclusion: pending.conclusion,
+            ranges: pending.committed.map(({ startSeq, endSeq }) => ({ startSeq, endSeq })),
+            benefit: pending.benefit,
           }, pending.card)
         }
         connection.exec('COMMIT')
@@ -613,7 +730,7 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
       schema: { type: 'object', required: ['id'], properties: { id: { type: 'string' } } },
       render: (_args, { id }) => [{ type: 'text', text: `Saved output ${id}.` }],
     },
-    async execute({ conclusion, sourceSeq, task, carry = [] }, exec) {
+    async execute({ conclusion, sourceSeq, task, carry = [], title }, exec) {
       if (!enabled) throw new Error('Context staging is disabled')
       if (typeof conclusion !== 'string' || !conclusion.trim()) throw new Error('A conclusion is required')
       const session = exec.agent?.session
@@ -638,14 +755,20 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
       const content = [{ type: 'text', text: card }]
       const replacement = { ...original, content }
       const shadowedTokenCount = ctx.tokenMeter.estimateMessage(original)
-      if (ctx.tokenMeter.estimateMessage(replacement) >= shadowedTokenCount) {
+      const replacementTokens = ctx.tokenMeter.estimateMessage(replacement)
+      if (replacementTokens >= shadowedTokenCount) {
         throw new Error('The card must use less context than the original output')
       }
       try {
         const recovered = recoveryContent(event, original.content)
         const saved = Array.isArray(recovered) ? { output: recovered } : recovered
         // The prune receipt precedes the replacement in the same synchronous append.
-        save(session, id, seq, { ...saved, positions: [session.seq + 1], task, carry }, card)
+        save(session, id, seq, {
+          ...saved, positions: [session.seq + 1], task, carry, kind: 'output',
+          title: typeof title === 'string' && title.trim() ? title.trim() : null,
+          conclusion, ranges: [{ startSeq: seq, endSeq: seq }],
+          benefit: cardBenefit(shadowedTokenCount, replacementTokens),
+        }, card)
       } catch (error) {
         ctx.logger?.warn('Context staging snapshot save failed', error)
         throw new Error('Could not save the snapshot. The original output remains in context.')
@@ -658,7 +781,7 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
     },
   })
 
-  async function submitPhase(session, state, { action, conclusion, retainSeqs, retain = [], startSeq, endSeq, ranges, task, carry = [] }, { signal, current = () => true }) {
+  async function submitPhase(session, state, { action, conclusion, retainSeqs, retain = [], startSeq, endSeq, ranges, task, carry = [], title }, { signal, current = () => true }) {
     if (state.nativeCompaction && action === 'submit') return { status: 'skipped', reason: 'Native compaction is in progress' }
     const explicit = ranges !== undefined
     if (explicit && (action === 'mark' || startSeq !== undefined || endSeq !== undefined)) {
@@ -703,7 +826,7 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
         return { status: 'skipped', reason: 'Record only observed ranges read by a later assistant step' }
       }
       state.turn.recorded ??= []
-      state.turn.recorded.push({ action: 'submit', conclusion, ranges: ordered, retainSeqs: retainSeqs ?? [], retain, task, carry })
+      state.turn.recorded.push({ action: 'submit', conclusion, ranges: ordered, retainSeqs: retainSeqs ?? [], retain, task, carry, title })
       return { status: 'registered' }
     }
     const retainBySeq = new Map()
@@ -765,6 +888,8 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
     const saved = []
     const committed = []
     let estimatedSaved = 0
+    let tokensBefore = 0
+    let tokensAfter = 0
     const replacements = runs.flatMap(({ entries }, index) => {
       const seqs = entries.map(({ event }) => event.seq)
       const startSeq = seqs[0]
@@ -776,7 +901,10 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
         shadowedTokenCount += ctx.tokenMeter.estimateMessage(message)
         saved.push({ seq: event.seq, type: event.type, content: recoveryContent(event, message.content) })
       }
-      estimatedSaved += shadowedTokenCount - ctx.tokenMeter.estimateMessage(cardMessage)
+      const replacementTokens = ctx.tokenMeter.estimateMessage(cardMessage)
+      tokensBefore += shadowedTokenCount
+      tokensAfter += replacementTokens
+      estimatedSaved += shadowedTokenCount - replacementTokens
       committed.push({ id, startSeq, endSeq })
       return [
         ['compaction/prune', { shadowedRange: { start: startSeq, end: endSeq }, shadowedSeqs: seqs, shadowedTokenCount }],
@@ -784,7 +912,11 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
       ]
     })
     if (estimatedSaved <= 0) return { status: 'skipped', reason: 'The card must use less context than the original phase', skipped }
-    const candidate = { id, saved, card, committed, replacements, estimatedSaved, runs, task, carry }
+    const candidate = {
+      id, saved, card, committed, replacements, estimatedSaved, runs, task, carry,
+      title: typeof title === 'string' && title.trim() ? title.trim() : null,
+      conclusion, benefit: cardBenefit(tokensBefore, tokensAfter),
+    }
     state.pendingPhases.add(candidate)
     state.pendingTokens += estimatedSaved
     for (const { seq } of saved) state.pendingSources.set(seq, candidate)
@@ -879,7 +1011,7 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
       } },
       render: (_args, receipt) => [{ type: 'text', text: JSON.stringify(receipt) }],
     },
-    async execute({ action, task, childIds, conclusion, carry = [] }, exec) {
+    async execute({ action, task, childIds, conclusion, carry = [], title }, exec) {
       const session = exec.agent?.session
       if (!enabled || !session) throw new Error('No enabled staging session')
       exec.signal.throwIfAborted()
@@ -902,7 +1034,7 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
       if (!conclusion?.trim() || !Array.isArray(childIds) || childIds.length < 2 || new Set(childIds).size !== childIds.length) {
         throw new Error('Provide a conclusion and confirm at least two distinct card IDs')
       }
-      const lookup = db().prepare('SELECT content, card FROM snapshots WHERE session_id = ? AND id = ?')
+      const lookup = db().prepare('SELECT source_seq, content, card FROM snapshots WHERE session_id = ? AND id = ?')
       const skipped = []
       const generation = session.surface.contentGeneration
       const state = sessions.get(session)
@@ -924,7 +1056,7 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
             !isText(message.content[0]) || message.content[0].text !== expected) break
           nodes.push({ event, message })
         }
-        if (nodes.length === saved.positions.length) selected.push({ id, saved, nodes })
+        if (nodes.length === saved.positions.length) selected.push({ id, saved, nodes, sourceSeq: row.source_seq })
         else skipped.push({ id, reason: 'Card changed on the current request surface' })
       }
       exec.signal.throwIfAborted()
@@ -947,17 +1079,32 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
       const card = cardText(id, conclusion, inherited, children)
       const nodes = selected.flatMap(item => item.nodes).sort((a, b) => positions.get(a.event.seq) - positions.get(b.event.seq))
       let estimatedSaved = 0
+      let tokensBefore = 0
+      let tokensAfter = 0
       const replacements = nodes.map(({ event, message }, index) => {
         const content = [{ type: 'text', text: index === nodes.length - 1 ? card : archiveLabel(id) }]
         const replacement = { ...message, content }
-        estimatedSaved += ctx.tokenMeter.estimateMessage(message) - ctx.tokenMeter.estimateMessage(replacement)
+        const before = ctx.tokenMeter.estimateMessage(message)
+        const after = ctx.tokenMeter.estimateMessage(replacement)
+        tokensBefore += before
+        tokensAfter += after
+        estimatedSaved += before - after
         const data = event.type === 'tool/result' ? { ...event.data, message: replacement } : { ...replacement, id: `${id}-${event.seq}` }
         return [event.type, data, replaceAt(event.seq)]
       })
       if (estimatedSaved <= 0) throw new Error('The parent must use less context than the selected cards')
+      const childCards = new Map(listCards(session.id).map(card => [card.id, card]))
+      const childRanges = selected.flatMap(({ id, saved, sourceSeq }) => childCards.get(id)?.ranges ?? (Array.isArray(saved.ranges) ? saved.ranges : [{ startSeq: sourceSeq, endSeq: sourceSeq }]))
+      const childEntries = selected.flatMap(({ id, saved, sourceSeq }) => childCards.get(id)?.entries ?? (Array.isArray(saved.entries)
+        ? saved.entries.filter(entry => Number.isSafeInteger(entry.seq)).map(entry => ({ seq: entry.seq, type: entry.type }))
+        : [{ seq: sourceSeq, type: 'tool/result' }]))
+      const ranges = [...new Map(childRanges.map(range => [`${range.startSeq}:${range.endSeq}`, range])).values()].sort((a, b) => a.startSeq - b.startSeq || a.endSeq - b.endSeq)
+      const entries = [...new Map(childEntries.map(entry => [entry.seq, entry])).values()].sort((a, b) => a.seq - b.seq)
       try {
         save(session, id, nodes[0].event.seq, {
           positions: replacements.map((_replacement, index) => session.seq + index), task: owner, carry: inherited, children,
+          kind: 'parent', title: typeof title === 'string' && title.trim() ? title.trim() : null,
+          conclusion, ranges, entries, benefit: cardBenefit(tokensBefore, tokensAfter),
         }, card)
       } catch (error) {
         ctx.logger?.warn('Context staging parent save failed', error)
