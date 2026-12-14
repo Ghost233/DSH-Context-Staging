@@ -709,3 +709,48 @@ Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过
 | 语法与差异检查：`node --check index.js`、`test/staging.test.js`、`test/acceptance.js`、`test/fixture.js`、`test/cleanup-acceptance.js`、`test/quota-acceptance.js`、`test/quota-pause-acceptance.js`、`test/spill-acceptance.js`；`git diff --check` | 0 | 全部语法通过，无空白/冲突标记问题。 |
 
 本地 `GET http://127.0.0.1:54841/v1/models` 返回 `swift-qwen4-35b-a3b-gsq-rco-iq3-s`、`summarymodel` 与 `embeddinggemma-2-f16`；本轮真实推理未运行（推理仅用本地脚本化环回响应器），嵌入仅经本地记录代理调用已确认的本地 `embeddinggemma-2-f16`（768 维），未回退在线服务，未改动日常环境。隔离验收产生的临时目录均在 `test/` 忽略项内；未声称真实 `--real` 推理验收通过。
+
+## Issue #22 整合 origin/main（当前工作树）
+
+工作树 `DSH-Context-Staging/22-rebuild-vectors`，分支 `issue/22-rebuild-vectors`。仅在现有 PR 工作树解析 `README.md`、`index.js`、`test/EVIDENCE.md`、`test/staging.test.js` 合并冲突并补回归；未执行 `git add/commit/push` 或修改 Git 元数据，未改动日常环境。已整合 `origin/main`（`366be3a`，含 #20 按会话与模型预筛及 4096 以上分段 KNN、#21 限量并发补齐与手动入口、#15 存储用量、#16 手动清理、#17 额度回收、#18 额度暂停及相关组件/网关接线），同时保留 #22 的模型与维度空间隔离及安全重建。
+
+实现复核：
+- 将 #22 的 `readVectorMeta`/`setVectorMeta`、`resetVectorSpace`、`syncEmbeddingSpace`、`ensureVectorTable` 逻辑移植到主线重构后的 `db`/`ensureSearchSchema`/向量队列与 `semanticLookup`，保留主线的单条连接查询、`rowid IN` 预筛、>4096 分段合并及 RRF 融合；保留 #21 的 `backfillBatchSize`/`backfillConcurrency`、手动与自然共享队列及有效写入后水位检查。
+- 空间清理只删除插件自有的 `card_vectors`、`card_embedding_map` 与 `vector_meta` 空间键，不触碰 `card_index`、FTS、快照；主线 `card_embedding_map` 增量触发器会随清理释放 `vector_bytes`，重建写入继续增量计量并触发额度水位检查。
+- 主线 `card_index.tokens NOT NULL` 约束下，将 #22 既有用例的会话二合成种子行补齐 `tokens`，不改变验证语义（旧向量随空间清除、其他会话不自动补齐、卡片索引与快照哈希不变）。
+- 新增内存中空间版本守卫：空间清理后递增版本，旧空间或旧维度在途任务迟到返回且维度与当前空间不一致时直接丢弃，不写回新空间、不重置维度元数据；同空间已写入且摘要一致的卡片由 `scheduleCardEmbedding` 直接复用，避免重复计算。
+- 新增两项整合回归：`a late old-dimension embedding task cannot clobber the rebuilt vector space` 覆盖同模型维度变化时旧维度迟到任务丢弃与后续重建；`model switch with queued old tasks keeps the new space clean, meters rebuilt vectors and isolates sessions` 覆盖同维不同模型切换、旧任务在途/排队交叉、迟到响应不写回、向量增量计量与总额、重建后检索、会话隔离及清理释放向量。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| 红轮探针（`test/.probe/rebuild-red` 副本：移除迟到任务空间版本守卫及 `syncEmbeddingSpace` 的空间清理调用；探针已清理）：`node --test --test-name-pattern='late old-dimension embedding task\|model switch with queued old tasks' test/.probe/rebuild-red/test/staging.test.js` | 1 | 2 fail / 0 pass：迟到旧维度任务把已重建的 4 维空间改回 3 维（`dims=3` 计数期望 0 实际 1）；模型切换后旧映射未清理，回填返回 `unavailable`（`card changed or removed`）而非 `completed`。 |
+| `npm test`（最终绿轮） | 0 | 123 项通过、0 失败、0 跳过。含双方原有 116 项、#22 原有 5 项及新增 2 项整合回归（迟到旧维度任务、模型切换叠加旧任务在途/排队、`vectorBytes` 增量计量与清理、会话隔离）。 |
+| `node --check index.js && node --check test/staging.test.js && node --check test/rebuild-acceptance.js && node --check test/acceptance.js` | 0 | 语法检查通过，冲突标记检查为 0。 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/rebuild-acceptance.js` | 0 | 工件 `.acceptance-NXCNcl`。隔离 DSH 与本地脚本化环回推理（未调用真实推理）及本地 GMD `embeddinggemma-2-f16` 代理；旧空间两会话共 5 条向量（主会话 4、第二会话 1），768 维。同配置重启与兼容地址变化均 `hybrid`、`vectorModel=embeddinggemma-2-f16`、仅查询 `温度` 嵌入、向量/卡片索引/快照未变。切换到同维模型别名 `embeddinggemma-2-f16-rotated-test` 后两次重建期间均为 `fts`/`unavailable` 且返回主会话全部 4 张卡，卡片与证据回读可用；手动 `context_staging_backfill` 返回 `completed, failed=0, remaining=0`，最终 `hybrid`/`sqlite-vec`/新模型/768 维；旧模型映射 0、孤立向量 0、主会话新向量 4、第二会话 0；卡片索引与快照哈希不变；当前会话卡片各嵌入一次（4 次、无重复），查询嵌入 3 次，卡片并发上限 1，其他会话与原始输出未进入嵌入请求；宿主会话历史仅追加，宿主配置与工作区未变。 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --hybrid` | 0 | 工件 `.acceptance-fgOBvP`。四组各 8 次请求均退出 0；在线组 `hybrid`、同义改写首位命中、5 个嵌入输入且原始输出未嵌入；离线/缺配置/扩展失败分别回退 `fts` 并报告 `unavailable`/`disabled`/`unavailable`。 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --backfill` | 0 | 工件 `.acceptance-iWmWrK/on`。18 次请求；检查点 `[2,4,6,6]`、`maxActiveCards=1`、在线卡片嵌入 6 次、查询嵌入 3 次、离线尝试 18 次；离线卡片压缩 `[45,29,24,23,30,24]` ms、全文查询 22 ms；手动补齐 `completed, requested=2, embedded=2, remaining=0`，最终 `hybrid`，空闲新增请求 0，原始输出未嵌入。 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --search` | 0 | 工件 `.acceptance-3B5iU7/on`。18 次请求；中文关键词、精确 ID、纠正筛选、跨层去重、路径、分页 `[2,1]` 与预算 `[415,1000]` 通过。 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --manual-cleanup` | 0 | 工件 `.acceptance-9rvbQQ/on`。31 次请求；未认证 401、运行中删除 409、释放 67 B 快照并保留 567 B 卡片资料、重开缺失提示与宿主历史保留通过。 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/quota-acceptance.js` | 0 | 工件 `.quota-acceptance-Z6czGz`。三段宿主 12/12/4 次请求均退出 0；默认 2 GiB、水位通知、运行中保护、归档卡片回收 `freedBytes=499`、自定义顺序持久化与恢复默认、官方哨兵未变。 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/quota-pause-acceptance.js` | 0 | 工件 `.quota-pause-acceptance-6D8MbK`。`expand` 17 次、`release` 5+10 次请求；超额暂停、暂停期读回、扩容与释放（`releasedBytes=514`）后同进程恢复，通知序列完整。 |
+
+本地 `GET http://127.0.0.1:54841/v1/models` 可用并列出 `summarymodel` 与 `embeddinggemma-2-f16`；本轮推理由脚本化环回响应器应答（仅使用模型名 `summarymodel`，未发起真实推理），嵌入仅经本地记录代理调用本地 `embeddinggemma-2-f16`（探针 768 维有限值），未在线回退、未修改日常环境。Probe 目录与日志已清理，隔离工件目录为忽略项。
+
+## Issue #22 整合复核补充（门控查询与元数据快路径）
+
+仍只编辑同一工作树，未执行 `git add/commit/push` 或修改 Git 元数据，未改动日常环境。
+
+- 语义查询竞态：`semanticLookup` 在发出查询嵌入请求前记录空间版本与当前 `vector_meta` 模型/维度；响应后先核对空间版本、库内模型与元数据维度。若期间空间已被新卡或重建更新，则旧查询只返回 `unavailable` 降级全文，不调用 `resetVectorSpace`、不排入重建、不改变当前映射与计量。
+- 元数据快路径：`syncEmbeddingSpace` 在 `vector_meta.model` 已等于当前 `embeddingModel` 时直接沿用现有空间元数据，不再每次 schedule 对 `card_embedding_map` 做两条 `SELECT DISTINCT`；缺少模型元数据的旧库或新库首次核对一次映射后采用或重置，保留原兼容与不兼容处理。
+- 新增门控查询回归：`a query started in the previous space cannot reset the new vector space when it returns late`（3 维旧查询挂起，新卡建立 4 维空间后旧查询返回，核对 4 维映射、向量数、元数据与存储计量不变、无新增嵌入请求、旧查询降级 `fts`）；`healthy embedding space sync uses metadata without scanning the vector map`（追踪 SQL，健康阶段无 `SELECT DISTINCT model/dims FROM card_embedding_map`）；`legacy dims-only vector metadata is adopted once when compatible and reset when incompatible`（兼容旧库不重建，不兼容旧库清理并重建）。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| 红轮探针（`test/.probe/query-scan-red` 副本：移除查询前空间记录与响应后版本/元数据核对，并恢复 `syncEmbeddingSpace` 的每次 `SELECT DISTINCT` 扫描；探针与日志已清理）：`node --test --test-name-pattern='query started in the previous space\|healthy embedding space sync\|legacy dims-only vector metadata' test/.probe/query-scan-red/test/staging.test.js` | 1 | 2 fail / 1 pass：迟到的 3 维旧查询返回 `embedding dimensions changed; rebuilding card vectors`（触发重建而非降级全文）；健康库阶段追踪到 8 条 `SELECT DISTINCT model/dims FROM card_embedding_map`（期望 0）；旧库兼容用例保持通过。 |
+| `npm test`（补充修复后绿轮） | 0 | 126 项通过、0 失败、0 跳过（原 123 项 + 新增 3 项门控查询/元数据快路径/旧库兼容回归）。 |
+| `node --check index.js && node --check test/staging.test.js` | 0 | 语法检查通过。 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/rebuild-acceptance.js` | 0 | 复测工件 `.acceptance-h2vagL`。隔离 DSH 与本地脚本化环回推理/本地 GMD `embeddinggemma-2-f16` 代理：旧空间两会话 5 条 768 维向量；重启与兼容地址变化 `hybrid` 且仅查询嵌入、向量/索引/快照不变；切换到同维模型别名 `embeddinggemma-2-f16-rotated-test` 期间两次 `fts`/`unavailable` 均返回 4 张卡、证据/卡片可读；最终 `backfill completed, failed=0, remaining=0`，`hybrid`/`sqlite-vec`/新模型/768 维，旧模型与孤立向量 0、主会话 4、第二会话 0，索引/快照哈希不变，4 张卡各嵌入一次、查询嵌入 3 次、并发上限 1，其他会话与原始输出未嵌入，宿主配置/历史/工作区未变。 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --hybrid` | 0 | 复测工件 `.acceptance-HSYom9`。四组各 8 次请求退出 0；在线组 `hybrid`、同义首位命中、5 个嵌入输入且原始输出未嵌入；离线/缺配置/扩展失败分别回退 `fts` + `unavailable`/`disabled`/`unavailable`。 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --backfill` | 0 | 复测工件 `.acceptance-ivDQ25/on`。18 次请求；检查点 `[2,4,6,6]`、`maxActiveCards=1`、在线卡片嵌入 6 次、查询嵌入 3 次、离线尝试 18 次；离线卡片压缩 `[44,23,25,23,24,21]` ms、全文查询 23 ms；手动补齐 `completed, requested=2, embedded=2, remaining=0`、最终 `hybrid`、空闲新增请求 0、原始输出未嵌入。 |
+
+本轮推理仍只用本地脚本化环回响应器（仅使用模型名 `summarymodel`，未发起真实推理），嵌入仅经本地代理调用本地 GMD `embeddinggemma-2-f16`，未在线回退、未改日常环境；探针已清理。

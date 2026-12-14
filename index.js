@@ -685,6 +685,7 @@ export function apply(ctx, config = {}) {
   const cardEmbeddingJobs = new Map()
   const cardEmbeddingQueue = []
   let activeCardEmbeddingRequests = 0
+  let vectorSpaceVersion = 0
   const searchIndexSynced = new Set()
   const cardIndexSql = `CREATE TABLE IF NOT EXISTS card_index (
     session_id TEXT NOT NULL, id TEXT NOT NULL, created_at INTEGER,
@@ -827,6 +828,61 @@ export function apply(ctx, config = {}) {
     if (!embedding.enabled) return false
     return ensureVectorExtension(connection)
   }
+  function readVectorMeta(connection) {
+    const values = new Map(connection.prepare('SELECT key, value FROM vector_meta').all().map(row => [row.key, row.value]))
+    const rawDims = values.get('dims')
+    const dims = rawDims !== undefined && Number.isSafeInteger(Number(rawDims)) && Number(rawDims) > 0 ? Number(rawDims) : undefined
+    const model = typeof values.get('model') === 'string' && values.get('model') ? values.get('model') : undefined
+    return { model, dims }
+  }
+  function setVectorMeta(connection, key, value) {
+    connection.prepare(`INSERT INTO vector_meta (key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(key, String(value))
+  }
+  function resetVectorSpace(connection, { dims } = {}) {
+    if (!ensureVector(connection)) return false
+    if (dims !== undefined && (!Number.isSafeInteger(dims) || dims < 1)) throw new Error('Invalid embedding dimensions')
+    // Only plugin-owned vectors and space metadata are cleared; cards, FTS and snapshots stay.
+    connection.exec('SAVEPOINT staging_vector_space')
+    try {
+      connection.exec('DROP TABLE IF EXISTS card_vectors')
+      connection.prepare('DELETE FROM card_embedding_map').run()
+      connection.prepare("DELETE FROM vector_meta WHERE key IN ('model', 'dims')").run()
+      setVectorMeta(connection, 'model', embedding.model)
+      if (dims !== undefined) {
+        connection.exec(`CREATE VIRTUAL TABLE card_vectors USING vec0(embedding float[${dims}] distance_metric=cosine)`)
+        setVectorMeta(connection, 'dims', dims)
+      }
+      connection.exec('RELEASE staging_vector_space')
+      vectorSpaceVersion++
+    } catch (error) {
+      try { connection.exec('ROLLBACK TO staging_vector_space'); connection.exec('RELEASE staging_vector_space') } catch { /* Keep the original reset error. */ }
+      throw error
+    }
+    return true
+  }
+  function syncEmbeddingSpace(connection) {
+    if (!embedding.enabled || !ensureVector(connection)) return false
+    const meta = readVectorMeta(connection)
+    // Healthy spaces are identified by metadata alone; vector rows are reset and written atomically.
+    if (meta.model === embedding.model) return true
+    if (meta.model !== undefined) {
+      resetVectorSpace(connection)
+      return true
+    }
+    // Databases from before model metadata, or a brand-new store, are verified once before adopting it.
+    const models = connection.prepare('SELECT DISTINCT model FROM card_embedding_map').all().map(row => row.model)
+    const dims = connection.prepare('SELECT DISTINCT dims FROM card_embedding_map').all().map(row => Number(row.dims))
+    const currentModel = models.every(model => model === embedding.model)
+    const currentDims = meta.dims === undefined ? dims.length <= 1 : dims.every(value => value === meta.dims)
+    if (currentModel && currentDims) {
+      setVectorMeta(connection, 'model', embedding.model)
+      if (meta.dims === undefined && dims.length === 1) setVectorMeta(connection, 'dims', dims[0])
+      return true
+    }
+    resetVectorSpace(connection)
+    return true
+  }
   async function fetchEmbedding(text, timeoutMs) {
     const controller = new AbortController()
     activeEmbeddingRequests.add(controller)
@@ -855,16 +911,17 @@ export function apply(ctx, config = {}) {
     }
   }
   function ensureVectorTable(connection, dims) {
-    const existing = connection.prepare("SELECT value FROM vector_meta WHERE key = 'dims'").get()
-    if (existing) {
-      const stored = Number(existing.value)
-      if (stored !== dims) throw new Error('Embedding dimensions do not match stored card vectors')
-      const table = connection.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'card_vectors'").get()
-      if (!table) connection.exec(`CREATE VIRTUAL TABLE card_vectors USING vec0(embedding float[${stored}] distance_metric=cosine)`)
-      return stored
+    if (!Number.isSafeInteger(dims) || dims < 1) throw new Error('Invalid embedding dimensions')
+    const meta = readVectorMeta(connection)
+    if ((meta.model !== undefined && meta.model !== embedding.model) ||
+      (meta.dims !== undefined && meta.dims !== dims)) {
+      resetVectorSpace(connection, { dims })
+      return dims
     }
-    connection.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS card_vectors USING vec0(embedding float[${dims}] distance_metric=cosine)`)
-    connection.prepare("INSERT INTO vector_meta (key, value) VALUES ('dims', ?)").run(String(dims))
+    if (meta.model === undefined) setVectorMeta(connection, 'model', embedding.model)
+    if (meta.dims === undefined) setVectorMeta(connection, 'dims', dims)
+    const table = connection.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'card_vectors'").get()
+    if (!table) connection.exec(`CREATE VIRTUAL TABLE card_vectors USING vec0(embedding float[${dims}] distance_metric=cosine)`)
     return dims
   }
   const embeddingTextForRow = row => {
@@ -878,6 +935,9 @@ export function apply(ctx, config = {}) {
       .get(entry.rowid, entry.sessionId, entry.cardId)
     const current = lookup()
     if (!current || digest(embeddingTextForRow(current)) !== entry.digest) return false
+    const space = readVectorMeta(connection)
+    if (space.model !== undefined && space.model !== embedding.model) return false
+    if (space.dims !== undefined && space.dims !== vector.length && entry.spaceVersion !== vectorSpaceVersion) return false
     const dims = ensureVectorTable(connection, vector.length)
     connection.exec('BEGIN IMMEDIATE')
     try {
@@ -955,7 +1015,7 @@ export function apply(ctx, config = {}) {
 
   function scheduleCardEmbedding(connection, entry, { priority = false, foreground = false } = {}) {
     if (!embedding.enabled || disposed) return null
-    if (!entry.text.trim() || !ensureVector(connection)) return null
+    if (!entry.text.trim() || !syncEmbeddingSpace(connection)) return null
     const key = `${entry.sessionId}\0${entry.cardId}`
     const existing = cardEmbeddingJobs.get(key)
     if (existing) {
@@ -971,11 +1031,16 @@ export function apply(ctx, config = {}) {
         existing.resolve({ ok: false, reason: 'card changed' })
       }
     }
+    const stored = connection.prepare('SELECT model, digest FROM card_embedding_map WHERE card_rowid = ?').get(entry.rowid)
+    if (stored && stored.model === embedding.model && stored.digest === entry.digest) {
+      return Promise.resolve({ ok: true, reused: true })
+    }
     let resolve
     const promise = new Promise(result => { resolve = result })
     const job = {
       key, rowid: entry.rowid, sessionId: entry.sessionId, cardId: entry.cardId,
       digest: entry.digest, text: entry.text, foreground, promise, resolve, canceled: false,
+      spaceVersion: vectorSpaceVersion,
     }
     cardEmbeddingJobs.set(key, job)
     if (priority) cardEmbeddingQueue.unshift(job)
@@ -1016,7 +1081,7 @@ export function apply(ctx, config = {}) {
 
   function triggerBackfill(connection, sessionId, { limit = backfillBatchSize } = {}) {
     if (!embedding.enabled || disposed) return { status: 'disabled', scheduled: 0 }
-    if (!ensureVector(connection)) return { status: 'unavailable', reason: vectorLoadError, scheduled: 0 }
+    if (!syncEmbeddingSpace(connection)) return { status: 'unavailable', reason: vectorLoadError, scheduled: 0 }
     let rows
     try {
       rows = missingCardRows(connection, sessionId, limit)
@@ -1061,7 +1126,7 @@ export function apply(ctx, config = {}) {
   }
   async function semanticLookup(connection, sessionId, query) {
     if (!embedding.enabled) return { status: 'disabled', reason: embedding.reason }
-    if (!ensureVector(connection)) return { status: 'unavailable', reason: vectorLoadError }
+    if (!syncEmbeddingSpace(connection)) return { status: 'unavailable', reason: vectorLoadError }
     const deadline = Date.now() + embedding.timeoutMs
     const pending = [...cardEmbeddingJobs.values()]
       .filter(job => job.sessionId === sessionId && job.foreground).map(job => job.promise)
@@ -1076,16 +1141,27 @@ export function apply(ctx, config = {}) {
     }
     const remaining = deadline - Date.now()
     if (remaining <= 0) return { status: 'unavailable', reason: 'embedding service timeout' }
+    // Record the space this query is about to embed for, so a response arriving after a reset is discarded.
+    const querySpace = { version: vectorSpaceVersion, meta: readVectorMeta(connection) }
     let vector
     try { vector = await fetchEmbedding(query, remaining) } catch (error) {
       return { status: 'unavailable', reason: error.embeddingReason ?? 'embedding service unavailable' }
     }
     if (disposed) return { status: 'unavailable', reason: 'context staging is closed' }
     try {
+      const currentMeta = readVectorMeta(connection)
+      if (querySpace.version !== vectorSpaceVersion || currentMeta.model !== embedding.model ||
+        currentMeta.model !== querySpace.meta.model || currentMeta.dims !== querySpace.meta.dims) {
+        return { status: 'unavailable', reason: 'embedding space changed; using full-text search' }
+      }
       const table = connection.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'card_vectors'").get()
-      if (!table) return { status: 'unavailable', reason: 'no indexed card vectors available' }
       const stored = connection.prepare("SELECT value FROM vector_meta WHERE key = 'dims'").get()
-      if (!stored || Number(stored.value) !== vector.length) return { status: 'unavailable', reason: 'incompatible embedding dimensions' }
+      if (table && stored && Number(stored.value) !== vector.length) {
+        resetVectorSpace(connection, { dims: vector.length })
+        triggerBackfill(connection, sessionId)
+        return { status: 'unavailable', reason: 'embedding dimensions changed; rebuilding card vectors' }
+      }
+      if (!table || !stored) return { status: 'unavailable', reason: 'no indexed card vectors available' }
       let rows = semanticVectorRows(connection, sessionId, vector)
       if (!rows.length) return { status: 'unavailable', reason: 'no indexed card vectors available' }
       if (rows.length === sqliteVecMaxK) {
@@ -3362,7 +3438,7 @@ export function apply(ctx, config = {}) {
         }
       }
       const model = embedding.model
-      if (!ensureVector(connection)) {
+      if (!syncEmbeddingSpace(connection)) {
         return {
           status: 'unavailable', model, reason: vectorLoadError, requested: 0, embedded: 0, failed: 0,
           remaining: countMissingCards(connection, session.id),

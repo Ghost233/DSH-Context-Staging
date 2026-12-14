@@ -184,6 +184,8 @@ const { id, children, skipped } = await tools.context_staging_merge({
 
 配置可用时，关键词结果与本地向量结果按 RRF（排名常数 60）融合，回执 `searchMode` 为 `hybrid`，`vector` 标明 `backend: "sqlite-vec"`、模型、维度和命中数。缺少配置时 `vector.status` 为 `disabled`；扩展加载失败、嵌入服务离线、超时或返回错误时为 `unavailable` 并给出 `reason`，查询仍按纯全文 `fts`（索引损坏时为 `scan`）返回。查询向量成功且当前会话存在匹配卡片向量时回执 `searchMode` 为 `hybrid`。向量 KNN 查询先用 `rowid IN` 限定当前会话与模型，单次连接查询直接返回卡片行，不再按全库计数选取 k 或逐卡取回；当前会话向量超过 sqlite-vec 的 k 上限时分段检索并合并排序，分页和筛选仍在完整候选排序上进行，不会因其它会话近邻或数量被遮挡。向量和映射计入存储占用的 `vectorBytes`，随卡片删除、手动清理、归档回收和索引重建一并释放；延迟返回的嵌入结果不会复活已删除卡片，取消后重试也不会重复嵌入同一张卡片。有效向量写入提交后会立即执行存储水位检查，因此单靠向量写入跨过提醒、回收或软上限时也会及时记录预警、执行回收或暂停新增压缩。
 
+插件只维护一套有效向量空间，以当前 `embeddingModel` 与响应维度标识，真实服务地址不参与标识。重启、只切换主对话模型或仅更换兼容的本地地址（同模型、同维度）时保留已有向量，不重建。更换为不兼容的嵌入模型（即使维度相同）或同一模型返回维度变化时，先清除插件自有的 `card_vectors`、`card_embedding_map` 及空间元数据，再复用自然事件或 `context_staging_backfill` 按批重建；清理不触碰卡片正文、FTS 全文索引和快照，不读取原始会话事件或重新获取原文，重建仅覆盖当前会话已有的 `card_index` 卡片。重建期间旧向量不再参与查询，关键词或按 ID 回读保持可用，其余会话的旧向量被清除但不会由当前会话事件重建。向量空间清理后，旧空间或旧维度的在途任务或查询迟到返回时，按空间版本及库内模型/维度核对后丢弃，不会写回新空间、污染维度元数据或触发重建，迟到的旧查询只降级为全文结果。健康库通过空间元数据快速识别当前模型，不逐次扫描向量映射；旧版仅含维度的元数据在首次采用前核对一次。重建向量继续通过映射触发器计入 `vectorBytes`，清理或删除会话时同步释放。
+
 ## 验收
 
 ```sh
@@ -192,6 +194,7 @@ node test/acceptance.js --native
 node test/acceptance.js --native --search
 node test/acceptance.js --native --hybrid
 node test/acceptance.js --native --backfill
+node test/rebuild-acceptance.js
 node test/acceptance.js --safe-cancel
 node test/acceptance.js --safe-cancel
 node test/acceptance.js --safe-cancel-stop
@@ -251,6 +254,8 @@ PTC 验收在临时 headless overlay 中关闭内层文件沙箱，以兼容运�
 `--native --hybrid` 先核对本地 GMD 清单及 `embeddinggemma-2-f16` 实际嵌入路由，再在隔离 headless DSH 中通过本地记录代理调用该本地嵌入服务，验证 sqlite-vec 实际加载、关键词与语义结果融合、同义改写命中且原始输出不进入嵌入请求；同时运行离线服务、缺少配置和 sqlite-vec 扩展加载失败三组，确认仍可按全文检索且不回退在线。
 
 `--native --backfill` 在隔离 headless DSH 中先让本地嵌入代理离线，验证离线期间卡片压缩与全文查询不等待；恢复代理后，通过新卡片和语义查询自然事件触发限量补齐（`backfillBatchSize=2`、`backfillConcurrency=1`），验证批量边界、受控并发、无空闲轮询、原始输出不进入嵌入请求且补齐后语义可查，最后调用 `context_staging_backfill` 补齐剩余卡片并验证其语义命中。嵌入请求只经本地代理转发到已验证的本地 GMD 嵌入路由。
+
+`node test/rebuild-acceptance.js` 在隔离 headless DSH 中复用同一独立 home、工作区与会话，依次验证重启、兼容地址变化不重建，以及切换到不同模型别名（经本地代理对已验证的本地 GMD 768 维嵌入做固定正交分量反转，模拟同维不兼容编码）时旧向量退出、重建期间全文查询与卡片/证据回读可用、逐批重建后新空间混合检索可用；同时验证其他会话旧向量被清除但不重建、仅嵌入当前会话卡片精简文本、宿主会话历史只追加和日常环境不受影响。
 
 `--pressure-check` 验证低于批量门槛的已登记阶段在提前跨线时收起，持续高占用时后续阶段保持原位。`--native-handoff` 使用宿主的官方裁剪和压力摘要，核对下一条实际请求的查询提示及摘要后和重开后的逐字回读。
 
