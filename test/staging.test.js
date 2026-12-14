@@ -25,6 +25,7 @@ test('the installed DSH registry accepts every staging tool definition', { skip:
       registered.push(tool.name)
     } },
     effect() {},
+    on() {},
   }, { enabled: false })
   assert.deepEqual(registered, ['context_staging_stage', 'context_staging_phase', 'context_staging_merge', 'context_staging_read'])
 })
@@ -46,7 +47,8 @@ function fixture(t, config = {}) {
     effect(fn) { disposers.push(fn()) },
     tokenMeter: { estimateMessage: message => JSON.stringify(message.content).length },
   }
-  const services = {}
+  const services = { sessions: { flush: async () => true } }
+  ctx.sessions = services.sessions
   t.after(async () => {
     for (const dispose of disposers.reverse()) await dispose?.()
     await (await import('node:fs/promises')).rm(root, { recursive: true, force: true })
@@ -79,6 +81,9 @@ function fixture(t, config = {}) {
   const read = (id, owner = session, selection) => tools.get('context_staging_read').execute(
     { id, selection }, { agent: { session: owner } },
   )
+  const readCard = id => tools.get('context_staging_read').execute(
+    { id, view: 'card' }, { agent: { session } },
+  )
   function seen() {
     observe(event)
     observe({ seq: 18, type: 'assistant/message', data: { turn: 2, step: 1 } })
@@ -99,7 +104,8 @@ function fixture(t, config = {}) {
   const merge = args => tools.get('context_staging_merge').execute(args, {
     agent: { session }, signal: new AbortController().signal,
   })
-  return { session, stage, read, seen, observe, event, reopen, phase, merge, preStep, services, meter: ctx.tokenMeter,
+  return { session, stage, read, readCard, seen, observe, event, reopen, phase, merge, preStep, services, meter: ctx.tokenMeter,
+    openSession: () => listeners.get('session/created')?.(session),
     disposeSession: () => listeners.get('session/disposed')(session),
     turnStopping: (turn, signal) => listeners.get('agent/turn-stopping')({ agent: { session }, turn, signal }),
   }
@@ -252,6 +258,45 @@ function phaseFixture(t, config = { batchMinTokens: 1, batchMaxTokens: 1 }, cont
   }
   return { ...base, append, call, result, log }
 }
+
+test('reopen distinguishes a saved but untouched output from a durable replacement and an unknown outcome', async t => {
+  for (const outcome of ['unsubmitted', 'committed', 'unknown']) {
+    const { session, stage, read, readCard, call, result, append, log, reopen, openSession, services } = phaseFixture(t)
+    const source = result(call('crash-source'), 'crash-source')
+    const displayed = [{ type: 'text', text: 'Visible preview with an expired opaque Spill locator. '.repeat(40) }]
+    const derive = session.deriveEventMessage
+    if (outcome === 'unknown') session.deriveEventMessage = event => event.seq === source
+      ? { ...derive(event), content: displayed } : derive(event)
+    append('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'I read the source.' }] } })
+    const first = session.seq
+    const appendBatch = session.append
+    let id
+    session.append = inputs => {
+      id = inputs[1][1].message.content[0].text.split('\n')[0].split(' ').at(-1)
+      if (outcome === 'unsubmitted') throw new Error('Interrupted before append')
+      return appendBatch(inputs)
+    }
+    services.sessions.flush = async () => false
+    if (outcome === 'unsubmitted') await assert.rejects(stage(), /Interrupted before append/)
+    else await stage()
+    reopen()
+    const reads = []
+    session.readEvents = async (start, end) => {
+      reads.push([start, end])
+      assert.equal(end, start + 1)
+      return outcome === 'unknown' && start === first + 1 ? [] : log.slice(start, end)
+    }
+    session.append = () => assert.fail('Recovery must never append or replay work')
+    await openSession()
+    const card = await readCard(id)
+    assert.deepEqual(reads, outcome === 'unsubmitted' ? [] : [[first + 1, first + 2]])
+    if (outcome === 'committed') assert.equal(card.length, 1)
+    else assert.match(card[1]?.text ?? '', outcome === 'unknown' ? /unknown/i : /not submitted/i)
+    assert.deepEqual(await read(id), outcome === 'unknown' ? displayed : original)
+    assert.deepEqual(reads.at(-1), outcome === 'unknown' ? [first + 1, first + 2] : [source, source + 1])
+    assert.equal(session.surface.nodes.includes(source), outcome === 'unsubmitted')
+  }
+})
 
 async function projectHostMessages(session, log) {
   const { adoptSessionEvent, buildSessionHeader } = await import(resolveHost('@deepseek-ai/dsh-session'))

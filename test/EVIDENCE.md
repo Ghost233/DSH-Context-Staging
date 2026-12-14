@@ -279,3 +279,24 @@
 真实推理在请求前核实 `summarymodel` 由本地 GMD 提供，转发固定至 `127.0.0.1:54841/v1`，拒绝重定向。第五次请求中的原工具结果已替换为同 ID 的卡片，第六次请求逐字包含回读原文。输入从第四次的 10,464 Token 降到第五次的 8,396 Token。两次请求间包含正常工具回执和新消息，不作为独立压缩收益基准。真实捕获完成前的最后两处实现收尾仅涉及插件重载清除内存引用及原生替换后清理归档重试记录，三项脚本化隔离案例均用收尾后的源码复跑。
 
 简化核查复用 `Session.readEvents`、`deriveEventMessage`、`surface.nodes`、`contentGeneration` 及原有 `Session.append` 批次。取消后通过原有快照主键复用归档，只在重试位置发生变化时更新位置元数据。无需迁移。合并推荐定点验证实际卡片正文，避免把未提交快照的预计事件位置解释成当前卡片。
+
+## Issue #14 崩溃后按在途记录恢复
+
+隔离 DSH `0.3.0-rc.2`、Node `24.22.3`，普通 `workspace-write`。验收仅在临时安装包副本加入故障点。四组首进程均收到 `SIGKILL`，离线安装和同一会话重开均退出 `0`。脚本化轮使用环回应答。真实轮核验 GMD 模型清单，只转发到 `127.0.0.1:54841/v1` 的 `summarymodel`，拒绝重定向。未调用嵌入服务。
+
+| 命令 | 退出码 | 观察 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern "reopen distinguishes" test/staging.test.js` | 1 | 红轮缺少「未提交」状态 |
+| `npm test` | 0 | 41 项通过。新增测试约束恢复只读预计的单事件范围，并核对结果不明时可直接读出必要的展示快照 |
+| `node test/spill-acceptance.js --crash-recovery` | 0 | `.acceptance-gdpMTp`。四组实际请求数为 3、5、5、5，重开时分别保留原预览、保留原预览、保留卡片、保留原预览 |
+| `node test/spill-acceptance.js --crash-recovery --real` | 0 | 最终轮 `.acceptance-fQMMPX`。真实 GMD 请求数为 3、4、4、4，15 次全部 HTTP 200 |
+| `node test/spill-acceptance.js --ranged` | 0 | `.acceptance-1UksT3`。初次外置、显式读取、过期后回读以及插件存储不可用时保留原生展示均通过 |
+| `node test/acceptance.js --safe-cancel --real` | 0 | `.acceptance-hvVj1V`。6 次本地 HTTP 200，回读逐字一致 |
+| `node test/acceptance.js --safe-cancel-prune`、`--batch`、`--merge-cards`、`--native --session-reference --history=10000` | 0 | 官方裁剪让行、阶段批次、合并以及 10,000 条额外日志下的既有定点回读回归通过 |
+| `node --check index.js`、`node --check test/staging.test.js`、`node --check test/spill-acceptance.js` | 0 | 入口及验收脚本语法通过 |
+
+写入中断的 SQLite 事务回滚，留存零条快照及零条在途登记。保存后未替换的快照登记为未提交。替换已由宿主刷盘的卡片继续出现在重开后的真实请求里，插件补记完成。定点读取不可用的样本登记为结果不明。三个已保存样本都能按原 ID 逐字取回当时展示的 1,934–1,935 字节官方预览。四组的官方外置文件在重开前删除，重开结束均为 `ENOENT`。合成源工具和提交工具各只执行一次。
+
+简化核查沿用既有快照 ID、预计替换序号和公开的 `session/created`、`Session.readEvents`、`sessions.flush`。新增登记仅用于在快照事务完成与宿主刷盘之间可靠定位候选。定点核对针对本次替换；原有快照按 ID 回读。早期真实轮在替换已持久化组因模型省略 `view` 参数导致断言退出 `1`，后续通过明确写出两次回读的 JSON 参数完成验收。
+
+驱动记录四组首进程和重开进程均已退出，后台验收任务均已完成。补充的系统进程枚举在 `workspace-write` 下返回 `EPERM`，退出 `1`。
