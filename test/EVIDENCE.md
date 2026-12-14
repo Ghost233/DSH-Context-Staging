@@ -292,3 +292,32 @@
 Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过隔离启动链接换取一次测试浏览器登录。报告省略启动令牌、会话 ID 及请求原文。首次探针因绝对路径夹具被识别为同一 Client 包而退出 1，改用独立夹具 package 后通过。初次 Web CLI 帮助探测在准备日常 profile 时被 `workspace-write` 拒绝，后续启动均使用隔离 profile。
 
 存储报告使用自有 SQLite 行的 UTF-8 内容负载，释放后的数据库页可复用。当前插件无全文索引和向量资产，两列为 0。宿主没有公开的永久会话删除事件，设置中的确认动作负责删除插件资料。本轮没有调用嵌入服务。
+
+## Issue #16 手动清理与历史缺失
+
+验收使用普通 `workspace-write`。隔离 headless profile 通过现有 overlay 离线安装 bundle。手动清理轮用环回脚本响应器驱动工具序列，额外加载宿主原生 HTTP 服务。真实推理回归预检模型归属后，仅向本地 `gmd/summarymodel` 发请求。两轮均未调用嵌入服务。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="Settings protects" test/staging.test.js` 红轮 | 1 | 占用接口缺少运行中状态，新增保护断言失败 |
+| `node --test --test-name-pattern="releasing display evidence\|backfills the usage" test/staging.test.js` 红轮 | 1 | 原接口拒绝释放展示原文请求，HTTP 400 |
+| `node --test --test-name-pattern="deleting one historical card" test/staging.test.js` 红轮 | 1 | 原接口无法识别按卡片清理请求，HTTP 400 |
+| 五个变更的 JavaScript 入口执行 `node --check`，随后 `npm test` | 0 | 41 项全部通过。覆盖三种运行保护、旧内联证据、同哈希重新写入、父卡与共享快照，以及逐段回读 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-WSJoeT/on`。31 次脚本请求。未认证 HTTP 401，运行中删除 HTTP 409。释放 67 B 自有快照，保留 567 B 卡片资料。重开同一宿主会话，原文缺失、卡片缺失和宿主历史保留均已核对 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-nzyOYx/on`。安装和重开退出 0，13 次脚本请求，两次逐字回读与两次跨会话拒绝 |
+| `node test/spill-acceptance.js` | 0 | `.acceptance-ph7VrX`，六组隔离宿主和 Spill 重开成功。验证外置全文过期后原事件引用及自有内联快照仍可按原展示恢复 |
+| `node test/acceptance.js --native --real` | 0 | `.acceptance-oh7pGB`。开关各四次请求，八次均由 GMD 环回返回 HTTP 200。比较请求输入 Token 为 10,093 → 7,816 |
+
+手动清理回读夹具在隔离插件库中播种旧格式内联快照。现代去重快照的最后引用回收与父卡不变由公开 Settings 路由和回读工具的定向测试覆盖。清理轮和 Spill 共存轮分别运行。设置页已完成源码 UX 审查、焦点修正与语法检查。
+
+使用测试 Chrome 的 `agent-browser` 有窗口会话，在 `.acceptance-dEiieo/on` 的隔离 Web profile 实际点击设置。证据经过脱敏。
+
+| 可见设置页操作 | 实际结果 |
+| --- | --- |
+| 打开展示快照确认、取消、刷新 | 初始焦点为「取消」，取消后回到「释放展示快照」，刷新完成后焦点回到「刷新」。合成占用保持 177 B |
+| 确认释放展示快照 | 快照从 127 B 降至 0 B，保留 84 B 卡片与引用。反馈与刷新焦点均得到验证 |
+| 输入不存在的卡片 ID，再改成有效 ID | 显示找不到卡片且保留占用。删除一张后剩余卡片占用由 84 B 降至 42 B |
+| 确认删除该会话全部插件数据 | 显示清理成功，报告为 0 B |
+| 直接删除旧内联快照卡 | 首轮显示操作失败，定向 `node --test --test-name-pattern="backfills the usage" test/staging.test.js` 退出 1 并复现 HTTP 500。修正数组类型识别，重启隔离 Web 后复验，卡片及其 58 B 快照均释放，焦点回到「刷新」 |
+
+浏览器最终错误检查无输出。测试标签已关闭，隔离 Web 两次进程均以 SIGTERM 停止，端口核查无监听，测试 Chrome 仍在原端口响应。

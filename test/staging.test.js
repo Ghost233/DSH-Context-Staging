@@ -50,10 +50,12 @@ function fixture(t, config = {}) {
     effect(fn) { disposers.push(fn()) },
     inject(names, fn) { if (names.every(name => this[name])) fn(this) },
     sessions: { get: id => id === session.id ? session : undefined },
+    agents: { get: id => id === session.id ? agent : undefined },
     webServer: { register(route) { routes.set(route.path, route); return () => routes.delete(route.path) } },
     tokenMeter: { estimateMessage: message => JSON.stringify(message.content).length },
   }
   const services = {}
+  const agent = { status: 'idle' }
   t.after(async () => {
     for (const dispose of disposers.reverse()) await dispose?.()
     await (await import('node:fs/promises')).rm(root, { recursive: true, force: true })
@@ -115,8 +117,28 @@ function fixture(t, config = {}) {
     await route.handler({ method, url: path + query, headers }, res)
     return { status: res.status, body }
   }
-  return { session, stage, read, seen, observe, event, reopen, phase, merge, preStep, services, storage, listeners, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath }
+  return { session, agent, stage, read, seen, observe, event, reopen, phase, merge, preStep, services, storage, listeners, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath }
 }
+
+test('Settings protects plugin data while the host agent is running', async t => {
+  const { session, agent, stage, seen, read, storage, reopen } = fixture(t)
+  const confirmed = { 'x-context-staging-confirm': 'delete-session' }
+  const query = `?sessionId=${session.id}`
+  seen()
+  const { id } = await stage()
+  const surface = [...session.surface.nodes]
+  const before = await storage()
+  reopen()
+  agent.status = 'running'
+  assert.equal((await storage()).body.sessions[0].running, true)
+  assert.deepEqual(await storage('DELETE', query, confirmed), { status: 409, body: { error: 'running' } })
+  assert.equal((await storage('DELETE', `${query}&scope=evidence`, { 'x-context-staging-confirm': 'delete-evidence' })).status, 409)
+  assert.deepEqual(await read(id), original)
+  agent.status = 'idle'
+  assert.deepEqual(await storage(), before)
+  assert.equal((await storage('DELETE', query, confirmed)).status, 200)
+  assert.deepEqual(session.surface.nodes, surface)
+})
 
 test('Settings reports plugin bytes for a Session reference without reading official storage', async t => {
   const { session, stage, seen, storage, reopen } = fixture(t)
@@ -148,12 +170,20 @@ test('Settings backfills the usage of existing inline snapshots across reopen an
     ) STRICT;
   `)
   previous.prepare('INSERT INTO snapshots VALUES (?, ?, ?, ?, ?)').run(session.id, 'legacy', 17, legacy, '旧卡片')
+  previous.prepare('INSERT INTO snapshots VALUES (?, ?, ?, ?, ?)').run('other-old-session', 'legacy', 17, legacy, '旧卡片')
   previous.close()
   const expected = { sessionId: session.id, cardBytes: 9, snapshotBytes: Buffer.byteLength(legacy), indexBytes: 0, vectorBytes: 0 }
+  const single = await storage('DELETE', '?sessionId=other-old-session&scope=card&cardId=legacy', { 'x-context-staging-confirm': 'delete-card' })
+  assert.equal(single.status, 200)
   assert.deepEqual((await storage()).body, { totalBytes: expected.cardBytes + expected.snapshotBytes, sessions: [expected] })
   reopen()
   assert.deepEqual((await storage()).body.sessions, [expected])
   assert.deepEqual(await read('legacy'), JSON.parse(legacy))
+  const released = await storage('DELETE', `?sessionId=${session.id}&scope=evidence`, { 'x-context-staging-confirm': 'delete-evidence' })
+  assert.equal(released.status, 200)
+  assert.equal(released.body.sessions[0].snapshotBytes, 0)
+  assert.deepEqual(await read('legacy', session, undefined, 'card'), [{ type: 'text', text: '旧卡片' }])
+  await assert.rejects(read('legacy'), /original display snapshot is missing/i)
   const deleted = await storage('DELETE', `?sessionId=${session.id}`, { 'x-context-staging-confirm': 'delete-session' })
   assert.deepEqual(deleted, { status: 200, body: { totalBytes: 0, sessions: [] } })
 })
@@ -247,6 +277,38 @@ test('a projection that differs from its raw event is preserved as the displayed
   reopen()
   session.readEvents = async () => { throw new Error('A projected snapshot needs no event lookup') }
   assert.deepEqual(await read(id), displayed)
+})
+
+test('releasing display evidence keeps cards and verified Session references across reopen', async t => {
+  const { session, stage, call, result, storage, read, reopen } = phaseFixture(t)
+  const raw = [{ type: 'text', text: 'Official raw result '.repeat(60) }]
+  const display = [{ type: 'text', text: 'Earlier displayed projection '.repeat(60) }]
+  const derive = session.deriveEventMessage
+  const create = (name, content) => {
+    const seq = result(call(name), name, false, content)
+    call('after-' + name)
+    return stage({ sourceSeq: seq })
+  }
+  const reference = await create('reference', raw)
+  session.deriveEventMessage = value => value.data.message?.source?.callId === 'reference' ? derive(value) : { ...derive(value), content: display }
+  const owned = await create('owned', raw)
+  const card = await read(owned.id, session, undefined, 'card')
+  const before = [...session.surface.nodes]
+  const query = `?sessionId=${session.id}&scope=evidence`
+  const confirmed = { 'x-context-staging-confirm': 'delete-evidence' }
+  assert.equal((await storage('DELETE', query, confirmed)).status, 200)
+  assert.equal((await storage()).body.sessions[0].snapshotBytes, 0)
+  assert.deepEqual(session.surface.nodes, before)
+  const newCard = await create('same-projection', raw)
+  reopen()
+  assert.deepEqual(await read(owned.id, session, undefined, 'card'), card)
+  const readEvents = session.readEvents
+  session.readEvents = () => assert.fail('A released display snapshot must not fall back to a Session read')
+  await assert.rejects(read(owned.id), /original display snapshot is missing/i)
+  await assert.rejects(read(owned.id, session, { block: 1 }), /original display snapshot is missing/i)
+  session.readEvents = readEvents
+  assert.deepEqual(await read(reference.id), raw)
+  assert.deepEqual(await read(newCard.id), display)
 })
 
 function phaseFixture(t, config = { batchMinTokens: 1, batchMaxTokens: 1 }, contextWindow = 40_000) {
@@ -1040,6 +1102,43 @@ test('confirmed children leave the request and can be traced after reopening', a
   assert.match(final, /preserve the public API/)
   assert(JSON.stringify(await read(root)).includes(parent))
   await assert.rejects(read(root, { ...session, id: 'different-session' }), /not found/i)
+})
+
+test('deleting one historical card keeps its parent and snapshots shared by other cards', async t => {
+  const { session, agent, phase, call, result, read, storage, merge, reopen } = phaseFixture(t)
+  const display = [{ type: 'text', text: 'Shared display snapshot '.repeat(100) }]
+  const derive = session.deriveEventMessage
+  session.deriveEventMessage = event => event.type === 'tool/result' && event.surfaceOp === 'append'
+    ? { ...derive(event), content: display } : derive(event)
+  const ids = []
+  for (const label of ['left', 'right']) {
+    const startSeq = call(label)
+    const endSeq = result(startSeq, label)
+    call('confirm-' + label)
+    const receipt = await phase({ action: 'submit', startSeq, endSeq, retainSeqs: [], conclusion: 'Child conclusion. '.repeat(12) })
+    assert.equal(receipt.status, 'committed')
+    ids.push(receipt.committed[0].id)
+  }
+  const { id: parent } = await merge({ action: 'submit', childIds: ids, conclusion: 'Shared conclusion.' })
+  const relationship = await read(parent)
+  const evidence = await read(ids[1])
+  const surface = [...session.surface.nodes]
+  const snapshotBytes = (await storage()).body.sessions[0].snapshotBytes
+  assert.ok(snapshotBytes > 0)
+  const remove = id => storage('DELETE', `?sessionId=${session.id}&scope=card&cardId=${id}`, { 'x-context-staging-confirm': 'delete-card' })
+  agent.status = 'running'
+  assert.equal((await remove(ids[0])).status, 409)
+  agent.status = 'idle'
+  assert.equal((await remove(ids[0])).status, 200)
+  assert.deepEqual(await remove(ids[0]), { status: 404, body: { error: 'card' } })
+  assert.equal((await storage()).body.sessions[0].snapshotBytes, snapshotBytes)
+  reopen()
+  await assert.rejects(read(ids[0]), /historical card may have been deleted/i)
+  assert.deepEqual(await read(parent), relationship)
+  assert.deepEqual(await read(ids[1]), evidence)
+  assert.equal((await remove(ids[1])).body.sessions[0].snapshotBytes, 0)
+  assert.deepEqual(await read(parent), relationship)
+  assert.deepEqual(session.surface.nodes, surface)
 })
 
 test('merge skips a host-covered child and recovered evidence can be staged again', async t => {
