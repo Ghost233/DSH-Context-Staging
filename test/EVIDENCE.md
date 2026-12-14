@@ -78,3 +78,33 @@
 根会话的 `.acceptance-xMBwa5` 三组安装及宿主均退出 `0`。启用组第 4 条请求仍有三条原 PTC 结果，第 5 条请求带 `committed` 回执，原工具调用和结果已消失。用户指令包含回读代码的标记字面量，导致全请求字符串匹配误判。验收改为在提交后的工具结果和助手消息中检查标记，并根据各组提交回执确定对照请求。只读复验旧捕获随后在单卡片断言失败，证实这套适配器没有发送阶段结论。
 
 已安装 DSH 的 `Session.deriveMessages()` 会产生 `developer` 消息，但 `projectToolUpdates()` 对 GMD 路由过滤该角色。阶段卡片现通过公开 `user/message` 位置替换提交，来源仍为插件自有的 `context-staging`。这一事件形式沿用宿主原位回送结论的机制，保留原生压缩自己的来源标识。新增回归使用真实 Session、`deriveMessages()`、provider 工具历史投影和 V4 编码。红轮 `npm test` 退出 `1`，实际投影得到零张卡片。绿轮退出 `0`，13 项通过且无跳过，投影含一张卡片且三条已替换调用均未进入投影。旧捕获仍正确报告卡片缺失。
+
+## Issue #3 多区间验收
+
+工作树基准 `b9be9c0`，分支 `issue/3-multi-range`，隔离宿主 `DSH 0.3.0-rc.1`。回归通过现有公开工具提交乱序给出的两段，核对 Session 只按顺序读取所选段。真实宿主投影保留穿插用户指令和 Git 调用、结果及顺序，同时移除两段调查并保留一张结论卡片及其引用。混合失效用例覆盖原生已替换段、两段相邻但各自只覆盖一个调用组的部分内容、越界段与仍可提交的独立段。
+
+| 执行环境与命令 | 退出码 | 观察 |
+| --- | ---: | --- |
+| 工作树 `npm test` 红轮 | 1 | 旧阶段工具忽略 `ranges`，误纳入穿插位置 |
+| 工作树 `npm test` 绿轮 | 0 | 15 项全部通过，含实际宿主注册、V4 编码及消息投影 |
+| 工作树 `node test/acceptance.js --native --session-reference` | 0 | `.acceptance-1gyug8`，三组隔离安装和宿主均退出 0。关闭组官方裁剪、开启组替换、同一会话重开后逐字回读及保存失败保留原文均通过 |
+| 受限工作树 `node test/acceptance.js --multi-range` | 1 | `.acceptance-dQTEnr/off`，隔离安装与关闭组宿主退出 0，六次脚本化请求，PTC 初始化退出 71 |
+| 受限工作树 `node test/acceptance.js --multi-range --multi-range-prune` | 1 | `.acceptance-dYP4dL/off`，同样受内层 macOS 沙箱阻塞 |
+| 受限工作树 `node test/acceptance.js --multi-range --real` | 1 | `.acceptance-2Cs1MH/off`，确认本地 GMD 模型路由，各次请求均为本地 HTTP 200，共六次。PTC 退出 71，比较未进入开启组 |
+
+受限工作树的错误为 `sandbox-exec: sandbox_apply: Operation not permitted`。三次脚本均在收到关闭组退出后结束。捕获只含合成夹具，未调用在线模型或嵌入服务。
+
+### 普通 workspace-write 复跑
+
+隔离验收关闭内层 PTC 沙箱以兼容外层 workspace-write。策略仅写入每次运行生成的临时 headless overlay，外层沙箱继续限制文件访问。测试使用独立目录、合成材料、环回服务和单独的 profile。裁剪夹具为注入的用户事件提供 `surfaceOp` 和用户来源，并通过公开服务显式注入官方裁剪器。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node test/acceptance.js --multi-range` | 0 | `.acceptance-OWd9c3`，两组各六次请求。第 5 次请求 48,243 → 37,229 消息字节。穿插的用户消息、Git 调用和结果顺序保持 |
+| `node test/acceptance.js --multi-range --multi-range-prune` | 0 | `.acceptance-hQMw0R`，两组各六次请求。A 出现官方中段裁剪提示并保留配对，回执跳过 A 并提交 B。第 5 次请求 41,616 → 39,169 消息字节 |
+| `node test/acceptance.js --phase` | 0 | `.acceptance-HvFKkx`，同消息双 PTC 调用的配对、后续变量和按 ID 回读以及保存失败时保留原文均通过 |
+| `node test/acceptance.js --multi-range --real` | 0 | `.acceptance-lyEwYi`，两组各六次本地 HTTP 200。第 5 次请求 13,482 → 9,967 输入 tokens，50,045 → 37,708 消息字节。两段原调用与结果从该请求移除，结论一次，Git 和用户指令原位保留 |
+| `node test/acceptance.js --multi-range --multi-range-prune --real` | 0 | `.acceptance-f9l6oF`，关闭组六次、开启组七次本地 HTTP 200。第 5 次请求 11,177 → 10,532 输入 tokens，42,426 → 39,983 消息字节。只收起 B，官方裁剪后的 A 保持原调用配对，Git 和插入指令保持顺序 |
+| `node test/acceptance.js --real` | 0 | `.acceptance-XR67cu`，既有单输出路径。两组各四次本地 HTTP 200，第三次请求 12,128 → 9,601 输入 tokens，逐字回读通过 |
+
+隔离脚本在发出请求前仅验证本地 GMD 清单中由 `ghostmodeldeck` 提供的 `summarymodel`，转发固定环回地址并拒绝重定向。上述数字各来自单次对照，作为本轮请求与功能证据。测试工具注入的用户指令是合成 Session 事件。

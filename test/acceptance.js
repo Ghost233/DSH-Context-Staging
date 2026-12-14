@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { access, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
@@ -9,7 +9,10 @@ import { delimiter, dirname, join, resolve } from 'node:path'
 const real = process.argv.includes('--real')
 const native = process.argv.includes('--native')
 const references = process.argv.includes('--session-reference')
-const phase = process.argv.includes('--phase')
+const multiRange = process.argv.includes('--multi-range')
+const nativePrune = process.argv.includes('--multi-range-prune')
+assert(!nativePrune || multiRange, 'Use --multi-range-prune with --multi-range')
+const phase = multiRange || process.argv.includes('--phase')
 assert(!phase || !native, 'Phase acceptance requires the built-in PTC runtime')
 const history = Number(process.argv.find(value => value.startsWith('--history='))?.split('=')[1] ?? 0)
 assert(!references || (native && !real), 'Session probes require the scripted native-tool harness')
@@ -35,7 +38,13 @@ const inspectProgram = 'const item = await tools.staging_fixture({}); inspect(it
 const stageProgram = "var stagingId = null; try { const result = await tools.context_staging_stage({ conclusion: 'The fixture contains temperature records.' }); stagingId = result.id; inspect(result); } catch (e) { inspect(e.message); }"
 const readProgram = 'if (stagingId) inspect(await tools.context_staging_read({ id: stagingId })); else inspect("baseline");'
 const submit = { action: 'submit', conclusion: 'The phase verified the fixture records.', retainSeqs: [] }
-const phasePrograms = [
+const phasePrograms = multiRange ? [
+  "var phaseValue = 42; inspect('staging-segment:A'); inspect((await tools.staging_fixture({})).visible);",
+  "inspect((await tools.bash({ description: 'Read the isolated repository status', command: 'git --no-optional-locks status --short --branch' })).stdout.text);",
+  "inspect('staging-segment:B'); inspect((await tools.staging_fixture({})).visible.slice(0, 2400));",
+  `const ranges = await tools.staging_range_fixture({}); const receipt = await tools.context_staging_phase({ ...${JSON.stringify(submit)}, ranges }); var phaseId = receipt.committed?.[0]?.id; inspect(JSON.stringify(receipt));`,
+  'if (phaseId) { const blocks = await tools.context_staging_read({ id: phaseId }); inspect({ phaseValue, recovered: blocks.some(block => block.text.includes("staging-segment:B")) }); }',
+] : [
   "inspect(await tools.context_staging_phase({ action: 'mark' }));",
   "var phaseValue = 42; const phaseItem = await tools.staging_fixture({}); inspect(phaseItem.visible);",
   "inspect(await tools.staging_plain_fixture({})); inspect((await tools.read({ file_path: 'phase.txt' })).lines[0].text);",
@@ -81,7 +90,7 @@ function fakeResponse(response, step, requests, probe) {
   let calls = name ? [[name, args]] : []
   if (phase) calls = step < phasePrograms.length
     ? [['run_code', { code: phasePrograms[step], description: 'Run phase acceptance step' }]] : []
-  if (phase && step === 1) calls.push(['run_code', { code: phaseSibling, description: 'Run sibling in same assistant message' }])
+  if (phase && !multiRange && step === 1) calls.push(['run_code', { code: phaseSibling, description: 'Run sibling in same assistant message' }])
   const delta = calls.length ? { role: 'assistant', tool_calls: calls.map(([name, args], index) => ({
     index, id: `fixture-call-${step}-${index}`, type: 'function', function: { name, arguments: JSON.stringify(args) },
   })) } : { role: 'assistant', content: 'DONE' }
@@ -145,6 +154,7 @@ async function run(group, enabled, failSave = false) {
       NO_PROXY: '127.0.0.1', XDG_CACHE_HOME: home, XDG_CONFIG_HOME: home, XDG_DATA_HOME: home,
       npm_config_store_dir: join(home, 'pnpm-store'),
     }
+    if (multiRange) execFileSync('git', ['init', '--quiet', '--initial-branch=staging-fixture', cwd], { cwd, env })
     const install = spawn(node, [cli, 'plugin', '--profile', 'headless', 'add', `link:${bundle}`, '--offline', '--ignore-scripts'], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000 })
     let installLog = ''
     install.stdout.on('data', text => { installLog += text })
@@ -159,10 +169,12 @@ async function run(group, enabled, failSave = false) {
       ...['settings', 'llm-deepseek', 'llm-deepseek-account', 'session-title-llm', 'deepseek-auth', 'web-search-deepseek', 'web-deepseek-api', 'llm-retry'].map(id => ({ id, disabled: true })),
       { id: 'tool-registry-native', disabled: !native },
       { id: 'tool-registry-ptc', disabled: native },
+      ...(!native ? [{ id: 'sandbox-policy', config: { mode: 'danger-full-access', workspaceRoot: cwd } }] : []),
       { id: 'ptc-runtime', config: { maxOutputBytes: 8192 } },
       { id: 'agent-default-model', config: { provider: 'gmd', model } },
       { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions', baseURL, headers: { Authorization: 'Bearer loopback-fixture' }, models: [{ id: model, contextWindow: 65536, maxTokens: 2048 }] } } } },
-      { insert: [{ id: 'staging-fixture', name: fixturePath, config: { splitBlocks: references && !failSave, phase } }] },
+      { insert: [{ id: 'staging-fixture', name: fixturePath, config: { splitBlocks: references && !failSave, phase, multiRange, nativePrune } }] },
+      ...(nativePrune ? [{ id: 'tool-result-pruner', config: { thresholdChars: 3200, headChars: 800, tailChars: 800 } }] : []),
       ...(references ? [
         { insert: [{ id: 'staging-reference-probe', name: resolve(import.meta.dirname, 'reference-probe.js'), config: { history } }] },
         { id: 'tool-result-pruner', config: { thresholdChars: 900, headChars: 400, tailChars: 400 } },
@@ -211,14 +223,65 @@ async function run(group, enabled, failSave = false) {
 
 const off = await run('off', false)
 const on = await run('on', true)
-const failed = !real && (native || phase) ? await run('save-failure', true, true) : undefined
+const failed = !real && !multiRange && (native || phase) ? await run('save-failure', true, true) : undefined
 const body = (group, index) => JSON.stringify(group.requests[index].messages)
 const toolMessages = request => request.messages.filter(message => message.role === 'tool')
 const toolCalls = request => request.messages.flatMap(message => message.tool_calls ?? [])
 const results = request => toolMessages(request).map(message => message.content)
 if (phase) {
-  verifyPhase()
+  if (multiRange) verifyMultiRange()
+  else verifyPhase()
   process.exit(0)
+}
+
+function verifyMultiRange() {
+  const submitResult = request => resultFor(request, 'context_staging_phase')
+  const staged = on.requests.findIndex(request => submitResult(request)?.content.includes('"status":"committed"'))
+  const control = off.requests.findIndex(request => submitResult(request)?.content.includes('No enabled session history'))
+  assert(staged >= 4 && control >= 4, 'Expected a submit receipt on each outbound request')
+  const before = on.requests[staged - 1]
+  const after = on.requests[staged]
+  const userBlocks = message => message.role !== 'user' ? [] : typeof message.content === 'string'
+    ? [message.content] : message.content.map(block => block.text ?? '')
+  const insertedInstruction = 'Check Git before resuming the investigation.'
+  const preservedUser = message => userBlocks(message).includes(insertedInstruction)
+  const gitCall = request => toolCalls(request).find(call => callsTool(call, 'bash'))
+  const gitBefore = resultFor(before, 'bash')
+  assert.match(gitBefore?.content ?? '', /No commits yet on staging-fixture/)
+  assert.deepEqual(gitCall(after), gitCall(before))
+  assert.deepEqual(resultFor(after, 'bash'), gitBefore)
+  const gitIndex = after.messages.findIndex(message => message.tool_calls?.some(call => call.id === gitBefore.tool_call_id))
+  const userBefore = before.messages.find(preservedUser)
+  const userIndex = after.messages.findIndex(preservedUser)
+  assert(userBefore && userIndex >= 0 && userIndex < gitIndex, 'The inserted user instruction lost its place before Git')
+  assert.equal(userBlocks(after.messages[userIndex]).filter(text => text === insertedInstruction).length, 1)
+  assert.equal(after.messages[gitIndex + 1].tool_call_id, gitBefore.tool_call_id)
+  for (const segment of ['A', 'B']) {
+    const investigation = request => resultFor(request, 'staging_fixture', call => call.function.arguments.includes(`staging-segment:${segment}`))
+    const original = investigation(before)
+    assert(original?.content.includes(visible), `Investigation ${segment} did not reach the model before submission`)
+    const remaining = investigation(after)
+    if (nativePrune && segment === 'A') {
+      assert.equal(remaining?.tool_call_id, original.tool_call_id)
+      assert.match(remaining.content, /tool result middle pruned/)
+    } else {
+      assert(!remaining && !toolCalls(after).some(call => call.id === original.tool_call_id))
+    }
+  }
+  const receipt = submitResult(after).content
+  assert.equal((receipt.match(/"id":"cs-/g) ?? []).length, nativePrune ? 1 : 2)
+  if (nativePrune) assert.match(receipt, /Range no longer matches the current request surface/)
+  assert.equal(body(on, staged).split(card).length - 1, 1)
+  const cardIndex = after.messages.findIndex(message => userBlocks(message).some(text => text.startsWith(card)))
+  assert(cardIndex > gitIndex + 1, 'The full conclusion did not occupy the later investigation position')
+  if (!nativePrune) assert(after.messages.slice(0, userIndex + 1).some(message => userBlocks(message).some(text => text.startsWith('PTC evidence archived with cs-'))))
+  for (const request of [before, after]) {
+    const pairs = toolCalls(request).map(call => call.id)
+    assert(toolMessages(request).every(result => pairs.includes(result.tool_call_id)))
+  }
+  assert(on.requests.slice(staged + 1).some(request => results(request).some(text => /phaseValue[': ]+42/.test(text) && /recovered[': ]+true/.test(text))))
+  if (real) assert.equal(on.responses[staged]?.status, 200)
+  console.log(JSON.stringify({ multiRange, nativePrune, mode: real ? 'gmd/summarymodel' : 'scripted loopback responder', off: totals(off, control), on: totals(on, staged) }))
 }
 
 function verifyPhase() {

@@ -207,13 +207,18 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
 
   ctx.tools.register({
     name: 'context_staging_phase',
-    description: 'Mark a future phase or submit an already-read phase of complete run_code interactions. Include effective constraints, important operations and unresolved work in the conclusion.',
+    description: 'Mark a future phase or submit selected intervals of already-read, complete run_code interactions. Include effective constraints, important operations and unresolved work in the conclusion.',
     parameters: {
       type: 'object', required: ['action'], additionalProperties: false,
       properties: {
         action: { type: 'string', enum: ['mark', 'submit'] },
         startSeq: { ...sequence, description: 'Inclusive start. Defaults to the marked start, then the next event after the previous submitted phase, then the first observed event.' },
         endSeq: { ...sequence, description: 'Inclusive end. Defaults to just before the latest completed assistant message.' },
+        ranges: {
+          type: 'array',
+          description: 'Explicit disjoint inclusive intervals for submit. Use instead of startSeq and endSeq. Each call group must fit within one interval.',
+          items: { type: 'object', required: ['startSeq', 'endSeq'], additionalProperties: false, properties: sequenceRange },
+        },
         conclusion: { type: 'string', description: 'Required for submit. Use a settled conclusion.' },
         retainSeqs: { type: 'array', items: sequence, description: 'Required for submit. Preserve the entire group containing each listed event. Use [] to confirm no additional groups need to remain.' },
       },
@@ -232,11 +237,15 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
       },
       render: (_args, receipt) => [{ type: 'text', text: JSON.stringify(receipt) }],
     },
-    async execute({ action, conclusion, retainSeqs, startSeq, endSeq }, exec) {
+    async execute({ action, conclusion, retainSeqs, startSeq, endSeq, ranges }, exec) {
       const session = exec.agent?.session
       const state = session && sessions.get(session)
       if (!enabled || !state) return { status: 'skipped', reason: 'No enabled session history' }
       exec.signal.throwIfAborted()
+      const explicit = ranges !== undefined
+      if (explicit && (action !== 'submit' || startSeq !== undefined || endSeq !== undefined)) {
+        return { status: 'skipped', reason: 'ranges is for submit and cannot be combined with startSeq or endSeq' }
+      }
       if (action === 'mark') {
         state.mark = session.seq
         return { status: 'registered', startSeq: state.mark }
@@ -248,14 +257,49 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
       const userSeq = state.userSeq
       const first = startSeq ?? state.mark ?? state.nextStart ?? state.firstSeq
       const last = endSeq ?? readSeq - 1
-      if (!isSequence(first) || !isSequence(last) || first < state.firstSeq || last >= session.seq || last < first
-        || retainSeqs.some(seq => !isSequence(seq) || seq < first || seq > last)) {
+      const selected = explicit ? ranges : [{ startSeq: first, endSeq: last }]
+      if (!Array.isArray(selected) || !selected.length || selected.some(range =>
+        !isSequence(range?.startSeq) || !isSequence(range?.endSeq) || range.endSeq < range.startSeq)) {
+        return { status: 'skipped', reason: 'Select at least one valid inclusive range' }
+      }
+      const ordered = [...selected].sort((a, b) => a.startSeq - b.startSeq)
+      if (ordered.some((range, index) => index > 0 && range.startSeq <= ordered[index - 1].endSeq)) {
+        return { status: 'skipped', reason: 'Selected ranges must not overlap' }
+      }
+      const nextSeq = session.seq
+      const observed = range => range.startSeq >= state.firstSeq && range.endSeq < nextSeq
+      if ((!explicit && !observed(ordered[0])) || retainSeqs.some(seq => !isSequence(seq) ||
+        !ordered.some(range => seq >= range.startSeq && seq <= range.endSeq))) {
         return { status: 'skipped', reason: 'Select a valid observed range and keep retention inside it' }
       }
-      const events = await session.readEvents(first, last + 1)
-      exec.signal.throwIfAborted()
-      if (state.userSeq !== userSeq) return { status: 'skipped', reason: 'A user message arrived before submission' }
-      const { runs, skipped } = selectPhase(session, events, readSeq, new Set(retainSeqs))
+      const selections = []
+      for (const range of ordered) {
+        const events = observed(range) ? await session.readEvents(range.startSeq, range.endSeq + 1) : undefined
+        exec.signal.throwIfAborted()
+        if (state.userSeq !== userSeq) return { status: 'skipped', reason: 'A user message arrived before submission' }
+        selections.push({ range, events })
+      }
+      const runs = []
+      const skipped = []
+      const retained = new Set(retainSeqs)
+      const surface = session.surface.nodes
+      for (const { range, events } of selections) {
+        if (!events) {
+          skipped.push({ ...range, reason: 'Range is outside observed session history' })
+          continue
+        }
+        if (explicit) {
+          const appended = events.filter(event => event.surfaceOp === 'append')
+          const position = surface.indexOf(appended[0]?.seq)
+          if (!appended.length || position < 0 || appended.some((event, index) => surface[position + index] !== event.seq)) {
+            skipped.push({ ...range, reason: 'Range no longer matches the current request surface' })
+            continue
+          }
+        }
+        const selection = selectPhase(session, events, readSeq, retained)
+        runs.push(...selection.runs)
+        skipped.push(...selection.skipped)
+      }
       if (!runs.length) return { status: 'skipped', reason: 'No complete eligible PTC groups', skipped }
       const id = `cs-${randomUUID()}`
       const card = [`Context staging card ${id}`, conclusion, 'Read original with context_staging_read.'].join('\n')
@@ -291,8 +335,8 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
         ctx.logger?.warn('Context staging phase replacement failed', error)
         return { status: 'skipped', reason: 'The Session rejected the phase replacement', skipped }
       }
-      state.nextStart = Math.max(state.nextStart ?? first, committed.at(-1).endSeq + 1)
-      if (state.mark !== undefined && state.mark >= first && state.mark <= last) state.mark = undefined
+      state.nextStart = Math.max(state.nextStart ?? state.firstSeq, committed.at(-1).endSeq + 1)
+      if (ordered.some(range => state.mark >= range.startSeq && state.mark <= range.endSeq)) state.mark = undefined
       return { status: 'committed', committed, skipped, estimatedSaved }
     },
   })

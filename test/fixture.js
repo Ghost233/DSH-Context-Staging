@@ -1,6 +1,8 @@
 export const inject = ['tools']
 
-export function apply(ctx, { splitBlocks = false, phase = false } = {}) {
+export function apply(ctx, { splitBlocks = false, phase = false, multiRange = false, nativePrune = false } = {}) {
+  if (nativePrune) ctx.inject(['toolResultPruner'], scope => registerRangeFixture(scope, true))
+  else if (multiRange) registerRangeFixture(ctx, false)
   if (phase) ctx.tools.register({
     name: 'staging_plain_fixture',
     description: 'Return a plain text marker for nested PTC acceptance.',
@@ -25,6 +27,45 @@ export function apply(ctx, { splitBlocks = false, phase = false } = {}) {
     async execute() {
       const lines = Array.from({ length: 1100 }, (_, index) => `record ${index} temperature stable checksum ${index * 127}\n`)
       return { visible: `fixture-display-7c643ea1\n${lines.join('')}`, hidden: 'fixture-uninspected-dc90af03'.repeat(1000) }
+    },
+  })
+}
+
+function registerRangeFixture(ctx, nativePrune) {
+  const histories = new WeakMap()
+  ctx.on('session/event', (session, event) => {
+    if (event.surfaceOp !== 'append') return
+    let history = histories.get(session)
+    if (!history) histories.set(session, history = { ranges: {} })
+    if (event.type === 'assistant/message') history.assistant = event
+    if (event.type !== 'tool/result' || !history.assistant) return
+    const assistant = history.assistant
+    if (event.data.turn !== assistant.data.turn || event.data.step !== assistant.data.step) return
+    const segment = event.data.message.content.map(block => block.text ?? '').join(' ').match(/staging-segment:([AB])/)?.[1]
+    if (!segment) return
+    history.ranges[segment] = { startSeq: assistant.seq, endSeq: event.seq }
+    if (segment === 'A') queueMicrotask(() => {
+      session.append([['user/message', {
+        id: 'staging-inserted-user', role: 'user', source: { kind: 'user' },
+        content: [{ type: 'text', text: 'Check Git before resuming the investigation.' }],
+      }, { surfaceOp: 'append' }]])
+    })
+  })
+  ctx.tools.register({
+    name: 'staging_range_fixture',
+    description: 'Provide observed synthetic investigation ranges and optionally run the official tool-result pruner.',
+    parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'array', items: { type: 'object' } }, render: (_args, ranges) => [{ type: 'text', text: JSON.stringify(ranges) }] },
+    async execute(_args, { agent: { session } }) {
+      const { A, B } = histories.get(session)?.ranges ?? {}
+      if (!A || !B) throw new Error('Missing an investigation range')
+      if (nativePrune) {
+        const { pruned } = ctx.toolResultPruner.pruneSession(session)
+        if (!pruned.some(entry => entry.originalSeq === A.endSeq) || pruned.some(entry => entry.originalSeq === B.endSeq)) {
+          throw new Error('Official pruning must only replace investigation A')
+        }
+      }
+      return [A, B]
     },
   })
 }

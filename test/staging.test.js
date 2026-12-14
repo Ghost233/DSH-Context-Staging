@@ -200,6 +200,21 @@ function phaseFixture(t, config) {
   return { ...base, append, call, result, log }
 }
 
+async function projectHostMessages(session, log) {
+  const { adoptSessionEvent, buildSessionHeader } = await import(resolveHost('@deepseek-ai/dsh-session'))
+  const { Session } = await import(resolveHost('@deepseek-ai/dsh-session-store'))
+  const { ArraySessionData } = await import(resolveHost('@deepseek-ai/dsh-session-data'))
+  const { projectToolUpdates } = await import(resolveHost('@deepseek-ai/dsh-llm'))
+  const { releasedV4SessionFormatCodec } = await import(resolveHost('@deepseek-ai/dsh-session-format-v3-to-v4'))
+  for (const event of log.filter(event => event.data.source?.kind === 'context-staging')) {
+    releasedV4SessionFormatCodec.encodeEvent(adoptSessionEvent(event))
+  }
+  const data = new ArraySessionData({ header: buildSessionHeader(session.id), inheritedEventCount: 0, events: [] })
+  const hostSession = Session.fromData(data, { mode: 'create' })
+  hostSession.append(log.map(({ type, data, surfaceOp, sourceEventSeqs }) => [type, data, { surfaceOp, sourceEventSeqs }]))
+  return projectToolUpdates(hostSession.deriveMessages()).messages
+}
+
 test('a marked phase stages complete PTC groups as one recoverable card', async t => {
   const { session, append, call, result, log, phase, read, reopen } = phaseFixture(t)
   const user = append('user/message', { role: 'user', content: [{ type: 'text', text: 'Keep my requirement.' }] })
@@ -221,18 +236,7 @@ test('a marked phase stages complete PTC groups as one recoverable card', async 
   assert.deepEqual(log[card].sourceEventSeqs, [1, 2, 3, 4, 5])
   const cardEvent = log[card]
   if (resolveHost) {
-    const { adoptSessionEvent, buildSessionHeader } = await import(resolveHost('@deepseek-ai/dsh-session'))
-    const { Session } = await import(resolveHost('@deepseek-ai/dsh-session-store'))
-    const { ArraySessionData } = await import(resolveHost('@deepseek-ai/dsh-session-data'))
-    const { projectToolUpdates } = await import(resolveHost('@deepseek-ai/dsh-llm'))
-    const { releasedV4SessionFormatCodec } = await import(resolveHost('@deepseek-ai/dsh-session-format-v3-to-v4'))
-    const adopted = adoptSessionEvent(cardEvent)
-    releasedV4SessionFormatCodec.encodeEvent(adopted)
-    const data = new ArraySessionData({ header: buildSessionHeader(session.id), inheritedEventCount: 0, events: [] })
-    const hostSession = Session.fromData(data, { mode: 'create' })
-    hostSession.append(log.map(({ type, data, surfaceOp, sourceEventSeqs }) => [type, data, { surfaceOp, sourceEventSeqs }]))
-    const derived = hostSession.deriveMessages()
-    const outgoing = projectToolUpdates(derived).messages
+    const outgoing = await projectHostMessages(session, log)
     assert.equal(outgoing.filter(message => message.source?.kind === 'context-staging').length, 1)
     assert.doesNotMatch(JSON.stringify(outgoing), /unique-visible-marker|CODE-one|CODE-two|CODE-three/)
   }
@@ -332,4 +336,90 @@ test('a rejected batch preserves both sides of a user message and can be resubmi
   assert.equal(new Set(receipt.committed.map(item => item.id)).size, 1)
   assert.equal(session.surface.nodes[1], user)
   assert.equal(session.surface.nodes.filter(seq => log[seq].data.content?.[0]?.text.includes(args.conclusion)).length, 1)
+})
+
+test('explicit ranges stage A and B while preserving the intervening Git interaction and instruction', async t => {
+  const { session, append, call, result, phase, read, log } = phaseFixture(t)
+  const first = call('investigate-A')
+  const firstResult = result(first, 'investigate-A')
+  const instruction = append('user/message', { role: 'user', content: [{ type: 'text', text: 'Check Git, then investigate B.' }] })
+  const git = call('git-query')
+  const gitResult = result(git, 'git-query')
+  const second = call('investigate-B')
+  const secondResult = result(second, 'investigate-B')
+  const active = call('submit')
+  const rangeA = { startSeq: first, endSeq: firstResult }
+  const rangeB = { startSeq: second, endSeq: secondResult }
+  const conclusion = 'Investigations A and B reached a conclusion.'
+  const readEvents = session.readEvents
+  const reads = []
+  session.readEvents = async (start, end) => {
+    reads.push([start, end])
+    return readEvents(start, end)
+  }
+  const args = { action: 'submit', ranges: [rangeB, rangeA], conclusion, retainSeqs: [] }
+  assert.match((await phase({ ...args, startSeq: first })).reason, /cannot be combined/i)
+  assert.match((await phase({ ...args, ranges: [rangeA, rangeA] })).reason, /overlap/i)
+  assert.match((await phase({ ...args, retainSeqs: [gitResult] })).reason, /retention inside/i)
+  assert.deepEqual(reads, [])
+  const receipt = await phase(args)
+  assert.deepEqual(reads, [[first, firstResult + 1], [second, secondResult + 1]])
+  session.readEvents = readEvents
+  assert.equal(receipt.status, 'committed')
+  assert.deepEqual(receipt.skipped, [])
+  assert.deepEqual(receipt.committed.map(({ startSeq, endSeq }) => ({ startSeq, endSeq })), [rangeA, rangeB])
+  const [{ id }] = receipt.committed
+  assert.equal(receipt.committed[1].id, id)
+  const [reference, ...rest] = session.surface.nodes
+  const card = rest.at(-2)
+  assert.deepEqual(rest, [instruction, git, gitResult, card, active])
+  assert.match(log[reference].data.content[0].text, new RegExp(id))
+  assert.doesNotMatch(log[reference].data.content[0].text, /reached a conclusion/)
+  assert.match(log[card].data.content[0].text, /reached a conclusion/)
+  const recovered = (await read(id)).map(block => block.text).join('\n')
+  assert.match(recovered, /CODE-investigate-A/)
+  assert.match(recovered, /CODE-investigate-B/)
+  assert.doesNotMatch(recovered, /CODE-git-query|Check Git/)
+  if (resolveHost) {
+    const messages = await projectHostMessages(session, log)
+    assert.deepEqual(messages.map(message => message.role), ['user', 'user', 'assistant', 'tool', 'user', 'assistant'])
+    assert.equal(messages[1].content[0].text, 'Check Git, then investigate B.')
+    assert.equal(messages[2].content[0].id, 'git-query')
+    assert.equal(messages[3].source.callId, 'git-query')
+    assert.deepEqual(messages[3].content, original)
+    assert.doesNotMatch(JSON.stringify(messages), /CODE-investigate-[AB]/)
+  }
+})
+
+test('stale and split groups stay in place while an independent range commits', async t => {
+  const { session, append, call, result, phase } = phaseFixture(t)
+  const stale = call('stale')
+  const staleResult = result(stale, 'stale')
+  const neighbour = call('neighbour')
+  const neighbourResult = result(neighbour, 'neighbour')
+  const split = call('split1', 'split2')
+  const splitFirst = result(split, 'split1')
+  const splitSecond = result(split, 'split2')
+  const good = call('good')
+  const goodResult = result(good, 'good')
+  const modified = append('tool/result', { message: { role: 'tool', source: { callId: 'stale' }, content: [{ type: 'text', text: 'native prune' }] } }, {
+    surfaceOp: { op: 'replace', startSeq: staleResult, endSeq: staleResult }, sourceEventSeqs: [staleResult],
+  })
+  const active = call('submit')
+  const staleRange = { startSeq: stale, endSeq: neighbourResult }
+  const firstHalf = { startSeq: split, endSeq: splitFirst }
+  const secondHalf = { startSeq: splitSecond, endSeq: splitSecond }
+  const goodRange = { startSeq: good, endSeq: goodResult }
+  const expired = { startSeq: active + 1, endSeq: active + 1 }
+  const args = { action: 'submit', ranges: [expired, goodRange, secondHalf, staleRange, firstHalf], conclusion: 'Evidence confirmed.', retainSeqs: [] }
+  const receipt = await phase(args)
+  assert.equal(receipt.status, 'committed')
+  assert.deepEqual(receipt.committed.map(({ startSeq, endSeq }) => ({ startSeq, endSeq })), [goodRange])
+  assert.deepEqual(receipt.skipped.map(({ startSeq, endSeq }) => ({ startSeq, endSeq })), [staleRange, firstHalf, secondHalf, expired])
+  assert.match(receipt.skipped[0].reason, /current request surface/i)
+  assert.match(receipt.skipped[1].reason, /incomplete/i)
+  assert.match(receipt.skipped[2].reason, /without its initiating message/i)
+  assert.match(receipt.skipped[3].reason, /outside observed/i)
+  assert.deepEqual(session.surface.nodes.slice(0, -2), [stale, modified, neighbour, neighbourResult, split, splitFirst, splitSecond])
+  assert.equal(session.surface.nodes.at(-1), active)
 })
