@@ -98,6 +98,119 @@ const selectionSchema = {
 }
 const displayedLines = text => text.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g) ?? ['']
 
+const cjkChar = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
+const wordChar = /[\p{L}\p{N}_]/u
+const clipText = (text, max) => {
+  const flat = String(text).replace(/\s+/g, ' ').trim()
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
+}
+
+function excerptAround(text, terms, max) {
+  const flat = String(text).replace(/\s+/g, ' ').trim()
+  if (flat.length <= max) return flat
+  const lower = flat.normalize('NFKC').toLowerCase()
+  let found = -1
+  for (const term of terms) {
+    const index = lower.indexOf(term)
+    if (index >= 0 && (found < 0 || index < found)) found = index
+  }
+  let start = Math.max(0, (found < 0 ? 0 : found) - Math.floor(max / 3))
+  if (start + max > flat.length) start = flat.length - max
+  return `${start > 0 ? '…' : ''}${flat.slice(start, start + max)}${start + max < flat.length ? '…' : ''}`
+}
+
+function textTokens(text) {
+  const tokens = []
+  let word = ''
+  const flush = () => { if (word) { tokens.push(word); word = '' } }
+  for (const char of String(text).normalize('NFKC').toLowerCase()) {
+    if (cjkChar.test(char)) { flush(); tokens.push(char) }
+    else if (wordChar.test(char)) word += char
+    else flush()
+  }
+  flush()
+  return tokens
+}
+
+function searchTokens(text) {
+  return textTokens(text).join(' ')
+}
+
+function queryTerms(query) {
+  return String(query).normalize('NFKC').toLowerCase().split(/[\s\p{P}]+/u).filter(Boolean)
+}
+
+function ftsQuery(query) {
+  const terms = queryTerms(query)
+  const expressions = []
+  for (const term of terms) {
+    const tokens = textTokens(term)
+    if (!tokens.length) continue
+    if (cjkChar.test(term)) expressions.push(`"${tokens.join(' ')}"`)
+    else for (const token of tokens) expressions.push(`"${token}"*`)
+  }
+  return expressions.join(' AND ')
+}
+
+function searchRecord(id, saved, card) {
+  const lines = card.split(/\r?\n/)
+  const conclusionLines = []
+  const retained = []
+  const carry = Array.isArray(saved.carry) ? saved.carry.filter(item => typeof item === 'string') : []
+  let section = 'conclusion'
+  for (let index = 1; index < lines.length; index++) {
+    const line = lines[index]
+    if (line.startsWith('Retained excerpts')) { section = 'retained'; continue }
+    if (section === 'conclusion' && (line === 'Keep:' || line === 'Read original with context_staging_read.' ||
+      line.startsWith('Child cards:'))) {
+      section = 'marker'
+      continue
+    }
+    if (section === 'conclusion') conclusionLines.push(line)
+    else if (section === 'retained' && !line.startsWith('Session event ')) retained.push(line)
+  }
+  const conclusion = conclusionLines.join('\n').trim()
+  const children = Array.isArray(saved.children) ? saved.children.filter(item => typeof item === 'string') : []
+  const corrects = card.match(/^Corrects (cs-[A-Za-z0-9-]+)/m)?.[1] ?? null
+  const kind = children.length ? 'parent' : Array.isArray(saved.entries) ? 'phase' : corrects ? 'correction' : 'stage'
+  const source = kind === 'parent' ? 'merge' : kind === 'phase' ? 'phase' : kind === 'correction' ? 'review' : 'tool'
+  const task = typeof saved.task === 'string' && saved.task.trim() ? saved.task : null
+  const firstLine = conclusion.split('\n').find(line => line.trim())?.trim() || id
+  const refs = [...new Set([...children, corrects].filter(Boolean))]
+  const searchText = [task ?? '', conclusion, ...carry, ...retained].join('\n').normalize('NFKC').toLowerCase()
+  return {
+    kind, source, task, title: clipText(task ?? firstLine, 60), conclusion, carry, refs, corrects, searchText,
+  }
+}
+
+function parseTimeBound(value, label) {
+  if (value === undefined) return undefined
+  let time
+  if (typeof value === 'number') time = value
+  else {
+    const text = String(value).trim()
+    time = /^-?\d+$/.test(text) ? Number(text) : Date.parse(text)
+  }
+  if (!Number.isFinite(time)) throw new Error(`Invalid ${label} time`)
+  return time
+}
+
+const cardTypeAliases = {
+  stage: 'stage', tool: 'stage', 'tool-result': 'stage', 'tool/result': 'stage', output: 'stage',
+  phase: 'phase', parent: 'parent', merge: 'parent', correction: 'correction', review: 'correction',
+}
+const cardSourceAliases = {
+  tool: 'tool', 'tool-result': 'tool', 'tool/result': 'tool', stage: 'tool',
+  phase: 'phase', merge: 'merge', parent: 'merge', review: 'review', correction: 'review',
+}
+
+function normalizeFilter(value, aliases, label) {
+  if (value === undefined) return undefined
+  const normalized = aliases[String(value).normalize('NFKC').toLowerCase()]
+  if (!normalized) throw new Error(`Unknown card ${label}: ${value}`)
+  return normalized
+}
+
 function extractDisplay(sourceSeq, content, selections) {
   const blocks = new Map()
   function blockAt(index) {
@@ -323,16 +436,38 @@ function nativeThreshold(config, header, info) {
     Number.isSafeInteger(retained) && retained >= 0 && retained < threshold) return threshold
 }
 
+const indexTextBytes = row => `(octet_length(${row}.id) + octet_length(${row}.kind) + octet_length(${row}.source)
+  + coalesce(octet_length(${row}.task), 0) + octet_length(${row}.title) + octet_length(${row}.conclusion)
+  + octet_length(${row}.carry) + octet_length(${row}.search_text) + octet_length(${row}.tokens)
+  + octet_length(${row}.refs) + coalesce(octet_length(${row}.corrects), 0))`
+function createIndexUsageTriggers(connection) {
+  connection.exec(`
+    CREATE TRIGGER IF NOT EXISTS card_index_usage_insert AFTER INSERT ON card_index BEGIN
+      INSERT INTO storage_usage (session_id, card_bytes, snapshot_bytes, index_bytes)
+      VALUES (NEW.session_id, 0, 0, ${indexTextBytes('NEW')})
+      ON CONFLICT (session_id) DO UPDATE SET index_bytes = index_bytes + excluded.index_bytes;
+    END;
+    CREATE TRIGGER IF NOT EXISTS card_index_usage_delete AFTER DELETE ON card_index BEGIN
+      UPDATE storage_usage SET index_bytes = index_bytes - (${indexTextBytes('OLD')}) WHERE session_id = OLD.session_id;
+      DELETE FROM storage_usage WHERE session_id = OLD.session_id AND card_bytes = 0 AND snapshot_bytes = 0 AND index_bytes = 0;
+    END;
+    CREATE TRIGGER IF NOT EXISTS card_index_usage_update AFTER UPDATE ON card_index BEGIN
+      UPDATE storage_usage SET index_bytes = index_bytes - (${indexTextBytes('OLD')}) + (${indexTextBytes('NEW')}) WHERE session_id = NEW.session_id;
+      DELETE FROM storage_usage WHERE session_id = NEW.session_id AND card_bytes = 0 AND snapshot_bytes = 0 AND index_bytes = 0;
+    END;
+  `)
+}
+
 function initializeStorageUsage(connection) {
-  const exists = connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'storage_usage'")
-  if (exists.get()) return
+  const tableExists = () => connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'storage_usage'").get()
+  const hasCardIndex = () => connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'card_index'").get()
+
+  const existed = Boolean(tableExists())
   connection.exec('BEGIN IMMEDIATE')
   try {
-    // An existing database is backfilled once. Subsequent writes account for
-    // their own payload inside the same transaction, including dedup conflicts.
-    if (!exists.get()) {
-      // Pre-dedup cards stored the display arrays inline. Keep those payload
-      // bytes in the snapshot column without rewriting any historical record.
+    if (!existed && !tableExists()) {
+      // An existing database is backfilled once. Subsequent writes account for
+      // their own payload inside the same transaction, including dedup conflicts.
       const inlineBytes = row => `CASE
         WHEN NOT json_valid(${row}.content) THEN 0
         WHEN json_type(${row}.content) = 'array' THEN octet_length(${row}.content)
@@ -353,7 +488,7 @@ function initializeStorageUsage(connection) {
       connection.exec(`
         CREATE TABLE storage_usage (
           session_id TEXT PRIMARY KEY, card_bytes INTEGER NOT NULL DEFAULT 0,
-          snapshot_bytes INTEGER NOT NULL DEFAULT 0
+          snapshot_bytes INTEGER NOT NULL DEFAULT 0, index_bytes INTEGER NOT NULL DEFAULT 0
         ) STRICT, WITHOUT ROWID;
       `)
       for (const [table, bytes] of Object.entries(sources)) {
@@ -361,33 +496,47 @@ function initializeStorageUsage(connection) {
         const [insertCard, insertSnapshot] = bytes('NEW')
         const [deleteCard, deleteSnapshot] = bytes('OLD')
         const accumulate = `ON CONFLICT (session_id) DO UPDATE SET
-          card_bytes = card_bytes + excluded.card_bytes, snapshot_bytes = snapshot_bytes + excluded.snapshot_bytes`
+          card_bytes = card_bytes + excluded.card_bytes, snapshot_bytes = snapshot_bytes + excluded.snapshot_bytes,
+          index_bytes = index_bytes + excluded.index_bytes`
         connection.exec(`
-          INSERT INTO storage_usage (session_id, card_bytes, snapshot_bytes)
-          SELECT source.session_id, sum(${sourceCard}), sum(${sourceSnapshot}) FROM ${table} AS source GROUP BY source.session_id
+          INSERT INTO storage_usage (session_id, card_bytes, snapshot_bytes, index_bytes)
+          SELECT source.session_id, sum(${sourceCard}), sum(${sourceSnapshot}), 0 FROM ${table} AS source GROUP BY source.session_id
           ${accumulate};
           CREATE TRIGGER ${table}_usage_insert AFTER INSERT ON ${table} BEGIN
-            INSERT INTO storage_usage (session_id, card_bytes, snapshot_bytes) VALUES (NEW.session_id, ${insertCard}, ${insertSnapshot})
+            INSERT INTO storage_usage (session_id, card_bytes, snapshot_bytes, index_bytes)
+            VALUES (NEW.session_id, ${insertCard}, ${insertSnapshot}, 0)
             ${accumulate};
           END;
           CREATE TRIGGER ${table}_usage_delete AFTER DELETE ON ${table} BEGIN
             UPDATE storage_usage SET card_bytes = card_bytes - (${deleteCard}), snapshot_bytes = snapshot_bytes - (${deleteSnapshot})
             WHERE session_id = OLD.session_id;
-            DELETE FROM storage_usage WHERE session_id = OLD.session_id AND card_bytes = 0 AND snapshot_bytes = 0;
+            DELETE FROM storage_usage WHERE session_id = OLD.session_id AND card_bytes = 0 AND snapshot_bytes = 0 AND index_bytes = 0;
           END;
         `)
       }
+    } else {
+      const columns = connection.prepare('PRAGMA table_info(storage_usage)').all()
+      if (!columns.some(column => column.name === 'index_bytes')) {
+        connection.exec('ALTER TABLE storage_usage ADD COLUMN index_bytes INTEGER NOT NULL DEFAULT 0')
+        if (hasCardIndex()) connection.exec(`
+          UPDATE storage_usage SET index_bytes = coalesce((
+            SELECT sum(${indexTextBytes('card_index')}) FROM card_index WHERE card_index.session_id = storage_usage.session_id
+          ), 0)
+        `)
+      }
     }
+    // The FTS5 virtual table cannot own triggers. Its token payload is kept in
+    // card_index.tokens and metered with the index row through these triggers.
+    if (hasCardIndex()) createIndexUsageTriggers(connection)
     connection.exec('COMMIT')
   } catch (error) {
     connection.exec('ROLLBACK')
     throw error
   }
 }
+const defaults = { enabled: true, autoRecall: true, autoStage: true, batchRatio: 0.05, batchMinTokens: 2000, batchMaxTokens: 8000, nativePressureRatio: 0.8, searchPageSize: 5, searchTokenBudget: 1000 }
 
-const defaults = { enabled: true, autoRecall: true, autoStage: true, batchRatio: 0.05, batchMinTokens: 2000, batchMaxTokens: 8000, nativePressureRatio: 0.8 }
-
-function validateSettings({ enabled, autoRecall, autoStage, batchRatio, batchMinTokens, batchMaxTokens, nativePressureRatio }) {
+function validateSettings({ enabled, autoRecall, autoStage, batchRatio, batchMinTokens, batchMaxTokens, nativePressureRatio, searchPageSize, searchTokenBudget }) {
   if ([enabled, autoRecall, autoStage].some(value => typeof value !== 'boolean')) {
     throw new Error('Context staging switches must be boolean')
   }
@@ -398,6 +547,10 @@ function validateSettings({ enabled, autoRecall, autoStage, batchRatio, batchMin
   }
   if (!Number.isFinite(nativePressureRatio) || nativePressureRatio <= 0 || nativePressureRatio > 1) {
     throw new Error('Invalid context staging native pressure ratio')
+  }
+  if (!Number.isSafeInteger(searchPageSize) || searchPageSize < 1 || searchPageSize > 50 ||
+    !Number.isSafeInteger(searchTokenBudget) || searchTokenBudget < 1) {
+    throw new Error('Invalid context staging search defaults')
   }
 }
 
@@ -433,6 +586,217 @@ export function apply(ctx, config = {}) {
   let archiveTicks = 0
   let checkingStorage = false
   let database
+  const searchIndexSynced = new Set()
+  const cardIndexSql = `CREATE TABLE IF NOT EXISTS card_index (
+    session_id TEXT NOT NULL, id TEXT NOT NULL, created_at INTEGER,
+    kind TEXT NOT NULL, source TEXT NOT NULL, source_seq INTEGER NOT NULL,
+    task TEXT, title TEXT NOT NULL, conclusion TEXT NOT NULL, carry TEXT NOT NULL,
+    search_text TEXT NOT NULL, tokens TEXT NOT NULL, refs TEXT NOT NULL, corrects TEXT,
+    PRIMARY KEY (session_id, id)
+  ) STRICT;`
+  function ensureSearchSchema(connection) {
+    const existingIndexTable = connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'card_index'").get()
+    const resetIndexMeter = () => {
+      if (connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'storage_usage'").get() &&
+        connection.prepare('PRAGMA table_info(storage_usage)').all().some(column => column.name === 'index_bytes')) {
+        connection.exec('UPDATE storage_usage SET index_bytes = 0')
+      }
+    }
+    const restoreIndexMeter = () => {
+      if (connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'storage_usage'").get() &&
+        connection.prepare('PRAGMA table_info(storage_usage)').all().some(column => column.name === 'index_bytes')) {
+        createIndexUsageTriggers(connection)
+      }
+    }
+    connection.exec(cardIndexSql)
+    if (!existingIndexTable) {
+      searchIndexSynced.clear()
+      // A table dropped outside the plugin bypasses DELETE triggers.
+      resetIndexMeter()
+      restoreIndexMeter()
+    }
+    const columns = connection.prepare('PRAGMA table_info(card_index)').all()
+    const expected = ['session_id', 'id', 'created_at', 'kind', 'source', 'source_seq', 'task',
+      'title', 'conclusion', 'carry', 'search_text', 'tokens', 'refs', 'corrects']
+    const compatible = columns.some(column => column.name === 'tokens') &&
+      columns.find(column => column.name === 'created_at')?.notnull === 0 &&
+      expected.every(name => columns.some(column => column.name === name))
+    if (!compatible) {
+      // Derived search metadata from an older schema is rebuilt from saved cards.
+      connection.exec('DROP TABLE IF EXISTS card_index')
+      resetIndexMeter()
+      try { connection.exec('DROP TABLE IF EXISTS card_fts') } catch (error) {
+        ctx.logger?.warn('Context staging stale full-text index could not be removed', error)
+      }
+      connection.exec(cardIndexSql)
+      restoreIndexMeter()
+      searchIndexSynced.clear()
+    }
+    restoreIndexMeter()
+    try {
+      connection.exec("CREATE VIRTUAL TABLE IF NOT EXISTS card_fts USING fts5(tokens, tokenize = 'unicode61')")
+    } catch (error) {
+      ctx.logger?.warn('Context staging full-text index unavailable', error)
+    }
+  }
+  function indexRecord(connection, sessionId, id, seq, saved, card, createdAt = null) {
+    const record = searchRecord(id, saved, card)
+    const tokens = searchTokens(record.searchText)
+    const values = [createdAt ?? null, record.kind, record.source, seq, record.task, record.title, record.conclusion,
+      JSON.stringify(record.carry), record.searchText, tokens, JSON.stringify(record.refs), record.corrects]
+    const existing = connection.prepare('SELECT rowid FROM card_index WHERE session_id = ? AND id = ?').get(sessionId, id)
+    let rowid
+    if (existing) {
+      rowid = Number(existing.rowid)
+      connection.prepare(`
+        UPDATE card_index SET created_at = ?, kind = ?, source = ?, source_seq = ?, task = ?, title = ?,
+          conclusion = ?, carry = ?, search_text = ?, tokens = ?, refs = ?, corrects = ? WHERE rowid = ?
+      `).run(...values, rowid)
+    } else {
+      const result = connection.prepare(`
+        INSERT INTO card_index (session_id, id, created_at, kind, source, source_seq, task, title, conclusion,
+          carry, search_text, tokens, refs, corrects) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(sessionId, id, ...values)
+      rowid = Number(result.lastInsertRowid)
+    }
+    try {
+      connection.prepare('DELETE FROM card_fts WHERE rowid = ?').run(rowid)
+      connection.prepare('INSERT INTO card_fts (rowid, tokens) VALUES (?, ?)').run(rowid, tokens)
+    } catch (error) {
+      ctx.logger?.warn('Context staging full-text index update failed', error)
+      searchIndexSynced.delete(sessionId)
+    }
+  }
+  function fallbackIndexRows(connection, sessionId) {
+    const rows = []
+    for (const row of connection.prepare('SELECT rowid, id, source_seq, content, card, created_at FROM snapshots WHERE session_id = ? ORDER BY rowid').iterate(sessionId)) {
+      try {
+        const record = searchRecord(row.id, JSON.parse(row.content), row.card)
+        rows.push({
+          idx_rowid: Number(row.rowid), session_id: sessionId, id: row.id, created_at: row.created_at ?? null,
+          kind: record.kind, source: record.source, source_seq: row.source_seq,
+          task: record.task, title: record.title, conclusion: record.conclusion, carry: JSON.stringify(record.carry),
+          search_text: record.searchText, tokens: searchTokens(record.searchText), refs: JSON.stringify(record.refs), corrects: record.corrects,
+        })
+      } catch (error) {
+        ctx.logger?.warn('Context staging search scan could not read a saved card', error)
+      }
+    }
+    return rows
+  }
+  function syncSearchIndex(connection, sessionId) {
+    let clean = true
+    // Only missing/orphan rows are fetched. A healthy index returns zero rows from these set-based checks.
+    try {
+      const orphans = connection.prepare(`
+        SELECT ci.rowid AS rowid, ci.id AS id FROM card_index AS ci
+        WHERE ci.session_id = ? AND NOT EXISTS (
+          SELECT 1 FROM snapshots AS s WHERE s.session_id = ci.session_id AND s.id = ci.id
+        )
+      `).all(sessionId)
+      for (const row of orphans) {
+        try {
+          connection.prepare('DELETE FROM card_fts WHERE rowid = ?').run(Number(row.rowid))
+        } catch (error) {
+          clean = false
+          ctx.logger?.warn('Context staging full-text index cleanup failed', error)
+        }
+        connection.prepare('DELETE FROM card_index WHERE rowid = ?').run(Number(row.rowid))
+      }
+    } catch (error) {
+      clean = false
+      ctx.logger?.warn('Context staging orphan search index cleanup failed', error)
+    }
+    try {
+      const missing = connection.prepare(`
+        SELECT s.id AS id, s.source_seq AS source_seq, s.content AS content, s.card AS card, s.created_at AS created_at
+        FROM snapshots AS s
+        WHERE s.session_id = ? AND NOT EXISTS (
+          SELECT 1 FROM card_index AS ci WHERE ci.session_id = s.session_id AND ci.id = s.id
+        ) ORDER BY s.rowid
+      `).all(sessionId)
+      for (const row of missing) {
+        try {
+          indexRecord(connection, sessionId, row.id, row.source_seq, JSON.parse(row.content), row.card, row.created_at ?? null)
+        } catch (error) {
+          clean = false
+          ctx.logger?.warn('Context staging search index rebuild failed', error)
+        }
+      }
+    } catch (error) {
+      clean = false
+      ctx.logger?.warn('Context staging search index missing-row scan failed', error)
+    }
+    try {
+      const repairs = connection.prepare(`
+        SELECT ci.rowid AS rowid, ci.search_text AS search_text, ci.tokens AS tokens
+        FROM card_index AS ci
+        LEFT JOIN card_fts AS f ON f.rowid = ci.rowid
+        WHERE ci.session_id = ? AND (f.rowid IS NULL OR f.tokens IS NOT ci.tokens OR (ci.tokens = '' AND ci.search_text != ''))
+      `).all(sessionId)
+      for (const row of repairs) {
+        const rowid = Number(row.rowid)
+        let tokens = row.tokens
+        if (!tokens) {
+          tokens = searchTokens(row.search_text)
+          try {
+            connection.prepare('UPDATE card_index SET tokens = ? WHERE rowid = ?').run(tokens, rowid)
+          } catch (error) {
+            clean = false
+            ctx.logger?.warn('Context staging search index token update failed', error)
+            continue
+          }
+        }
+        try {
+          connection.prepare('DELETE FROM card_fts WHERE rowid = ?').run(rowid)
+          connection.prepare('INSERT INTO card_fts (rowid, tokens) VALUES (?, ?)').run(rowid, tokens)
+        } catch (error) {
+          clean = false
+          ctx.logger?.warn('Context staging full-text index rebuild failed', error)
+        }
+      }
+    } catch (error) {
+      clean = false
+      ctx.logger?.warn('Context staging full-text index repair scan failed', error)
+    }
+    if (clean) searchIndexSynced.add(sessionId)
+    else searchIndexSynced.delete(sessionId)
+    return clean
+  }
+  function deleteSearchRows(connection, sessionId, cardId) {
+    const where = cardId === undefined ? 'session_id = ?' : 'session_id = ? AND id = ?'
+    const args = cardId === undefined ? [sessionId] : [sessionId, cardId]
+    try {
+      connection.prepare(`DELETE FROM card_fts WHERE rowid IN (SELECT rowid FROM card_index WHERE ${where})`).run(...args)
+    } catch (error) {
+      // A missing or damaged full-text table must not prevent card cleanup.
+      ctx.logger?.warn('Context staging full-text index cleanup failed', error)
+    }
+    try {
+      connection.prepare(`DELETE FROM card_index WHERE ${where}`).run(...args)
+    } catch (error) {
+      ctx.logger?.warn('Context staging search index cleanup failed', error)
+    }
+    searchIndexSynced.delete(sessionId)
+  }
+  function pruneSearchReferences(connection, sessionId, cardId) {
+    try {
+      const rows = connection.prepare('SELECT rowid, refs, corrects FROM card_index WHERE session_id = ?').all(sessionId)
+      const update = connection.prepare('UPDATE card_index SET refs = ?, corrects = ? WHERE rowid = ?')
+      for (const row of rows) {
+        let refs
+        try { refs = JSON.parse(row.refs) } catch { continue }
+        if (!Array.isArray(refs)) refs = []
+        const nextRefs = refs.filter(ref => ref !== cardId)
+        const nextCorrects = row.corrects === cardId ? null : row.corrects
+        if (nextRefs.length !== refs.length || nextCorrects !== row.corrects) {
+          update.run(JSON.stringify(nextRefs), nextCorrects, row.rowid)
+        }
+      }
+    } catch (error) {
+      ctx.logger?.warn('Context staging search references could not be updated', error)
+    }
+  }
   function db() {
     if (database) return database
     if (typeof snapshotPath !== 'string' || !isAbsolute(snapshotPath)) {
@@ -446,7 +810,7 @@ export function apply(ctx, config = {}) {
         PRAGMA synchronous = FULL;
         CREATE TABLE IF NOT EXISTS snapshots (
           session_id TEXT NOT NULL, id TEXT NOT NULL, source_seq INTEGER NOT NULL,
-          content TEXT NOT NULL, card TEXT NOT NULL,
+          content TEXT NOT NULL, card TEXT NOT NULL, created_at INTEGER,
           PRIMARY KEY (session_id, id)
         ) STRICT;
         CREATE TABLE IF NOT EXISTS corrections (
@@ -476,6 +840,15 @@ export function apply(ctx, config = {}) {
         ) STRICT;
         CREATE INDEX IF NOT EXISTS pending_submissions ON submissions (session_id) WHERE status = 'pending';
       `)
+      if (!connection.prepare('PRAGMA table_info(snapshots)').all().some(column => column.name === 'created_at')) {
+        // Legacy cards keep an unknown creation time instead of inheriting the upgrade time.
+        connection.exec('ALTER TABLE snapshots ADD COLUMN created_at INTEGER')
+      }
+      try {
+        ensureSearchSchema(connection)
+      } catch (error) {
+        ctx.logger?.warn('Context staging search schema unavailable', error)
+      }
       initializeStorageUsage(connection)
       for (const [sessionId, archivedAt] of observedArchives) {
         connection.prepare(`
@@ -538,11 +911,11 @@ export function apply(ctx, config = {}) {
   function storageUsage(agents) {
     if (!database && (!snapshotPath || !existsSync(snapshotPath))) return { totalBytes: 0, sessions: [] }
     const rows = db().prepare(`
-      SELECT session_id AS sessionId, card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes
-      FROM storage_usage ORDER BY card_bytes + snapshot_bytes DESC, session_id
+      SELECT session_id AS sessionId, card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes, index_bytes AS indexBytes
+      FROM storage_usage ORDER BY card_bytes + snapshot_bytes + index_bytes DESC, session_id
     `).all()
-    const sessions = rows.map(row => ({ ...row, indexBytes: 0, vectorBytes: 0, ...(isRunning(agents, row.sessionId) && { running: true }) }))
-    return { totalBytes: sessions.reduce((total, row) => total + row.cardBytes + row.snapshotBytes, 0), sessions }
+    const sessions = rows.map(row => ({ ...row, vectorBytes: 0, ...(isRunning(agents, row.sessionId) && { running: true }) }))
+    return { totalBytes: sessions.reduce((total, row) => total + row.cardBytes + row.snapshotBytes + row.indexBytes, 0), sessions }
   }
 
   function releaseSession(sessionId) {
@@ -598,7 +971,7 @@ export function apply(ctx, config = {}) {
   }
 
   function usageTotal(connection) {
-    return connection.prepare('SELECT coalesce(sum(card_bytes + snapshot_bytes), 0) AS total FROM storage_usage').get().total
+    return connection.prepare('SELECT coalesce(sum(card_bytes + snapshot_bytes + index_bytes), 0) AS total FROM storage_usage').get().total
   }
 
   function archivedOrder(connection) {
@@ -700,12 +1073,13 @@ export function apply(ctx, config = {}) {
   function reclaimStage(connection, kind, { archived, archivedSet, targetBytes, lastUsed, total }) {
     const agents = agentsService()
     const rows = connection.prepare(`
-      SELECT session_id AS sessionId, card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes
+      SELECT session_id AS sessionId, card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes, index_bytes AS indexBytes
       FROM storage_usage
     `).all()
     const byId = new Map(rows.map(row => [row.sessionId, row]))
     const actions = []
     let remaining = total
+    const bytesOf = row => row ? row.cardBytes + row.snapshotBytes + row.indexBytes : 0
     const released = (sessionId, freedBytes, beforeSession, afterSession) => {
       if (freedBytes > 0) actions.push({ kind, sessionId, freedBytes, beforeBytes: beforeSession, afterBytes: afterSession })
       remaining -= freedBytes
@@ -714,14 +1088,15 @@ export function apply(ctx, config = {}) {
       for (const sessionId of archived) {
         if (remaining <= targetBytes) break
         const row = byId.get(sessionId)
-        if (!row || (row.cardBytes + row.snapshotBytes) <= 0) continue
+        if (!row || bytesOf(row) <= 0) continue
         if (isRunning(agents, sessionId)) continue
-        const before = row.cardBytes + row.snapshotBytes
+        const before = bytesOf(row)
         if (kind === 'archived-evidence') {
           if (row.snapshotBytes <= 0) continue
           clearEvidence(connection, sessionId)
           connection.prepare('DELETE FROM snapshot_bodies WHERE session_id = ?').run(sessionId)
         } else {
+          deleteSearchRows(connection, sessionId)
           connection.prepare('DELETE FROM snapshots WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM corrections WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM submissions WHERE session_id = ?').run(sessionId)
@@ -729,9 +1104,9 @@ export function apply(ctx, config = {}) {
           releaseSession(sessionId)
         }
         const afterRow = connection.prepare(`
-          SELECT card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes FROM storage_usage WHERE session_id = ?
+          SELECT card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes, index_bytes AS indexBytes FROM storage_usage WHERE session_id = ?
         `).get(sessionId)
-        const after = afterRow ? afterRow.cardBytes + afterRow.snapshotBytes : 0
+        const after = bytesOf(afterRow)
         released(sessionId, before - after, before, after)
       }
     } else {
@@ -741,22 +1116,21 @@ export function apply(ctx, config = {}) {
       for (const row of candidates) {
         if (remaining <= targetBytes) break
         const current = connection.prepare(`
-          SELECT card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes FROM storage_usage WHERE session_id = ?
+          SELECT card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes, index_bytes AS indexBytes FROM storage_usage WHERE session_id = ?
         `).get(row.sessionId)
         if (!current || current.snapshotBytes <= 0) continue
-        const before = current.cardBytes + current.snapshotBytes
+        const before = bytesOf(current)
         clearEvidence(connection, row.sessionId)
         connection.prepare('DELETE FROM snapshot_bodies WHERE session_id = ?').run(row.sessionId)
         const afterRow = connection.prepare(`
-          SELECT card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes FROM storage_usage WHERE session_id = ?
+          SELECT card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes, index_bytes AS indexBytes FROM storage_usage WHERE session_id = ?
         `).get(row.sessionId)
-        const after = afterRow ? afterRow.cardBytes + afterRow.snapshotBytes : 0
+        const after = bytesOf(afterRow)
         released(row.sessionId, before - after, before, after)
       }
     }
     return { total: remaining, actions }
   }
-
   function checkStorage({ reclaim = true } = {}) {
     if (!active || checkingStorage) return
     if (!database && (!snapshotPath || !existsSync(snapshotPath))) return
@@ -767,7 +1141,7 @@ export function apply(ctx, config = {}) {
       try {
         const policy = effectiveStoragePolicy(connection)
         const rows = connection.prepare(`
-          SELECT session_id AS sessionId, card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes FROM storage_usage
+          SELECT session_id AS sessionId, card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes, index_bytes AS indexBytes FROM storage_usage
         `).all()
         const usageIds = new Set(rows.map(row => row.sessionId))
         for (const sessionId of usageIds) {
@@ -778,7 +1152,7 @@ export function apply(ctx, config = {}) {
         }
         const lastUsed = new Map(connection.prepare('SELECT session_id AS sessionId, last_used AS lastUsed FROM session_meta')
           .all().map(row => [row.sessionId, row.lastUsed]))
-        let total = rows.reduce((sum, row) => sum + row.cardBytes + row.snapshotBytes, 0)
+        let total = rows.reduce((sum, row) => sum + row.cardBytes + row.snapshotBytes + row.indexBytes, 0)
         const now = Date.now()
         const previousLevel = Number(readState(connection, 'alertLevel') ?? 0) || 0
         let level = thresholdLevel(total, policy)
@@ -876,7 +1250,7 @@ export function apply(ctx, config = {}) {
 
   function clearEvidence(connection, sessionId) {
     const updates = []
-    for (const row of connection.prepare('SELECT rowid, id, source_seq, content, card FROM snapshots WHERE session_id = ?').iterate(sessionId)) {
+    for (const row of connection.prepare('SELECT rowid, id, source_seq, content, card, created_at FROM snapshots WHERE session_id = ?').iterate(sessionId)) {
       // Inline snapshots from older versions and hash references share the
       // same missing-evidence marker. A future matching hash cannot revive it.
       let released = false
@@ -888,18 +1262,20 @@ export function apply(ctx, config = {}) {
       if (released) updates.push({ ...row, content: JSON.stringify(content) })
     }
     const remove = connection.prepare('DELETE FROM snapshots WHERE rowid = ?')
-    const insert = connection.prepare('INSERT INTO snapshots (rowid, session_id, id, source_seq, content, card) VALUES (?, ?, ?, ?, ?, ?)')
+    const insert = connection.prepare('INSERT INTO snapshots (rowid, session_id, id, source_seq, content, card, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
     for (const row of updates) {
       // Use the existing metering triggers and retain insertion order.
       remove.run(row.rowid)
-      insert.run(row.rowid, sessionId, row.id, row.source_seq, row.content, row.card)
+      insert.run(row.rowid, sessionId, row.id, row.source_seq, row.content, row.card, row.created_at)
     }
   }
 
   function deleteCard(connection, sessionId, cardId) {
     const row = connection.prepare('DELETE FROM snapshots WHERE session_id = ? AND id = ? RETURNING content').get(sessionId, cardId)
     if (!row) return false
+    deleteSearchRows(connection, sessionId, cardId)
     connection.prepare('DELETE FROM corrections WHERE session_id = ? AND (card_id = ? OR correction_id = ?)').run(sessionId, cardId, cardId)
+    pruneSearchReferences(connection, sessionId, cardId)
     connection.prepare('DELETE FROM submissions WHERE session_id = ? AND id = ?').run(sessionId, cardId)
     const saved = JSON.parse(row.content)
     const evidence = Array.isArray(saved.entries) ? saved.entries.map(entry => entry.content) : [saved.output]
@@ -931,6 +1307,7 @@ export function apply(ctx, config = {}) {
       else {
         if (scope === 'evidence') clearEvidence(connection, sessionId)
         else {
+          deleteSearchRows(connection, sessionId)
           connection.prepare('DELETE FROM snapshots WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM corrections WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM submissions WHERE session_id = ?').run(sessionId)
@@ -1068,7 +1445,7 @@ export function apply(ctx, config = {}) {
 
   function save(session, id, seq, saved, card, trackSubmission = true) {
     const connection = db()
-    // A card and its owned bodies commit together, including inside a phase batch.
+    // A card, its owned bodies and its search row commit together, including inside a phase batch.
     connection.exec('SAVEPOINT save_card')
     try {
       const markPending = () => {
@@ -1076,7 +1453,7 @@ export function apply(ctx, config = {}) {
           "INSERT INTO submissions (session_id, id, status) VALUES (?, ?, 'pending') ON CONFLICT(session_id, id) DO UPDATE SET status = excluded.status",
         ).run(session.id, id)
       }
-      const existing = connection.prepare('SELECT rowid, content, card FROM snapshots WHERE session_id = ? AND id = ?')
+      const existing = connection.prepare('SELECT rowid, content, card, created_at FROM snapshots WHERE session_id = ? AND id = ?')
         .get(session.id, id)
       if (existing) {
         const oldContent = JSON.parse(existing.content)
@@ -1086,8 +1463,8 @@ export function apply(ctx, config = {}) {
         if (!Array.isArray(oldContent) && JSON.stringify(oldContent?.positions ?? null) !== JSON.stringify(saved.positions ?? null)) {
           const nextContent = JSON.stringify({ ...oldContent, positions: saved.positions })
           connection.prepare('DELETE FROM snapshots WHERE rowid = ?').run(existing.rowid)
-          connection.prepare('INSERT INTO snapshots (rowid, session_id, id, source_seq, content, card) VALUES (?, ?, ?, ?, ?, ?)')
-            .run(existing.rowid, session.id, id, seq, nextContent, existing.card)
+          connection.prepare('INSERT INTO snapshots (rowid, session_id, id, source_seq, content, card, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+            .run(existing.rowid, session.id, id, seq, nextContent, existing.card, existing.created_at)
         }
         touchSessionMeta(connection, session.id, sessions.get(session)?.lastUsed ?? Date.now())
         markPending()
@@ -1095,8 +1472,23 @@ export function apply(ctx, config = {}) {
         return
       }
       const record = mapStoredEvidence(saved, content => saveBody(connection, session.id, content))
-      connection.prepare('INSERT INTO snapshots (session_id, id, source_seq, content, card) VALUES (?, ?, ?, ?, ?)')
-        .run(session.id, id, seq, JSON.stringify(record), card)
+      const createdAt = Date.now()
+      connection.prepare('INSERT INTO snapshots (session_id, id, source_seq, content, card, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(session.id, id, seq, JSON.stringify(record), card, createdAt)
+      try {
+        connection.exec('SAVEPOINT save_search_index')
+        try {
+          indexRecord(connection, session.id, id, seq, record, card, createdAt)
+          connection.exec('RELEASE save_search_index')
+        } catch (error) {
+          connection.exec('ROLLBACK TO save_search_index; RELEASE save_search_index')
+          throw error
+        }
+      } catch (error) {
+        // The card stays saved and readable; search repairs its index on demand.
+        ctx.logger?.warn('Context staging search index update failed', error)
+        searchIndexSynced.delete(session.id)
+      }
       touchSessionMeta(connection, session.id, sessions.get(session)?.lastUsed ?? Date.now())
       markPending()
       connection.exec('RELEASE save_card')
@@ -1105,7 +1497,6 @@ export function apply(ctx, config = {}) {
       throw error
     }
   }
-
   function transaction(write) {
     const connection = db()
     connection.exec('BEGIN')
@@ -1985,6 +2376,451 @@ export function apply(ctx, config = {}) {
     },
   })
 
+  ctx.tools.register({
+    name: 'context_staging_search',
+    description: 'Search saved cards in the current session by exact ID or keywords. Returns concise clues first, including the ownership path; read a card or its evidence separately by ID.',
+    parameters: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        id: { type: 'string', description: 'Exact card ID in the current session.' },
+        query: { type: 'string', description: 'Keywords in Chinese or other languages. An exact card ID is also accepted.' },
+        page: { type: 'integer', description: 'One-based page number. Defaults to 1.' },
+        pageSize: { type: 'integer', description: 'Maximum results per page. Defaults to 5 and can be lowered.' },
+        offset: { type: 'integer', description: 'Optional zero-based result offset that overrides page.' },
+        maxTokens: { type: 'integer', description: 'Maximum estimated total output tokens. Defaults to 1000 and can be lowered.' },
+        type: { type: 'string', description: 'Card type: stage, phase, parent or correction.' },
+        source: { type: 'string', description: 'Card source: tool, phase, merge or review.' },
+        task: { type: 'string', description: 'Exact shared task name.' },
+        sourceSeq: { type: 'integer', description: 'Original Session result event sequence.' },
+        from: { type: 'string', description: 'Inclusive earliest creation time as ISO 8601 or epoch milliseconds.' },
+        to: { type: 'string', description: 'Inclusive latest creation time as ISO 8601 or epoch milliseconds.' },
+        updated: { type: 'boolean', description: 'Filter cards with (true) or without (false) a confirmed correction.' },
+        corrects: { type: 'string', description: 'Correction cards that correct this historical card ID.' },
+        reference: { type: 'string', description: 'Find cards connected by a stored evidence or correction reference to this card ID.' },
+        referenceDirection: { type: 'string', description: 'For reference: any (default), referencing (cards that reference it), or referenced (cards it references).' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          results: { type: 'array', items: { type: 'object' } },
+          total: { type: 'integer' }, page: { type: 'integer' }, pageSize: { type: 'integer' },
+          returned: { type: 'integer' }, hasMore: { type: 'boolean' }, nextOffset: { type: 'integer' },
+          tokenBudget: { type: 'integer' }, usedTokens: { type: 'integer' }, truncatedByTokens: { type: 'boolean' },
+          searchMode: { type: 'string' },
+        },
+      },
+      render: (_args, receipt) => [{ type: 'text', text: JSON.stringify(receipt) }],
+    },
+    async execute(args, exec) {
+      const session = exec.agent?.session
+      if (!session) throw new Error('A session is required')
+      exec.signal?.throwIfAborted()
+      const settings = settingsFor(session)
+      const { page = 1, pageSize = settings.searchPageSize, offset, maxTokens = settings.searchTokenBudget } = args ?? {}
+      if (!Number.isSafeInteger(page) || page < 1) throw new Error('page must be a positive integer')
+      if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 50) throw new Error('pageSize must be between 1 and 50')
+      if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) throw new Error('offset must be a non-negative integer')
+      if (!Number.isSafeInteger(maxTokens) || maxTokens < 1) throw new Error('maxTokens must be a positive integer')
+      const explicitId = typeof args?.id === 'string' && args.id.trim() ? args.id.trim() : undefined
+      const trimmedQuery = typeof args?.query === 'string' ? args.query.trim() : ''
+      const typeFilter = normalizeFilter(args?.type, cardTypeAliases, 'type')
+      const sourceFilter = normalizeFilter(args?.source, cardSourceAliases, 'source')
+      const taskFilter = args?.task
+      if (taskFilter !== undefined && typeof taskFilter !== 'string') throw new Error('task must be a string')
+      if (args?.updated !== undefined && typeof args.updated !== 'boolean') throw new Error('updated must be a boolean')
+      const correctsFilter = args?.corrects
+      if (correctsFilter !== undefined && typeof correctsFilter !== 'string') throw new Error('corrects must be a card ID')
+      const referenceFilter = args?.reference
+      if (referenceFilter !== undefined && typeof referenceFilter !== 'string') throw new Error('reference must be a card ID')
+      const referenceDirection = args?.referenceDirection ?? 'any'
+      if (!['any', 'referencing', 'referenced'].includes(referenceDirection)) {
+        throw new Error('referenceDirection must be any, referencing or referenced')
+      }
+      const sourceSeqFilter = args?.sourceSeq
+      if (sourceSeqFilter !== undefined && !isSequence(sourceSeqFilter)) throw new Error('sourceSeq must be a non-negative integer')
+      const from = parseTimeBound(args?.from, 'from')
+      const to = parseTimeBound(args?.to, 'to')
+      if (from !== undefined && to !== undefined && from > to) throw new Error('from must not be later than to')
+      const connection = db()
+      try { ensureSearchSchema(connection) } catch (error) {
+        ctx.logger?.warn('Context staging search schema unavailable; scanning saved cards', error)
+      }
+      if (!searchIndexSynced.has(session.id)) syncSearchIndex(connection, session.id)
+      const terms = queryTerms(trimmedQuery)
+      const exactQuery = /^cs-[\w-]+$/i
+      const isKeywordSearch = Boolean(trimmedQuery) && !explicitId && !exactQuery.test(trimmedQuery)
+      const baseSelect = `SELECT card_index.rowid AS idx_rowid, card_index.* FROM card_index
+        JOIN snapshots ON snapshots.session_id = card_index.session_id AND snapshots.id = card_index.id`
+      const queryIndex = () => {
+        let selected
+        let mode = 'scan'
+        const exactLookup = cardId => connection.prepare(`${baseSelect} WHERE card_index.session_id = ? AND card_index.id = ?`).all(session.id, cardId)
+        if (explicitId) selected = exactLookup(explicitId)
+        else if (trimmedQuery && exactQuery.test(trimmedQuery)) selected = exactLookup(trimmedQuery)
+        else if (trimmedQuery) {
+          const expression = ftsQuery(trimmedQuery)
+          if (expression) {
+            try {
+              selected = connection.prepare(`
+                SELECT card_index.rowid AS idx_rowid, card_index.* FROM card_fts
+                JOIN card_index ON card_index.rowid = card_fts.rowid
+                JOIN snapshots ON snapshots.session_id = card_index.session_id AND snapshots.id = card_index.id
+                WHERE card_fts MATCH ? AND card_index.session_id = ?
+                ORDER BY bm25(card_fts), card_index.created_at DESC, card_index.rowid DESC
+              `).all(expression, session.id)
+              mode = 'fts'
+            } catch (error) {
+              ctx.logger?.warn('Context staging full-text query failed; using card scan', error)
+            }
+          } else selected = []
+          if (!selected) {
+            selected = connection.prepare(`${baseSelect} WHERE card_index.session_id = ? ORDER BY card_index.created_at DESC, card_index.rowid DESC`)
+              .all(session.id).filter(row => terms.every(term => row.search_text.includes(term)))
+          }
+        } else {
+          selected = connection.prepare(`${baseSelect} WHERE card_index.session_id = ? ORDER BY card_index.created_at DESC, card_index.rowid DESC`).all(session.id)
+        }
+        return { selected, mode }
+      }
+      let rows
+      let searchMode = 'scan'
+      let indexUsable = true
+      try {
+        const found = queryIndex()
+        rows = found.selected
+        searchMode = found.mode
+      } catch (error) {
+        ctx.logger?.warn('Context staging search index query failed; repairing from saved cards', error)
+        try {
+          ensureSearchSchema(connection)
+          syncSearchIndex(connection, session.id)
+          const found = queryIndex()
+          rows = found.selected
+          searchMode = found.mode
+        } catch (retryError) {
+          ctx.logger?.warn('Context staging search index unavailable; scanning saved cards', retryError)
+          const fallback = fallbackIndexRows(connection, session.id)
+          if (explicitId) rows = fallback.filter(row => row.id === explicitId)
+          else if (trimmedQuery && exactQuery.test(trimmedQuery)) rows = fallback.filter(row => row.id === trimmedQuery)
+          else if (trimmedQuery) rows = fallback.filter(row => terms.every(term => row.search_text.includes(term)))
+          else rows = [...fallback]
+          rows.sort((left, right) => (right.created_at ?? -Infinity) - (left.created_at ?? -Infinity) || right.idx_rowid - left.idx_rowid)
+          searchMode = 'scan'
+          indexUsable = false
+        }
+      }
+      exec.signal?.throwIfAborted()
+      // Hit rows come from the index query. Ancestors, corrections and children load on demand.
+      const metaById = new Map()
+      let fallbackAll
+      const rememberRow = row => {
+        if (!row) return null
+        let meta = metaById.get(row.id)
+        if (!meta) {
+          const refs = JSON.parse(row.refs)
+          meta = {
+            id: row.id, kind: row.kind, source: row.source, task: row.task, title: row.title,
+            conclusion: row.conclusion, carry: JSON.parse(row.carry), refs, corrects: row.corrects,
+            children: refs.filter(ref => ref !== row.corrects), createdAt: row.created_at ?? null,
+          }
+          metaById.set(row.id, meta)
+        }
+        return meta
+      }
+      for (const row of rows) rememberRow(row)
+      const ensureFallbackMeta = () => {
+        if (fallbackAll) return
+        fallbackAll = fallbackIndexRows(connection, session.id)
+        for (const row of fallbackAll) rememberRow(row)
+      }
+      const loadMeta = id => {
+        if (metaById.has(id)) return metaById.get(id)
+        if (!indexUsable) {
+          ensureFallbackMeta()
+          return metaById.get(id) ?? null
+        }
+        let row
+        try {
+          row = connection.prepare(`${baseSelect} WHERE card_index.session_id = ? AND card_index.id = ?`).get(session.id, id)
+        } catch (error) {
+          ctx.logger?.warn('Context staging related card lookup failed', error)
+        }
+        return row ? rememberRow(row) : null
+      }
+      const parentsCache = new Map()
+      const parentsOf = id => {
+        if (parentsCache.has(id)) return parentsCache.get(id)
+        const parents = []
+        const collectFallback = () => {
+          ensureFallbackMeta()
+          for (const meta of metaById.values()) {
+            if (meta.children.includes(id)) parents.push({ id: meta.id, createdAt: meta.createdAt })
+          }
+        }
+        if (!indexUsable) collectFallback()
+        else {
+          try {
+            const found = connection.prepare(`${baseSelect} WHERE card_index.session_id = ? AND card_index.id != ?
+              AND (card_index.corrects IS NULL OR card_index.corrects != ?)
+              AND EXISTS (SELECT 1 FROM json_each(card_index.refs) AS ref WHERE ref.value = ?)`)
+              .all(session.id, id, id, id)
+            for (const row of found) {
+              const meta = rememberRow(row)
+              parents.push({ id: meta.id, createdAt: meta.createdAt })
+            }
+          } catch (error) {
+            ctx.logger?.warn('Context staging parent lookup failed; using saved card scan', error)
+            collectFallback()
+          }
+        }
+        parents.sort((left, right) => (left.createdAt ?? -Infinity) - (right.createdAt ?? -Infinity) || left.id.localeCompare(right.id))
+        const ids = [...new Set(parents.map(parent => parent.id))]
+        parentsCache.set(id, ids)
+        return ids
+      }
+      const childrenCache = new Map()
+      const existingChildren = meta => {
+        if (childrenCache.has(meta.id)) return childrenCache.get(meta.id)
+        let children = meta.children
+        if (!indexUsable) {
+          ensureFallbackMeta()
+          children = children.filter(child => metaById.has(child))
+        } else if (children.length) {
+          try {
+            const found = connection.prepare(`SELECT card_index.id AS id FROM card_index
+              JOIN snapshots ON snapshots.session_id = card_index.session_id AND snapshots.id = card_index.id
+              WHERE card_index.session_id = ? AND card_index.id IN (${children.map(() => '?').join(', ')})`)
+              .all(session.id, ...children)
+            const existing = new Set(found.map(row => row.id))
+            children = children.filter(child => existing.has(child))
+          } catch (error) {
+            ctx.logger?.warn('Context staging child lookup failed', error)
+            children = []
+          }
+        }
+        childrenCache.set(meta.id, children)
+        return children
+      }
+      let hitCorrections = new Map()
+      try {
+        const hitIds = [...new Set(rows.map(row => row.id))]
+        for (let startIndex = 0; startIndex < hitIds.length; startIndex += 400) {
+          const chunk = hitIds.slice(startIndex, startIndex + 400)
+          const links = connection.prepare(`SELECT card_id, correction_id FROM corrections
+            WHERE session_id = ? AND card_id IN (${chunk.map(() => '?').join(', ')})`).all(session.id, ...chunk)
+          for (const link of links) {
+            if (loadMeta(link.card_id) && loadMeta(link.correction_id)) hitCorrections.set(link.card_id, link.correction_id)
+          }
+        }
+      } catch (error) {
+        ctx.logger?.warn('Context staging correction links could not be read for search', error)
+      }
+      const correctionTargetsCache = new Map()
+      const correctionTargetsOf = id => {
+        if (correctionTargetsCache.has(id)) return correctionTargetsCache.get(id)
+        const targets = []
+        try {
+          const links = connection.prepare('SELECT card_id FROM corrections WHERE session_id = ? AND correction_id = ?').all(session.id, id)
+          for (const link of links) if (loadMeta(link.card_id)) targets.push(link.card_id)
+        } catch (error) {
+          ctx.logger?.warn('Context staging correction target lookup failed', error)
+        }
+        correctionTargetsCache.set(id, targets)
+        return targets
+      }
+      const closureCache = new Map()
+      const upwardClosure = id => {
+        if (closureCache.has(id)) return closureCache.get(id)
+        const seen = new Set([id])
+        const stack = [id]
+        while (stack.length) {
+          const current = stack.pop()
+          const meta = loadMeta(current)
+          if (!meta) continue
+          const nextIds = [...parentsOf(current)]
+          if (meta.corrects && loadMeta(meta.corrects)) nextIds.push(meta.corrects)
+          if (meta.kind === 'correction') nextIds.push(...correctionTargetsOf(current))
+          for (const next of nextIds) {
+            if (!seen.has(next)) { seen.add(next); stack.push(next) }
+          }
+        }
+        closureCache.set(id, seen)
+        return seen
+      }
+      let referenceMeta
+      if (referenceFilter !== undefined) referenceMeta = loadMeta(referenceFilter)
+      const filteredRows = rows.filter(row => {
+        if (typeFilter !== undefined && row.kind !== typeFilter) return false
+        if (sourceFilter !== undefined && row.source !== sourceFilter) return false
+        if (taskFilter !== undefined && row.task !== taskFilter) return false
+        if (sourceSeqFilter !== undefined && row.source_seq !== sourceSeqFilter) return false
+        if ((from !== undefined || to !== undefined) && !Number.isFinite(row.created_at)) return false
+        if (from !== undefined && row.created_at < from) return false
+        if (to !== undefined && row.created_at > to) return false
+        if (args?.updated !== undefined && Boolean(hitCorrections.get(row.id)) !== args.updated) return false
+        if (correctsFilter !== undefined && (row.corrects !== correctsFilter || !loadMeta(correctsFilter))) return false
+        if (referenceFilter !== undefined) {
+          if (!referenceMeta) return false
+          const refs = JSON.parse(row.refs)
+          const referencing = refs.includes(referenceFilter)
+          const referenced = referenceMeta.refs.includes(row.id)
+          if (referenceDirection === 'referencing' && !referencing) return false
+          if (referenceDirection === 'referenced' && !referenced) return false
+          if (referenceDirection === 'any' && !referencing && !referenced) return false
+        }
+        return true
+      })
+      const familyRoot = filteredRows.map((_row, index) => index)
+      const findFamily = index => {
+        let current = index
+        while (familyRoot[current] !== current) {
+          familyRoot[current] = familyRoot[familyRoot[current]]
+          current = familyRoot[current]
+        }
+        return current
+      }
+      const unionFamily = (left, right) => {
+        const a = findFamily(left)
+        const b = findFamily(right)
+        if (a !== b) familyRoot[Math.max(a, b)] = Math.min(a, b)
+      }
+      const nodeOwner = new Map()
+      for (let index = 0; index < filteredRows.length; index++) {
+        for (const node of upwardClosure(filteredRows[index].id)) {
+          if (nodeOwner.has(node)) unionFamily(index, nodeOwner.get(node))
+          else nodeOwner.set(node, index)
+        }
+      }
+      const familyOf = new Map(filteredRows.map((row, index) => [row.id, findFamily(index)]))
+      const pathCache = new Map()
+      const ownershipPath = (id, visiting = new Set()) => {
+        if (pathCache.has(id)) return pathCache.get(id)
+        if (visiting.has(id)) return [id]
+        const meta = loadMeta(id)
+        if (!meta) return [id]
+        const nextVisiting = new Set(visiting).add(id)
+        const parent = parentsOf(id)[0]
+        let path
+        if (parent) path = [...ownershipPath(parent, nextVisiting), id]
+        else if (meta.corrects && loadMeta(meta.corrects)) {
+          const correctedPath = ownershipPath(meta.corrects, nextVisiting)
+          path = [...correctedPath.slice(0, -1), id]
+        } else path = [id]
+        pathCache.set(id, path)
+        return path
+      }
+      const matchedSnippets = meta => {
+        const segments = [meta.task, meta.conclusion, ...meta.carry]
+          .filter(segment => typeof segment === 'string' && segment.trim())
+        const seen = new Set()
+        const matches = []
+        for (const segment of segments) {
+          const normalized = segment.normalize('NFKC').toLowerCase()
+          if (!terms.some(term => normalized.includes(term))) continue
+          const flat = segment.replace(/\s+/g, ' ').trim()
+          const key = flat.normalize('NFKC').toLowerCase()
+          if (seen.has(key)) continue
+          seen.add(key)
+          matches.push({ key, text: excerptAround(flat, terms, 140) })
+        }
+        return matches
+      }
+      const ordered = filteredRows.map((row, index) => ({ row, index })).sort((left, right) =>
+        ownershipPath(left.row.id).length - ownershipPath(right.row.id).length || left.index - right.index)
+      const emitted = []
+      const seenByFamily = new Map()
+      for (const { row, index } of ordered) {
+        const meta = loadMeta(row.id) ?? {
+          id: row.id, task: row.task, title: row.title, conclusion: row.conclusion,
+          carry: JSON.parse(row.carry), corrects: row.corrects,
+          children: JSON.parse(row.refs).filter(ref => ref !== row.corrects),
+        }
+        const correctionId = hitCorrections.get(row.id)
+        let summary
+        let uniqueMatches = []
+        const familyId = familyOf.get(row.id) ?? row.id
+        const seen = seenByFamily.get(familyId) ?? new Map()
+        seenByFamily.set(familyId, seen)
+        if (isKeywordSearch) {
+          const matches = matchedSnippets(meta)
+          if (matches.length) {
+            uniqueMatches = matches.filter(match => !seen.has(match.key))
+            if (!uniqueMatches.length) {
+              for (const owner of new Set(matches.map(match => seen.get(match.key)).filter(Boolean))) {
+                owner.related ??= []
+                if (!owner.related.includes(row.id)) owner.related.push(row.id)
+              }
+              continue
+            }
+            summary = clipText(uniqueMatches.slice(0, 2).map(match => match.text).join(' … '), 180)
+          }
+        }
+        const children = existingChildren(meta)
+        const item = {
+          id: row.id, type: row.kind, source: row.source,
+          ...(row.task ? { task: row.task } : {}),
+          title: row.title,
+          summary: summary ?? clipText(row.conclusion || row.title, 160),
+          path: ownershipPath(row.id),
+          ...(Number.isFinite(row.created_at) ? { createdAt: new Date(row.created_at).toISOString() } : {}),
+          ...(row.corrects && loadMeta(row.corrects) ? { corrects: row.corrects } : {}),
+          ...(correctionId ? { correctionId } : {}),
+          ...(children.length ? { children } : {}),
+        }
+        for (const match of uniqueMatches) seen.set(match.key, item)
+        emitted.push({ item, index })
+      }
+      const items = emitted.sort((left, right) => left.index - right.index).map(entry => entry.item)
+      const total = items.length
+      const start = offset ?? (page - 1) * pageSize
+      const pageItems = items.slice(start, start + pageSize)
+      const measure = receipt => {
+        try {
+          const used = ctx.tokenMeter?.estimateMessage?.({
+            role: 'tool', content: [{ type: 'text', text: JSON.stringify(receipt) }],
+          })
+          if (Number.isFinite(used)) return used
+        } catch { /* Fall back to a fixed-density estimate. */ }
+        return Math.ceil(JSON.stringify(receipt).length / 4)
+      }
+      const buildReceipt = (results, truncatedByTokens, hasMore) => {
+        const receipt = {
+          ...(trimmedQuery ? { query: trimmedQuery } : {}),
+          ...(explicitId ? { id: explicitId } : {}),
+          page, pageSize, total, returned: results.length, hasMore,
+          ...(hasMore ? { nextOffset: start + results.length } : {}),
+          tokenBudget: maxTokens, usedTokens: 0, truncatedByTokens, searchMode, results,
+        }
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const used = measure(receipt)
+          if (receipt.usedTokens === used) break
+          receipt.usedTokens = used
+        }
+        return receipt
+      }
+      const results = []
+      let truncatedByTokens = false
+      for (const item of pageItems) {
+        const trial = buildReceipt([...results, item], false, start + results.length + 1 < total)
+        if (trial.usedTokens > maxTokens) {
+          truncatedByTokens = true
+          break
+        }
+        results.push(item)
+      }
+      if (!results.length && pageItems.length) {
+        const empty = buildReceipt([], true, true)
+        if (empty.usedTokens > maxTokens) throw new Error('Search token budget is too small for the response envelope')
+        throw new Error(`Search token budget ${maxTokens} is too small to return the first result; increase maxTokens or request fewer results`)
+      }
+      const hasMore = start + results.length < total
+      const receipt = buildReceipt(results, truncatedByTokens, hasMore)
+      if (receipt.usedTokens > maxTokens) throw new Error('Search token budget is too small for the response envelope')
+      return receipt
+    },
+  })
   ctx.tools.register({
     name: 'context_staging_read',
     description: 'Read a card or its archived evidence from this session. Card view reports an interrupted replacement when applicable. Parent cards list child IDs.',

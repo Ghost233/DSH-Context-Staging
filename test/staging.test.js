@@ -29,7 +29,7 @@ test('the installed DSH registry accepts every staging tool definition', { skip:
     inject() {},
     on() {},
   }, { enabled: false })
-  assert.deepEqual(registered, ['context_staging_stage', 'context_staging_phase', 'context_staging_merge', 'context_staging_review', 'context_staging_read'])
+  assert.deepEqual(registered, ['context_staging_stage', 'context_staging_phase', 'context_staging_merge', 'context_staging_review', 'context_staging_search', 'context_staging_read'])
 })
 
 const original = [
@@ -117,6 +117,9 @@ function fixture(t, config = {}) {
     agent: { session: owner }, signal: new AbortController().signal,
   })
   const readCard = id => tools.get('context_staging_read').execute({ id, view: 'card' }, { agent: { session } })
+  const search = (args = {}, owner = session) => tools.get('context_staging_search').execute(args, {
+    agent: { session: owner }, signal: new AbortController().signal,
+  })
   async function storage(method = 'GET', query = '', headers = {}) {
     const path = '/api/context-staging/storage'
     const route = routes.get(path)
@@ -172,7 +175,7 @@ function fixture(t, config = {}) {
     }
     return controller
   }
-  return { session, agent, stage, read, readCard, review, seen, observe, event, reopen, phase, merge, preStep, services, storage, quota, addSession, listeners, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath,
+  return { session, agent, stage, read, readCard, review, search, seen, observe, event, reopen, phase, merge, preStep, services, storage, quota, addSession, listeners, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath,
     disposeSession: () => listeners.get('session/disposed')(session),
     openSession: () => listeners.get('session/created')?.(session),
     turnStopping: (turn, signal) => listeners.get('agent/turn-stopping')({ agent: { session }, turn, signal }),
@@ -210,10 +213,10 @@ test('Settings reports plugin bytes for a Session reference without reading offi
   const [row] = report.body.sessions
   assert.equal(row.sessionId, session.id)
   assert.equal(row.snapshotBytes, 0)
-  assert.equal(row.indexBytes, 0)
   assert.equal(row.vectorBytes, 0)
+  assert.ok(row.indexBytes > 0 && row.indexBytes < Buffer.byteLength(JSON.stringify(original)))
   assert.ok(row.cardBytes > 0 && row.cardBytes < Buffer.byteLength(JSON.stringify(original)))
-  assert.equal(report.body.totalBytes, row.cardBytes)
+  assert.equal(report.body.totalBytes, row.cardBytes + row.indexBytes)
   reopen()
   assert.deepEqual(await storage(), report)
 })
@@ -931,7 +934,7 @@ test('independent cards share only identical owned display evidence in the same 
   assert.equal((await storage('DELETE', query, confirmed)).status, 200)
   const after = (await storage()).body
   assert.deepEqual(after.sessions, before.sessions.filter(row => row.sessionId === other.session.id))
-  assert.equal(before.totalBytes - after.totalBytes, owner.cardBytes + owner.snapshotBytes)
+  assert.equal(before.totalBytes - after.totalBytes, owner.cardBytes + owner.snapshotBytes + owner.indexBytes)
   assert.deepEqual(await storage('DELETE', query, confirmed), { status: 200, body: after })
   await assert.rejects(read(first.id), /not found/i)
   assert.deepEqual(await other.read(fifth.id), displayed)
@@ -2662,4 +2665,608 @@ test('canceling a saved merge parent after yield updates storage watermarks and 
   assert.equal(report.body.lastReclaim, null)
   assert.match((await env.readCard(savedParent))[0].text, /Both children settled/)
   assert((await env.read(ids[0])).some(block => block.text.includes('projected merge evidence')))
+})
+
+test('search finds Chinese keywords and exact IDs only within the current session', async t => {
+  const { session, stage, search, seen } = fixture(t)
+  seen()
+  const { id } = await stage({ conclusion: '温度记录确认传感器稳定。', task: '温度排查' })
+  const keyword = await search({ query: '温度' })
+  assert.equal(keyword.total, 1)
+  assert.equal(keyword.results[0].id, id)
+  assert.equal(keyword.results[0].type, 'stage')
+  assert.equal(keyword.results[0].task, '温度排查')
+  assert.equal(keyword.results[0].title, '温度排查')
+  assert.deepEqual(keyword.results[0].path, [id])
+  assert(!JSON.stringify(keyword).includes('unique-visible-marker'))
+  assert.equal((await search({ query: 'unique-visible-marker' })).total, 0)
+  assert.deepEqual((await search({ id })).results.map(item => item.id), [id])
+  assert.deepEqual((await search({ query: id })).results.map(item => item.id), [id])
+  const foreign = { ...session, id: 'session-two' }
+  assert.deepEqual((await search({ query: '温度' }, foreign)).results, [])
+  assert.deepEqual((await search({ id }, foreign)).results, [])
+})
+
+test('search filters by type, source, task, time, references and confirmed corrections', async t => {
+  const { stage, result, call, review, phase, search } = phaseFixture(t)
+  const firstSeq = result(call('first'), 'first')
+  call('stage-first')
+  const first = await stage({ sourceSeq: firstSeq, conclusion: 'Alpha 温度校准 记录', task: 'task-alpha' })
+  const firstRecordedAt = Date.now()
+  await new Promise(resolve => setTimeout(resolve, 8))
+  const secondSeq = result(call('second'), 'second')
+  call('stage-second')
+  const second = await stage({ sourceSeq: secondSeq, conclusion: 'Beta 压力检查 记录', task: 'task-beta' })
+  const phaseStart = call('phase-work')
+  const phaseEnd = result(phaseStart, 'phase-work')
+  call('submit-phase')
+  const stagedPhase = await phase({ action: 'submit', startSeq: phaseStart, endSeq: phaseEnd, conclusion: 'Delta 阶段结论 温度复核', retainSeqs: [], task: 'task-gamma' })
+  assert.equal(stagedPhase.status, 'committed')
+  const phaseId = stagedPhase.committed[0].id
+  const currentSeq = result(call('current'), 'current', false, [{ type: 'text', text: 'Current alpha evidence.' }])
+  call('ready')
+  const corrected = await review({ id: first.id, currentSeq, correction: { conclusion: '纠正后的温度结论 已更新', change: '读数增加。' } })
+  assert.equal(corrected.status, 'corrected')
+  const searchIds = async args => (await search({ maxTokens: 10000, ...args })).results.map(item => item.id).sort()
+  assert.deepEqual(await searchIds({ task: 'task-alpha' }), [first.id])
+  assert.deepEqual(await searchIds({ type: 'phase' }), [phaseId])
+  assert.deepEqual(await searchIds({ type: 'correction' }), [corrected.correctionId])
+  assert.deepEqual(await searchIds({ source: 'review' }), [corrected.correctionId])
+  assert.deepEqual(await searchIds({ source: 'phase' }), [phaseId])
+  assert.deepEqual(await searchIds({ updated: true }), [first.id])
+  assert(!(await searchIds({ updated: false })).includes(first.id))
+  assert.deepEqual(await searchIds({ corrects: first.id }), [corrected.correctionId])
+  assert.deepEqual(await searchIds({ reference: first.id, referenceDirection: 'referencing' }), [corrected.correctionId])
+  assert.deepEqual(await searchIds({ reference: corrected.correctionId, referenceDirection: 'referenced' }), [first.id])
+  assert.deepEqual(await searchIds({ query: '温度', type: 'stage', task: 'task-alpha' }), [first.id])
+  assert.deepEqual(await searchIds({ query: 'alpha 温度' }), [first.id])
+  assert.deepEqual(await searchIds({ sourceSeq: firstSeq }), [first.id])
+  assert(!(await searchIds({ from: new Date(firstRecordedAt + 1).toISOString() })).includes(first.id))
+  assert((await searchIds({ from: new Date(firstRecordedAt + 1).toISOString() })).includes(second.id))
+  assert.deepEqual(await searchIds({ to: new Date(firstRecordedAt).toISOString() }), [first.id])
+  await assert.rejects(search({ type: 'unknown' }), /type/i)
+})
+
+test('search deduplicates inherited text across layers and keeps unique evidence with paths', async t => {
+  const { phase, merge, search, append, call, result } = phaseFixture(t)
+  async function make(name, task, carry, conclusion) {
+    const startSeq = call(name)
+    const endSeq = result(startSeq, name)
+    call(`confirm-${name}`)
+    const receipt = await phase({ action: 'submit', startSeq, endSeq, conclusion, retainSeqs: [], task, carry })
+    assert.equal(receipt.status, 'committed')
+    return receipt.committed[0].id
+  }
+  const a = await make('A', 'merge-task', ['Unverified: restart behavior.'], 'Alpha 独有证据。'.repeat(18))
+  const b = await make('B', 'merge-task', ['Failure: calibration failed.'], 'Beta 独有证据。'.repeat(18))
+  const c = await make('C', 'merge-task', [], 'Gamma 独有证据。'.repeat(18))
+  const parent = await merge({ action: 'submit', childIds: [a, b], conclusion: 'Parent 汇总结论。'.repeat(12) })
+  const root = await merge({ action: 'submit', childIds: [parent.id, c], conclusion: 'Root 最高层 综合。'.repeat(12) })
+  const unique = await search({ query: '独有证据', maxTokens: 10000 })
+  assert.deepEqual(unique.results.map(item => item.id).sort(), [a, b, c].sort())
+  assert.deepEqual(unique.results.find(item => item.id === a).path, [root.id, parent.id, a])
+  assert.deepEqual(unique.results.find(item => item.id === b).path, [root.id, parent.id, b])
+  assert.deepEqual(unique.results.find(item => item.id === c).path, [root.id, c])
+  const shared = await search({ query: 'restart', maxTokens: 10000 })
+  assert.equal(shared.total, 1)
+  assert.equal(shared.results[0].id, root.id)
+  assert.deepEqual(shared.results[0].path, [root.id])
+  assert.deepEqual([...shared.results[0].related].sort(), [a, parent.id].sort())
+  assert.equal((JSON.stringify(shared).match(/restart behavior/g) ?? []).length, 1)
+  const childOnly = await search({ query: 'Alpha', maxTokens: 10000 })
+  assert.equal(childOnly.total, 1)
+  assert.equal(childOnly.results[0].id, a)
+  assert.deepEqual(childOnly.results[0].path, [root.id, parent.id, a])
+  const parentView = await search({ id: parent.id, maxTokens: 10000 })
+  assert.deepEqual(parentView.results[0].children, [a, b])
+  assert.deepEqual(parentView.results[0].path, [root.id, parent.id])
+})
+
+test('search paginates with default page size and continues through smaller token budgets', async t => {
+  const { stage, call, result, search } = phaseFixture(t, { batchMinTokens: 1, batchMaxTokens: 1, searchTokenBudget: 10000 })
+  const ids = []
+  for (let index = 0; index < 7; index++) {
+    const sourceSeq = result(call(`item-${index}`), `item-${index}`)
+    call(`stage-${index}`)
+    const { id } = await stage({ sourceSeq, conclusion: `分页检索条目${index}`, task: 'paging' })
+    ids.push(id)
+  }
+  const first = await search({ query: '分页检索' })
+  assert.equal(first.pageSize, 5)
+  assert.equal(first.tokenBudget, 10000)
+  assert.equal(first.total, 7)
+  assert.equal(first.returned, 5)
+  assert.equal(first.results.length, 5)
+  assert.equal(first.hasMore, true)
+  assert.equal(first.nextOffset, 5)
+  const second = await search({ query: '分页检索', page: 2 })
+  assert.equal(second.returned, 2)
+  assert.equal(second.hasMore, false)
+  assert.deepEqual([...first.results, ...second.results].map(item => item.id).sort(), [...ids].sort())
+  const small = await search({ query: '分页检索', pageSize: 2 })
+  assert.equal(small.results.length, 2)
+  assert.equal(small.hasMore, true)
+  assert.equal(small.nextOffset, 2)
+  const viaOffset = await search({ query: '分页检索', offset: small.nextOffset, pageSize: 2 })
+  assert.equal(viaOffset.results.length, 2)
+  assert(!small.results.some(left => viaOffset.results.some(right => left.id === right.id)))
+  const limited = await search({ query: '分页检索', pageSize: 5, maxTokens: 800 })
+  assert(limited.usedTokens <= 800, `used ${limited.usedTokens} exceeds 800`)
+  assert.equal(limited.truncatedByTokens, true)
+  assert.equal(limited.hasMore, true)
+  assert(limited.results.length >= 1 && limited.results.length < 5)
+  const seen = []
+  let cursor = { query: '分页检索', pageSize: 5, maxTokens: 800 }
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const page = await search(cursor)
+    seen.push(...page.results.map(item => item.id))
+    if (!page.hasMore) break
+    cursor = { ...cursor, offset: page.nextOffset }
+  }
+  assert.deepEqual(seen.sort(), [...ids].sort())
+  const defaults = phaseFixture(t)
+  const sourceSeq = defaults.result(defaults.call('default-budget'), 'default-budget')
+  defaults.call('stage-default')
+  const { id } = await defaults.stage({ sourceSeq, conclusion: '默认预算检索', task: 'budget' })
+  const receipt = await defaults.search({ query: '默认预算检索' })
+  assert.equal(receipt.tokenBudget, 1000)
+  assert(receipt.usedTokens <= 1000)
+  assert.equal(receipt.results[0].id, id)
+})
+
+test('index failure keeps ID readback and browsing, then rebuilds from the session cards', async t => {
+  const { stage, read, readCard, search, seen, reopen, snapshotPath, storage } = fixture(t)
+  seen()
+  const { id } = await stage({ conclusion: '索引故障时的中文卡片', task: 'resilience' })
+  const originalCard = (await readCard(id))[0].text
+  const raw = new DatabaseSync(snapshotPath)
+  raw.exec('DROP TABLE card_fts; CREATE TABLE card_fts (broken TEXT);')
+  raw.close()
+  assert.deepEqual(await read(id), original)
+  assert.equal((await readCard(id))[0].text, originalCard)
+  const scanned = await search({ query: '故障' })
+  assert.equal(scanned.searchMode, 'scan')
+  assert.equal(scanned.results[0].id, id)
+  const byId = await search({ id })
+  assert.equal(byId.results[0].id, id)
+  assert.deepEqual(await read(id), original)
+  reopen(false)
+  const disabled = await search({ query: '中文卡片' })
+  assert.equal(disabled.results[0].id, id)
+  assert.equal(disabled.searchMode, 'scan')
+  assert.deepEqual(await read(id), original)
+  const repair = new DatabaseSync(snapshotPath)
+  repair.exec('DROP TABLE card_fts')
+  repair.close()
+  reopen(true)
+  const rebuilt = await search({ query: '中文卡片' })
+  assert.equal(rebuilt.searchMode, 'fts')
+  assert.equal(rebuilt.results[0].id, id)
+  const beforeDrop = (await storage()).body
+  const missingIndex = new DatabaseSync(snapshotPath)
+  missingIndex.exec('DROP TABLE card_index')
+  missingIndex.close()
+  assert.deepEqual(await read(id), original)
+  const afterDrop = await search({ query: '中文卡片' })
+  assert.equal(afterDrop.results[0].id, id)
+  assert.equal(afterDrop.searchMode, 'fts')
+  assert.deepEqual((await storage()).body, beforeDrop)
+})
+
+test('search index synchronizes confirmed corrections and card deletion without recalling deleted text', async t => {
+  const harness = phaseFixture(t)
+  const { session, stage, review, merge, search, storage, readCard, snapshotPath, call, result } = harness
+  const firstSeq = result(call('first-source'), 'first-source')
+  call('stage-first')
+  const first = await stage({ sourceSeq: firstSeq, task: 'sync-task', conclusion: 'AlphaDeletedToken 独有证据 温度。'.repeat(12), carry: ['Persistent fact one'] })
+  call('stage-second')
+  const secondSeq = result(call('second-source'), 'second-source')
+  call('stage-second-card')
+  const second = await stage({ sourceSeq: secondSeq, task: 'sync-task', conclusion: 'BetaSurvivesToken 独有证据 压力。'.repeat(12), carry: ['Persistent fact one'] })
+  const parent = await merge({ action: 'submit', childIds: [first.id, second.id], conclusion: 'Parent summary of both cards. '.repeat(8) })
+  assert.deepEqual((await search({ id: parent.id })).results[0].children, [first.id, second.id])
+  const currentSeq = result(call('current'), 'current', false, [{ type: 'text', text: 'Current revised evidence.' }])
+  call('ready')
+  const corrected = await review({ id: first.id, currentSeq, correction: { conclusion: '更正后的温度结论 CorrectedToken', change: '读数增加。' } })
+  assert.equal(corrected.status, 'corrected')
+  const correctionSearch = await search({ query: 'CorrectedToken', maxTokens: 10000 })
+  assert.deepEqual(correctionSearch.results.map(item => item.id), [corrected.correctionId])
+  assert.equal(correctionSearch.results[0].type, 'correction')
+  assert.equal(correctionSearch.results[0].corrects, first.id)
+  const targetSearch = await search({ query: 'AlphaDeletedToken', maxTokens: 10000 })
+  assert(targetSearch.results.some(item => item.id === first.id && item.correctionId === corrected.correctionId))
+  assert.deepEqual((await search({ updated: true })).results.map(item => item.id), [first.id])
+  assert.deepEqual((await search({ reference: first.id, referenceDirection: 'referencing' })).results.map(item => item.id), [corrected.correctionId])
+  const removed = await storage('DELETE', `?sessionId=${session.id}&scope=card&cardId=${first.id}`, { 'x-context-staging-confirm': 'delete-card' })
+  assert.equal(removed.status, 200)
+  assert.equal((await search({ query: 'AlphaDeletedToken', maxTokens: 10000 })).total, 0)
+  assert.equal((await search({ id: first.id })).total, 0)
+  assert.equal((await search({ query: '温度', maxTokens: 10000 })).total, 1)
+  assert.equal((await search({ corrects: first.id })).total, 0)
+  assert.equal((await search({ reference: first.id })).total, 0)
+  assert.deepEqual((await search({ id: parent.id })).results[0].children, [second.id])
+  const correctedAfterDelete = (await search({ query: 'CorrectedToken', maxTokens: 10000 })).results[0]
+  assert.equal(correctedAfterDelete.corrects, undefined)
+  assert.deepEqual(correctedAfterDelete.path, [corrected.correctionId])
+  await assert.rejects(readCard(first.id), /historical card may have been deleted/i)
+  assert.match((await readCard(second.id))[0].text, /BetaSurvivesToken/)
+  const removeCorrection = await storage('DELETE', `?sessionId=${session.id}&scope=card&cardId=${corrected.correctionId}`, { 'x-context-staging-confirm': 'delete-card' })
+  assert.equal(removeCorrection.status, 200)
+  assert.equal((await search({ query: 'CorrectedToken', maxTokens: 10000 })).total, 0)
+  const raw = new DatabaseSync(snapshotPath)
+  try {
+    assert.equal(raw.prepare('SELECT count(*) AS count FROM card_index WHERE session_id = ?').get(session.id).count, 2)
+    assert.equal(raw.prepare('SELECT count(*) AS count FROM card_index WHERE session_id = ? AND id IN (?, ?)').get(session.id, first.id, corrected.correctionId).count, 0)
+    const parentRefs = JSON.parse(raw.prepare('SELECT refs FROM card_index WHERE session_id = ? AND id = ?').get(session.id, parent.id).refs)
+    assert.deepEqual(parentRefs, [second.id])
+    const usage = raw.prepare('SELECT card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes, index_bytes AS indexBytes FROM storage_usage WHERE session_id = ?').get(session.id)
+    const indexed = raw.prepare('SELECT count(*) AS count FROM card_index WHERE session_id = ?').get(session.id).count
+    assert.ok(indexed > 0 && usage.indexBytes > 0)
+  } finally { raw.close() }
+})
+
+test('automatic reclaim removes archived card index rows and evidence-only release keeps cards searchable', async t => {
+  const env = fixture(t)
+  env.services.workspaceRegistry = { archivedSessionIds: ['archived-search'] }
+  const archived = env.addSession('archived-search', { time: 100, ownDisplay: true })
+  archived.seen()
+  const { id: archivedId } = await archived.stage({ conclusion: 'ArchivedUniqueToken 归档关键词', task: 'archive-task' })
+  const active = env.addSession('active-search', { time: 200, ownDisplay: false })
+  active.seen()
+  const { id: activeId } = await active.stage({ conclusion: 'ActiveUniqueToken 活跃关键词', task: 'active-task' })
+  const before = (await env.storage()).body
+  const archivedRow = before.sessions.find(row => row.sessionId === 'archived-search')
+  assert.ok(archivedRow.snapshotBytes > 0 && archivedRow.indexBytes > 0)
+  const evidenceOnly = await env.quota('PUT', {
+    quotaBytes: Math.ceil(before.totalBytes / 0.96), reclaimRatio: 0.95, reclaimTargetRatio: 0.8,
+    stages: [{ kind: 'archived-evidence', enabled: true }, { kind: 'archived-cards', enabled: false }, { kind: 'inactive-evidence', enabled: false }],
+  })
+  assert.equal(evidenceOnly.status, 200)
+  assert(evidenceOnly.body.lastReclaim.actions.some(action => action.kind === 'archived-evidence' && action.sessionId === 'archived-search'))
+  const afterEvidence = (await env.storage()).body
+  const released = afterEvidence.sessions.find(row => row.sessionId === 'archived-search')
+  assert.equal(released.snapshotBytes, 0)
+  assert.ok(released.indexBytes > 0 && released.cardBytes > 0)
+  assert.equal((await env.search({ query: 'ArchivedUniqueToken' }, archived.session)).results[0].id, archivedId)
+  assert.equal((await env.search({ query: 'ArchivedUniqueToken' }, active.session)).total, 0)
+  await assert.rejects(env.read(archivedId, archived.session, undefined, 'evidence'), /original display snapshot is missing/i)
+  assert.match((await env.read(archivedId, archived.session, undefined, 'card'))[0].text, /ArchivedUniqueToken/)
+  const totalAfterEvidence = afterEvidence.totalBytes
+  const cardsOnly = await env.quota('PUT', {
+    quotaBytes: Math.ceil(totalAfterEvidence / 0.96), reclaimRatio: 0.95, reclaimTargetRatio: 0.8,
+    stages: [{ kind: 'archived-evidence', enabled: false }, { kind: 'archived-cards', enabled: true }, { kind: 'inactive-evidence', enabled: false }],
+  })
+  assert.equal(cardsOnly.status, 200)
+  const cardAction = cardsOnly.body.lastReclaim.actions.find(action => action.kind === 'archived-cards')
+  assert(cardAction && cardAction.sessionId === 'archived-search' && cardAction.freedBytes > 0)
+  const afterCards = (await env.storage()).body
+  assert.equal(afterCards.sessions.some(row => row.sessionId === 'archived-search'), false)
+  assert.equal(afterCards.sessions.find(row => row.sessionId === 'active-search').indexBytes > 0, true)
+  assert.equal((await env.search({ query: 'ArchivedUniqueToken' }, archived.session)).total, 0)
+  assert.equal((await env.search({ query: 'ArchivedUniqueToken' }, active.session)).total, 0)
+  assert.equal((await env.search({ query: 'ActiveUniqueToken' }, active.session)).results[0].id, activeId)
+  await assert.rejects(env.read(archivedId, archived.session, undefined, 'card'), /historical card may have been deleted/i)
+  const raw = new DatabaseSync(env.snapshotPath)
+  try {
+    assert.equal(raw.prepare('SELECT count(*) AS count FROM card_index WHERE session_id = ?').get('archived-search').count, 0)
+    assert.equal(raw.prepare('SELECT count(*) AS count FROM card_fts WHERE rowid IN (SELECT rowid FROM card_index WHERE session_id = ?)').get('archived-search').count, 0)
+    assert.equal(raw.prepare('SELECT count(*) AS count FROM snapshots WHERE session_id = ?').get('archived-search').count, 0)
+    assert.ok(raw.prepare('SELECT count(*) AS count FROM card_index WHERE session_id = ?').get('active-search').count > 0)
+  } finally { raw.close() }
+})
+
+test('search metering counts index bytes incrementally without counting original Session references', async t => {
+  const env = fixture(t)
+  env.seen()
+  const { id } = await env.stage({ conclusion: 'MeteredUniqueToken 中文结论', task: 'meter-task' })
+  const before = (await env.storage()).body
+  assert.equal(before.sessions.length, 1)
+  const row = before.sessions[0]
+  assert.equal(row.snapshotBytes, 0)
+  assert.ok(row.cardBytes > 0 && row.indexBytes > 0)
+  assert.equal(before.totalBytes, row.cardBytes + row.snapshotBytes + row.indexBytes)
+  assert.ok(row.cardBytes + row.indexBytes < Buffer.byteLength(JSON.stringify(original)))
+  const found = await env.search({ query: 'MeteredUniqueToken' })
+  assert.equal(found.results[0].id, id)
+  assert.equal((await env.storage()).body.totalBytes, before.totalBytes)
+  const database = new DatabaseSync(env.snapshotPath)
+  try {
+    const usage = database.prepare('SELECT card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes, index_bytes AS indexBytes FROM storage_usage WHERE session_id = ?').get(env.session.id)
+    assert.deepEqual({ ...usage }, { cardBytes: row.cardBytes, snapshotBytes: 0, indexBytes: row.indexBytes })
+    const indexRow = database.prepare('SELECT search_text, tokens FROM card_index WHERE session_id = ? AND id = ?').get(env.session.id, id)
+    assert(indexRow.tokens.length > 0)
+    assert(!indexRow.search_text.includes('unique-visible-marker') && !indexRow.search_text.includes('original output'))
+    assert(!indexRow.tokens.split(' ').includes('original') && !indexRow.tokens.split(' ').includes('visible'))
+  } finally { database.close() }
+  const other = env.addSession('session-two', { time: 300 })
+  other.seen()
+  const { id: otherId } = await other.stage({ conclusion: 'MeteredUniqueToken other session only', task: 'other-task' })
+  assert.equal((await env.search({ query: 'MeteredUniqueToken' })).total, 1)
+  const foreign = await env.search({ query: 'MeteredUniqueToken' }, other.session)
+  assert.equal(foreign.total, 1)
+  assert.equal(foreign.results[0].id, otherId)
+  assert.equal((await env.storage('DELETE', `?sessionId=${env.session.id}&scope=card&cardId=${id}`, { 'x-context-staging-confirm': 'delete-card' })).status, 200)
+  const afterDelete = (await env.storage()).body
+  assert.equal(afterDelete.sessions.length, 1)
+  assert.equal(afterDelete.sessions[0].sessionId, 'session-two')
+  assert.equal(afterDelete.totalBytes, afterDelete.sessions[0].cardBytes + afterDelete.sessions[0].indexBytes)
+})
+
+test('legacy cards without a known creation time stay unset after search index rebuild and old fake times are discarded', async t => {
+  for (const mode of ['legacy-snapshots', 'old-search-index']) {
+    const env = fixture(t)
+    const legacy = JSON.stringify([{ type: 'text', text: 'legacy output' }])
+    const raw = new DatabaseSync(env.snapshotPath)
+    raw.exec(`CREATE TABLE snapshots (
+      session_id TEXT NOT NULL, id TEXT NOT NULL, source_seq INTEGER NOT NULL,
+      content TEXT NOT NULL, card TEXT NOT NULL, PRIMARY KEY (session_id, id)
+    ) STRICT;`)
+    raw.prepare('INSERT INTO snapshots VALUES (?, ?, ?, ?, ?)').run('session-one', 'legacy-card', 17, legacy, 'Context staging card legacy-card\n旧卡未知时间关键词 LegacyTimeToken\nRead original with context_staging_read.')
+    if (mode === 'old-search-index') {
+      raw.exec(`CREATE TABLE card_index (
+        session_id TEXT NOT NULL, id TEXT NOT NULL, created_at INTEGER NOT NULL,
+        kind TEXT NOT NULL, source TEXT NOT NULL, source_seq INTEGER NOT NULL,
+        task TEXT, title TEXT NOT NULL, conclusion TEXT NOT NULL, carry TEXT NOT NULL,
+        search_text TEXT NOT NULL, refs TEXT NOT NULL, corrects TEXT,
+        PRIMARY KEY (session_id, id)
+      ) STRICT;`)
+      raw.prepare('INSERT INTO card_index VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        'session-one', 'legacy-card', Date.now(), 'stage', 'tool', 17, null, '旧卡未知时间关键词',
+        '旧卡未知时间关键词 LegacyTimeToken', '[]', '旧卡未知时间关键词 legacytimetoken', '[]', null)
+      raw.exec("CREATE VIRTUAL TABLE card_fts USING fts5(tokens, tokenize = 'unicode61')")
+    }
+    raw.close()
+    const found = await env.search({ query: 'LegacyTimeToken' })
+    assert.equal(found.total, 1, mode)
+    assert.equal(found.results[0].id, 'legacy-card', mode)
+    assert.equal(Object.hasOwn(found.results[0], 'createdAt'), false, mode)
+    assert.equal((await env.search({ query: 'LegacyTimeToken', from: new Date(0).toISOString() })).total, 0, mode)
+    assert.equal((await env.search({ query: 'LegacyTimeToken', to: new Date(Date.now() + 1000).toISOString() })).total, 0, mode)
+    assert.match((await env.readCard('legacy-card'))[0].text, /旧卡未知时间关键词/)
+    const stored = (await env.storage()).body
+    assert.ok(stored.sessions[0].indexBytes > 0, mode)
+    env.reopen(true)
+    const reopened = await env.search({ id: 'legacy-card' })
+    assert.equal(Object.hasOwn(reopened.results[0], 'createdAt'), false, mode)
+    assert.equal((await env.storage()).body.totalBytes, stored.totalBytes, mode)
+  }
+})
+
+test('interrupted saved card retry keeps one searchable index entry and createdAt across search and reopen', async t => {
+  const env = fixture(t)
+  env.seen()
+  let savedId
+  const estimate = env.meter.estimateMessage
+  let fired = false
+  env.meter.estimateMessage = message => {
+    if (!fired) {
+      fired = true
+      queueMicrotask(() => env.observe({ seq: 999, type: 'agent/inbox/spliced', data: { inserted: [{ role: 'user' }] } }))
+    }
+    return estimate(message)
+  }
+  await assert.rejects(env.stage({ conclusion: 'RetryUniqueToken 中文结论', task: 'retry-task' }), error => {
+    savedId = error.message.match(/Saved output (cs-[a-f0-9-]+)/)?.[1]
+    return Boolean(savedId) && /user message arrived/i.test(error.message)
+  })
+  env.meter.estimateMessage = estimate
+  const indexed = await env.search({ query: 'RetryUniqueToken' })
+  assert.equal(indexed.total, 1)
+  assert.equal(indexed.results[0].id, savedId)
+  const createdAt = indexed.results[0].createdAt
+  assert(createdAt && !Number.isNaN(Date.parse(createdAt)))
+  const beforeRetry = (await env.storage()).body
+  const retried = await env.stage({ conclusion: 'RetryUniqueToken 中文结论', task: 'retry-task' })
+  assert.equal(retried.id, savedId)
+  const afterRetry = await env.search({ query: 'RetryUniqueToken' })
+  assert.equal(afterRetry.total, 1)
+  assert.equal(afterRetry.results[0].id, savedId)
+  assert.equal(afterRetry.results[0].createdAt, createdAt)
+  assert.equal((await env.storage()).body.totalBytes, beforeRetry.totalBytes)
+  env.reopen(true)
+  const reopened = await env.search({ query: 'RetryUniqueToken' })
+  assert.equal(reopened.total, 1)
+  assert.equal(reopened.results[0].id, savedId)
+  assert.equal(reopened.results[0].createdAt, createdAt)
+  assert.deepEqual(await env.read(savedId), original)
+  const raw = new DatabaseSync(env.snapshotPath)
+  try {
+    assert.equal(raw.prepare('SELECT count(*) AS count FROM card_index WHERE session_id = ? AND id = ?').get(env.session.id, savedId).count, 1)
+    assert.equal(raw.prepare('SELECT count(*) AS count FROM card_fts').get().count, 1)
+  } finally { raw.close() }
+})
+
+test('search and card readback remain available while storage pause blocks new staging writes', async t => {
+  const disabledStages = defaultReclaimStages.map(stage => ({ ...stage, enabled: false }))
+  const env = fixture(t, { quotaBytes: 1, reclaimStages: disabledStages })
+  env.seen()
+  const { id } = await env.stage({ conclusion: 'PausedSearchToken 暂停时仍可检索', task: 'pause-task' })
+  const paused = await env.quota()
+  assert.equal(paused.body.paused, true)
+  const found = await env.search({ query: 'PausedSearchToken' })
+  assert.equal(found.results[0].id, id)
+  assert.match((await env.readCard(id))[0].text, /PausedSearchToken/)
+  assert.deepEqual(await env.read(id), original)
+  const blocked = env.addSession('blocked-paused', { time: 500 })
+  blocked.seen()
+  await assert.rejects(blocked.stage({ conclusion: 'Blocked' }), /paused/i)
+  assert.equal((await env.storage()).body.sessions.some(row => row.sessionId === 'blocked-paused'), false)
+})
+
+test('existing storage usage migrates once and receives incremental index bytes when legacy cards are indexed', async t => {
+  const env = fixture(t)
+  const legacyContent = JSON.stringify([{ type: 'text', text: 'legacy inline output' }])
+  const legacyCard = 'Context staging card legacy-storage\n迁移旧卡关键词 MigratedIndexToken\nRead original with context_staging_read.'
+  const cardBytes = Buffer.byteLength(legacyCard)
+  const snapshotBytes = Buffer.byteLength(legacyContent)
+  const raw = new DatabaseSync(env.snapshotPath)
+  raw.exec(`
+    CREATE TABLE snapshots (
+      session_id TEXT NOT NULL, id TEXT NOT NULL, source_seq INTEGER NOT NULL,
+      content TEXT NOT NULL, card TEXT NOT NULL, PRIMARY KEY (session_id, id)
+    ) STRICT;
+    CREATE TABLE storage_usage (
+      session_id TEXT PRIMARY KEY, card_bytes INTEGER NOT NULL DEFAULT 0,
+      snapshot_bytes INTEGER NOT NULL DEFAULT 0
+    ) STRICT, WITHOUT ROWID;
+  `)
+  raw.prepare('INSERT INTO snapshots VALUES (?, ?, ?, ?, ?)').run('session-one', 'legacy-storage', 17, legacyContent, legacyCard)
+  raw.prepare('INSERT INTO storage_usage VALUES (?, ?, ?)').run('session-one', cardBytes, snapshotBytes)
+  raw.close()
+  const before = (await env.storage()).body
+  assert.deepEqual({ ...before.sessions[0] }, { sessionId: 'session-one', cardBytes, snapshotBytes, indexBytes: 0, vectorBytes: 0 })
+  assert.equal(before.totalBytes, cardBytes + snapshotBytes)
+  const found = await env.search({ query: 'MigratedIndexToken' })
+  assert.equal(found.total, 1)
+  assert.equal(found.results[0].id, 'legacy-storage')
+  assert.equal(Object.hasOwn(found.results[0], 'createdAt'), false)
+  const after = (await env.storage()).body
+  const row = after.sessions[0]
+  assert.ok(row.indexBytes > 0)
+  assert.equal(row.cardBytes, cardBytes)
+  assert.equal(row.snapshotBytes, snapshotBytes)
+  assert.equal(after.totalBytes, row.cardBytes + row.snapshotBytes + row.indexBytes)
+  const check = new DatabaseSync(env.snapshotPath)
+  try {
+    const columns = check.prepare('PRAGMA table_info(storage_usage)').all().map(column => column.name)
+    assert(columns.includes('index_bytes'))
+    const indexed = check.prepare('SELECT count(*) AS count FROM card_index WHERE session_id = ?').get('session-one').count
+    assert.equal(indexed, 1)
+  } finally { check.close() }
+  env.reopen(true)
+  assert.equal((await env.storage()).body.totalBytes, after.totalBytes)
+  assert.equal((await env.search({ id: 'legacy-storage' })).total, 1)
+})
+
+async function withSqlTrace(run) {
+  const originalPrepare = DatabaseSync.prototype.prepare
+  const queries = []
+  DatabaseSync.prototype.prepare = function (sql) {
+    const statement = originalPrepare.call(this, sql)
+    return new Proxy(statement, {
+      get(target, property) {
+        if ((property === 'all' || property === 'get') && !/^PRAGMA\b/i.test(sql.trim())) {
+          return (...args) => {
+            const result = target[property](...args)
+            queries.push({
+              sql: sql.replace(/\s+/g, ' ').trim(),
+              rows: property === 'all' ? result.length : result === undefined ? 0 : 1,
+            })
+            return result
+          }
+        }
+        const value = target[property]
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    })
+  }
+  try {
+    return { value: await run(queries), queries }
+  } finally {
+    DatabaseSync.prototype.prepare = originalPrepare
+  }
+}
+
+test('healthy reopen exact ID and keyword searches read hits and required relations instead of every session card', async t => {
+  const harness = phaseFixture(t)
+  const { call, result, stage, merge, review, search, reopen, snapshotPath } = harness
+  async function make(name, token, task, carry = [], keyword = '') {
+    const first = call(`trace-${name}`)
+    const seq = result(first, `trace-${name}`)
+    call(`trace-${name}-read`)
+    const { id } = await stage({ sourceSeq: seq, conclusion: `${token} ${keyword} ${'独有证据说明。'.repeat(16)}`, task, carry })
+    return { id, first, seq }
+  }
+  const a = await make('a', 'AlphaTraceToken', 'trace-task', ['SharedTraceFact'], 'TraceToken')
+  const b = await make('b', 'BetaTraceToken', 'trace-task', ['SharedTraceFact'], 'TraceToken')
+  const parent = await merge({ action: 'submit', childIds: [a.id, b.id], conclusion: `ParentTraceToken TraceToken ${'汇总结论说明。'.repeat(24)}` })
+  const currentSeq = result(call('trace-current'), 'trace-current', false, [{ type: 'text', text: 'Current revised evidence.' }])
+  call('trace-review-ready')
+  const corrected = await review({ id: a.id, currentSeq, correction: { conclusion: `CorrectedTraceToken TraceToken ${'更正后结论。'.repeat(16)}`, change: '读数增加。' } })
+  assert.equal(corrected.status, 'corrected')
+  for (let index = 0; index < 10; index++) await make(`other-${index}`, `UnrelatedToken${index}`, 'other-task')
+  const totalCards = (() => {
+    const raw = new DatabaseSync(snapshotPath)
+    try { return raw.prepare('SELECT count(*) AS count FROM snapshots WHERE session_id = ?').get(harness.session.id).count } finally { raw.close() }
+  })()
+  assert.equal(totalCards, 14)
+  reopen(true)
+  const exact = await withSqlTrace(() => search({ id: a.id }))
+  assert.equal(exact.value.total, 1)
+  assert.equal(exact.value.results[0].id, a.id)
+  assert.deepEqual(exact.value.results[0].path, [parent.id, a.id])
+  assert.equal(exact.value.results[0].correctionId, corrected.correctionId)
+  const exactMaxRows = Math.max(0, ...exact.queries.map(query => query.rows))
+  assert.ok(exactMaxRows <= 4, `exact ID read ${exactMaxRows} rows in one query from a ${totalCards}-card session`)
+  assert.equal(exact.queries.filter(query => /^SELECT tokens FROM card_fts WHERE rowid = \?$/.test(query.sql)).length, 0, 'healthy reopen must not check full-text rows one by one')
+  assert.equal(exact.queries.filter(query => /FROM snapshots WHERE session_id = \? ORDER BY rowid$/.test(query.sql)).length, 0, 'healthy reopen must not fetch every snapshot')
+  reopen(true)
+  const keyword = await withSqlTrace(() => search({ query: 'TraceToken', maxTokens: 10000 }))
+  assert.equal(keyword.value.total, 4)
+  assert.deepEqual(keyword.value.results.map(item => item.id).sort(), [a.id, b.id, parent.id, corrected.correctionId].sort())
+  assert(keyword.value.results.some(item => item.id === a.id && item.correctionId === corrected.correctionId))
+  const keywordMaxRows = Math.max(0, ...keyword.queries.map(query => query.rows))
+  assert.ok(keywordMaxRows <= 4, `keyword search read ${keywordMaxRows} rows in one query from a ${totalCards}-card session`)
+  assert.equal(keyword.queries.filter(query => /^SELECT tokens FROM card_fts WHERE rowid = \?$/.test(query.sql)).length, 0, 'healthy reopen must not check full-text rows one by one')
+  assert.equal(keyword.queries.filter(query => /FROM snapshots WHERE session_id = \? ORDER BY rowid$/.test(query.sql)).length, 0, 'healthy reopen must not fetch every snapshot')
+})
+
+test('index repair fetches only missing card bodies and checks full-text state set-wise', async t => {
+  const harness = phaseFixture(t)
+  const { call, result, stage, search, reopen, snapshotPath } = harness
+  const ids = []
+  for (let index = 0; index < 8; index++) {
+    const sourceSeq = result(call(`repair-${index}`), `repair-${index}`)
+    call(`repair-read-${index}`)
+    const { id } = await stage({ sourceSeq, conclusion: `BackfillUnique${index} 索引修复结论`, task: 'repair-task' })
+    ids.push(id)
+  }
+  const missingId = ids[4]
+  const raw = new DatabaseSync(snapshotPath)
+  raw.prepare('DELETE FROM card_fts WHERE rowid IN (SELECT rowid FROM card_index WHERE session_id = ? AND id = ?)').run(harness.session.id, missingId)
+  raw.prepare('DELETE FROM card_index WHERE session_id = ? AND id = ?').run(harness.session.id, missingId)
+  raw.close()
+  reopen(true)
+  const traced = await withSqlTrace(() => search({ id: missingId }))
+  assert.equal(traced.value.total, 1)
+  assert.equal(traced.value.results[0].id, missingId)
+  const snapshotContentRows = traced.queries
+    .filter(query => /FROM snapshots/i.test(query.sql) && /content/i.test(query.sql))
+    .reduce((sum, query) => sum + query.rows, 0)
+  assert.equal(snapshotContentRows, 1, `repair read ${snapshotContentRows} snapshot bodies for one missing index row`)
+  const maxRows = Math.max(0, ...traced.queries.map(query => query.rows))
+  assert.ok(maxRows <= 4, `repair read ${maxRows} rows in one query from an ${ids.length}-card session`)
+  assert.equal(traced.queries.filter(query => /^SELECT tokens FROM card_fts WHERE rowid = \?$/.test(query.sql)).length, 0)
+})
+
+test('token budget too small for the first result fails explicitly without an unchanged cursor or skipping results', async t => {
+  const harness = phaseFixture(t)
+  const { call, result, stage, search } = harness
+  const ids = []
+  for (let index = 0; index < 3; index++) {
+    const sourceSeq = result(call(`budget-${index}`), `budget-${index}`)
+    call(`budget-read-${index}`)
+    const { id } = await stage({ sourceSeq, conclusion: `BudgetTokenSearch ${'结论内容说明。'.repeat(30)} ${index}`, task: 'budget-trace' })
+    ids.push(id)
+  }
+  let observation
+  for (let budget = 1; budget < 4000 && !observation; budget++) {
+    try {
+      const receipt = await search({ query: 'BudgetTokenSearch', pageSize: 5, maxTokens: budget })
+      observation = { receipt, budget }
+    } catch (error) {
+      if (/too small to return the first result/i.test(error.message)) observation = { error, budget }
+      else if (!/too small for the response envelope/i.test(error.message)) throw error
+    }
+  }
+  assert.ok(observation?.error, observation?.receipt ? `Expected explicit budget error; got ${JSON.stringify({ budget: observation.budget, returned: observation.receipt.returned, hasMore: observation.receipt.hasMore, nextOffset: observation.receipt.nextOffset, truncated: observation.receipt.truncatedByTokens })}` : 'no budget observation')
+  assert.match(observation.error.message, /token budget \d+ is too small to return the first result/i)
+  await assert.rejects(search({ query: 'BudgetTokenSearch', pageSize: 5, maxTokens: observation.budget }), /too small to return the first result/i)
+  const full = await search({ query: 'BudgetTokenSearch', pageSize: 5, maxTokens: 10000 })
+  assert.equal(full.total, 3)
+  assert.deepEqual(full.results.map(item => item.id).sort(), [...ids].sort())
+  assert.equal(full.hasMore, false)
+  const recovered = await search({ query: 'BudgetTokenSearch', pageSize: 5, maxTokens: observation.budget + 5000 })
+  assert.deepEqual(recovered.results.map(item => item.id), full.results.map(item => item.id))
+  assert.equal(recovered.hasMore, false)
 })

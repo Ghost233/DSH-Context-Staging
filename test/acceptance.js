@@ -14,6 +14,8 @@ const safeCancel = stopAfterSnapshot || pruneAfterSnapshot || process.argv.inclu
 const native = safeCancel || process.argv.includes('--native')
 const snapshotReview = process.argv.includes('--snapshot-review')
 assert(!snapshotReview || (native && !real), 'Use --native with --snapshot-review for scripted isolated validation')
+const search = process.argv.includes('--search')
+assert(!search || (native && !real), 'Use --native with --search for scripted isolated validation')
 const nativeHandoff = process.argv.includes('--native-handoff')
 const workspaceLifecycle = process.argv.includes('--workspace-lifecycle')
 assert(!workspaceLifecycle || (native && !nativeHandoff), 'Use --native with --workspace-lifecycle')
@@ -111,7 +113,7 @@ const phasePrograms = batch ? [
 ]
 const phaseSibling = 'inspect("fixture-paired-sibling");'
 const cancelConclusion = 'The fixture contains temperature records.'
-const prompt = (safeCancel ? [
+const prompt = (search ? ['Run the scripted source review test.'] : safeCancel ? [
   `Call staging_fixture exactly once. Then call context_staging_stage ${pruneAfterSnapshot ? 2 : 3} times in separate steps.`,
   `Each staging call must use exactly ${JSON.stringify({ conclusion: cancelConclusion })}. Omit sourceSeq.`,
   'The first two calls may be interrupted. Continue the sequence when you see a fixture message.',
@@ -180,6 +182,38 @@ function fakeResponse(response, step, requests, probe, summary, programs, worksp
       'context_staging_read', 'context_staging_read'][step]
     args = [{}, { conclusion: 'The fixture contains temperature records.' }, {}, {}, { id, currentSeq },
       { updated: true }, {}, { id, currentSeq }, { id }, { id, currentSeq, correction }, { id }, { id: correctionId, view: 'card' }][step]
+  }
+  if (search) {
+    const latest = requests.at(-1)
+    const toolResults = latest.messages.filter(message => message.role === 'tool').map(message => message.content)
+    const savedIds = toolResults.filter(content => typeof content === 'string' && content.startsWith('Saved output '))
+      .map(content => content.match(/Saved output (cs-[^.\s]+)/)?.[1]).filter(Boolean)
+    const [firstId, secondId] = savedIds
+    const currentSeq = toolResults.filter(content => typeof content === 'string' && /^\d+$/.test(content)).at(-1)
+    const searchLong = suffix => `${suffix}。`.repeat(30)
+    name = ['staging_fixture', 'context_staging_stage', 'staging_fixture', 'context_staging_stage', 'context_staging_merge',
+      'staging_fixture', 'staging_review_fixture', 'context_staging_review', 'context_staging_search', 'context_staging_search',
+      'context_staging_search', 'context_staging_search', 'context_staging_search', 'context_staging_search', 'context_staging_search',
+      'context_staging_read', 'context_staging_read'][step]
+    args = [
+      {},
+      { conclusion: searchLong('Alpha 独有证据 温度校准'), task: 'search-task', carry: ['Unverified: restart behavior.'] },
+      {},
+      { conclusion: searchLong('Beta 独有证据 压力检查'), task: 'search-task', carry: ['Failure: calibration failed.'] },
+      { action: 'submit', childIds: [firstId, secondId], conclusion: searchLong('温度排查汇总 结论') },
+      { updated: true },
+      {},
+      { id: firstId, currentSeq: Number(currentSeq), correction: { conclusion: '纠正后的温度结论 已更新', change: '读数增加。' } },
+      { query: 'restart' },
+      { query: '独有证据' },
+      { query: '温度' },
+      { type: 'correction' },
+      { updated: true },
+      { id: secondId },
+      { query: '独有证据', page: 2, pageSize: 1 },
+      { id: secondId, view: 'card' },
+      { id: firstId },
+    ][step]
   }
   if (workspaceRun === 'disabled') {
     name = ['staging_fixture', 'context_staging_stage', 'context_staging_read'][step]
@@ -297,7 +331,7 @@ async function run(group, enabled, failSave = false) {
       { id: 'agent-default-model', config: { provider: 'gmd', model } },
       { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions', baseURL, headers: { Authorization: 'Bearer loopback-fixture' }, models: [{ id: model, contextWindow: 65536, maxTokens: 2048 }] } } } },
       { insert: [{ id: 'staging-fixture', name: fixturePath, config: {
-        splitBlocks: references && !failSave, phase, multiRange, nativePrune, nativeHandoff, pressureCheck, autoStage, snapshotReview,
+        splitBlocks: references && !failSave, phase, multiRange, nativePrune, nativeHandoff, pressureCheck, autoStage, snapshotReview: snapshotReview || search,
         ...(safeCancel ? { cancel: { snapshotPath: join(home, 'storages', 'context-staging', 'snapshots.sqlite'), stop: stopAfterSnapshot, prune: pruneAfterSnapshot } } : {}),
       } }] },
       ...(manualCleanup ? [{ insert: [
@@ -465,9 +499,9 @@ async function run(group, enabled, failSave = false) {
   }
 }
 
-const off = mergeCards || snapshotReview || dedup || safeCancel ? undefined : await run('off', false)
+const off = mergeCards || snapshotReview || dedup || safeCancel || search ? undefined : await run('off', false)
 const on = await run('on', true)
-const failed = !workspaceLifecycle && !snapshotReview && !dedup && !safeCancel && !nativeHandoff && !real && !multiRange && !mergeCards && !autoStage && (native || phase) ? await run('save-failure', true, true) : undefined
+const failed = !workspaceLifecycle && !snapshotReview && !search && !dedup && !safeCancel && !nativeHandoff && !real && !multiRange && !mergeCards && !autoStage && (native || phase) ? await run('save-failure', true, true) : undefined
 const body = (group, index) => JSON.stringify(group.requests[index].messages)
 function toolMessages(request) { return request.messages.filter(message => message.role === 'tool') }
 function toolCalls(request) { return request.messages.flatMap(message => message.tool_calls ?? []) }
@@ -521,6 +555,55 @@ if (snapshotReview) {
   assert(seen(12, 'context_staging_read').includes(correction.change))
   assert(seen(12, 'context_staging_read').includes(`Corrects ${unchanged.id}`))
   console.log(JSON.stringify({ snapshotReview, displayedResults: [unchanged.status, changed.status, corrected.status], historicalReadExact: true, correctionHint: true }))
+  process.exit(0)
+}
+if (search) {
+  const seen = (step, tool) => resultFor(on.requests[step], tool, call => call.id === `fixture-call-${step - 1}-0`)?.content
+  const firstId = seen(2, 'context_staging_stage').match(/Saved output (cs-[a-f0-9-]+)/)[1]
+  const secondId = seen(4, 'context_staging_stage').match(/Saved output (cs-[a-f0-9-]+)/)[1]
+  const parent = JSON.parse(seen(5, 'context_staging_merge'))
+  assert.deepEqual(parent.children, [firstId, secondId])
+  const review = JSON.parse(seen(8, 'context_staging_review'))
+  assert.equal(review.status, 'corrected')
+  const corrected = review.correctionId
+  const restart = JSON.parse(seen(9, 'context_staging_search'))
+  assert.equal(restart.total, 1)
+  assert.equal(restart.results[0].id, parent.id)
+  assert.deepEqual(restart.results[0].related, [firstId])
+  assert(restart.usedTokens <= restart.tokenBudget && restart.tokenBudget <= 1000)
+  assert.equal(restart.pageSize, 5)
+  const unique = JSON.parse(seen(10, 'context_staging_search'))
+  assert.equal(unique.total, 2)
+  for (const [id, card] of [[firstId, unique.results.find(item => item.id === firstId)], [secondId, unique.results.find(item => item.id === secondId)]]) {
+    assert(card, `Expected search result ${id}`)
+    assert.deepEqual(card.path, [parent.id, id])
+  }
+  const temperature = JSON.parse(seen(11, 'context_staging_search'))
+  assert(temperature.results.some(item => item.id === parent.id))
+  assert(temperature.results.some(item => item.id === firstId && item.correctionId === corrected))
+  assert(temperature.results.some(item => item.id === corrected && item.corrects === firstId))
+  assert(temperature.usedTokens <= temperature.tokenBudget && temperature.tokenBudget <= 1000)
+  assert(temperature.returned <= 5)
+  const byType = JSON.parse(seen(12, 'context_staging_search'))
+  assert.deepEqual(byType.results.map(item => item.id), [corrected])
+  const updated = JSON.parse(seen(13, 'context_staging_search'))
+  assert.deepEqual(updated.results.map(item => item.id), [firstId])
+  const exact = JSON.parse(seen(14, 'context_staging_search'))
+  assert.deepEqual(exact.results.map(item => item.id), [secondId])
+  assert.deepEqual(exact.results[0].path, [parent.id, secondId])
+  const page2 = JSON.parse(seen(15, 'context_staging_search'))
+  assert.equal(page2.total, 2)
+  assert.equal(page2.returned, 1)
+  assert.equal(page2.page, 2)
+  assert.equal(page2.hasMore, false)
+  assert([firstId, secondId].includes(page2.results[0].id))
+  assert(seen(16, 'context_staging_read').includes('Beta 独有证据 压力检查'))
+  assert(seen(17, 'context_staging_read').includes(visible))
+  console.log(JSON.stringify({
+    search, mode: 'scripted loopback responder', cards: [firstId, secondId, parent.id, corrected],
+    chineseKeyword: true, exactId: true, correctionFilter: true, crossLayerDedup: true,
+    paths: true, pagination: [unique.total, page2.returned], budgets: [temperature.usedTokens, temperature.tokenBudget],
+  }))
   process.exit(0)
 }
 if (manualCleanup) process.exit(0)

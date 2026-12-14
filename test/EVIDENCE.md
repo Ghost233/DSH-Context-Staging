@@ -551,3 +551,72 @@ Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过
 | `node --check index.js`、`node --check test/staging.test.js`、`node --check test/spill-acceptance.js` | 0 | 入口与验收脚本语法通过 |
 
 **范围与简化。** `submissions` 仅引用既有快照主键并随快照保存事务提交；纠正卡写入复用 `save(..., false)`，不参与上下文替换登记。恢复只读取本次在途记录列出的单事件序号并调用 `Session.readEvents`/`deriveEventMessage` 定点核对，不扫描官方历史、不重建官方文件、不调用 `append`；`sessions.flush` 确认宿主刷盘后才删除登记，未确认或取消保留证据并标记未提交/结果不明。删除卡片、删除会话与归档卡片回收同步移除非在途行，保留 #13 的迟到重试与卸载保护。本轮真实推理仅用于崩溃恢复验收，其他验收为脚本化环回；未重新运行配额暂停、清理或工作区的真实模型轮。
+
+## Issue #19 会话内卡片检索（合并前分支记录）
+
+分支 `issue/19-fts-search`，工作树已合并 `#5` 合并卡片与 `#11` 快照复核。全部验证在普通 `workspace-write` 下使用工作树内隔离 headless profile、独立 home/工作区和合成夹具；未改动日常 Station。实际安装的 DSH 为 `0.3.0-rc.2`，按负责人确认把 `engines.dsh` 更新为 `0.3.0-rc.1 || 0.3.0-rc.2`，未使用 `allow-version` 绕过。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `npm test` 首红 | 1 | 注册表缺少 `context_staging_search`，新检索调用入口不存在 |
+| `node --test --test-name-pattern='search filters' test/staging.test.js` 红轮 | 1 | 任务筛选尚未生效，返回了两张卡片 |
+| `node --test --test-name-pattern='deduplicates inherited' test/staging.test.js` 红轮 | 1 | 归属路径仍只有本卡 ID，未连接到父层路径 |
+| `npm test` 最终绿轮 | 0 | 42 项全部通过。检索用例覆盖中文关键词与多词查询、精确 ID、当前会话隔离、类型/来源/任务/时间/事件号/引用/确认纠正筛选、跨层去重与独有证据路径、默认 5 条与分页预算、沿 `nextOffset` 缩预算无遗漏续读、索引表损坏时回退扫描及按 ID 回读/重建 |
+| `node test/acceptance.js --native --search` 首次 | 1 | 安装被 rc.2 兼容性检查拒绝：`requirements {"engines.dsh":"0.3.0-rc.1"}`；未绕过安装检查 |
+| `node test/acceptance.js --native --search`（更新 engines 后） | 0 | `.acceptance-89TbCZ`。18 次脚本化宿主请求，安装与宿主退出均为 0。中文关键词、精确 ID、纠正筛选、跨层去重、父到子归属路径通过；第二页 `total=2, returned=1`；温度检索回执 `396/1000` Token；检索后按 ID 读回子卡和原始展示文本 |
+| `node test/acceptance.js --native` | 0 | `.acceptance-JebMXV`。关闭、开启、保存失败三组各 4 次请求，安装与宿主均退出 0 |
+| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-LDuAJQ`。13 次请求观测 `unchanged`、`changed`、`corrected`，确认前后回读与提示通过 |
+| `node test/acceptance.js --merge-cards` | 0 | `.acceptance-21lcxx`。13 次请求含重开首请求，父/子/证据逐层回读通过 |
+| `node test/acceptance.js --native --session-reference` | 0 | `.acceptance-sckc5q`。关闭/开启组各 9 次请求并重开，保存失败组 4 次；原事件与临时文件失效后回读一致 |
+| `node test/acceptance.js --phase` | 0 | `.acceptance-6FQTCY`。关闭/开启/保存失败各 6 次请求，比较消息 51,712 → 42,715 字节，原配对与回读一致 |
+
+检索索引使用插件自有 SQLite 中的 `card_index` 与 FTS5 虚拟表，仅收录当前会话已保存卡片的结论、任务和继承事实，不读取原始会话日志、官方临时目录或快照证据正文。提交卡片时先写入快照；索引写入失败不阻断暂存。索引表损坏或缺失时，关键词查询降级为仅扫描当前会话插件元数据的子串匹配，按 ID 回读完全走快照/官方接口；缺失索引在后续打开或检索时从插件卡片重建。跨会话验证覆盖单元夹具中的另一会话查询与精确 ID，均不返回其他会话卡片。
+
+本地 GMD 清单 `GET http://127.0.0.1:54841/v1/models` 返回 HTTP 200，仅列出 `embeddinggemma-2-f16`，没有 `gmd/summarymodel`。因此本轮不运行任何真实模型推理实测（包括 `--real` 对照），未回退在线模型，未调用嵌入服务；以上外部行为证据均来自隔离 DSH 的脚本化环回响应器。
+
+## 整合 origin/main 后的检索复核（当前工作树）
+
+工作树 `DSH-Context-Staging/19-fts-search`，分支 `issue/19-fts-search`。仅在工作树内解析 `README.md`、`index.js`、`test/acceptance.js`、`test/staging.test.js`、`test/EVIDENCE.md` 的合并冲突并补回归；未执行 `git add/commit/push` 或修改 Git 元数据。已自动合并的 `package.json`（保留 `engines.dsh: 0.3.0-rc.1 || 0.3.0-rc.2`）、`cordis.patch.yml`、`client.js`、`test/fixture.js`、清理/额度/Spill 辅助文件与 `origin/main` 一致。隔离 headless profile、夹具和临时 home 均在 `test/` 忽略目录内；未改动日常 Station profile。
+
+检索实现沿用插件自有 SQLite 的 `card_index` 与 FTS5 `card_fts`，只按 `session_id` 查询和修复当前会话插件卡片。新增的增量计量在 `storage_usage.index_bytes` 记录卡片索引行与分词文本的 UTF-8 内容字节；触发器和一次性旧库回填随卡片写入、重试、删除、证据释放、会话清理和额度回收同步；展示原文的纯引用（`snapshotHash`）不复制原文、不计原文。冻结的旧卡没有可信创建时间时 `created_at` 为 NULL，结果省略 `createdAt`，时间筛选跳过；旧的 `#19` 预合并 `card_index` schema 会从 `snapshots` 重建而不继承伪造时间。检索查询与 `card_index` JOIN `snapshots`，清理后不会召回已删除正文；删除卡片会移除索引行、修正其他索引行的 `refs`/`corrects` 并清理纠正关系。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `npm test` | 0 | 90 项通过（83 项双方原有回归 + 5 项原 #19 检索用例 + 5 项本次整合新增/迁移用例？实际合计 90）。包含中文/ID/筛选/去重路径/双预算分页/索引损坏回退、纠正与删除后同步、归档卡片回收移除索引、证据释放保留索引与卡片、`indexBytes` 增量计量与纯引用、旧卡未知时间、历史预合并索引迁移、中断重试单条索引与 `createdAt` 保持、额度暂停时检索与回读。 |
+| 红轮：`node --test --test-name-pattern='search index synchronizes|automatic reclaim removes archived card index|legacy cards without|search metering counts|existing storage usage migrates' test/.probe/reconcile-red/test/staging.test.js` | 1 | 5 项新增整合用例全部失败（0 pass / 5 fail）。预修复探针移除了删除与回收路径的索引清理、让旧卡回填使用 `Date.now()`、并在占用报表忽略 `index_bytes`。 |
+| 绿轮：同一 `--test-name-pattern` 对当前 `test/staging.test.js` | 0 | 5 项全部通过（5 pass / 0 fail）。 |
+| `node test/acceptance.js --native --search` | 0 | `.acceptance-USBm5Y/on`。18 次脚本化隔离宿主请求，安装/宿主退出 0；中文关键词、精确 ID、纠正筛选、跨层去重、父到子归属路径、第二页 `total=2 returned=1`、温度回执 `396/1000` Token、检索后按 ID 回读子卡与原始展示通过。 |
+| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-jOPXua/on`。13 次请求，安装/宿主退出 0；`unchanged`/`changed`/`corrected`、历史逐字回读与纠正提示通过。 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-DjegwO/on`。31 次请求，安装/重开/宿主退出 0；未认证 401、运行中 409、释放 67 B 展示快照并保留 567 B 卡片资料、重开提示缺失原文/缺失卡片且宿主历史保留。 |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-8sPKWv`。`expand` 17 次、`release` 5+10 次脚本请求，所有宿主退出 0；超额暂停后保留卡片、官方 Spill 预览可读、扩容同进程恢复写卡；释放轮归档资料释放 514 B（含索引字节）后同进程恢复。 |
+| `node test/spill-acceptance.js --crash-recovery` | 0 | `.acceptance-FTQ2El/snapshot-write` 等四组。每组注入 SIGKILL 隔离 stdout 进程后，同会话 reopened 退出 0；`snapshot-write` 恢复 `recovered=false`，`snapshot-saved`、`replacement-durable`、`outcome-unknown` 均 `recovered=true` 且过期预览可回读。 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-DZJPBY`。三段隔离 DSH 12/12/4 次请求均退出 0；默认 2 GiB 策略、80%/90% 通知去重、运行中会话保护、归档回收（释放 499 B，含索引字节）、自定义顺序持久化与恢复默认、官方哨兵文件不变均通过。 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-tqBiYY/on`。13 次请求，安装/重开退出 0；两条 7,340 B 同源展示各自回读，第二次文件页增量 0 B，两次跨会话回读拒绝。 |
+| `node test/acceptance.js --native` | 0 | `.acceptance-egIf6I/off`、`/on`、`/save-failure` 各 4 次请求，三组安装/宿主退出 0。 |
+| 语法检查：`node --check index.js`、`client.js`、`test/staging.test.js`、`test/acceptance.js`、`test/fixture.js`、`test/cleanup-acceptance.js`、`test/quota-acceptance.js`、`test/quota-pause-acceptance.js`、`test/spill-acceptance.js` | 0 | 全部语法通过。 |
+
+以上脚本验收与红绿测试均在最终源码（含外部删表后重建索引触发器、重置并重新累计索引字节的收尾）上复跑；`index failure` 用例同时核对外部删去 `card_index` 后重建的 `indexBytes` 与占用总额和删前一致。
+
+本地模型路由只读探测：`GET http://127.0.0.1:54841/v1/models` 返回 HTTP 200，列出 `swift-qwen4-35b-a3b-gsq-rco-iq3-s,summarymodel,embeddinggemma-2-f16`。尝试 `node test/acceptance.js --native --real` 时，隔离安装完成但在代理调用 120 秒等待预算内未返回，无请求/退出产物，进程已随调用终止；本轮不声称真实推理验收通过，未回退任何在线服务，未调用嵌入服务。以上隔离 DSH 外部行为证据均来自本地脚本化环回响应器；基础 `#19` 分支的早期运行记录另见上节。
+
+## 按需索引读取与预算边界复核（续）
+
+对象：`index.js`、`README.md`、`test/staging.test.js`。仍只编辑本工作树，未改 Git 元数据，未重试本地真实推理或调用在线/嵌入服务。
+
+- `syncSearchIndex` 改为集合查询：分别只取孤立索引行、缺失索引行和 FTS 缺失/不一致行；健康重开不拉取全部 `snapshots.content`、不逐卡查询/重写 FTS。缺失或损坏时只读取需要回填/修复的行。
+- 检索命中后不再读取整会话 `card_index.*`。命中行直接构造元数据，父路径用 `json_each(card_index.refs)` 按需查父卡，子卡列表只校验已有 ID，纠正关系只查命中卡及沿路径需要的纠正卡；去重家族由命中的向上闭包合并，不再构造全表邻接图。
+- 预算循环在首条结果无法装入时抛出明确错误 `Search token budget … is too small to return the first result`，不返回 `hasMore: true` 且 `nextOffset` 不变的游标，不跳过首条；部分结果能装入时仍返回前进的 `nextOffset`。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `npm test` | 0 | 93 项全部通过（原 90 项回归 + 3 项新增定向用例）。 |
+| 红轮：`node --test --test-name-pattern='healthy reopen exact ID\|index repair fetches only missing\|token budget too small for the first' test/.probe/lazy-red/test/staging.test.js` | 1 | 0 pass / 3 fail。探针沿用修改前旧实现：精确 ID 在 14 卡会话一次读出 14 行；修复一个缺失索引却读取 8 份快照正文；首条预算不足时返回 `{"budget":251,"returned":0,"hasMore":true,"nextOffset":0,"truncatedByTokens":true}`。 |
+| 绿轮：同一 `--test-name-pattern` 对当前 `test/staging.test.js` | 0 | 3 pass / 0 fail：14 卡会话精确 ID 与关键词仅读取命中/必要父子纠正关系；补一个缺失索引只读取 1 份快照正文且 FTS 不再逐行检查；首条装不下时两次调用均明确报错，提高预算后逐项返回全部 3 条，无跳过。 |
+| `node test/acceptance.js --native --search` | 0 | `.acceptance-6FVDhe/on`。18 次脚本化隔离请求，安装/宿主退出 0；中文关键词、精确 ID、纠正筛选、跨层去重、路径、分页 `[2,1]` 与 Token `[396,1000]` 通过。 |
+| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-I7ioip/on`。13 次请求，`unchanged`/`changed`/`corrected` 与历史回读通过。 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-IkPKsr/on`。31 次请求，401/409、释放 67 B 快照并保留 567 B 卡片资料、重开缺失提示通过。 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-naVXws`。三段隔离宿主 12/12/4 请求；归档自动回收 `freedBytes=499`（含索引字节）、恢复默认与哨兵不变通过。 |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-SjSqTV`。`expand` 17 次、`release` 5+10 次请求；暂停期间读回与官方 Spill 预览保留，扩容与释放（`releasedBytes=514`，含索引）后同进程恢复。 |
+| `node --check index.js` | 0 | 语法通过。 |
+
+以上隔离 DSH 证据均为本地脚本化环回响应器；未重试失败的本地 `--real` 轮。
