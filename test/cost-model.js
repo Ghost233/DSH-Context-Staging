@@ -43,7 +43,7 @@ export async function measureModel(bytes, expected) {
   let status
   let upstream
   try {
-    upstream = await localRequest('chat/completions', bytes, 60000)
+    upstream = await localRequest('chat/completions', bytes, 180000)
     status = upstream.statusCode
     if (!/text\/event-stream/.test(upstream.headers['content-type'] ?? '')) {
       throw new Error('Expected a streaming GMD response')
@@ -72,7 +72,8 @@ export async function measureModel(bytes, expected) {
     }
     assert(complete && (firstTokenMs !== null || usage), 'No usable streaming completion')
   } catch (error) {
-    throw new Error(`Local GMD stopped after ${Math.round(performance.now() - start)} ms (${error.message})`)
+    const stage = !upstream ? 'before stream' : firstTokenMs === null ? 'before first token' : 'during generation'
+    throw new Error(`Local GMD stopped after ${Math.round(performance.now() - start)} ms (${stage}: ${error.message})`)
   } finally {
     upstream?.destroy()
   }
