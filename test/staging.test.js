@@ -51,12 +51,13 @@ function fixture(t, config = {}) {
     on(event, fn) { listeners.set(event, fn) },
     effect(fn) { disposers.push(fn()) },
     inject(names, fn) { if (names.every(name => this[name])) fn(this) },
-    sessions: { get: id => sessionMap.get(id) },
+    sessions: { get: id => sessionMap.get(id), flush: async () => true },
     agents: { get: id => agentMap.get(id) },
     webServer: { register(route) { routes.set(route.path, route); return () => routes.delete(route.path) } },
     tokenMeter: { estimateMessage: message => JSON.stringify(message.content).length },
   }
   const services = {}
+  services.sessions = ctx.sessions
   const agent = { status: 'idle' }
   t.after(async () => {
     for (const dispose of disposers.reverse()) await dispose?.()
@@ -173,6 +174,7 @@ function fixture(t, config = {}) {
   }
   return { session, agent, stage, read, readCard, review, seen, observe, event, reopen, phase, merge, preStep, services, storage, quota, addSession, listeners, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath,
     disposeSession: () => listeners.get('session/disposed')(session),
+    openSession: () => listeners.get('session/created')?.(session),
     turnStopping: (turn, signal) => listeners.get('agent/turn-stopping')({ agent: { session }, turn, signal }),
   }
 }
@@ -441,6 +443,174 @@ function phaseFixture(t, config = { batchMinTokens: 1, batchMaxTokens: 1 }, cont
   }
   return { ...base, append, call, result, log }
 }
+
+test('reopen distinguishes a saved but untouched output from a durable replacement and an unknown outcome', async t => {
+  for (const outcome of ['unsubmitted', 'committed', 'unknown']) {
+    const { session, stage, read, readCard, call, result, append, log, reopen, openSession, observe, preStep, services } = phaseFixture(t)
+    const source = result(call('crash-source'), 'crash-source')
+    const displayed = [{ type: 'text', text: 'Visible preview with an expired opaque Spill locator. '.repeat(40) }]
+    const derive = session.deriveEventMessage
+    if (outcome === 'unknown') session.deriveEventMessage = event => event.seq === source
+      ? { ...derive(event), content: displayed } : derive(event)
+    append('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'I read the source.' }] } })
+    const first = session.seq
+    const appendBatch = session.append
+    let id
+    session.append = inputs => {
+      id = inputs[1][1].message.content[0].text.split('\n')[0].split(' ').at(-1)
+      if (outcome === 'unsubmitted') throw new Error('Interrupted before append')
+      return appendBatch(inputs)
+    }
+    services.sessions.flush = async () => false
+    if (outcome === 'unsubmitted') await assert.rejects(stage(), /Interrupted before append/)
+    else await stage()
+    reopen(true)
+    const reads = []
+    session.readEvents = async (start, end) => {
+      reads.push([start, end])
+      assert.equal(end, start + 1)
+      return outcome === 'unknown' && start === first + 1 ? [] : log.slice(start, end)
+    }
+    session.append = () => assert.fail('Recovery must never append or replay work')
+    await openSession()
+    if (outcome === 'unknown') {
+      observe({ seq: session.seq, type: 'turn/start', data: { turn: 7 } })
+      const enter = async () => ({ kind: 'enter', messages: [] })
+      const decision = await preStep(enter)
+      const notices = decision.messages.filter(message => String(message.content?.[0]?.text).includes('retained evidence after reopening'))
+      assert.equal(notices.length, 1)
+      assert.match(notices[0].content[0].text, /outcome unknown/)
+      const repeated = await preStep(enter)
+      assert.equal(repeated.messages.filter(message => String(message.content?.[0]?.text).includes('retained evidence after reopening')).length, 0)
+    }
+    const card = await readCard(id)
+    assert.deepEqual(reads, outcome === 'unsubmitted' ? [] : [[first + 1, first + 2]])
+    if (outcome === 'committed') assert.equal(card.length, 1)
+    else assert.match(card[1]?.text ?? '', outcome === 'unknown' ? /unknown/i : /not submitted/i)
+    assert.deepEqual(await read(id), outcome === 'unknown' ? displayed : original)
+    assert.deepEqual(reads.at(-1), outcome === 'unknown' ? [first + 1, first + 2] : [source, source + 1])
+    assert.equal(session.surface.nodes.includes(source), outcome === 'unsubmitted')
+  }
+})
+
+test('phase and merge replacements settle through the recovery journal after durable replay', async t => {
+  const harness = phaseFixture(t)
+  const { session, merge, readCard, reopen, openSession, services, snapshotPath } = harness
+  services.sessions.flush = async () => false
+  async function createPhase(name) {
+    const startSeq = harness.call(name)
+    const endSeq = harness.result(startSeq, name, false, [{ type: 'text', text: 'x'.repeat(2000) }])
+    harness.call(`submit-${name}`)
+    return harness.phase({ action: 'submit', startSeq, endSeq, conclusion: `Detailed phase finding for ${name}. `.repeat(8), retainSeqs: [] })
+  }
+  const first = await createPhase('alpha')
+  assert.equal(first.status, 'committed')
+  const second = await createPhase('bravo')
+  assert.equal(second.status, 'committed')
+  const [idA] = first.committed.map(item => item.id)
+  const [idB] = second.committed.map(item => item.id)
+  const parent = await merge({ action: 'submit', childIds: [idA, idB], conclusion: 'Both phase cards merged.' })
+  let database = new DatabaseSync(snapshotPath, { readOnly: true })
+  try {
+    assert.deepEqual(database.prepare('SELECT status FROM submissions WHERE session_id = ? ORDER BY id').all(session.id).map(row => row.status), ['pending', 'pending', 'pending'])
+  } finally { database.close() }
+  reopen(true)
+  session.append = () => assert.fail('Recovery must not replay phase or merge replacements')
+  await openSession()
+  database = new DatabaseSync(snapshotPath, { readOnly: true })
+  try {
+    assert.equal(database.prepare('SELECT count(*) AS count FROM submissions WHERE session_id = ?').get(session.id).count, 0)
+  } finally { database.close() }
+  assert.equal((await readCard(idA)).length, 1)
+  assert.equal((await readCard(parent.id)).length, 1)
+})
+
+test('correction writes skip the recovery journal and explicit cleanup removes saved interrupted rows', async t => {
+  {
+    const corrected = phaseFixture(t)
+    const earlier = corrected.result(corrected.call('before'), 'before')
+    corrected.call('stage')
+    const card = await corrected.stage({ sourceSeq: earlier, conclusion: 'Historical finding. '.repeat(20) })
+    const currentSeq = corrected.result(corrected.call('current'), 'current', false, [{ type: 'text', text: 'Current changed evidence.' }])
+    corrected.call('ready')
+    const receipt = await corrected.review({ id: card.id, currentSeq, correction: { conclusion: 'Updated finding.', change: 'Measured value increased.' } })
+    assert.equal(receipt.status, 'corrected')
+    let database = new DatabaseSync(corrected.snapshotPath, { readOnly: true })
+    try {
+      assert.equal(database.prepare('SELECT count(*) AS count FROM submissions WHERE session_id = ?').get(corrected.session.id).count, 0)
+    } finally { database.close() }
+    corrected.reopen(true)
+    await corrected.openSession()
+    corrected.observe({ seq: corrected.session.seq, type: 'turn/start', data: { turn: 9 } })
+    const decision = await corrected.preStep(async () => ({ kind: 'enter', messages: [] }))
+    assert.doesNotMatch(JSON.stringify(decision), /retained evidence after reopening/)
+  }
+  async function interrupted(harness) {
+    const source = harness.result(harness.call('source'), 'source')
+    harness.call('after')
+    let id
+    harness.session.append = inputs => {
+      id = inputs[1][1].message.content[0].text.split('\n')[0].split(' ').at(-1)
+      throw new Error('Interrupted before append')
+    }
+    await assert.rejects(harness.stage({ sourceSeq: source }), /Interrupted before append/)
+    return id
+  }
+  function journal(database, sessionId) {
+    return {
+      submissions: database.prepare('SELECT id, status FROM submissions WHERE session_id = ?').all(sessionId).map(row => ({ id: row.id, status: row.status })),
+      snapshots: database.prepare('SELECT count(*) AS count FROM snapshots WHERE session_id = ?').get(sessionId).count,
+    }
+  }
+  {
+    const manual = phaseFixture(t)
+    const id = await interrupted(manual)
+    let database = new DatabaseSync(manual.snapshotPath, { readOnly: true })
+    try {
+      assert.deepEqual(journal(database, manual.session.id), { submissions: [{ id, status: 'unsubmitted' }], snapshots: 1 })
+    } finally { database.close() }
+    const removed = await manual.storage('DELETE', `?sessionId=${manual.session.id}&scope=card&cardId=${id}`, { 'x-context-staging-confirm': 'delete-card' })
+    assert.equal(removed.status, 200)
+    database = new DatabaseSync(manual.snapshotPath, { readOnly: true })
+    try {
+      assert.deepEqual(journal(database, manual.session.id), { submissions: [], snapshots: 0 })
+    } finally { database.close() }
+  }
+  {
+    const bulk = phaseFixture(t)
+    const id = await interrupted(bulk)
+    const removed = await bulk.storage('DELETE', `?sessionId=${bulk.session.id}`, { 'x-context-staging-confirm': 'delete-session' })
+    assert.equal(removed.status, 200)
+    const database = new DatabaseSync(bulk.snapshotPath, { readOnly: true })
+    try {
+      assert.deepEqual(journal(database, bulk.session.id), { submissions: [], snapshots: 0 })
+    } finally { database.close() }
+  }
+  {
+    const env = phaseFixture(t)
+    const source = env.result(env.call('source'), 'source')
+    env.call('after')
+    env.services.sessions.flush = async () => false
+    await env.stage({ sourceSeq: source })
+    let database = new DatabaseSync(env.snapshotPath, { readOnly: true })
+    try {
+      assert.equal(database.prepare('SELECT count(*) AS count FROM submissions WHERE session_id = ?').get(env.session.id).count, 1)
+    } finally { database.close() }
+    env.listeners.get('workspace/session-archived')({ sessionId: env.session.id })
+    const total = (await env.storage()).body.totalBytes
+    assert.ok(total > 0)
+    const reclaimed = await env.quota('PUT', {
+      quotaBytes: Math.ceil(total / 0.96),
+      stages: [{ kind: 'archived-evidence', enabled: false }, { kind: 'archived-cards', enabled: true }, { kind: 'inactive-evidence', enabled: false }],
+    })
+    assert.equal(reclaimed.status, 200)
+    assert(reclaimed.body.lastReclaim.actions.some(action => action.kind === 'archived-cards'))
+    database = new DatabaseSync(env.snapshotPath, { readOnly: true })
+    try {
+      assert.deepEqual(journal(database, env.session.id), { submissions: [], snapshots: 0 })
+    } finally { database.close() }
+  }
+})
 
 test('an explicit reread of identical displayed evidence reuses the historical card', async t => {
   const { stage, result, call, review, readCard, log, session } = phaseFixture(t)

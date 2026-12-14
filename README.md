@@ -201,6 +201,8 @@ node test/acceptance.js --merge-cards --real
 node test/acceptance.js --retain-lines
 node test/acceptance.js --retain-lines --real
 node test/spill-acceptance.js --ranged
+node test/spill-acceptance.js --crash-recovery
+node test/spill-acceptance.js --crash-recovery --real
 node test/acceptance.js --real --verify test/.acceptance-<capture>
 ```
 
@@ -209,6 +211,8 @@ node test/acceptance.js --real --verify test/.acceptance-<capture>
 PTC 验收在临时 headless overlay 中关闭内层文件沙箱，以兼容运行验收的外层 `workspace-write`。`--multi-range-prune` 在提交前调用官方裁剪器，让其中一段失效，再核对其余独立区间的提交和下一次请求。
 
 `--safe-cancel` 在快照前、快照保存后和提交后注入用户消息，检查后续出站请求、卡片 ID 和逐字回读。`--safe-cancel-stop` 在快照保存后发送公开停止操作并继续会话。`--safe-cancel-prune` 在同一位置调用官方结果裁剪，核对裁剪结果留在请求中，同时仍可按原 ID 读取归档。三个用例都核对合成源工具只执行一次。
+
+`--crash-recovery` 在快照事务写入、保存后未替换、替换持久化后未登记三个边界强制结束隔离进程，并模拟一次替换位置无法核实。每组在同一 Session 重开，检查首次请求、在途登记和官方 Spill 文件过期后的预览回读。重开后的请求会提示未提交或结果不明的证据 ID。使用 `context_staging_read` 的 `view: "card"` 可查看状态，使用 `view: "evidence"` 可回读当时的展示内容。
 
 `--session-reference` 在宿主实际替换及官方工具结果裁剪后重开同一会话，核对原事件、显示投影和请求。`--history=10000` 增加合成的仅日志历史，并分开记录宿主重开和定点读取。Spill 测试覆盖实际预览、无预算、无后端、官方保存失败、插件保存失败以及外置文件消失后的回读。记录见 [验收证据](test/EVIDENCE.md)。
 

@@ -179,14 +179,18 @@ function matchesSurface(session, entries) {
     surface[start + index] === event.seq && messageDigest(session.deriveEventMessage(event)) === displayDigest)
 }
 
+function matchesCard(event, message, seq, expected) {
+  return event?.seq === seq && event.surfaceOp?.op === 'replace' && message?.content?.length === 1 &&
+    isText(message.content[0]) && message.content[0].text === expected
+}
+
 async function readCardNodes(session, id, positions, card) {
   const nodes = []
   for (const [index, seq] of positions.entries()) {
     const [event] = await session.readEvents(seq, seq + 1)
     const message = event && session.deriveEventMessage(event)
     const expected = index === positions.length - 1 ? card : archiveLabel(id)
-    if (event?.seq !== seq || event.surfaceOp?.op !== 'replace' || message?.content.length !== 1 ||
-      !isText(message.content[0]) || message.content[0].text !== expected) return
+    if (!matchesCard(event, message, seq, expected)) return
     nodes.push({ event, message, displayDigest: messageDigest(message) })
   }
   return nodes
@@ -422,6 +426,7 @@ export function apply(ctx, config = {}) {
   const settingsFor = resolveSettings(config)
   let active = true
   let sessions = new WeakMap()
+  const recoveries = new WeakMap()
   const configDefaults = configuredStoragePolicy(config)
   const activity = new Map()
   const observedArchives = new Map()
@@ -464,6 +469,12 @@ export function apply(ctx, config = {}) {
         CREATE TABLE IF NOT EXISTS session_meta (
           session_id TEXT PRIMARY KEY, last_used INTEGER NOT NULL DEFAULT 0, archived_at INTEGER
         ) STRICT, WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS submissions (
+          session_id TEXT NOT NULL, id TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('pending', 'unsubmitted', 'unknown')),
+          PRIMARY KEY (session_id, id)
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS pending_submissions ON submissions (session_id) WHERE status = 'pending';
       `)
       initializeStorageUsage(connection)
       for (const [sessionId, archivedAt] of observedArchives) {
@@ -713,6 +724,7 @@ export function apply(ctx, config = {}) {
         } else {
           connection.prepare('DELETE FROM snapshots WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM corrections WHERE session_id = ?').run(sessionId)
+          connection.prepare('DELETE FROM submissions WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM snapshot_bodies WHERE session_id = ?').run(sessionId)
           releaseSession(sessionId)
         }
@@ -888,6 +900,7 @@ export function apply(ctx, config = {}) {
     const row = connection.prepare('DELETE FROM snapshots WHERE session_id = ? AND id = ? RETURNING content').get(sessionId, cardId)
     if (!row) return false
     connection.prepare('DELETE FROM corrections WHERE session_id = ? AND (card_id = ? OR correction_id = ?)').run(sessionId, cardId, cardId)
+    connection.prepare('DELETE FROM submissions WHERE session_id = ? AND id = ?').run(sessionId, cardId)
     const saved = JSON.parse(row.content)
     const evidence = Array.isArray(saved.entries) ? saved.entries.map(entry => entry.content) : [saved.output]
     const hashes = evidence
@@ -920,6 +933,7 @@ export function apply(ctx, config = {}) {
         else {
           connection.prepare('DELETE FROM snapshots WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM corrections WHERE session_id = ?').run(sessionId)
+          connection.prepare('DELETE FROM submissions WHERE session_id = ?').run(sessionId)
         }
         connection.prepare('DELETE FROM snapshot_bodies WHERE session_id = ?').run(sessionId)
       }
@@ -935,6 +949,11 @@ export function apply(ctx, config = {}) {
     return deleted
   }
 
+  ctx.on('session/created', session => {
+    const recovery = recover(session)
+    recoveries.set(session, recovery)
+    return recovery
+  })
   ctx.on('session/disposed', session => { sessions.delete(session) })
   ctx.on('workspace/session-archived', ({ sessionId }) => {
     releaseSession(sessionId)
@@ -1047,11 +1066,16 @@ export function apply(ctx, config = {}) {
     return { snapshotHash }
   }
 
-  function save(session, id, seq, saved, card) {
+  function save(session, id, seq, saved, card, trackSubmission = true) {
     const connection = db()
     // A card and its owned bodies commit together, including inside a phase batch.
     connection.exec('SAVEPOINT save_card')
     try {
+      const markPending = () => {
+        if (trackSubmission) connection.prepare(
+          "INSERT INTO submissions (session_id, id, status) VALUES (?, ?, 'pending') ON CONFLICT(session_id, id) DO UPDATE SET status = excluded.status",
+        ).run(session.id, id)
+      }
       const existing = connection.prepare('SELECT rowid, content, card FROM snapshots WHERE session_id = ? AND id = ?')
         .get(session.id, id)
       if (existing) {
@@ -1066,6 +1090,7 @@ export function apply(ctx, config = {}) {
             .run(existing.rowid, session.id, id, seq, nextContent, existing.card)
         }
         touchSessionMeta(connection, session.id, sessions.get(session)?.lastUsed ?? Date.now())
+        markPending()
         connection.exec('RELEASE save_card')
         return
       }
@@ -1073,11 +1098,98 @@ export function apply(ctx, config = {}) {
       connection.prepare('INSERT INTO snapshots (session_id, id, source_seq, content, card) VALUES (?, ?, ?, ?, ?)')
         .run(session.id, id, seq, JSON.stringify(record), card)
       touchSessionMeta(connection, session.id, sessions.get(session)?.lastUsed ?? Date.now())
+      markPending()
       connection.exec('RELEASE save_card')
     } catch (error) {
       connection.exec('ROLLBACK TO save_card; RELEASE save_card')
       throw error
     }
+  }
+
+  function transaction(write) {
+    const connection = db()
+    connection.exec('BEGIN')
+    try {
+      write()
+      connection.exec('COMMIT')
+    } catch (error) {
+      connection.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  function settle(session, ids, status) {
+    if (!active) return
+    transaction(() => {
+      const update = status
+        ? db().prepare("UPDATE submissions SET status = ? WHERE session_id = ? AND id = ? AND status = 'pending'")
+        : db().prepare("DELETE FROM submissions WHERE session_id = ? AND id = ? AND status = 'pending'")
+      for (const id of ids) {
+        if (status) update.run(status, session.id, id)
+        else update.run(session.id, id)
+      }
+    })
+  }
+
+  async function settleAfterAppend(session, ids) {
+    try {
+      // An in-memory append can precede the host journal write. Recovery still needs the record in that gap.
+      if (await ctx.sessions.flush(session)) settle(session, ids)
+    } catch (error) {
+      ctx.logger?.warn('Context staging could not confirm durable replacement', error)
+    }
+  }
+
+  function cancelSaved(session, ids) {
+    try {
+      settle(session, ids, 'unsubmitted')
+    } catch (error) {
+      ctx.logger?.warn('Context staging could not register cancellation', error)
+    }
+  }
+
+  async function recover(session) {
+    const boundary = session.seq
+    const retained = []
+    try {
+      if (!snapshotPath || !existsSync(snapshotPath)) return
+      const pending = db().prepare(`
+        SELECT s.id, s.card, json_extract(s.content, '$.positions') AS positions
+        FROM submissions AS p JOIN snapshots AS s USING (session_id, id)
+        WHERE p.session_id = ? AND p.status = 'pending'
+      `).all(session.id)
+      for (const { id, card, positions } of pending) {
+        if (!active) return
+        let status = 'unknown'
+        try {
+          const seqs = JSON.parse(positions)
+          if (Array.isArray(seqs) && seqs.length && seqs.every(isSequence)) {
+            let matched = 0
+            let absent = 0
+            for (const [index, seq] of seqs.entries()) {
+              if (seq >= boundary) {
+                absent++
+                continue
+              }
+              const [event] = await session.readEvents(seq, seq + 1)
+              if (event?.seq !== seq) continue
+              const expected = index === seqs.length - 1 ? card : archiveLabel(id)
+              if (matchesCard(event, session.deriveEventMessage(event), seq, expected)) matched++
+              else absent++
+            }
+            if (matched === seqs.length) status = undefined
+            else if (absent === seqs.length) status = 'unsubmitted'
+          }
+        } catch (error) {
+          ctx.logger?.warn('Context staging could not verify an in-flight replacement', error)
+        }
+        settle(session, [id], status)
+        if (status) retained.push({ id, status })
+      }
+    } catch (error) {
+      ctx.logger?.warn('Context staging recovery could not access storage', error)
+    }
+    return retained
   }
 
   async function restoreContent(session, seq, type, saved) {
@@ -1137,9 +1249,7 @@ export function apply(ctx, config = {}) {
     state.committing = true
     try {
       try {
-        const connection = db()
-        connection.exec('BEGIN')
-        try {
+        transaction(() => {
           let nextSeq = seq
           for (const pending of batch) {
             const positions = []
@@ -1151,11 +1261,7 @@ export function apply(ctx, config = {}) {
               entries: pending.saved, positions, task: pending.task, carry: pending.carry,
             }, pending.card)
           }
-          connection.exec('COMMIT')
-        } catch (error) {
-          connection.exec('ROLLBACK')
-          throw error
-        }
+        })
       } catch (error) {
         for (const pending of batch) removePhase(state, pending)
         ctx.logger?.warn('Context staging phase snapshot save failed', error)
@@ -1164,19 +1270,23 @@ export function apply(ctx, config = {}) {
       // Acknowledge new input after storage and check again in the same turn as append.
       await yieldToHost()
       const canceled = checkBeforeAppend(session, check, seq, generation, matches)
+      const savedIds = batch.map(pending => pending.id)
       if (canceled) {
+        cancelSaved(session, savedIds)
         runStorageCheck()
-        return { status: 'skipped', reason: canceled, skipped, savedIds: batch.map(pending => pending.id) }
+        return { status: 'skipped', reason: canceled, skipped, savedIds }
       }
       try {
         session.append(batch.flatMap(pending => pending.replacements))
       } catch (error) {
         ctx.logger?.warn('Context staging phase replacement failed', error)
+        cancelSaved(session, savedIds)
         runStorageCheck()
         return { status: 'skipped', reason: 'The Session rejected the phase replacement', skipped }
       } finally {
         for (const pending of batch) removePhase(state, pending)
       }
+      await settleAfterAppend(session, savedIds)
       runStorageCheck()
       return { status: 'committed', committed: batch.flatMap(pending => pending.committed), skipped, estimatedSaved }
     } finally {
@@ -1189,8 +1299,21 @@ export function apply(ctx, config = {}) {
     const state = sessions.get(session)
     const check = submissionGuard(session, state, signal, agent)
     // Basic compaction runs its pressure/pruning logic before invoking next().
-    const decision = await next()
+    let decision = await next()
     if (decision.kind !== 'enter' || check()) return decision
+    const recovery = recoveries.get(session)
+    if (recovery) {
+      const retained = await recovery
+      if (check()) return decision
+      recoveries.delete(session)
+      if (retained?.length) {
+        const items = retained.map(({ id, status }) => `${id} (${status === 'unknown' ? 'outcome unknown' : 'not submitted'})`)
+        const hint = { id: `cs-recovery-${randomUUID()}`, role: 'user', source: { kind: 'context-staging' }, content: [{
+          type: 'text', text: `Context Staging retained evidence after reopening. Use context_staging_read with a saved ID: ${items.join(', ')}.`,
+        }] }
+        decision = { ...decision, messages: [...decision.messages, hint] }
+      }
+    }
     if (state.nativeCompleted) {
       state.nativeCompleted = false
       try {
@@ -1376,7 +1499,7 @@ export function apply(ctx, config = {}) {
         const recovered = recoveryContent(event, original.content)
         const saved = Array.isArray(recovered) ? { output: recovered } : recovered
         // The prune receipt precedes the replacement in the same synchronous append.
-        save(session, id, seq, { ...saved, positions: [nextSeq + 1], task, carry }, card)
+        transaction(() => save(session, id, seq, { ...saved, positions: [nextSeq + 1], task, carry }, card))
         state.archivedAttempts.set(seq, { id, fingerprint })
       } catch (error) {
         ctx.logger?.warn('Context staging snapshot save failed', error)
@@ -1385,6 +1508,7 @@ export function apply(ctx, config = {}) {
       await yieldToHost()
       const canceled = checkBeforeAppend(session, check, nextSeq, generation, matches)
       if (canceled) {
+        cancelSaved(session, [id])
         runStorageCheck()
         throw new Error(`${canceled}. Saved output ${id} remains available.`)
       }
@@ -1394,9 +1518,11 @@ export function apply(ctx, config = {}) {
           ['tool/result', { ...event.data, message: replacement }, replaceAt(seq)],
         ])
       } catch (error) {
+        cancelSaved(session, [id])
         runStorageCheck()
         throw error
       }
+      await settleAfterAppend(session, [id])
       runStorageCheck()
       return { id }
     },
@@ -1726,9 +1852,9 @@ export function apply(ctx, config = {}) {
       const beforeSave = checkBeforeAppend(session, check, seq, generation, matches)
       if (beforeSave) throw new Error(beforeSave)
       try {
-        save(session, id, anchor, {
+        transaction(() => save(session, id, anchor, {
           positions: replacements.map((_replacement, index) => seq + index), task: owner, carry: inherited, children,
-        }, card)
+        }, card))
         state.archivedAttempts.set(anchor, { id, fingerprint })
       } catch (error) {
         ctx.logger?.warn('Context staging parent save failed', error)
@@ -1737,15 +1863,18 @@ export function apply(ctx, config = {}) {
       await yieldToHost()
       const canceled = checkBeforeAppend(session, check, seq, generation, matches)
       if (canceled) {
+        cancelSaved(session, [id])
         runStorageCheck()
         throw new Error(`${canceled}. Saved parent ${id} remains available.`)
       }
       try {
         session.append(replacements)
       } catch (error) {
+        cancelSaved(session, [id])
         runStorageCheck()
         throw error
       }
+      await settleAfterAppend(session, [id])
       runStorageCheck()
       return { id, children, skipped }
     },
@@ -1841,7 +1970,7 @@ export function apply(ctx, config = {}) {
       connection.exec('BEGIN IMMEDIATE')
       try {
         const recovered = recoveryContent(event, after)
-        save(session, correctionId, currentSeq, Array.isArray(recovered) ? { output: recovered } : recovered, cardText(correctionId, updated, []))
+        save(session, correctionId, currentSeq, Array.isArray(recovered) ? { output: recovered } : recovered, cardText(correctionId, updated, []), false)
         connection.prepare(`
           INSERT INTO corrections (session_id, card_id, correction_id) VALUES (?, ?, ?)
           ON CONFLICT(session_id, card_id) DO UPDATE SET correction_id = excluded.correction_id
@@ -1858,7 +1987,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register({
     name: 'context_staging_read',
-    description: 'Read a single card or its archived evidence from this session. Parent cards list child IDs for separate reads.',
+    description: 'Read a card or its archived evidence from this session. Card view reports an interrupted replacement when applicable. Parent cards list child IDs.',
     parameters: {
       type: 'object', required: ['id'], additionalProperties: false,
       properties: {
@@ -1874,14 +2003,22 @@ export function apply(ctx, config = {}) {
     async execute({ id, view, selection }, exec) {
       const session = exec.agent?.session
       if (!session) throw new Error('A session is required')
-      const row = db().prepare('SELECT source_seq, content, card FROM snapshots WHERE session_id = ? AND id = ?').get(session.id, id)
+      await recoveries.get(session)
+      const row = db().prepare(`SELECT s.source_seq, s.content, s.card, p.status FROM snapshots AS s
+        LEFT JOIN submissions AS p ON p.session_id = s.session_id AND p.id = s.id
+        WHERE s.session_id = ? AND s.id = ?`).get(session.id, id)
       if (!row) throw new Error('Saved output ID not found in this session. The historical card may have been deleted.')
       const saved = JSON.parse(row.content)
       const withCorrection = blocks => {
         const correction = latestCorrection(session, id)
         return correction ? [...blocks, { type: 'text', text: `Confirmed correction: ${correction.id}. Read it separately with context_staging_read.` }] : blocks
       }
-      if (view === 'card' || (saved.children && selection === undefined)) return withCorrection([{ type: 'text', text: row.card }])
+      const withStatus = blocks => !row.status ? blocks : [...blocks, { type: 'text', text: row.status === 'unsubmitted'
+        ? 'Replacement was not submitted. Saved evidence remains available.'
+        : 'Replacement outcome is unknown. Saved evidence remains available.' }]
+      if (view === 'card' || (saved.children && selection === undefined)) {
+        return withCorrection(withStatus([{ type: 'text', text: row.card }]))
+      }
       if (selection !== undefined) {
         const source = archivedResult(row, saved, selection?.sourceSeq)
         if (!source) throw new Error('The requested source is not an archived tool result in this card')

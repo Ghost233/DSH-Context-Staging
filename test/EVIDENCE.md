@@ -501,3 +501,53 @@ Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过
 | `node test/quota-acceptance.js` | 0 | `.quota-acceptance-KrpLWb`。三段隔离进程退出 0；默认额度、跨线通知、归档回收 255 B、运行会话保留、自定义顺序与恢复默认、官方哨兵不变 |
 
 补丁后复跑全部使用脚本化环回响应器、合成夹具与隔离 headless DSH，未调用真实推理或嵌入服务，未修改日常环境；未操作 Git 元数据、未暂存、未提交推送。
+
+## Issue #14 崩溃后按在途记录恢复
+
+隔离 DSH `0.3.0-rc.2`、Node `24.22.3`，普通 `workspace-write`。验收仅在临时安装包副本加入故障点。四组首进程均收到 `SIGKILL`，离线安装和同一会话重开均退出 `0`。脚本化轮使用环回应答。真实轮核验 GMD 模型清单，只转发到 `127.0.0.1:54841/v1` 的 `summarymodel`，拒绝重定向。未调用嵌入服务。
+
+| 命令 | 退出码 | 观察 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern "reopen distinguishes" test/staging.test.js` | 1 | 红轮缺少「未提交」状态 |
+| `npm test` | 0 | 41 项通过。新增测试约束恢复只读预计的单事件范围，并核对结果不明时可直接读出必要的展示快照 |
+| `node test/spill-acceptance.js --crash-recovery` | 0 | `.acceptance-gdpMTp`。四组实际请求数为 3、5、5、5，重开时分别保留原预览、保留原预览、保留卡片、保留原预览 |
+| `node test/spill-acceptance.js --crash-recovery --real` | 0 | 最终轮 `.acceptance-fQMMPX`。真实 GMD 请求数为 3、4、4、4，15 次全部 HTTP 200 |
+| `node test/spill-acceptance.js --ranged` | 0 | `.acceptance-1UksT3`。初次外置、显式读取、过期后回读以及插件存储不可用时保留原生展示均通过 |
+| `node test/acceptance.js --safe-cancel --real` | 0 | `.acceptance-hvVj1V`。6 次本地 HTTP 200，回读逐字一致 |
+| `node test/acceptance.js --safe-cancel-prune`、`--batch`、`--merge-cards`、`--native --session-reference --history=10000` | 0 | 官方裁剪让行、阶段批次、合并以及 10,000 条额外日志下的既有定点回读回归通过 |
+| `node --check index.js`、`node --check test/staging.test.js`、`node --check test/spill-acceptance.js` | 0 | 入口及验收脚本语法通过 |
+
+写入中断的 SQLite 事务回滚，留存零条快照及零条在途登记。保存后未替换的快照登记为未提交。替换已由宿主刷盘的卡片继续出现在重开后的真实请求里，插件补记完成。定点读取不可用的样本登记为结果不明。三个已保存样本都能按原 ID 逐字取回当时展示的 1,934–1,935 字节官方预览。四组的官方外置文件在重开前删除，重开结束均为 `ENOENT`。合成源工具和提交工具各只执行一次。
+
+简化核查沿用既有快照 ID、预计替换序号和公开的 `session/created`、`Session.readEvents`、`sessions.flush`。新增登记仅用于在快照事务完成与宿主刷盘之间可靠定位候选。定点核对针对本次替换；原有快照按 ID 回读。早期真实轮在替换已持久化组因模型省略 `view` 参数导致断言退出 `1`，后续通过明确写出两次回读的 JSON 参数完成验收。
+
+驱动记录四组首进程和重开进程均已退出，后台验收任务均已完成。补充的系统进程枚举在 `workspace-write` 下返回 `EPERM`，退出 `1`。
+
+
+## PR #41 整合 origin/main 复验（issue #14 崩溃恢复）
+
+在现有 PR #41 工作树内解决 `index.js`、`test/staging.test.js`、`test/spill-acceptance.js` 与 `test/EVIDENCE.md` 的合并冲突：保留 #13 的三处保存后取消水位检查、批次/单卡/父卡取消重试复用与卸载保护，保留 #15–#18 的额度计量、暂停与手动清理、#11/#10 的纠正与去重快照、#12 的工作区继承与停用回读，同时接入 #14 的 `submissions` 在途登记、`session/created` 定点重开与一次性恢复提示。修复了主线合并后 `const decision` 无法追加恢复提示的真实错误，并为纠正写入排除在途登记、为卡片/会话删除与归档卡片回收同步清理在途行。仅修改工作树文件，未操作 Git 元数据、未暂存、未提交推送。
+
+隔离 DSH `0.3.0-rc.2`、Node `24.22.3`，普通 `workspace-write`。脚本化轮使用环回响应器与合成夹具；真实轮只使用预检通过的本地 `gmd/summarymodel`（`127.0.0.1:54841/v1`，拒绝重定向），未调用嵌入服务，未更改日常环境。
+
+| 命令或操作 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node test/spill-acceptance.js --crash-recovery`（首次合并后） | 1 | `.acceptance-MfyQVx/snapshot-saved`。重开进程退出 1，提示 `Assignment to constant variable.`；恢复提示写入了 `const decision`，说明真实宿主暴露了单元测试未覆盖的提示分支。 |
+| 修复 `let decision` 后再次运行同一命令 | 0 | `.acceptance-XSIDo2`。四组首进程均为 `SIGKILL`，重开进程均退出 0；随后复跑最终轮 `.acceptance-L6Wmnq` |
+| 新增回归红轮探针 `test/.probe/red-correction` 与 `red-cleanup`：`node --test --test-name-pattern='correction writes skip' .../test/staging.test.js` | 1 / 1 | 前者在纠正写入后 `submissions` 仍为 1（`1 !== 0`）；后者手动删除卡片后残留 1 条 `unsubmitted` 在途行。两项新增回归能检出纠正误登记与清理遗漏 |
+| 同一回归绿轮与 `npm test` | 0 | 78 项全部通过。新增覆盖纠正写入不产生在途行、手动删卡/删会话与归档卡片回收清理在途行、阶段卡与父卡在途登记在重开后按卡内文字定点结算、恢复提示只出现一次、不重放或扫描 |
+| `node test/spill-acceptance.js --crash-recovery`（最终轮） | 0 | `.acceptance-L6Wmnq`。四组脚本实际请求数 3、5、5、5；预览字节 1,934、1,934、1,935、1,935，四组外置文件删除后均为 `ENOENT`，三组保存样本可按原 ID 读回展示文本；快照写入组无快照/在途行，保存后未替换组为重开提示，替换持久化组恢复为真实卡片，结果不明组保留未知状态 |
+| `node test/spill-acceptance.js --crash-recovery --real` | 0 | `.acceptance-s0YjWs`。四组真实 GMD 请求数为 3、4、4、4，共 15 次全部 HTTP 200；四组首进程均 `SIGKILL`，重开进程均退出 0 |
+| `node test/acceptance.js --safe-cancel` | 0 | `.acceptance-wxXRa9/on`。6 次请求；快照前 0 归档/0 替换，保存后 1 归档/0 替换，重试提交后 1 归档/1 替换；源工具执行 1 次，回读 7,340 B 摘要 `6d9645221045211467b10c3ca7ab8b44ce2cf454f90c4eb42541cd9c70dfdfb8` |
+| `node test/acceptance.js --safe-cancel-prune` | 0 | `.acceptance-5JvcSF/on`。5 次请求；官方裁剪优先替换 1 次，插件不覆盖官方预览，归档按 ID 可读 |
+| `node test/acceptance.js --safe-cancel-stop` | 0 | `.acceptance-a981TX/on`。6 次请求；停止后原文继续出站，重试只替换 1 次，源工具执行 1 次，回读摘要一致 |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-5WAnnj`。`expand` 17 次、`release` 5+10 次脚本请求；超额暂停、只读回读、扩额与释放资料后同进程恢复，通知序列 `warning-low`,`warning-high`,`reclaim`,`paused`,`resumed` 保持 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-TvseZd`。三段隔离 DSH 分别 12/12/4 次请求；默认 2 GiB、跨线通知、归档回收 255 B、运行中保护、自定义顺序与恢复默认、官方哨兵不变 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-J4GyHT/on`。31 次请求；未认证 401、运行中删除 409、释放 67 B 自有快照并保留 567 B 卡片资料，重开核对原文/卡片缺失与宿主历史保留 |
+| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-4yuekf/on`。13 次请求；`unchanged`、`changed`、`corrected` 全部保持，旧卡逐字回读并附纠正提示 |
+| `node test/acceptance.js --native --workspace-lifecycle` | 0 | `.acceptance-aSJljC`。关闭对照 4 请求，工作区开启组 10 请求（停用重开 4、重新开启 2）；同一会话回读一致，展示摘要相同，重开不追溯历史输出 |
+| `node test/spill-acceptance.js --ranged` | 0 | `.acceptance-H7Kh3N`。六组 Spill 共存与重开通过，官方临时文件过期后原事件引用与自有内联快照均可逐字回读，显式复核返回 `unverified` |
+| `node test/acceptance.js --batch`、`node test/acceptance.js --merge-cards` | 0 | `.acceptance-GYZm36`、`.acceptance-idwZc5/on`。批次 6 次请求与合并 13 次请求回归通过，重开与逐字回读保持 |
+| `node --check index.js`、`node --check test/staging.test.js`、`node --check test/spill-acceptance.js` | 0 | 入口与验收脚本语法通过 |
+
+**范围与简化。** `submissions` 仅引用既有快照主键并随快照保存事务提交；纠正卡写入复用 `save(..., false)`，不参与上下文替换登记。恢复只读取本次在途记录列出的单事件序号并调用 `Session.readEvents`/`deriveEventMessage` 定点核对，不扫描官方历史、不重建官方文件、不调用 `append`；`sessions.flush` 确认宿主刷盘后才删除登记，未确认或取消保留证据并标记未提交/结果不明。删除卡片、删除会话与归档卡片回收同步移除非在途行，保留 #13 的迟到重试与卸载保护。本轮真实推理仅用于崩溃恢复验收，其他验收为脚本化环回；未重新运行配额暂停、清理或工作区的真实模型轮。
