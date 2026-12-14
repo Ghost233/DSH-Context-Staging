@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { access, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { delimiter, dirname, join, resolve } from 'node:path'
@@ -11,6 +11,8 @@ const native = process.argv.includes('--native')
 const nativeHandoff = process.argv.includes('--native-handoff')
 assert(!nativeHandoff || native, 'Use --native with --native-handoff')
 const references = process.argv.includes('--session-reference')
+const dedup = process.argv.includes('--dedup-snapshots')
+assert(!dedup || (native && !real && !references), 'Use --native --dedup-snapshots with the scripted native-tool harness')
 const pressureCheck = process.argv.includes('--pressure-check')
 const batch = pressureCheck || process.argv.includes('--batch')
 const retainLines = process.argv.includes('--retain-lines')
@@ -27,6 +29,7 @@ assert(Number.isInteger(history) && history >= 0 && history <= 10000 && (!histor
 const verifyIndex = process.argv.indexOf('--verify')
 const verifyDir = verifyIndex < 0 ? undefined : process.argv[verifyIndex + 1]
 assert(verifyIndex < 0 || verifyDir, 'Pass the capture directory after --verify')
+assert(!dedup || !verifyDir, 'Run dedup acceptance in an isolated host to measure storage growth')
 const cli = process.env.DSH_INSTALL_DIR && resolve(process.env.DSH_INSTALL_DIR, 'lib/bin.js')
 assert(verifyDir || cli, 'Set DSH_INSTALL_DIR to the installed DSH CLI package')
 const node = process.env.DSH_NODE_EXECUTABLE || process.execPath
@@ -41,6 +44,9 @@ const card = 'Context staging card cs-'
 const truncation = 'Output was truncated'
 const digest = value => createHash('sha256').update(value).digest('hex')
 const reportPrefix = 'STAGING-REFERENCE '
+const dedupFindings = ['First task confirmed stable records.', 'Second task found consistent temperatures.']
+const savedIds = request => request.messages.filter(message => message.role === 'tool')
+  .map(message => /^Saved output (cs-[a-f0-9-]+)\.$/.exec(message.content)?.[1]).filter(Boolean)
 const inspectProgram = 'const item = await tools.staging_fixture({}); inspect(item.visible);'
 const stageProgram = "var stagingId = null; try { const result = await tools.context_staging_stage({ conclusion: 'The fixture contains temperature records.' }); stagingId = result.id; inspect(result); } catch (e) { inspect(e.message); }"
 const readProgram = 'if (stagingId) inspect(await tools.context_staging_read({ id: stagingId })); else inspect("baseline");'
@@ -144,6 +150,12 @@ function fakeResponse(response, step, requests, probe, summary, programs) {
     args = step === 1 ? { conclusion: 'The fixture confirms temperature records.' } : step === 4 || step === 6 ? { id: savedId } : {}
   }
   let calls = name ? [[name, args]] : []
+  if (dedup) {
+    const steps = programs ?? dedupFindings.flatMap((conclusion, index) => [
+      ['staging_fixture', {}], ['context_staging_stage', { task: `task-${index}`, conclusion }],
+    ])
+    calls = steps.slice(step, step + 1)
+  }
   if (phase) {
     const program = (programs ?? (autoStage ? autoPrograms : phasePrograms))[step]
     calls = program ? [['run_code', { code: program, description: 'Run phase acceptance step' }]] : []
@@ -171,6 +183,8 @@ async function run(group, enabled, failSave = false) {
   let resumeStarted
   let resumeToFirstRequestMs
   let conversationSteps = 0
+  const storageSizes = []
+  const snapshotPath = join(root, group, 'home', 'storages', 'context-staging', 'snapshots.sqlite')
   const server = createServer(async (request, response) => {
     try {
       if (resumeStarted !== undefined) resumeToFirstRequestMs ??= performance.now() - resumeStarted
@@ -182,6 +196,10 @@ async function run(group, enabled, failSave = false) {
       const data = JSON.parse(bytes)
       assert.equal(data.model, model)
       requests.push(data)
+      if (dedup) storageSizes.push(await stat(snapshotPath).then(info => info.size, error => {
+        if (error.code !== 'ENOENT') throw error
+        return 0
+      }))
       const summary = nativeHandoff && JSON.stringify(data.messages.at(-1)?.content).includes('Output only the checkpoint text')
       if (!real) {
         const step = summary ? -1 : resumePrograms ? requests.length - 1 - resumeRequestIndex : conversationSteps++
@@ -265,7 +283,7 @@ async function run(group, enabled, failSave = false) {
     const elapsedMs = Math.round(performance.now() - started)
     let resumeCode
     let resumeError
-    if ((references && !failSave) || ((nativeHandoff || mergeCards) && enabled) || autoStage) {
+    if ((references && !failSave) || ((nativeHandoff || mergeCards) && enabled) || autoStage || dedup) {
       assert.equal(code, 0, stderr || stdout)
       const { sessionId } = JSON.parse(stdout.split('\n').find(line => line.startsWith('{"type":"session"')) ?? '{}')
       assert(sessionId, 'First run did not publish a Session ID')
@@ -287,6 +305,15 @@ async function run(group, enabled, failSave = false) {
         assert(savedId, 'The original result was never saved')
         resumePrompt = `Call context_staging_read with id ${savedId}, then reply only DONE. Do not quote the recovered text.`
       }
+      if (dedup) {
+        const ids = savedIds(requests.at(-1))
+        assert.equal(new Set(ids).size, 2)
+        resumePrograms = ids.flatMap(id => [
+          ['context_staging_read', { id, view: 'card' }],
+          ['context_staging_read', { id, view: 'evidence' }],
+        ])
+        resumeRequestIndex = requests.length
+      }
       resumeStarted = performance.now()
       const resumed = spawn(node, [cli, '--profile', 'headless', '--patch', patch, '--json', '--session-id', sessionId, resumePrompt], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000 })
       let resumedOut = ''
@@ -299,6 +326,21 @@ async function run(group, enabled, failSave = false) {
       await writeFile(join(root, group, 'reopened.jsonl'), resumedOut)
       await writeFile(join(root, group, 'reopened-stderr.txt'), resumedError)
       console.log(JSON.stringify({ group, resumeCode, history, resumeToFirstRequestMs }))
+      if (dedup) {
+        assert.equal(reopenedCode, 0, resumeError)
+        resumePrograms = resumePrograms.filter(([, { view }]) => view === 'evidence')
+          .map(([tool, { id }]) => [tool, { id }])
+        resumeRequestIndex = requests.length
+        const foreign = spawn(node, [cli, '--profile', 'headless', '--patch', patch, '--json', resumePrompt], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000 })
+        let foreignOut = ''
+        let foreignError = ''
+        foreign.stdout.setEncoding('utf8').on('data', text => { foreignOut += text })
+        foreign.stderr.setEncoding('utf8').on('data', text => { foreignError += text })
+        const [foreignCode] = await once(foreign, 'close')
+        assert.equal(foreignCode, 0, foreignError)
+        const foreignSession = JSON.parse(foreignOut.split('\n').find(line => line.startsWith('{"type":"session"')) ?? '{}')
+        assert(foreignSession.sessionId && foreignSession.sessionId !== sessionId)
+      }
     }
     await writeFile(join(root, group, 'stdout.jsonl'), stdout)
     await writeFile(join(root, group, 'stderr.txt'), stderr)
@@ -310,20 +352,39 @@ async function run(group, enabled, failSave = false) {
     if (resumeCode !== undefined) assert.equal(resumeCode, 0, resumeError)
     if (phase) assert(!stdout.includes('sandbox-unavailable'), 'Built-in PTC could not start its nested sandbox')
     if (enabled && !failSave) await access(join(home, 'storages', 'context-staging', 'snapshots.sqlite'))
-    return { requests, responses, elapsedMs }
+    return { requests, responses, elapsedMs, storageSizes }
   } finally {
     server.closeAllConnections()
     await new Promise(resolve => server.close(resolve))
   }
 }
 
-const off = mergeCards ? undefined : await run('off', false)
+const off = mergeCards || dedup ? undefined : await run('off', false)
 const on = await run('on', true)
-const failed = !nativeHandoff && !real && !multiRange && !mergeCards && !autoStage && (native || phase) ? await run('save-failure', true, true) : undefined
+const failed = !dedup && !nativeHandoff && !real && !multiRange && !mergeCards && !autoStage && (native || phase) ? await run('save-failure', true, true) : undefined
 const body = (group, index) => JSON.stringify(group.requests[index].messages)
 const toolMessages = request => request.messages.filter(message => message.role === 'tool')
 const toolCalls = request => request.messages.flatMap(message => message.tool_calls ?? [])
 const results = request => toolMessages(request).map(message => message.content)
+if (dedup) {
+  const sources = [1, 3].map(index => toolMessages(on.requests[index]).at(-1))
+  const originalText = sources[0].content
+  assert.equal(sources[1].content, originalText)
+  const ids = savedIds(on.requests[4])
+  for (const [index, id] of ids.entries()) {
+    const request = on.requests[6 + index * 2]
+    assert(toolMessages(request).at(-1).content.includes(dedupFindings[index]))
+    assert.equal(toolMessages(on.requests[7 + index * 2]).at(-1).content, originalText)
+    const replacement = toolMessages(on.requests[4]).find(message => message.tool_call_id === sources[index].tool_call_id)
+    assert(replacement?.content.startsWith(`Context staging card ${id}\n${dedupFindings[index]}`))
+  }
+  assert(results(on.requests.at(-1)).filter(text => text.includes('Saved output ID not found in this session')).length === 2)
+  const secondCardBytes = on.storageSizes[4] - on.storageSizes[2]
+  const bodyBytes = Buffer.byteLength(originalText)
+  assert(secondCardBytes < bodyBytes)
+  console.log(JSON.stringify({ dedup, readbacks: ids.length, crossSessionRejections: 2, bodyBytes, secondCardBytes }))
+  process.exit(0)
+}
 if (nativeHandoff) {
   const checkpoint = 'automatically generated checkpoint condensing an earlier span'
   const hint = 'Context Staging history remains available.'

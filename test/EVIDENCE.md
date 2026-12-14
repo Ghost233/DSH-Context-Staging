@@ -253,3 +253,21 @@
 | `node test/acceptance.js --pressure-check` | 0 | `.acceptance-TJFNo0`，两组各 6 次请求，持续越线期间仅首次提交 |
 | `node test/acceptance.js --native --native-handoff` | 0 | `.acceptance-pBseqb`，关闭组 6 次及开启组 9 次请求，单条历史提示及重开回读通过 |
 | `node test/acceptance.js --auto-stage` | 0 | `.acceptance-AxxVUi`，两组各 5 次请求。重开的首个请求为 48,329 → 39,789 消息字节，已确认结论只出现一次，未决范围仍在 |
+
+## #10 同源独立卡片与会话内原文去重
+
+基准 `ceb06ef`，隔离 DSH `0.3.0-rc.1`，外层 `workspace-write`。脚本化宿主验收使用环回应答和合成数据。批量与压力回归仅在各自的临时测试仓库中初始化 Git。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="independent cards share" test/staging.test.js` 红轮 | 1 | 第二张卡重复写入相同正文，SQLite 文件增加 155,648 B |
+| `node --test --test-name-pattern="independent cards share" test/staging.test.js` 绿轮及 `npm test` | 0 | 35 项通过。155,765 B 的自有展示快照被单卡和阶段卡引用，第二张卡增加 0 B。仅正文变化及不同会话的相同正文均分别增加 155,648 B。重开后验证独立 ID、不同结论、源事件号和逐字回读。原 Session 事件缺失时报错，即使已有相同的自有副本 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-I3qesa`，隔离宿主共 13 次请求。两条 7,340 B 的相同可靠原事件分别替换并保留调用归属，第二卡文件增量 0 B。重开后回读两份正文及两条结论，同工作区的新会话通过两张卡 ID 回读均被拒绝 |
+| `node test/acceptance.js --native --session-reference` | 0 | `.acceptance-LkIKY5`，官方裁剪、插件替换、重开定点回读和保存失败保留原文通过 |
+| `node test/spill-acceptance.js` | 0 | `.acceptance-3fbAJL`，六组成功退出。官方临时文件过期后，原事件和旧 SQLite 预览对照在同一会话重开后均可回读 |
+| `node test/acceptance.js --batch` | 0 | `.acceptance-SX6swF`，两组各 6 次请求，两个任务分别回读 |
+| `node test/acceptance.js --merge-cards` | 0 | `.acceptance-PfyLMY`，共 13 次请求，父卡和子卡重开后可追溯 |
+| `node test/acceptance.js --pressure-check` | 0 | `.acceptance-1VxvMc`，两组各 6 次请求，持续越线期间只在首次越线时提交 |
+| `node test/acceptance.js --real --native` | 1 | `.acceptance-XfTIxU/off`，本地 `gmd/summarymodel` 清单预检通过。关闭组第一条请求返回 HTTP 200，第二条发生 `UND_ERR_SOCKET`，隔离宿主退出 1。启用组尚未启动，未获真实推理对照 |
+
+空间增量为 SQLite 文件大小差，受页分配影响。安装态宿主覆盖可靠 Session 引用路径。需要复制的文本投影由单元夹具模拟，使用真实 SQLite 文件和公开工具入口进行读写。本轮推理只访问本地环回 GMD，脚本化响应器不执行模型推理。
