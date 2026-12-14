@@ -254,6 +254,32 @@
 | `node test/acceptance.js --native --native-handoff` | 0 | `.acceptance-pBseqb`，关闭组 6 次及开启组 9 次请求，单条历史提示及重开回读通过 |
 | `node test/acceptance.js --auto-stage` | 0 | `.acceptance-AxxVUi`，两组各 5 次请求。重开的首个请求为 48,329 → 39,789 消息字节，已确认结论只出现一次，未决范围仍在 |
 
+## Issue #13 新消息或停止时安全取消
+
+分支 `issue/13-safe-cancel`，基准 `ceb06ef`。本轮在 DSH `0.3.0-rc.2`、Node `24.22.3` 及普通 `workspace-write` 下运行，沿用临时 headless overlay 和合成材料。版本声明覆盖已有验收记录的 `0.3.0-rc.1` 与本轮实测的 `0.3.0-rc.2`。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern "queued input cancels" test/staging.test.js` | 先 1 后 0 | 基线在消息进入收件箱时仍替换单项。修复后原文继续可用，后续可重新提交 |
+| `node --test --test-name-pattern "after batch snapshots|pressure yields to native" test/staging.test.js` | 红轮 1 | 基线在晚到的新消息和原生替换前先提交批次，遮蔽了应由宿主保留的位置 |
+| `npm test` | 0 | 40 项全通过，含实际工具注册和 Session 投影。覆盖收件箱新消息、批次保存后取消并以同 ID 重试、压力让行、自然结束遇停止、配置重载、会话停用、合并前重新核对展示及既有回归 |
+| `node test/acceptance.js --safe-cancel` | 0 | `.acceptance-bvrrLU`。6 条隔离宿主出站请求。快照前观察到 0 张归档、0 次替换，保存后 1 张归档、0 次替换，重试提交后 1 张归档、1 次替换。每个检查点源工具累计执行 1 次 |
+| `node test/acceptance.js --safe-cancel-stop` | 0 | `.acceptance-4rXjje`。6 条出站请求，宿主记下 `turn/end` 已中断，原因为 `user`。停止后原文继续出站，随后重试只替换一次，源工具只执行一次 |
+| `node test/acceptance.js --safe-cancel-prune` | 0 | `.acceptance-ZMpy5N`。5 条出站请求。插件保存后官方结果裁剪实际替换 1 次，后续仍出站官方预览，插件卡片未替换该预览，原归档按 ID 可读取 |
+| `node test/acceptance.js --safe-cancel --real` | 0 | `.acceptance-qOw6eQ`。本地 GMD `summarymodel` 六次 HTTP 200，三处中断检查、相同归档 ID、单次源工具执行及逐字回读通过 |
+| `node test/acceptance.js --batch`、`--pressure-check`、`--native --native-handoff` | 0 | `.acceptance-jPaUvR`、`.acceptance-IGIrdK`、`.acceptance-Uziq2Q`。跨门槛批量、提前压力检查及原生摘要后的重开回读通过 |
+| `node test/acceptance.js --auto-stage`、`--phase`、`--merge-cards` | 0 | `.acceptance-Hkh7n7`、`.acceptance-3QaJAC`、`.acceptance-Tqt81t`。正常完成复用、保存失败保留原文、合并及重开回读通过 |
+| `node test/acceptance.js --multi-range`、`--multi-range --multi-range-prune`、`--retain-lines` | 0 | `.acceptance-6fYSrN`、`.acceptance-ubXzav`、`.acceptance-3Dh7pU`。独立区间、原生裁剪共存和逐行保留通过 |
+| `node test/acceptance.js --native`、`node test/acceptance.js`、`node test/acceptance.js --native --session-reference`、`--native --session-reference --history=10000` | 0 | `.acceptance-081MbY`、`.acceptance-PxKtLH`、`.acceptance-N7Z1fj`、`.acceptance-pWdICw`。既有单项入口和原始会话引用回读通过 |
+| `node test/spill-acceptance.js`、`node test/spill-acceptance.js --ranged` | 0 | `.acceptance-2KBykH`、`.acceptance-UENf66`。官方 Spill、失败隔离、过期后重开及局部回读通过 |
+| `node --check` 校验 `index.js`、`test/acceptance.js`、`test/fixture.js`、`test/staging.test.js` | 0 | 四份脚本语法通过 |
+
+三项新增隔离案例实际安装和宿主进程均退出 `0`。回读逐字匹配首次发送给模型的 7,340 字节，合成文本 SHA-256 为 `6d9645221045211467b10c3ca7ab8b44ce2cf454f90c4eb42541cd9c70dfdfb8`。三个案例使用脚本化环回应答，验证实际 DSH 工具、Session 事件和出站投影。未调用嵌入服务。
+
+真实推理在请求前核实 `summarymodel` 由本地 GMD 提供，转发固定至 `127.0.0.1:54841/v1`，拒绝重定向。第五次请求中的原工具结果已替换为同 ID 的卡片，第六次请求逐字包含回读原文。输入从第四次的 10,464 Token 降到第五次的 8,396 Token。两次请求间包含正常工具回执和新消息，不作为独立压缩收益基准。真实捕获完成前的最后两处实现收尾仅涉及插件重载清除内存引用及原生替换后清理归档重试记录，三项脚本化隔离案例均用收尾后的源码复跑。
+
+简化核查复用 `Session.readEvents`、`deriveEventMessage`、`surface.nodes`、`contentGeneration` 及原有 `Session.append` 批次。取消后通过原有快照主键复用归档，只在重试位置发生变化时更新位置元数据。无需迁移。合并推荐定点验证实际卡片正文，避免把未提交快照的预计事件位置解释成当前卡片。
+
 # Issue #12 工作区继承与停用回读
 
 基准 `ceb06ef`，分支 `issue/12-workspace-inherit`，DSH `0.3.0-rc.1`，外层文件权限为 `workspace-write`。验收复用隔离 headless profile 和合成工具输出。
@@ -435,3 +461,43 @@ Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过
 | `node --check index.js`、`node --check client.js`、`node --check test/acceptance.js`、`node --check test/staging.test.js` | 0 | 语法检查通过 |
 
 本轮隔离回归全部使用脚本化环回响应器与合成夹具，未调用真实推理或嵌入服务，未修改日常环境。真实模型对照本轮未重跑；关闭压缩后的纠正写入与显式查询/回读由公开工具入口与隔离 SQLite 夹具核对。合并冲突仅通过工作树文件解决，未操作 Git 元数据、未提交推送。
+
+## PR #40 整合 origin/main 复验（#13 安全取消）
+
+在 issue/13-safe-cancel 工作树解决 README.md、index.js、test/EVIDENCE.md、test/acceptance.js、test/fixture.js 与 test/staging.test.js 的合并冲突，整合 origin/main 的去重快照、旧快照复核与纠正、存储占用、手动清理、跨水位回收、额度暂停和工作区生命周期。保留 #13 的提交前检查、异步保存后让出宿主并复核、已保存证据复用及普通消息/停止/停用/归档取消。重试沿用快照主键，持久化记录只更新替换位置，保留主线的去重正文与释放标记；删除卡片或会话时同步释放会话内暂存状态，避免迟到重试重新创建已清理资料。仅修改工作树文件，未操作 Git 元数据、未提交推送。
+
+| 命令或操作 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `npm test` | 0 | 72 项全部通过（含新增 4 项合并回归），安装态注册、工作区继承、去重、清理、额度暂停与安全取消共同通过 |
+| 新增回归红轮：临时关闭已保存记录保留及批次让出后的提交前复核 | 1 | 3 项新增回归失败（late retry after evidence cleanup、canceled batch retry、archiving a saved batch），证明测试能检出复活证据、重复写入和归档后误提交 |
+| 新增回归绿轮：`node --test --test-name-pattern='late retry after evidence cleanup|canceled batch retry reuses|archiving a saved batch cancels' test/staging.test.js` | 0 | 3 项通过。释放展示原文后的迟到重试保留缺失标记且不重建正文；取消批次重试复用同 ID 与单个去重正文，占用字节不变；归档时已保存批次不提交，额度回收后无残留正文 |
+| 卡片清理红轮：临时仅在删除整个会话时释放状态 | 1 | `late retry after deleting a saved card cannot recreate its evidence` 报 `Missing expected rejection`，重试重建了已删除卡片及自有快照正文 |
+| 卡片清理绿轮：同一测试 | 0 | 删除卡片后释放会话暂存状态，迟到重试被拒绝，快照与正文计数均为 0，占用为 0 |
+| `node test/acceptance.js --safe-cancel` | 0 | `.acceptance-6Uuwrr/on`。6 条出站请求；快照前 0 张归档、0 次替换，保存后 1 张归档、0 次替换，重试提交后 1 张归档、1 次替换；源工具累计执行 1 次，回读 SHA-256 `6d9645221045211467b10c3ca7ab8b44ce2cf454f90c4eb42541cd9c70dfdfb8` |
+| `node test/acceptance.js --safe-cancel-stop` | 0 | `.acceptance-cBo8kZ/on`。6 条出站请求，停止后原文继续出站，随后重试只替换一次，源工具执行一次，回读摘要相同 |
+| `node test/acceptance.js --safe-cancel-prune` | 0 | `.acceptance-1P5Pru/on`。5 条出站请求，插件保存后官方裁剪优先替换 1 次，插件不覆盖官方预览，已保存归档按 ID 可读 |
+| `node test/acceptance.js --native --workspace-lifecycle` | 0 | `.acceptance-5CWSDF`。关闭对照 4 请求，工作区开启组 10 请求；停用重开 4 请求、重新开启重开 2 请求，同会话同 ID 回读一致，重开不追溯历史输出 |
+| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-KOs4wq/on`。13 条脚本请求，`unchanged`、`changed`、`corrected` 全部保持，旧卡逐字回读并附纠正提示 |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-P18rDv`。`expand` 17 次、`release` 5+10 次脚本请求；超额暂停、只读回读、扩额与释放资料后同进程恢复，通知序列保持 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-k8RsNe/on`。31 次请求；未认证 401、运行中删除 409、释放 67 B 自有快照、保留 567 B 卡片资料，重开提示缺失原文与缺失卡片且宿主历史保留 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-mqpVJm/on`。13 次请求，两条 7,340 B 同源结果分别回读，第二卡文件增量 0 B，两次跨会话拒绝 |
+| `node --check index.js`、`node --check client.js`、`node --check test/acceptance.js`、`node --check test/staging.test.js` | 0 | 语法检查通过 |
+
+本轮验收全部使用脚本化环回响应器、合成夹具与隔离 headless DSH，未调用真实推理或嵌入服务，未修改日常环境。真实模型 `--real` 对照本轮未重跑；本地推理与嵌入路由可用性未验证。
+
+### 保存后取消的存储水位检查补丁
+
+复核发现单卡、批次和父卡在保存成功并让出宿主后，如因新消息、停止或表面变化取消提前返回，未执行保存后的水位检查，80%/90%/95% 通知与自动回收可能遗漏。已在三处取消分支同步执行 `runStorageCheck()`，并为 `runStorageCheck`/`checkStorage` 增加卸载保护（`!active` 时不访问数据库）；成功路径保持最终复核后直接同步 `append`，再执行检查，不在最终复核与 `append` 之间新增异步空隙。
+
+| 命令或操作 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| 新增三处取消水位回归红轮：`canceling a saved single card`、`canceling a saved batch`、`canceling a saved merge parent` | 1 | 3 项全部失败：实际通知均为 `[]`，期望分别为 `warning-low/warning-high`、含 `reclaim`、`warning-low/warning-high`，复现取消后漏掉水位检查 |
+| 同一三项回归绿轮 | 0 | 3 项通过。单卡取消跨 80/90 发出两类提醒且无回收，卡片与已保存展示原文仍可读；批次取消跨 95 触发回收尝试并记录 `reclaim`，运行中会话证据受保护、无回收动作、无暂停；父卡取消跨 80/90 发出提醒，父卡可读且子卡证据保留 |
+| `npm test` | 0 | 75 项全部通过（新增 3 项水位回归），既有 72 项回归无退化 |
+| `node test/acceptance.js --safe-cancel` | 0 | `.acceptance-T09StB/on`。6 条请求；源工具 1 次，保存后取消不替换，重试只替换 1 次，回读 7,340 B 摘要 `6d9645221045211467b10c3ca7ab8b44ce2cf454f90c4eb42541cd9c70dfdfb8` |
+| `node test/acceptance.js --safe-cancel-stop` | 0 | `.acceptance-e6ej6G/on`。6 条请求；停止后原文继续，重试替换 1 次，源工具 1 次，回读摘要相同 |
+| `node test/acceptance.js --safe-cancel-prune` | 0 | `.acceptance-1Y1Hvk/on`。5 条请求；原生裁剪优先 1 次，插件不覆盖官方预览，归档按 ID 可读 |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-2IGUYg`。`expand`/`release` 脚本请求均退出 0；超额暂停、回读、扩额与释放恢复、通知序列保持 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-KrpLWb`。三段隔离进程退出 0；默认额度、跨线通知、归档回收 255 B、运行会话保留、自定义顺序与恢复默认、官方哨兵不变 |
+
+补丁后复跑全部使用脚本化环回响应器、合成夹具与隔离 headless DSH，未调用真实推理或嵌入服务，未修改日常环境；未操作 Git 元数据、未暂存、未提交推送。

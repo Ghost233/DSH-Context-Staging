@@ -71,22 +71,23 @@ function fixture(t, config = {}) {
   const session = {
     id: 'session-one',
     seq: 20,
-    surface: { nodes: [event.seq] },
+    surface: { nodes: [event.seq], contentGeneration: 0 },
     async readEvents() { return [event] },
     deriveEventMessage: value => value.data.message,
     append(inputs) {
       assert.equal(inputs[1][0], 'tool/result')
       assert.deepEqual(inputs[1][2], { surfaceOp: { op: 'replace', startSeq: 17, endSeq: 17 }, sourceEventSeqs: [17] })
       this.surface.nodes = [21]
+      this.surface.contentGeneration++
       listeners.get('session/event')(this, { seq: 21, type: 'tool/result', ...inputs[1][2], data: inputs[1][1] })
     },
   }
   sessionMap.set(session.id, session)
   agentMap.set(session.id, agent)
   const observe = value => listeners.get('session/event')?.(session, value)
-  const stage = (args = {}, owner = session) => tools.get('context_staging_stage').execute(
+  const stage = (args = {}, owner = session, signal = new AbortController().signal) => tools.get('context_staging_stage').execute(
     { conclusion: 'The fixture confirms the expected shape.', ...args },
-    { agent: { session: owner }, signal: new AbortController().signal },
+    { agent: { session: owner }, signal },
   )
   const read = (id, owner = session, selection, view) => tools.get('context_staging_read').execute(
     { id, selection, view }, { agent: { session: owner } },
@@ -147,11 +148,12 @@ function fixture(t, config = {}) {
     }
     const projected = [{ type: 'text', text: `  projected ${original[0].text}` }, original[1]]
     const extra = {
-      id, seq: 20, surface: { nodes: [17] },
+      id, seq: 20, surface: { nodes: [17], contentGeneration: 0 },
       async readEvents() { return [extraEvent] },
       deriveEventMessage: value => ownDisplay ? { ...value.data.message, content: projected } : value.data.message,
       append(inputs) {
         this.surface.nodes = [21]
+        this.surface.contentGeneration++
         listeners.get('session/event')(this, { seq: 21, type: 'tool/result', ...inputs[1][2], data: inputs[1][1] })
       },
     }
@@ -169,7 +171,10 @@ function fixture(t, config = {}) {
     }
     return controller
   }
-  return { session, agent, stage, read, readCard, review, seen, observe, event, reopen, phase, merge, preStep, services, storage, quota, addSession, listeners, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath }
+  return { session, agent, stage, read, readCard, review, seen, observe, event, reopen, phase, merge, preStep, services, storage, quota, addSession, listeners, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath,
+    disposeSession: () => listeners.get('session/disposed')(session),
+    turnStopping: (turn, signal) => listeners.get('agent/turn-stopping')({ agent: { session }, turn, signal }),
+  }
 }
 
 test('Settings protects plugin data while the host agent is running', async t => {
@@ -283,6 +288,41 @@ test('a tool result remains live until a subsequent assistant message is committ
   assert.deepEqual(session.surface.nodes, [event.seq])
 })
 
+test('queued input cancels an in-flight single output without clearing the candidate', async t => {
+  const { session, stage, read, seen, observe, event } = fixture(t)
+  seen()
+  const pending = stage()
+  observe({ seq: 20, type: 'agent/inbox/spliced', data: { inserted: [{ role: 'user' }] } })
+  await assert.rejects(pending, /user message arrived/i)
+  assert.deepEqual(session.surface.nodes, [event.seq])
+  const { id } = await stage()
+  assert.deepEqual(await read(id), original)
+  await assert.rejects(stage(), /eligible/i)
+})
+
+test('stop, plugin reload and session disposal preserve the completed single snapshot', async t => {
+  for (const scenario of ['stop', 'reload', 'dispose']) {
+    const { session, stage, read, seen, reopen, disposeSession, meter, event } = fixture(t)
+    const controller = new AbortController()
+    const estimate = meter.estimateMessage
+    meter.estimateMessage = message => {
+      meter.estimateMessage = estimate
+      queueMicrotask(scenario === 'stop' ? () => controller.abort() : scenario === 'reload' ? () => reopen(true) : disposeSession)
+      return estimate(message)
+    }
+    seen()
+    let savedId
+    await assert.rejects(stage({}, session, controller.signal), error => {
+      savedId = error.message.match(/Saved output (cs-[a-f0-9-]+)/)?.[1]
+      return Boolean(savedId) && /stopped|no longer active/.test(error.message)
+    }, scenario)
+    assert.deepEqual(session.surface.nodes, [event.seq], scenario)
+    assert.deepEqual(await read(savedId), original, scenario)
+    if (scenario === 'stop') assert.equal((await stage()).id, savedId)
+    else await assert.rejects(stage(), /eligible/i)
+  }
+})
+
 test('a storage error keeps the original tool result on the request surface', async t => {
   const { session, stage, seen, event } = fixture(t, { snapshotPath: import.meta.dirname })
   seen()
@@ -370,6 +410,7 @@ function phaseFixture(t, config = { batchMinTokens: 1, batchMaxTokens: 1 }, cont
   const log = []
   session.seq = 0
   session.surface.nodes = []
+  session.surface.contentGeneration = 0
   session.readEvents = async (first, end) => log.slice(first, end)
   session.deriveEventMessage = event => event.data.message ?? event.data
   function append(type, data, meta = { surfaceOp: 'append' }) {
@@ -382,6 +423,7 @@ function phaseFixture(t, config = { batchMinTokens: 1, batchMaxTokens: 1 }, cont
       const end = session.surface.nodes.indexOf(endSeq)
       assert(start >= 0 && end >= start)
       session.surface.nodes.splice(start, end - start + 1, event.seq)
+      session.surface.contentGeneration++
     }
     observe(event)
     return event.seq
@@ -1118,6 +1160,7 @@ test('a normal turn end reuses an explicitly recorded conclusion for only its se
   append('turn/end', { turn: 1, reason: { kind: 'completed' } }, {})
   assert(session.surface.nodes.includes(settledResult))
   await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
   const [keptCall, keptResult, card, , , keptFinal] = session.surface.nodes
   assert.deepEqual([keptCall, keptResult, keptFinal], [undecided, undecidedResult, final])
   assert.equal(log[card].sourceEventSeqs.join(','), [settled, settledResult].join(','))
@@ -1143,6 +1186,7 @@ test('an explicit empty retention list keeps user constraints, failed operations
   assert.equal((await phase(args)).status, 'skipped')
   assert.equal((await phase({ ...args, retainSeqs: [] })).status, 'registered')
   append('turn/end', { turn: 1, reason: { kind: 'completed' } }, {})
+  await new Promise(resolve => setImmediate(resolve))
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(session.surface.nodes.slice(0, 3), [user, failure, failureResult])
   assert.match(log[session.surface.nodes[3]].data.content[0].text, /No files were changed. Checksum evidence: 7c643ea1./)
@@ -1170,6 +1214,27 @@ test('automatic staging skips ineligible turns and yields to native compaction',
     assert.equal(reads, 0, scenario)
     assert(session.surface.nodes.includes(endSeq), scenario)
   }
+})
+
+test('a stop after normal turn-end snapshot storage prevents automatic publication', async t => {
+  const { session, append, call, result, phase, turnStopping } = phaseFixture(t)
+  const controller = new AbortController()
+  append('turn/start', { turn: 1 }, {})
+  const startSeq = call('recorded')
+  const endSeq = result(startSeq, 'recorded')
+  call('record')
+  assert.equal((await phase({ action: 'record', ranges: [{ startSeq, endSeq }], conclusion: 'Confirmed.' })).status, 'registered')
+  const requestContext = session.requestContext
+  session.requestContext = () => {
+    queueMicrotask(() => controller.abort())
+    return requestContext()
+  }
+  turnStopping(1, controller.signal)
+  append('turn/end', { turn: 1, reason: { kind: 'completed' } }, {})
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  assert(controller.signal.aborted)
+  assert(session.surface.nodes.includes(endSeq))
 })
 
 function batchPhase(harness, name, netTokens) {
@@ -1368,6 +1433,66 @@ test('a user message during selected reads cancels that phase without counting i
   const second = batchPhase(harness, 'bravo', 1)
   assert.equal((await second.submit()).estimatedSaved, 1)
   assert(session.surface.nodes.includes(first.endSeq))
+})
+
+test('a message after batch snapshots are saved keeps evidence and revalidates candidates on retry', async t => {
+  const harness = phaseFixture(t, {})
+  const { append, log, merge, read, session } = harness
+  const first = batchPhase(harness, 'alpha', 1999)
+  const second = batchPhase(harness, 'bravo', 1)
+  assert.equal((await first.submit({ task: 'alpha' })).status, 'registered')
+  const requestContext = session.requestContext
+  session.requestContext = () => {
+    queueMicrotask(() => append('user/message', { role: 'user', content: [{ type: 'text', text: 'Keep this correction.' }] }))
+    return requestContext()
+  }
+  const canceled = await second.submit({ task: 'bravo' })
+  session.requestContext = requestContext
+  assert.equal(canceled.status, 'skipped')
+  assert.match(canceled.reason, /user message arrived/)
+  assert.equal(canceled.savedIds.length, 2)
+  assert(session.surface.nodes.includes(first.endSeq))
+  assert(session.surface.nodes.includes(second.endSeq))
+  assert.match(JSON.stringify(await read(canceled.savedIds[0])), /CODE-alpha/)
+  assert.deepEqual((await merge({ action: 'recommend', task: 'alpha' })).candidates, [])
+  const committed = await second.submit({ task: 'bravo' })
+  assert.equal(committed.status, 'committed')
+  assert.deepEqual(committed.committed.slice(0, 2).map(item => item.id), canceled.savedIds)
+  append('user/message', { role: 'user', content: [{ type: 'text', text: 'Continue after commit.' }] })
+  assert.equal(log.filter(event => event.data.source?.kind === 'context-staging').length, 2)
+  assert.equal((await first.submit()).status, 'skipped')
+  assert.deepEqual((await merge({ action: 'recommend', task: 'alpha' })).candidates, [{ id: canceled.savedIds[0] }])
+})
+
+test('pressure yields to native replacement after saving and retains independent candidates', async t => {
+  const harness = pressureFixture(t)
+  const { append, log, meter, preStep, pressure, read, session } = harness
+  const first = batchPhase(harness, 'alpha', 1000)
+  const second = batchPhase(harness, 'bravo', 500)
+  assert.equal((await first.submit()).status, 'registered')
+  assert.equal((await second.submit()).status, 'registered')
+  pressure(560)
+  const measure = meter.measure
+  let nativeSeq
+  meter.measure = () => {
+    queueMicrotask(() => {
+      nativeSeq = append('tool/result', { message: { role: 'tool', content: [{ type: 'text', text: 'Native preview' }] } }, {
+        surfaceOp: { op: 'replace', startSeq: first.endSeq, endSeq: first.endSeq }, sourceEventSeqs: [first.endSeq],
+      })
+    })
+    return measure()
+  }
+  await preStep()
+  meter.measure = measure
+  assert(session.surface.nodes.includes(nativeSeq))
+  assert(session.surface.nodes.includes(second.endSeq))
+  assert.equal(log.filter(event => event.data.source?.kind === 'context-staging').length, 0)
+  await preStep()
+  const cards = log.filter(event => event.data.source?.kind === 'context-staging')
+  assert.equal(cards.length, 1)
+  const id = cards[0].data.id.match(/^cs-[a-f0-9-]{36}/)[0]
+  assert.match(JSON.stringify(await read(id)), /CODE-bravo/)
+  assert(session.surface.nodes.includes(nativeSeq))
 })
 
 test('a later explicit retention protects an earlier queued phase source', async t => {
@@ -1613,6 +1738,40 @@ test('merging individual tool-result cards keeps their initiating calls paired',
     assert.doesNotMatch(JSON.stringify(outgoing), /Finding for left-result|Finding for right-result/)
     assert.equal((JSON.stringify(outgoing).match(/Both results agree/g) ?? []).length, 1)
   }
+})
+
+test('a projected merge child changing after save leaves the parent recoverable and children live', async t => {
+  const harness = phaseFixture(t)
+  const { session, phase, merge, meter, read } = harness
+  const childIds = []
+  for (const name of ['alpha', 'bravo']) {
+    const { startSeq, endSeq } = batchPhase(harness, name, 800)
+    const receipt = await phase({ action: 'submit', startSeq, endSeq, retainSeqs: [], task: 'same',
+      conclusion: `The fixture confirmed ${name} and all of the underlying checks. `.repeat(4) })
+    childIds.push(receipt.committed[0].id)
+  }
+  const childSeq = session.surface.nodes[0]
+  const before = [...session.surface.nodes]
+  const derive = session.deriveEventMessage
+  const estimate = meter.estimateMessage
+  meter.estimateMessage = message => {
+    meter.estimateMessage = estimate
+    queueMicrotask(() => {
+      session.deriveEventMessage = event => event.seq === childSeq
+        ? { ...derive(event), content: [{ type: 'text', text: 'Native projection changed.' }] } : derive(event)
+    })
+    return estimate(message)
+  }
+  const args = { action: 'submit', childIds, conclusion: 'Both local checks passed.' }
+  let savedId
+  await assert.rejects(merge(args), error => {
+    savedId = error.message.match(/Saved parent (cs-[a-f0-9-]+)/)?.[1]
+    return Boolean(savedId) && /surface changed/.test(error.message)
+  })
+  assert.deepEqual(session.surface.nodes, before)
+  assert.match(JSON.stringify(await read(savedId)), /Both local checks passed/)
+  session.deriveEventMessage = derive
+  assert.equal((await merge(args)).id, savedId)
 })
 
 test('stage retains exact displayed block lines alongside the conclusion and reads them after reopening', async t => {
@@ -2033,4 +2192,304 @@ test('pressure-triggered commits do not replace sources while storage is paused'
   await preStep()
   assert(session.surface.nodes.includes(first.endSeq))
   assert(!session.surface.nodes.includes(second.endSeq))
+})
+
+test('late retry after evidence cleanup cannot recreate released display evidence', async t => {
+  const harness = phaseFixture(t)
+  const { session, stage, result, call, read, readCard, storage, meter, snapshotPath } = harness
+  const sourceSeq = result(call('before'), 'before', false, [{ type: 'text', text: 'raw historical result' }])
+  const derive = session.deriveEventMessage
+  const owned = [{ type: 'text', text: `  owned display ${'detailed evidence '.repeat(80)}` }]
+  session.deriveEventMessage = event => event.seq === sourceSeq && event.surfaceOp === 'append'
+    ? { ...derive(event), content: owned } : derive(event)
+  call('stage')
+  const controller = new AbortController()
+  const estimate = meter.estimateMessage
+  let scheduled = false
+  meter.estimateMessage = message => {
+    if (!scheduled) {
+      scheduled = true
+      queueMicrotask(async () => {
+        const released = await storage('DELETE', `?sessionId=${session.id}&scope=evidence`, { 'x-context-staging-confirm': 'delete-evidence' })
+        assert.equal(released.status, 200)
+        controller.abort()
+      })
+    }
+    return estimate(message)
+  }
+  let savedId
+  await assert.rejects(stage({ sourceSeq, conclusion: 'The owned display was summarized.' }, session, controller.signal), error => {
+    savedId = error.message.match(/Saved output (cs-[a-f0-9-]+)/)?.[1]
+    return Boolean(savedId) && /stopped/i.test(error.message)
+  })
+  meter.estimateMessage = estimate
+  assert.equal((await storage()).body.sessions[0].snapshotBytes, 0)
+  assert(session.surface.nodes.includes(sourceSeq))
+  await assert.rejects(read(savedId), /original display snapshot is missing/i)
+  assert.match((await readCard(savedId))[0].text, /The owned display was summarized/)
+  const retried = await stage({ sourceSeq, conclusion: 'The owned display was summarized.' })
+  assert.equal(retried.id, savedId)
+  await assert.rejects(read(savedId), /original display snapshot is missing/i)
+  const bodies = new DatabaseSync(snapshotPath)
+  try {
+    assert.equal(bodies.prepare('SELECT count(*) AS count FROM snapshot_bodies WHERE session_id = ?').get(session.id).count, 0)
+  } finally { bodies.close() }
+  assert.equal((await storage()).body.sessions[0].snapshotBytes, 0)
+})
+
+test('late retry after deleting a saved card cannot recreate its evidence', async t => {
+  const harness = phaseFixture(t)
+  const { session, stage, result, call, read, storage, meter, snapshotPath } = harness
+  const sourceSeq = result(call('before'), 'before', false, [{ type: 'text', text: 'raw historical result' }])
+  const derive = session.deriveEventMessage
+  const owned = [{ type: 'text', text: `  owned display ${'deleted evidence '.repeat(80)}` }]
+  session.deriveEventMessage = event => event.seq === sourceSeq && event.surfaceOp === 'append'
+    ? { ...derive(event), content: owned } : derive(event)
+  call('stage')
+  const controller = new AbortController()
+  const estimate = meter.estimateMessage
+  let scheduled = false
+  meter.estimateMessage = message => {
+    if (!scheduled) {
+      scheduled = true
+      queueMicrotask(async () => {
+        const probe = new DatabaseSync(snapshotPath, { readOnly: true })
+        let cardId
+        try {
+          cardId = probe.prepare('SELECT id FROM snapshots WHERE session_id = ?').get(session.id).id
+        } finally { probe.close() }
+        const deleted = await storage('DELETE', `?sessionId=${session.id}&scope=card&cardId=${cardId}`, { 'x-context-staging-confirm': 'delete-card' })
+        assert.equal(deleted.status, 200)
+        controller.abort()
+      })
+    }
+    return estimate(message)
+  }
+  let savedId
+  await assert.rejects(stage({ sourceSeq, conclusion: 'The deleted display was summarized.' }, session, controller.signal), error => {
+    savedId = error.message.match(/Saved output (cs-[a-f0-9-]+)/)?.[1]
+    return Boolean(savedId) && /stopped|released/i.test(error.message)
+  })
+  meter.estimateMessage = estimate
+  assert.deepEqual((await storage()).body, { totalBytes: 0, sessions: [] })
+  await assert.rejects(read(savedId), /historical card may have been deleted/i)
+  await assert.rejects(stage({ sourceSeq, conclusion: 'The deleted display was summarized.' }), /eligible/i)
+  assert.deepEqual((await storage()).body, { totalBytes: 0, sessions: [] })
+  const bodies = new DatabaseSync(snapshotPath, { readOnly: true })
+  try {
+    assert.equal(bodies.prepare('SELECT count(*) AS count FROM snapshots WHERE session_id = ?').get(session.id).count, 0)
+    assert.equal(bodies.prepare('SELECT count(*) AS count FROM snapshot_bodies WHERE session_id = ?').get(session.id).count, 0)
+  } finally { bodies.close() }
+})
+
+test('canceled batch retry reuses snapshot body and keeps storage accounting stable', async t => {
+  const harness = phaseFixture(t)
+  const { session, append, storage, snapshotPath, read } = harness
+  const first = batchPhase(harness, 'alpha', 1)
+  const derive = session.deriveEventMessage
+  const owned = [{ type: 'text', text: `  owned display ${'evidence '.repeat(100)}` }]
+  session.deriveEventMessage = event => event.seq === first.endSeq && event.surfaceOp === 'append'
+    ? { ...derive(event), content: owned } : derive(event)
+  const requestContext = session.requestContext
+  let fired = false
+  session.requestContext = () => {
+    if (!fired) {
+      fired = true
+      queueMicrotask(() => append('user/message', { role: 'user', content: [{ type: 'text', text: 'Keep this correction.' }] }))
+    }
+    return requestContext()
+  }
+  const canceled = await first.submit({ task: 'alpha' })
+  session.requestContext = requestContext
+  assert.equal(canceled.status, 'skipped')
+  assert.match(canceled.reason, /user message arrived/)
+  assert.equal(canceled.savedIds.length, 1)
+  assert(session.surface.nodes.includes(first.endSeq))
+  const before = (await storage()).body
+  const bodiesBefore = new DatabaseSync(snapshotPath)
+  assert.equal(bodiesBefore.prepare('SELECT count(*) AS count FROM snapshot_bodies WHERE session_id = ?').get(session.id).count, 1)
+  bodiesBefore.close()
+  const committed = await first.submit({ task: 'alpha' })
+  assert.equal(committed.status, 'committed')
+  assert.deepEqual(committed.committed.map(item => item.id), canceled.savedIds)
+  assert(!session.surface.nodes.includes(first.endSeq))
+  const after = (await storage()).body
+  assert.equal(after.sessions[0].snapshotBytes, before.sessions[0].snapshotBytes)
+  assert.equal(after.totalBytes, before.totalBytes)
+  const bodiesAfter = new DatabaseSync(snapshotPath)
+  try {
+    assert.equal(bodiesAfter.prepare('SELECT count(*) AS count FROM snapshot_bodies WHERE session_id = ?').get(session.id).count, 1)
+  } finally { bodiesAfter.close() }
+  assert((await read(committed.committed[0].id)).some(block => block.text.includes('owned display')))
+})
+
+test('archiving a saved batch cancels publication and quota reclaim is not undone', async t => {
+  const harness = phaseFixture(t)
+  const { session, storage, quota, listeners, read, snapshotPath } = harness
+  const first = batchPhase(harness, 'archived', 1)
+  const derive = session.deriveEventMessage
+  session.deriveEventMessage = event => event.seq === first.endSeq && event.surfaceOp === 'append'
+    ? { ...derive(event), content: [{ type: 'text', text: `  owned display ${'archived evidence '.repeat(80)}` }] } : derive(event)
+  const requestContext = session.requestContext
+  let fired = false
+  session.requestContext = () => {
+    if (!fired) {
+      fired = true
+      queueMicrotask(() => listeners.get('workspace/session-archived')({ sessionId: session.id }))
+    }
+    return requestContext()
+  }
+  const canceled = await first.submit()
+  session.requestContext = requestContext
+  assert.equal(canceled.status, 'skipped')
+  assert.match(canceled.reason, /released|no longer active/)
+  assert.equal(canceled.savedIds.length, 1)
+  assert(session.surface.nodes.includes(first.endSeq))
+  const saved = (await storage()).body
+  assert.ok(saved.sessions[0].snapshotBytes > 0)
+  const reclaimed = await quota('PUT', { quotaBytes: Math.ceil(saved.totalBytes / 2), stages: defaultReclaimStages })
+  assert.equal(reclaimed.status, 200)
+  assert.ok(reclaimed.body.lastReclaim.freedBytes > 0)
+  assert.equal((await storage()).body.sessions[0].snapshotBytes, 0)
+  const after = (await storage()).body
+  const retried = await first.submit()
+  assert.equal(retried.status, 'skipped')
+  assert.equal((await storage()).body.totalBytes, after.totalBytes)
+  assert(session.surface.nodes.includes(first.endSeq))
+  await assert.rejects(read(canceled.savedIds[0]), /original display snapshot is missing/i)
+  const bodies = new DatabaseSync(snapshotPath)
+  try {
+    assert.equal(bodies.prepare('SELECT count(*) AS count FROM snapshot_bodies WHERE session_id = ?').get(session.id).count, 0)
+  } finally { bodies.close() }
+})
+
+test('canceling a saved single card after yield updates storage watermarks and preserves evidence', async t => {
+  const probe = fixture(t)
+  const probeWriter = probe.addSession('writer', { time: 100, ownDisplay: true })
+  probeWriter.seen()
+  await probeWriter.stage()
+  const measured = (await probe.storage()).body.totalBytes
+  const env = fixture(t, { quotaBytes: Math.ceil(measured / 0.92) })
+  const writer = env.addSession('writer', { time: 100, ownDisplay: true })
+  writer.seen()
+  const estimate = env.meter.estimateMessage
+  let fired = false
+  env.meter.estimateMessage = message => {
+    if (!fired) {
+      fired = true
+      queueMicrotask(() => writer.observe({ seq: 999, type: 'agent/inbox/spliced', data: { inserted: [{ role: 'user' }] } }))
+    }
+    return estimate(message)
+  }
+  let savedId
+  await assert.rejects(writer.stage(), error => {
+    savedId = error.message.match(/Saved output (cs-[a-f0-9-]+)/)?.[1]
+    return Boolean(savedId) && /user message arrived/i.test(error.message)
+  })
+  env.meter.estimateMessage = estimate
+  assert.deepEqual(writer.session.surface.nodes, [writer.event.seq])
+  const report = await env.quota()
+  assert.equal(report.status, 200)
+  assert.equal(report.body.usage.totalBytes, measured)
+  assert.equal(report.body.level, 2)
+  assert.deepEqual(report.body.notices.map(notice => notice.kind), ['warning-low', 'warning-high'])
+  assert.equal(report.body.lastReclaim, null)
+  assert.match((await writer.read(savedId, 'card'))[0].text, new RegExp(`Context staging card ${savedId}`))
+  assert.equal((await writer.read(savedId))[0].text, `  projected ${original[0].text}`)
+})
+
+test('canceling a saved batch after yield reconciles watermarks and reclaim while protecting running evidence', async t => {
+  const makeBatch = async quotaBytes => {
+    const harness = phaseFixture(t, { batchMinTokens: 1, batchMaxTokens: 1, ...(quotaBytes === undefined ? {} : { quotaBytes }) })
+    const { session } = harness
+    const derive = session.deriveEventMessage
+    const projected = [{ type: 'text', text: `  projected ${'batch evidence '.repeat(12)}` }]
+    session.deriveEventMessage = event => event.type === 'tool/result' && event.surfaceOp === 'append'
+      ? { ...derive(event), content: projected } : derive(event)
+    return { harness, first: batchPhase(harness, 'alpha', 1) }
+  }
+  const { harness: probe, first: probeFirst } = await makeBatch()
+  assert.equal((await probeFirst.submit({ task: 'alpha' })).status, 'committed')
+  const measured = (await probe.storage()).body.totalBytes
+  const { harness: env, first } = await makeBatch(Math.ceil(measured / 0.96))
+  env.agent.status = 'running'
+  const { session } = env
+  const surface = [...session.surface.nodes]
+  const requestContext = session.requestContext
+  let fired = false
+  session.requestContext = () => {
+    if (!fired) {
+      fired = true
+      queueMicrotask(() => env.observe({ seq: session.seq + 1000, type: 'agent/inbox/spliced', data: { inserted: [{ role: 'user' }] } }))
+    }
+    return requestContext()
+  }
+  const canceled = await first.submit({ task: 'alpha' })
+  session.requestContext = requestContext
+  assert.equal(canceled.status, 'skipped')
+  assert.match(canceled.reason, /user message arrived/i)
+  assert.equal(canceled.savedIds.length, 1)
+  assert.deepEqual(session.surface.nodes, surface)
+  const report = await env.quota()
+  assert.equal(report.status, 200)
+  assert.equal(report.body.usage.totalBytes, measured)
+  assert.deepEqual(report.body.notices.map(notice => notice.kind), ['warning-low', 'warning-high', 'reclaim'])
+  assert.equal(report.body.lastReclaim.reachedTarget, false)
+  assert.deepEqual(report.body.lastReclaim.actions, [])
+  assert.equal(report.body.paused, false)
+  const id = canceled.savedIds[0]
+  assert.match((await env.readCard(id))[0].text, /Checked alpha/)
+  assert((await env.read(id)).some(block => block.text.includes('projected batch evidence')))
+})
+
+test('canceling a saved merge parent after yield updates storage watermarks and preserves child evidence', async t => {
+  const makeMerge = async () => {
+    const harness = phaseFixture(t, { batchMinTokens: 1, batchMaxTokens: 1 })
+    const { session } = harness
+    const derive = session.deriveEventMessage
+    session.deriveEventMessage = event => event.type === 'tool/result' && event.surfaceOp === 'append'
+      ? { ...derive(event), content: [{ type: 'text', text: `  projected ${'merge evidence '.repeat(12)}` }] } : derive(event)
+    const ids = []
+    for (const name of ['alpha', 'bravo']) {
+      const startSeq = harness.call(name)
+      const endSeq = harness.result(startSeq, name)
+      harness.call('submit-' + name)
+      const receipt = await harness.phase({ action: 'submit', startSeq, endSeq, retainSeqs: [], task: 'merge-task', conclusion: `Finding for ${name}. `.repeat(8) })
+      assert.equal(receipt.status, 'committed')
+      ids.push(receipt.committed[0].id)
+    }
+    return { harness, session, ids }
+  }
+  const probe = await makeMerge()
+  assert((await probe.harness.merge({ action: 'submit', childIds: probe.ids, conclusion: 'Both children settled.' })).id)
+  const measured = (await probe.harness.storage()).body.totalBytes
+  const { harness: env, session, ids } = await makeMerge()
+  const before = (await env.storage()).body.totalBytes
+  const configured = await env.quota('PUT', { quotaBytes: Math.ceil(measured / 0.92) })
+  assert.equal(configured.status, 200)
+  assert.equal(configured.body.notices.length, 0, `before=${before} measured=${measured}`)
+  const surface = [...session.surface.nodes]
+  const estimate = env.meter.estimateMessage
+  let fired = false
+  env.meter.estimateMessage = message => {
+    if (!fired) {
+      fired = true
+      queueMicrotask(() => env.observe({ seq: session.seq + 1000, type: 'agent/inbox/spliced', data: { inserted: [{ role: 'user' }] } }))
+    }
+    return estimate(message)
+  }
+  let savedParent
+  await assert.rejects(env.merge({ action: 'submit', childIds: ids, conclusion: 'Both children settled.' }), error => {
+    savedParent = error.message.match(/Saved parent (cs-[a-f0-9-]+)/)?.[1]
+    return Boolean(savedParent) && /user message arrived/i.test(error.message)
+  })
+  env.meter.estimateMessage = estimate
+  assert.deepEqual(session.surface.nodes, surface)
+  const report = await env.quota()
+  assert.equal(report.status, 200)
+  assert.equal(report.body.usage.totalBytes, measured)
+  assert.deepEqual(report.body.notices.map(notice => notice.kind), ['warning-low', 'warning-high'])
+  assert.equal(report.body.lastReclaim, null)
+  assert.match((await env.readCard(savedParent))[0].text, /Both children settled/)
+  assert((await env.read(ids[0])).some(block => block.text.includes('projected merge evidence')))
 })

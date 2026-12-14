@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync } from 'node:fs'
 import { dirname, isAbsolute } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { setImmediate as yieldToHost } from 'node:timers/promises'
 
 export const inject = ['sessions', 'tools', 'tokenMeter']
 
@@ -80,6 +81,7 @@ const textBlock = {
   properties: { type: { const: 'text', type: 'string' }, text: { type: 'string' } },
 }
 const digest = text => createHash('sha256').update(text).digest('hex')
+const messageDigest = message => digest(JSON.stringify(message ?? null))
 
 const sequence = { type: 'integer' }
 const sequenceRange = { startSeq: sequence, endSeq: sequence }
@@ -168,6 +170,26 @@ function replaceAt(seq) {
 function surfacePosition(session, surface, seq) {
   // A node can have at most one later surface node per later log event.
   return surface.indexOf(seq, Math.max(0, surface.length - (session.seq - seq)))
+}
+
+function matchesSurface(session, entries) {
+  const surface = session.surface.nodes
+  const start = surfacePosition(session, surface, entries[0].event.seq)
+  return start >= 0 && entries.every(({ event, displayDigest }, index) =>
+    surface[start + index] === event.seq && messageDigest(session.deriveEventMessage(event)) === displayDigest)
+}
+
+async function readCardNodes(session, id, positions, card) {
+  const nodes = []
+  for (const [index, seq] of positions.entries()) {
+    const [event] = await session.readEvents(seq, seq + 1)
+    const message = event && session.deriveEventMessage(event)
+    const expected = index === positions.length - 1 ? card : archiveLabel(id)
+    if (event?.seq !== seq || event.surfaceOp?.op !== 'replace' || message?.content.length !== 1 ||
+      !isText(message.content[0]) || message.content[0].text !== expected) return
+    nodes.push({ event, message, displayDigest: messageDigest(message) })
+  }
+  return nodes
 }
 
 function recoveryContent(event, content) {
@@ -463,6 +485,43 @@ export function apply(ctx, config = {}) {
     database?.close()
   })
 
+  function observeSession(session, firstSeq) {
+    let state = sessions.get(session)
+    if (!state) {
+      state = {
+        candidates: new Set(), readSeq: -1, firstSeq, archivedAttempts: new Map(),
+        pendingPhases: new Set(), pendingSources: new Map(), pendingTokens: 0,
+      }
+      sessions.set(session, state)
+    }
+    return state
+  }
+
+  function archiveId(state, seq, fingerprint) {
+    const previous = state.archivedAttempts.get(seq)
+    return previous?.fingerprint === fingerprint ? previous.id : `cs-${randomUUID()}`
+  }
+
+  function submissionGuard(session, state, signal, agent) {
+    const userSeq = state?.userSeq
+    return () => {
+      if (!active) return 'Context staging is disabled; the staging session is no longer active'
+      if (!state || sessions.get(session) !== state) {
+        return 'Context staging session state was released; the staging session is no longer active'
+      }
+      if (signal?.aborted) return 'The staging submission was stopped'
+      if (state.userSeq !== userSeq || agent?.inbox?.nextStep.length || agent?.inbox?.nextTurn.length) {
+        return 'A user message arrived before submission'
+      }
+      if (state.nativeCompaction) return 'Native compaction is in progress'
+    }
+  }
+
+  function checkBeforeAppend(session, check, seq, generation, matches) {
+    return check() || (!Number.isSafeInteger(generation) || session.seq !== seq || session.surface.contentGeneration !== generation || !matches()
+      ? 'The current request surface changed before submission' : undefined)
+  }
+
   const isRunning = (agents, sessionId) => agents?.get?.(sessionId)?.status === 'running'
 
   function storageUsage(agents) {
@@ -687,7 +746,7 @@ export function apply(ctx, config = {}) {
   }
 
   function checkStorage({ reclaim = true } = {}) {
-    if (checkingStorage) return
+    if (!active || checkingStorage) return
     if (!database && (!snapshotPath || !existsSync(snapshotPath))) return
     const connection = db()
     checkingStorage = true
@@ -772,6 +831,7 @@ export function apply(ctx, config = {}) {
   }
 
   function runStorageCheck() {
+    if (!active) return
     try {
       return checkStorage()
     } catch (error) {
@@ -868,7 +928,10 @@ export function apply(ctx, config = {}) {
       connection.exec('ROLLBACK')
       throw error
     }
-    if (scope === 'session') releaseSession(sessionId)
+    // Cancel in-flight staging state for deleted cards or sessions so a late
+    // retry cannot recreate cleaned records. Releasing display evidence only
+    // marks persisted records, which a retry must preserve as released.
+    if (scope !== 'evidence') releaseSession(sessionId)
     return deleted
   }
 
@@ -989,6 +1052,23 @@ export function apply(ctx, config = {}) {
     // A card and its owned bodies commit together, including inside a phase batch.
     connection.exec('SAVEPOINT save_card')
     try {
+      const existing = connection.prepare('SELECT rowid, content, card FROM snapshots WHERE session_id = ? AND id = ?')
+        .get(session.id, id)
+      if (existing) {
+        const oldContent = JSON.parse(existing.content)
+        // Retrying a canceled submission reuses the saved evidence and only refreshes
+        // the positions of its context replacement. Delete + insert keeps the mainline
+        // storage usage triggers accurate for the changed snapshot payload.
+        if (!Array.isArray(oldContent) && JSON.stringify(oldContent?.positions ?? null) !== JSON.stringify(saved.positions ?? null)) {
+          const nextContent = JSON.stringify({ ...oldContent, positions: saved.positions })
+          connection.prepare('DELETE FROM snapshots WHERE rowid = ?').run(existing.rowid)
+          connection.prepare('INSERT INTO snapshots (rowid, session_id, id, source_seq, content, card) VALUES (?, ?, ?, ?, ?, ?)')
+            .run(existing.rowid, session.id, id, seq, nextContent, existing.card)
+        }
+        touchSessionMeta(connection, session.id, sessions.get(session)?.lastUsed ?? Date.now())
+        connection.exec('RELEASE save_card')
+        return
+      }
       const record = mapStoredEvidence(saved, content => saveBody(connection, session.id, content))
       connection.prepare('INSERT INTO snapshots (session_id, id, source_seq, content, card) VALUES (?, ?, ?, ?, ?)')
         .run(session.id, id, seq, JSON.stringify(record), card)
@@ -1026,21 +1106,14 @@ export function apply(ctx, config = {}) {
   }
 
   function removePhase(state, candidate) {
-    state.pendingPhases.delete(candidate)
+    if (!state.pendingPhases.delete(candidate)) return
     state.pendingTokens -= candidate.estimatedSaved
     for (const { seq } of candidate.saved) state.pendingSources.delete(seq)
   }
 
   function revalidate(session, state, skipped) {
-    const surface = session.surface.nodes
     for (const pending of state.pendingPhases) {
-      const current = pending.runs.every(({ entries }) => {
-        const position = surfacePosition(session, surface, entries[0].event.seq)
-        return position >= 0 && entries.every(({ event, message }, index) =>
-          surface[position + index] === event.seq &&
-          JSON.stringify(session.deriveEventMessage(event)) === JSON.stringify(message))
-      })
-      if (current) continue
+      if (pending.runs.every(({ entries }) => matchesSurface(session, entries))) continue
       removePhase(state, pending)
       for (const { startSeq, endSeq } of pending.committed) {
         skipped.push({ startSeq, endSeq, reason: 'Pending phase changed on the current request surface' })
@@ -1048,54 +1121,76 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  function commitBatch(session, state, skipped) {
+  async function commitBatch(session, state, skipped, check) {
     const batch = [...state.pendingPhases]
     const estimatedSaved = state.pendingTokens
-    state.pendingPhases.clear()
-    state.pendingSources.clear()
-    state.pendingTokens = 0
-    if (isCompressionPaused()) return { status: 'skipped', reason: PAUSED_REASON, skipped }
+    if (isCompressionPaused()) {
+      for (const pending of batch) removePhase(state, pending)
+      return { status: 'skipped', reason: PAUSED_REASON, skipped }
+    }
+    const seq = session.seq
+    const generation = session.surface.contentGeneration
+    const matches = () => batch.every(pending => state.pendingPhases.has(pending) &&
+      pending.runs.every(({ entries }) => matchesSurface(session, entries)))
+    const beforeSave = checkBeforeAppend(session, check, seq, generation, matches)
+    if (beforeSave) return { status: 'skipped', reason: beforeSave, skipped }
+    state.committing = true
     try {
-      const connection = db()
-      connection.exec('BEGIN')
       try {
-        let nextSeq = session.seq
-        for (const pending of batch) {
-          const positions = []
-          for (const [type] of pending.replacements) {
-            if (type === 'user/message') positions.push(nextSeq)
-            nextSeq++
+        const connection = db()
+        connection.exec('BEGIN')
+        try {
+          let nextSeq = seq
+          for (const pending of batch) {
+            const positions = []
+            for (const [type] of pending.replacements) {
+              if (type === 'user/message') positions.push(nextSeq)
+              nextSeq++
+            }
+            save(session, pending.id, pending.saved[0].seq, {
+              entries: pending.saved, positions, task: pending.task, carry: pending.carry,
+            }, pending.card)
           }
-          save(session, pending.id, pending.saved[0].seq, {
-            entries: pending.saved, positions, task: pending.task, carry: pending.carry,
-          }, pending.card)
+          connection.exec('COMMIT')
+        } catch (error) {
+          connection.exec('ROLLBACK')
+          throw error
         }
-        connection.exec('COMMIT')
       } catch (error) {
-        connection.exec('ROLLBACK')
-        throw error
+        for (const pending of batch) removePhase(state, pending)
+        ctx.logger?.warn('Context staging phase snapshot save failed', error)
+        return { status: 'skipped', reason: 'Could not save the snapshot. The original phase remains in context.', skipped }
       }
-    } catch (error) {
-      ctx.logger?.warn('Context staging phase snapshot save failed', error)
-      return { status: 'skipped', reason: 'Could not save the snapshot. The original phase remains in context.', skipped }
-    }
-    try {
-      session.append(batch.flatMap(pending => pending.replacements))
-    } catch (error) {
-      ctx.logger?.warn('Context staging phase replacement failed', error)
+      // Acknowledge new input after storage and check again in the same turn as append.
+      await yieldToHost()
+      const canceled = checkBeforeAppend(session, check, seq, generation, matches)
+      if (canceled) {
+        runStorageCheck()
+        return { status: 'skipped', reason: canceled, skipped, savedIds: batch.map(pending => pending.id) }
+      }
+      try {
+        session.append(batch.flatMap(pending => pending.replacements))
+      } catch (error) {
+        ctx.logger?.warn('Context staging phase replacement failed', error)
+        runStorageCheck()
+        return { status: 'skipped', reason: 'The Session rejected the phase replacement', skipped }
+      } finally {
+        for (const pending of batch) removePhase(state, pending)
+      }
       runStorageCheck()
-      return { status: 'skipped', reason: 'The Session rejected the phase replacement', skipped }
+      return { status: 'committed', committed: batch.flatMap(pending => pending.committed), skipped, estimatedSaved }
+    } finally {
+      state.committing = false
     }
-    runStorageCheck()
-    return { status: 'committed', committed: batch.flatMap(pending => pending.committed), skipped, estimatedSaved }
   }
 
   ctx.on('agent/pre-step', async ({ agent, signal, modelSelection }, next) => {
-    // Basic compaction runs its pressure/pruning logic before invoking next().
-    const decision = await next()
     const { session } = agent
     const state = sessions.get(session)
-    if (!active || decision.kind !== 'enter' || signal.aborted || !state || state.nativeCompaction) return decision
+    const check = submissionGuard(session, state, signal, agent)
+    // Basic compaction runs its pressure/pruning logic before invoking next().
+    const decision = await next()
+    if (decision.kind !== 'enter' || check()) return decision
     if (state.nativeCompleted) {
       state.nativeCompleted = false
       try {
@@ -1111,7 +1206,7 @@ export function apply(ctx, config = {}) {
       }
       return decision
     }
-    if (!state.pendingPhases.size) return decision
+    if (!state.pendingPhases.size || state.committing) return decision
     const config = ctx.get('compaction')?.config
     const header = session.requestHeader()
     const target = header?.config
@@ -1123,7 +1218,7 @@ export function apply(ctx, config = {}) {
     const seq = session.seq
     try {
       const info = await ctx.get('llm')?.resolveModelInfo(target.provider, target.model, signal)
-      if (!active || !info || signal.aborted || session.seq !== seq || state.nativeCompaction || sessions.get(session) !== state) return decision
+      if (!info || check() || session.seq !== seq || state.committing) return decision
       const threshold = nativeThreshold(config, header, info)
       if (threshold === undefined) return decision
       const { totalTokens, logRevision } = ctx.tokenMeter.measure(session, header)
@@ -1134,7 +1229,10 @@ export function apply(ctx, config = {}) {
       if (crossed && totalTokens < threshold && state.pendingPhases.size) {
         const skipped = []
         revalidate(session, state, skipped)
-        if (state.pendingPhases.size) commitBatch(session, state, skipped)
+        if (state.pendingPhases.size) {
+          const receipt = await commitBatch(session, state, skipped, check)
+          if (receipt.savedIds) state.pressureHigh = false
+        }
       }
     } catch (error) {
       ctx.logger?.warn('Context staging pressure check could not verify the native budget', error)
@@ -1142,17 +1240,16 @@ export function apply(ctx, config = {}) {
     return decision
   })
 
+  ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
+    if (!settingsFor(agent.session).autoStage) return
+    const recordedTurn = sessions.get(agent.session)?.turn
+    if (recordedTurn?.id === turn) Object.assign(recordedTurn, { agent, signal })
+  })
+
   ctx.on('session/event', (session, event) => {
     const { enabled, autoStage } = settingsFor(session)
     if (!active || !enabled) return
-    let state = sessions.get(session)
-    if (!state) {
-      state = {
-        candidates: new Set(), readSeq: -1, firstSeq: event.seq,
-        pendingPhases: new Set(), pendingSources: new Map(), pendingTokens: 0,
-      }
-      sessions.set(session, state)
-    }
+    const state = observeSession(session, event.seq)
     if (Number.isFinite(event.time)) state.lastUsed = Math.max(state.lastUsed ?? 0, event.time)
     else state.lastUsed ??= Date.now()
     activity.set(session.id, state.lastUsed)
@@ -1168,7 +1265,8 @@ export function apply(ctx, config = {}) {
       state.nativeCompaction = undefined
     }
     if (autoStage && event.type === 'turn/start') state.turn = { id: event.data.turn }
-    if (event.type === 'user/message' && event.surfaceOp === 'append') {
+    if ((event.type === 'user/message' && event.surfaceOp === 'append') ||
+      (event.type === 'agent/inbox/spliced' && event.data.inserted?.length)) {
       state.userSeq = event.seq
       if (state.turn) state.turn.recorded = undefined
     }
@@ -1179,12 +1277,13 @@ export function apply(ctx, config = {}) {
       turn.recorded = undefined
       if (recorded?.length && event.data.reason.kind === 'completed') {
         const { userSeq } = state
-        const current = () => active && sessions.get(session) === state && state.userSeq === userSeq && state.turn === turn
+        const current = () => active && sessions.get(session) === state &&
+          state.userSeq === userSeq && state.turn === turn && !turn.signal?.aborted
         queueMicrotask(async () => {
           for (const phase of recorded) {
             if (!current()) break
             try {
-              await submitPhase(session, state, phase, { current })
+              await submitPhase(session, state, phase, { current, signal: turn.signal, agent: turn.agent })
             } catch (error) {
               ctx.logger?.warn('Context staging automatic submission failed', error)
             }
@@ -1207,10 +1306,12 @@ export function apply(ctx, config = {}) {
       const surface = session.surface.nodes
       for (const seq of event.sourceEventSeqs) {
         const candidate = state.pendingSources.get(seq)
-        if (!candidate && !state.candidates.has(seq)) continue
+        const archived = state.archivedAttempts.has(seq)
+        if (!candidate && !state.candidates.has(seq) && !archived) continue
         // Source citations may include nodes that are still on the surface.
-        if (surfacePosition(session, surface, seq) >= 0) continue
+        if (archived ? surface.includes(seq) : surfacePosition(session, surface, seq) >= 0) continue
         state.candidates.delete(seq)
+        state.archivedAttempts.delete(seq)
         if (candidate) removePhase(state, candidate)
       }
     }
@@ -1237,15 +1338,18 @@ export function apply(ctx, config = {}) {
       if (isCompressionPaused()) throw new Error(PAUSED_REASON)
       if (typeof conclusion !== 'string' || !conclusion.trim()) throw new Error('A conclusion is required')
       const state = session && sessions.get(session)
-      if (state?.nativeCompaction) throw new Error('Native compaction is in progress')
+      const check = submissionGuard(session, state, exec.signal, exec.agent)
+      const initial = state && check()
+      if (initial) throw new Error(initial)
       const seq = sourceSeq ?? state?.latest
       if (!state?.candidates.has(seq) || seq >= state.readSeq) throw new Error('No eligible tool output has been read')
-      const [event] = await session.readEvents(seq, seq + 1)
       exec.signal.throwIfAborted()
-      if (!active) throw new Error('Context staging is disabled')
-      if (sessions.get(session) !== state) throw new Error('Context staging session state was released')
-      if (state.nativeCompaction) throw new Error('Native compaction is in progress')
+      const generation = session.surface.contentGeneration
+      const [event] = await session.readEvents(seq, seq + 1)
+      const reason = check()
+      if (reason) throw new Error(reason)
       if (!state.candidates.has(seq) || event?.seq !== seq || event.type !== 'tool/result' ||
+        session.surface.contentGeneration !== generation ||
         surfacePosition(session, session.surface.nodes, seq) < 0) {
         throw new Error('Tool output is no longer on the current surface')
       }
@@ -1253,7 +1357,9 @@ export function apply(ctx, config = {}) {
       if (original?.role !== 'tool' || !original.content.length || original.content.some(block => block.type !== 'text')) {
         throw new Error('Tool output cannot be restored as text')
       }
-      const id = `cs-${randomUUID()}`
+      const entries = [{ event, displayDigest: messageDigest(original) }]
+      const fingerprint = digest(JSON.stringify([conclusion, task, carry, entries[0].displayDigest]))
+      const id = archiveId(state, seq, fingerprint)
       const card = cardText(id, conclusion, carry)
       const content = [{ type: 'text', text: card }]
       const replacement = { ...original, content }
@@ -1262,14 +1368,25 @@ export function apply(ctx, config = {}) {
         throw new Error('The card must use less context than the original output')
       }
       if (isCompressionPaused()) throw new Error(PAUSED_REASON)
+      const nextSeq = session.seq
+      const matches = () => matchesSurface(session, entries)
+      const beforeSave = checkBeforeAppend(session, check, nextSeq, generation, matches)
+      if (beforeSave) throw new Error(beforeSave)
       try {
         const recovered = recoveryContent(event, original.content)
         const saved = Array.isArray(recovered) ? { output: recovered } : recovered
         // The prune receipt precedes the replacement in the same synchronous append.
-        save(session, id, seq, { ...saved, positions: [session.seq + 1], task, carry }, card)
+        save(session, id, seq, { ...saved, positions: [nextSeq + 1], task, carry }, card)
+        state.archivedAttempts.set(seq, { id, fingerprint })
       } catch (error) {
         ctx.logger?.warn('Context staging snapshot save failed', error)
         throw new Error('Could not save the snapshot. The original output remains in context.')
+      }
+      await yieldToHost()
+      const canceled = checkBeforeAppend(session, check, nextSeq, generation, matches)
+      if (canceled) {
+        runStorageCheck()
+        throw new Error(`${canceled}. Saved output ${id} remains available.`)
       }
       try {
         session.append([
@@ -1285,8 +1402,11 @@ export function apply(ctx, config = {}) {
     },
   })
 
-  async function submitPhase(session, state, { action, conclusion, retainSeqs, retain = [], startSeq, endSeq, ranges, task, carry = [] }, { signal, current = () => true }) {
-    if (state.nativeCompaction && action === 'submit') return { status: 'skipped', reason: 'Native compaction is in progress' }
+  async function submitPhase(session, state, { action, conclusion, retainSeqs, retain = [], startSeq, endSeq, ranges, task, carry = [] }, { signal, agent, current = () => true }) {
+    const guard = submissionGuard(session, state, signal, agent)
+    const check = () => guard() || (!current() ? 'The recorded turn changed before submission' : undefined)
+    const initial = action === 'submit' && check()
+    if (initial) return { status: 'skipped', reason: initial }
     const explicit = ranges !== undefined
     if (explicit && (action === 'mark' || startSeq !== undefined || endSeq !== undefined)) {
       return { status: 'skipped', reason: 'ranges cannot be combined with startSeq or endSeq' }
@@ -1306,7 +1426,6 @@ export function apply(ctx, config = {}) {
       return { status: 'skipped', reason: 'Submit requires a conclusion and an explicit retainSeqs list' }
     }
     const readSeq = state.readSeq
-    const userSeq = state.userSeq
     const first = startSeq ?? state.mark ?? state.nextStart ?? state.firstSeq
     const last = endSeq ?? readSeq - 1
     const selected = explicit ? ranges : [{ startSeq: first, endSeq: last }]
@@ -1343,11 +1462,8 @@ export function apply(ctx, config = {}) {
     const selections = []
     for (const range of ordered) {
       const events = observed(range) ? await session.readEvents(range.startSeq, range.endSeq + 1) : undefined
-      signal?.throwIfAborted()
-      if (!active) return { status: 'skipped', reason: 'Context staging is disabled' }
-      if (sessions.get(session) !== state) return { status: 'skipped', reason: 'Context staging session state was released' }
-      if (state.nativeCompaction) return { status: 'skipped', reason: 'Native compaction is in progress' }
-      if (!current() || state.userSeq !== userSeq) return { status: 'skipped', reason: 'A user message arrived before submission' }
+      const reason = check()
+      if (reason) return { status: 'skipped', reason }
       selections.push({ range, events })
     }
     const runs = []
@@ -1384,7 +1500,20 @@ export function apply(ctx, config = {}) {
       runs.push(...selection.runs)
       skipped.push(...selection.skipped)
     }
-    if (!runs.length) return { status: 'skipped', reason: 'No complete eligible PTC groups', skipped }
+    const { contextWindow } = session.requestContext() ?? {}
+    const { batchRatio, batchMinTokens, batchMaxTokens } = settingsFor(session)
+    const threshold = Number.isFinite(contextWindow) && contextWindow > 0
+      ? Math.min(batchMaxTokens, Math.max(batchMinTokens, Math.ceil(contextWindow * batchRatio)))
+      : undefined
+    if (!runs.length) {
+      // A canceled batch can be retried by submitting a phase already in it.
+      if (!state.committing && state.pendingTokens >= threshold && selections.some(({ events }) =>
+        events?.some(event => state.pendingSources.has(event.seq)))) {
+        revalidate(session, state, skipped)
+        if (state.pendingTokens >= threshold) return { ...await commitBatch(session, state, skipped, check), threshold }
+      }
+      return { status: 'skipped', reason: 'No complete eligible PTC groups', skipped }
+    }
     const id = `cs-${randomUUID()}`
     const excerpts = runs.flatMap(run => run.excerpts ?? [])
     const card = [
@@ -1401,7 +1530,9 @@ export function apply(ctx, config = {}) {
       const content = [{ type: 'text', text: index === runs.length - 1 ? card : archiveLabel(id) }]
       const cardMessage = { id: `${id}-${startSeq}`, role: 'user', source: { kind: 'context-staging' }, content }
       let shadowedTokenCount = 0
-      for (const { event, message } of entries) {
+      for (const entry of entries) {
+        const { event, message } = entry
+        entry.displayDigest = messageDigest(message)
         shadowedTokenCount += ctx.tokenMeter.estimateMessage(message)
         saved.push({ seq: event.seq, type: event.type, content: recoveryContent(event, message.content) })
       }
@@ -1418,16 +1549,11 @@ export function apply(ctx, config = {}) {
     state.pendingTokens += estimatedSaved
     for (const { seq } of saved) state.pendingSources.set(seq, candidate)
 
-    const { contextWindow } = session.requestContext() ?? {}
-    const { batchRatio, batchMinTokens, batchMaxTokens } = settingsFor(session)
-    const threshold = Number.isFinite(contextWindow) && contextWindow > 0
-      ? Math.min(batchMaxTokens, Math.max(batchMinTokens, Math.ceil(contextWindow * batchRatio)))
-      : undefined
     if (threshold !== undefined && state.pendingTokens >= threshold) {
       revalidate(session, state, skipped)
     }
     if (!state.pendingPhases.has(candidate)) return { status: 'skipped', reason: 'Phase changed before submission', skipped }
-    if (threshold === undefined || state.pendingTokens < threshold) {
+    if (threshold === undefined || state.pendingTokens < threshold || state.committing) {
       state.nextStart = Math.max(state.nextStart ?? state.firstSeq, committed.at(-1).endSeq + 1)
       if (ordered.some(range => state.mark >= range.startSeq && state.mark <= range.endSeq)) state.mark = undefined
       return {
@@ -1436,7 +1562,7 @@ export function apply(ctx, config = {}) {
         ...(threshold === undefined ? { reason: 'The current route does not report its context window' } : { threshold }),
       }
     }
-    const receipt = commitBatch(session, state, skipped)
+    const receipt = await commitBatch(session, state, skipped, check)
     if (receipt.status !== 'committed') return receipt
     state.nextStart = Math.max(state.nextStart ?? state.firstSeq, committed.at(-1).endSeq + 1)
     if (ordered.some(range => state.mark >= range.startSeq && state.mark <= range.endSeq)) state.mark = undefined
@@ -1474,6 +1600,7 @@ export function apply(ctx, config = {}) {
           threshold: { type: 'number' },
           pending: { type: 'array', items: { type: 'object', properties: sequenceRange } },
           committed: { type: 'array', items: { type: 'object', properties: { ...sequenceRange, id: { type: 'string' } } } },
+          savedIds: { type: 'array', items: { type: 'string' } },
           skipped: { type: 'array', items: { type: 'object', properties: { ...sequenceRange, reason: { type: 'string' } } } },
         },
       },
@@ -1484,7 +1611,7 @@ export function apply(ctx, config = {}) {
       const state = session && sessions.get(session)
       if (!active || !state) return { status: 'skipped', reason: 'No enabled session history' }
       signal.throwIfAborted()
-      return submitPhase(session, state, args, { signal })
+      return submitPhase(session, state, args, { signal, agent })
     },
   })
 
@@ -1514,30 +1641,37 @@ export function apply(ctx, config = {}) {
       if (!active || !session || !settingsFor(session).enabled) throw new Error('No enabled staging session')
       exec.signal.throwIfAborted()
       const positions = new Map(session.surface.nodes.map((seq, index) => [seq, index]))
+      const generation = session.surface.contentGeneration
       const current = seqs => seqs?.length && seqs.every(seq => positions.has(seq))
       if (action === 'recommend') {
         if (!task?.trim()) throw new Error('Specify a task for recommendations')
         const rows = db().prepare(`
-          SELECT id, json_extract(content, '$.positions') AS positions FROM snapshots
+          SELECT id, card, json_extract(content, '$.positions') AS positions FROM snapshots
           WHERE session_id = ? AND json_extract(content, '$.task') = ? ORDER BY rowid DESC
         `).iterate(session.id, task)
         const candidates = []
         for (const row of rows) {
-          if (current(JSON.parse(row.positions))) candidates.push({ id: row.id })
+          const seqs = JSON.parse(row.positions)
+          if (!current(seqs)) continue
+          const nodes = await readCardNodes(session, row.id, seqs, row.card)
+          if (!active) return { candidates: [] }
+          exec.signal.throwIfAborted()
+          if (generation !== session.surface.contentGeneration) return { candidates: [] }
+          if (nodes) candidates.push({ id: row.id })
           if (candidates.length === 12) break
         }
         return { candidates }
       }
-      if (sessions.get(session)?.nativeCompaction) throw new Error('Native compaction is in progress')
+      const state = observeSession(session, session.seq)
+      const check = submissionGuard(session, state, exec.signal, exec.agent)
+      const initial = check()
+      if (initial) throw new Error(initial)
       if (isCompressionPaused()) throw new Error(PAUSED_REASON)
       if (!conclusion?.trim() || !Array.isArray(childIds) || childIds.length < 2 || new Set(childIds).size !== childIds.length) {
         throw new Error('Provide a conclusion and confirm at least two distinct card IDs')
       }
       const lookup = db().prepare('SELECT content, card FROM snapshots WHERE session_id = ? AND id = ?')
       const skipped = []
-      const generation = session.surface.contentGeneration
-      const state = sessions.get(session)
-      const userSeq = state?.userSeq
       const selected = []
       for (const id of childIds) {
         const row = lookup.get(session.id, id)
@@ -1546,25 +1680,18 @@ export function apply(ctx, config = {}) {
           skipped.push({ id, reason: 'Card is unavailable on the current request surface' })
           continue
         }
-        const nodes = []
-        for (const [index, seq] of saved.positions.entries()) {
-          const [event] = await session.readEvents(seq, seq + 1)
-          if (!active) throw new Error('Context staging is disabled')
-          const message = event && session.deriveEventMessage(event)
-          const expected = index === saved.positions.length - 1 ? row.card : archiveLabel(id)
-          if (event?.seq !== seq || event.surfaceOp?.op !== 'replace' || message?.content.length !== 1 ||
-            !isText(message.content[0]) || message.content[0].text !== expected) break
-          nodes.push({ event, message })
-        }
-        if (nodes.length === saved.positions.length) selected.push({ id, saved, nodes })
+        const nodes = await readCardNodes(session, id, saved.positions, row.card)
+        const canceled = check()
+        if (canceled) throw new Error(canceled)
+        if (nodes) selected.push({ id, saved, nodes })
         else skipped.push({ id, reason: 'Card changed on the current request surface' })
       }
-      exec.signal.throwIfAborted()
-      if (sessions.get(session)?.nativeCompaction) throw new Error('Native compaction is in progress')
+      const finalReason = check()
+      if (finalReason) throw new Error(finalReason)
       if (ctx.sessions.get(session.id) !== session || ctx.get('workspaceRegistry')?.archivedSessionIds.includes(session.id)) {
         throw new Error('Context staging session state was released')
       }
-      if (generation !== session.surface.contentGeneration || sessions.get(session) !== state || state?.userSeq !== userSeq) {
+      if (generation !== session.surface.contentGeneration) {
         throw new Error('The current request surface changed before merge submission')
       }
       if (selected.some(({ id }) => !lookup.get(session.id, id))) throw new Error('A selected card was deleted before merge submission')
@@ -1573,11 +1700,13 @@ export function apply(ctx, config = {}) {
       if ((task !== undefined && task !== owner) || selected.some(item => item.saved.task !== owner)) {
         throw new Error('Select cards from the same task')
       }
-      const id = `cs-${randomUUID()}`
       const children = selected.map(item => item.id)
       const inherited = [...new Set([...selected.flatMap(item => item.saved.carry), ...carry])]
-      const card = cardText(id, conclusion, inherited, children)
       const nodes = selected.flatMap(item => item.nodes).sort((a, b) => positions.get(a.event.seq) - positions.get(b.event.seq))
+      const anchor = nodes[0].event.seq
+      const fingerprint = digest(JSON.stringify([conclusion, children, inherited, nodes.map(node => node.displayDigest)]))
+      const id = archiveId(state, anchor, fingerprint)
+      const card = cardText(id, conclusion, inherited, children)
       let estimatedSaved = 0
       const replacements = nodes.map(({ event, message }, index) => {
         const content = [{ type: 'text', text: index === nodes.length - 1 ? card : archiveLabel(id) }]
@@ -1588,13 +1717,28 @@ export function apply(ctx, config = {}) {
       })
       if (estimatedSaved <= 0) throw new Error('The parent must use less context than the selected cards')
       if (isCompressionPaused()) throw new Error(PAUSED_REASON)
+      const seq = session.seq
+      const matches = () => {
+        const surface = new Set(session.surface.nodes)
+        return nodes.every(({ event, displayDigest }) =>
+          surface.has(event.seq) && messageDigest(session.deriveEventMessage(event)) === displayDigest)
+      }
+      const beforeSave = checkBeforeAppend(session, check, seq, generation, matches)
+      if (beforeSave) throw new Error(beforeSave)
       try {
-        save(session, id, nodes[0].event.seq, {
-          positions: replacements.map((_replacement, index) => session.seq + index), task: owner, carry: inherited, children,
+        save(session, id, anchor, {
+          positions: replacements.map((_replacement, index) => seq + index), task: owner, carry: inherited, children,
         }, card)
+        state.archivedAttempts.set(anchor, { id, fingerprint })
       } catch (error) {
         ctx.logger?.warn('Context staging parent save failed', error)
         throw new Error('Could not save the parent. The selected cards remain in context.')
+      }
+      await yieldToHost()
+      const canceled = checkBeforeAppend(session, check, seq, generation, matches)
+      if (canceled) {
+        runStorageCheck()
+        throw new Error(`${canceled}. Saved parent ${id} remains available.`)
       }
       try {
         session.append(replacements)
