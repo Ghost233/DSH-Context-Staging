@@ -116,6 +116,9 @@ window.__ModuleLoader__.load({
         statusUnknown: 'The card replacement outcome is unknown. The original transcript remains available.',
         statusPending: 'The card replacement is not confirmed yet. The original transcript remains available.',
         childList: 'Child cards: ', shortSaved: 'Saved {saved} Token',
+        drillChildren: 'Show subcards ({count})', collapseChildren: 'Hide subcards',
+        expandDetails: 'Show details', collapseDetails: 'Hide details',
+        jumpOriginal: 'Open original process', hideOriginal: 'Hide original process', backParent: 'Back to parent card',
       },
       zh: {
         'kind.output': '工具输出', 'kind.phase': 'PTC 阶段', 'kind.parent': '合并卡片', titleFallback: '上下文摘要',
@@ -132,6 +135,9 @@ window.__ModuleLoader__.load({
         statusUnknown: '这次替换结果未知，原始会话记录仍可使用。',
         statusPending: '这次替换尚未确认，原始会话记录仍可使用。',
         childList: '子卡片：', shortSaved: '节省 {saved} Token',
+        drillChildren: '展开子项（{count}）', collapseChildren: '收起子项',
+        expandDetails: '展开详情', collapseDetails: '收起详情',
+        jumpOriginal: '跳到原过程', hideOriginal: '收起原过程', backParent: '返回父卡片',
       },
     }
     const cardStyles = `
@@ -158,6 +164,8 @@ window.__ModuleLoader__.load({
       .dsh-cs-benefit { font-weight: 600; }
       .dsh-cs-childlist { margin-top: 6px; font-size: 11px; opacity: .75; overflow-wrap: anywhere; }
       .dsh-cs-minimal { padding: 7px 10px; box-shadow: 2px 2px 0 var(--dsw-alias-border-l2, #d7dce5); }
+      .dsh-cs-child { padding: 8px 12px; box-shadow: 2px 2px 0 var(--dsw-alias-border-l2, #d7dce5); border-left: 3px solid var(--dsw-alias-state-business-primary, #3b6ef5); }
+      .dsh-cs-child .dsh-cs-title { font-size: 13px; }
       .dsh-cs-minimal-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-top: 5px; font-size: 12px; }
       .dsh-cs-short { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .dsh-cs-mini-metric { color: var(--dsw-alias-label-secondary, #596273); white-space: nowrap; }
@@ -174,7 +182,7 @@ window.__ModuleLoader__.load({
     function cardSession(sessionId) {
       let state = cardSessions.get(sessionId)
       if (!state) {
-        state = { status: 'idle', cards: [], error: null, revision: 0, listeners: new Set(), generation: 0, minimal: false, mode: 'fold', expanded: new Set() }
+        state = { status: 'idle', cards: [], error: null, revision: 0, listeners: new Set(), generation: 0, minimal: false, mode: 'fold', expanded: new Set(), drilled: new Set(), details: new Set() }
         cardSessions.set(sessionId, state)
       }
       return state
@@ -213,9 +221,16 @@ window.__ModuleLoader__.load({
     }
     function toggleMinimal(sessionId) { const state = cardSession(sessionId); state.minimal = !state.minimal; emitCard(state) }
     function switchMode(sessionId) { const state = cardSession(sessionId); state.mode = state.mode === 'fold' ? 'originals' : 'fold'; emitCard(state) }
-    function toggleExpanded(sessionId, id) {
+    function toggleExpanded(sessionId, id, order, nodeStore) {
       const state = cardSession(sessionId)
-      if (state.expanded.has(id)) state.expanded.delete(id)
+      const chain = []
+      const seen = new Set()
+      for (let card = state.cards.find(item => item.id === id); card && !seen.has(card.id); card = revealingParent(state, card.id, order, nodeStore)) {
+        seen.add(card.id)
+        chain.push(card.id)
+      }
+      const revealed = chain.find(item => state.expanded.has(item))
+      if (revealed) state.expanded.delete(revealed)
       else state.expanded.add(id)
       emitCard(state)
     }
@@ -230,10 +245,68 @@ window.__ModuleLoader__.load({
       }
       return false
     }
-    function parentOfCard(state, id, order, nodeStore) {
-      return state.cards.find(card =>
+    function qualifyingParents(state, id, order, nodeStore) {
+      return state.cards.filter(card =>
         card && card.id !== id && Array.isArray(card.children) && card.children.includes(id) &&
-        isConfirmedCard(card) && hasFullCardNode(card.id, order, nodeStore)) || null
+        isConfirmedCard(card) && hasFullCardNode(card.id, order, nodeStore))
+    }
+    function isCardVisible(state, id, order, nodeStore, seen = new Set()) {
+      if (seen.has(id)) return false
+      const parents = qualifyingParents(state, id, order, nodeStore)
+      if (!parents.length) return true
+      const next = new Set(seen)
+      next.add(id)
+      return parents.some(parent => state.drilled.has(parent.id) && isCardVisible(state, parent.id, order, nodeStore, next))
+    }
+    function revealingParent(state, id, order, nodeStore) {
+      const parents = qualifyingParents(state, id, order, nodeStore)
+      return parents.find(parent => state.drilled.has(parent.id) && isCardVisible(state, parent.id, order, nodeStore)) || parents[0] || null
+    }
+    function isCardRevealed(state, id, order, nodeStore) {
+      const seen = new Set()
+      for (let card = state.cards.find(item => item.id === id); card && !seen.has(card.id); card = revealingParent(state, card.id, order, nodeStore)) {
+        seen.add(card.id)
+        if (state.expanded.has(card.id)) return true
+      }
+      return false
+    }
+    function expandedDescendantSeqs(state, card) {
+      const seqs = new Set()
+      const seen = new Set([card.id])
+      const pending = [...(card.children || [])]
+      while (pending.length) {
+        const id = pending.pop()
+        if (seen.has(id)) continue
+        seen.add(id)
+        const child = state.cards.find(item => item.id === id)
+        if (!child) continue
+        if (state.expanded.has(id)) for (const entry of child.entries || []) seqs.add(entry.seq)
+        pending.push(...(child.children || []))
+      }
+      return seqs
+    }
+    function pruneHiddenState(state, order, nodeStore) {
+      for (const card of state.cards) {
+        if (isCardVisible(state, card.id, order, nodeStore)) continue
+        state.drilled.delete(card.id)
+        state.details.delete(card.id)
+        state.expanded.delete(card.id)
+      }
+    }
+    function toggleDrill(sessionId, id, order, nodeStore) {
+      const state = cardSession(sessionId)
+      if (state.drilled.has(id)) {
+        state.drilled.delete(id)
+        pruneHiddenState(state, order, nodeStore)
+      } else state.drilled.add(id)
+      emitCard(state)
+      return state.drilled.has(id)
+    }
+    function toggleDetails(sessionId, id) {
+      const state = cardSession(sessionId)
+      if (state.details.has(id)) state.details.delete(id)
+      else state.details.add(id)
+      emitCard(state)
     }
     function extractCardId(text) {
       const match = /^(?:Context staging card |PTC evidence archived with )(cs-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(String(text || ''))
@@ -399,6 +472,7 @@ window.__ModuleLoader__.load({
       const card = state.cards.find(item => item.id === cardId)
       if (!card) {
         if (!data.full) return null
+        if (!isCardVisible(state, cardId, order, nodeStore)) return null
         if (state.cards.length === 0) {
           const last = lastFullReplacement()
           if (last !== null && last !== data.replacement) return null
@@ -408,15 +482,27 @@ window.__ModuleLoader__.load({
           h('section', { className: 'dsh-cs-card dsh-cs-error', role: 'status', 'data-context-staging-card': cardId },
             h('div', { className: 'dsh-cs-error-text' }, t('missingCard'))))
       }
-      if (parentOfCard(state, cardId, order, nodeStore)) return null
-      const isParent = card.kind === 'parent' || data.parent
-      if (!data.full && (state.mode !== 'fold' || isParent)) return null
+      if (!isCardVisible(state, cardId, order, nodeStore)) return null
+      const parent = revealingParent(state, cardId, order, nodeStore)
+      const isChild = Boolean(parent)
+      const isParentCard = card.kind === 'parent' || data.parent
+      if (!data.full && (state.mode !== 'fold' || isParentCard)) return null
       const confirmed = isConfirmedCard(card)
-      const expanded = state.expanded.has(card.id)
-      const canFold = confirmed && state.mode === 'fold' && !expanded
-      const entrySet = canFold ? entrySetForNode(card, data) : new Set()
-      const hidden = canFold ? hiddenKeysFor(order, nodeStore, entrySet) : new Set()
-      const style = cardStyles + hiddenCss(sid, hidden)
+      const expanded = isCardRevealed(state, card.id, order, nodeStore)
+      const hasChildren = Array.isArray(card.children) && card.children.length > 0
+      const canDrill = hasChildren && confirmed && hasFullCardNode(card.id, order, nodeStore)
+      const drilled = state.drilled.has(card.id)
+      const entrySet = (card.kind === 'parent' || data.parent)
+        ? new Set((card.entries || []).map(entry => entry.seq))
+        : entrySetForNode(card, data)
+      let hidden = new Set()
+      if (!isChild && confirmed && state.mode === 'fold' && !expanded) {
+        const remaining = new Set(entrySet)
+        for (const seq of expandedDescendantSeqs(state, card)) remaining.delete(seq)
+        hidden = hiddenKeysFor(order, nodeStore, remaining)
+      }
+      const style = cardStyles + (isChild ? '' : hiddenCss(sid, hidden))
+
       const title = card.title || t('titleFallback')
       const conclusion = shortConclusion(card.conclusion) || t('noConclusion')
       const benefitText = card.benefit
@@ -426,9 +512,9 @@ window.__ModuleLoader__.load({
         ? t(card.status === 'unknown' ? 'statusUnknown' : card.status === 'pending' ? 'statusPending' : 'statusUnsubmitted')
         : null
       function revealOriginal() {
-        const keys = [...hidden]
+        const keys = [...(isChild ? hiddenKeysFor(order, nodeStore, entrySet) : hidden)]
         const willExpand = !expanded
-        toggleExpanded(sid, card.id)
+        toggleExpanded(sid, card.id, order, nodeStore)
         if (!willExpand || !keys.length) return
         const findFirst = () => {
           const root = document.querySelector(`[data-conversation-session="${cssAttr(sid)}"]`)
@@ -444,6 +530,27 @@ window.__ModuleLoader__.load({
           if (element) element.scrollIntoView({ block: 'center', behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
         }))
       }
+      function toggleDrillView() {
+        const opened = toggleDrill(sid, card.id, order, nodeStore)
+        if (!opened) return
+        const childIds = card.children || []
+        const findFirstChild = () => childIds.map(id => document.getElementById(cardDomId(sid, id))).find(Boolean) || null
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          const element = findFirstChild()
+          if (element) element.scrollIntoView({ block: 'center', behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
+        }))
+      }
+      function backToParent() {
+        if (!parent) return
+        const target = document.getElementById(cardDomId(sid, parent.id))
+        if (!target) { setNotice(t('jumpMissing')); return }
+        target.focus({ preventScroll: true })
+        target.scrollIntoView({ block: 'center', behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
+        setNotice(null)
+      }
+      const drillControl = canDrill
+        ? h('button', { type: 'button', className: 'dsh-cs-btn', 'aria-expanded': drilled, onClick: toggleDrillView }, drilled ? t('collapseChildren') : t('drillChildren', { count: card.children.length }))
+        : null
       if (!data.full) {
         const jump = () => {
           const target = document.getElementById(cardDomId(sid, card.id))
@@ -460,15 +567,46 @@ window.__ModuleLoader__.load({
             h('code', { className: 'dsh-cs-id' }, card.id),
             h('span', { className: 'dsh-cs-bar-conclusion', title: card.conclusion }, conclusion),
             h('button', { type: 'button', className: 'dsh-cs-btn dsh-cs-btn-primary', onClick: jump }, t('jump')),
-            h('button', { type: 'button', className: 'dsh-cs-btn', 'aria-expanded': expanded, onClick: revealOriginal }, expanded ? t('collapse') : t('expand')),
+            h('button', { type: 'button', className: 'dsh-cs-btn', 'aria-expanded': expanded, onClick: revealOriginal }, isChild ? (expanded ? t('hideOriginal') : t('jumpOriginal')) : (expanded ? t('collapse') : t('expand'))),
+            isChild ? h('button', { type: 'button', className: 'dsh-cs-btn', onClick: backToParent }, t('backParent')) : null,
             statusNotice ? h('span', { className: 'dsh-cs-notice', role: 'status' }, statusNotice) : null,
             notice ? h('span', { className: 'dsh-cs-notice', role: 'status' }, notice) : null))
       }
-      const controls = h('div', { className: 'dsh-cs-controls' },
-        h('button', { type: 'button', className: 'dsh-cs-btn', 'aria-pressed': state.minimal, onClick: () => toggleMinimal(sid) }, state.minimal ? t('standard') : t('minimal')),
-        h('button', { type: 'button', className: 'dsh-cs-btn', onClick: () => switchMode(sid) }, state.mode === 'fold' ? t('showOriginals') : t('foldOriginals')),
-        h('button', { type: 'button', className: 'dsh-cs-btn dsh-cs-btn-primary', 'aria-expanded': expanded, onClick: revealOriginal }, expanded ? t('collapse') : t('expand')))
-      const body = state.minimal
+      if (isChild && !state.details.has(card.id)) {
+        return h('div', { className: 'dsh-cs-wrap', 'data-context-staging-node': 'child' },
+          h('style', null, style),
+          h('section', { id: cardDomId(sid, card.id), tabIndex: -1, className: 'dsh-cs-card dsh-cs-child', role: 'group', 'aria-label': title,
+            'data-context-staging-card': card.id, 'data-card-kind': card.kind, 'data-context-staging-node': 'child', 'data-context-staging-collapsed': 'true' },
+            h('header', { className: 'dsh-cs-head' },
+              h('div', { className: 'dsh-cs-heading' },
+                h('span', { className: 'dsh-cs-kind' }, t(`kind.${card.kind}`)),
+                h('span', { className: 'dsh-cs-title' }, title),
+                h('code', { className: 'dsh-cs-id' }, card.id)),
+              h('div', { className: 'dsh-cs-controls' },
+                h('button', { type: 'button', className: 'dsh-cs-btn', 'aria-expanded': false, onClick: () => toggleDetails(sid, card.id) }, t('expandDetails')),
+                drillControl,
+                h('button', { type: 'button', className: 'dsh-cs-btn', 'aria-expanded': expanded, onClick: revealOriginal }, expanded ? t('hideOriginal') : t('jumpOriginal')),
+                h('button', { type: 'button', className: 'dsh-cs-btn', onClick: backToParent }, t('backParent')))),
+            h('div', { className: 'dsh-cs-minimal-row' },
+              h('span', { className: 'dsh-cs-short', title: card.conclusion }, conclusion),
+              h('span', { className: 'dsh-cs-mini-metric' }, t('savedShort', { saved: card.benefit ? formatNumber(card.benefit.saved) : '—' })),
+              h('span', { className: 'dsh-cs-mini-metric' }, t('children', { count: card.childCount })),
+              h('span', { className: 'dsh-cs-mini-metric' }, t('riskCount', { count: card.carry.length }))),
+            statusNotice ? h('span', { className: 'dsh-cs-notice', role: 'status' }, statusNotice) : null,
+            notice ? h('span', { className: 'dsh-cs-notice', role: 'status' }, notice) : null))
+      }
+      const controls = isChild
+        ? h('div', { className: 'dsh-cs-controls' },
+            h('button', { type: 'button', className: 'dsh-cs-btn', 'aria-expanded': true, onClick: () => toggleDetails(sid, card.id) }, t('collapseDetails')),
+            drillControl,
+            h('button', { type: 'button', className: 'dsh-cs-btn', 'aria-expanded': expanded, onClick: revealOriginal }, expanded ? t('hideOriginal') : t('jumpOriginal')),
+            h('button', { type: 'button', className: 'dsh-cs-btn', onClick: backToParent }, t('backParent')))
+        : h('div', { className: 'dsh-cs-controls' },
+            h('button', { type: 'button', className: 'dsh-cs-btn', 'aria-pressed': state.minimal, onClick: () => toggleMinimal(sid) }, state.minimal ? t('standard') : t('minimal')),
+            h('button', { type: 'button', className: 'dsh-cs-btn', onClick: () => switchMode(sid) }, state.mode === 'fold' ? t('showOriginals') : t('foldOriginals')),
+            h('button', { type: 'button', className: 'dsh-cs-btn dsh-cs-btn-primary', 'aria-expanded': expanded, onClick: revealOriginal }, expanded ? t('collapse') : t('expand')),
+            drillControl)
+      const body = !isChild && state.minimal
         ? h('div', { className: 'dsh-cs-minimal-row' },
             h('span', { className: 'dsh-cs-short', title: card.conclusion }, conclusion),
             h('span', { className: 'dsh-cs-mini-metric' }, t('savedShort', { saved: card.benefit ? formatNumber(card.benefit.saved) : '—' })),
@@ -490,7 +628,7 @@ window.__ModuleLoader__.load({
             card.children?.length ? h('div', { className: 'dsh-cs-childlist' }, t('childList') + card.children.join(', ')) : null)
       return h('div', { className: 'dsh-cs-wrap', 'data-context-staging-node': 'full' },
         h('style', null, style),
-        h('section', { id: cardDomId(sid, card.id), tabIndex: -1, className: `dsh-cs-card${state.minimal ? ' dsh-cs-minimal' : ''}`, role: 'group', 'aria-label': title, 'data-context-staging-card': card.id, 'data-card-kind': card.kind },
+        h('section', { id: cardDomId(sid, card.id), tabIndex: -1, className: `dsh-cs-card${!isChild && state.minimal ? ' dsh-cs-minimal' : ''}${isChild ? ' dsh-cs-child' : ''}`, role: 'group', 'aria-label': title, 'data-context-staging-card': card.id, 'data-card-kind': card.kind, 'data-context-staging-node': 'full' },
           h('header', { className: 'dsh-cs-head' },
             h('div', { className: 'dsh-cs-heading' },
               h('span', { className: 'dsh-cs-kind' }, t(`kind.${card.kind}`)),

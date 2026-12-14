@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const inject = ['tools']
 
-export function apply(ctx, { splitBlocks = false, phase = false, multiRange = false, nativePrune = false, nativeHandoff = false, pressureCheck = false, autoStage = false, snapshotReview = false, cancel } = {}) {
+export function apply(ctx, { splitBlocks = false, phase = false, multiRange = false, nativePrune = false, nativeHandoff = false, pressureCheck = false, autoStage = false, snapshotReview = false, cancel, interleave = false } = {}) {
   if (snapshotReview) registerReviewFixture(ctx)
   if (cancel?.prune) ctx.inject(['toolResultPruner'], scope => registerCancellationFixture(scope, cancel))
   else if (cancel) registerCancellationFixture(ctx, cancel)
@@ -36,6 +36,19 @@ export function apply(ctx, { splitBlocks = false, phase = false, multiRange = fa
     async execute({ updated }) {
       const lines = Array.from({ length: 1100 }, (_, index) => `record ${index} temperature stable checksum ${index * 127}\n`)
       return { visible: `${updated ? 'updated' : 'fixture-display-7c643ea1'}\n${lines.join('')}`, hidden: 'fixture-uninspected-dc90af03'.repeat(1000) }
+    },
+  })
+  if (interleave) ctx.tools.register({
+    name: 'staging_interleave_fixture',
+    description: 'Append a synthetic user instruction between staged child cards.',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },
+    async execute(_args, { agent: { session } }) {
+      session.append('user/message', {
+        id: `staging-interleave-${session.seq}`, role: 'user', source: { kind: 'user' },
+        content: [{ type: 'text', text: 'Interleaved user instruction for drilldown.' }],
+      }, { surfaceOp: 'append' })
+      return 'Interleaved user instruction recorded.'
     },
   })
 }

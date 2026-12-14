@@ -35,8 +35,9 @@ const multiRange = batch || retainLines || process.argv.includes('--multi-range'
 const nativePrune = process.argv.includes('--multi-range-prune')
 assert(!nativePrune || (multiRange && !batch && !retainLines), 'Use --multi-range-prune with --multi-range')
 const mergeCards = process.argv.includes('--merge-cards')
+const drilldownCards = process.argv.includes('--drilldown-cards')
 const autoStage = process.argv.includes('--auto-stage')
-const phase = mergeCards || multiRange || autoStage || process.argv.includes('--phase')
+const phase = mergeCards || drilldownCards || multiRange || autoStage || process.argv.includes('--phase')
 assert(!phase || !native, 'Phase acceptance requires the built-in PTC runtime')
 const history = Number(process.argv.find(value => value.startsWith('--history='))?.split('=')[1] ?? 0)
 assert(!references || (native && !real), 'Session probes require the scripted native-tool harness')
@@ -105,15 +106,23 @@ const phasePrograms = batch ? [
   ...batchConclusions.map((conclusion, index) =>
     `const ranges = await tools.staging_range_fixture({}); const receipt = await tools.context_staging_phase({ ...${JSON.stringify({ ...submit, conclusion })}, ranges: [ranges[${index}]] }); ${index ? 'var batchIds = receipt.committed?.map(item => item.id); ' : pressureCheck ? 'await tools.staging_pressure_fixture({}); ' : ''}inspect(JSON.stringify(receipt));`),
   'if (batchIds) { const recovered = []; for (const id of batchIds) { const blocks = await tools.context_staging_read({ id }); recovered.push(["A", "B"].filter(segment => blocks.some(block => block.text.includes("staging-segment:" + segment)))); } inspect(JSON.stringify(recovered)); }',
-] : mergeCards ? [
+] : mergeCards || drilldownCards ? [
   "inspect(await tools.context_staging_phase({ action: 'mark' }));",
   "inspect((await tools.staging_fixture({})).visible.slice(0, 2600));",
   childPhase('A', preservedFacts.slice(0, 1)),
+  ...(drilldownCards ? ["inspect(await tools.staging_interleave_fixture({}));"] : []),
   "inspect(await tools.context_staging_phase({ action: 'mark' }));",
   "inspect((await tools.staging_fixture({})).visible.slice(2600, 5200));",
   childPhase('B', preservedFacts.slice(1)),
+  ...(drilldownCards ? ["inspect(await tools.staging_interleave_fixture({}));"] : []),
   `if (childA && childB) inspect(JSON.stringify(await tools.context_staging_merge({ action: 'recommend', task: '${mergeTask}' })));`,
-  `if (childA && childB) inspect(JSON.stringify(await tools.context_staging_merge({ action: 'submit', childIds: [childA, childB], conclusion: '${parentConclusion}' })));`,
+  `var parentP = null; if (childA && childB) { parentP = await tools.context_staging_merge({ action: 'submit', childIds: [childA, childB], conclusion: '${parentConclusion}' }); inspect(JSON.stringify(parentP)); }`,
+  ...(drilldownCards ? [
+    "inspect(await tools.context_staging_phase({ action: 'mark' }));",
+    "inspect((await tools.staging_fixture({})).visible.slice(5200, 6500));",
+    childPhase('C', ['Unverified: drilldown C remaining check.']),
+    `if (parentP && childC) inspect(JSON.stringify(await tools.context_staging_merge({ action: 'submit', childIds: [parentP.id, childC], conclusion: 'Root conclusion for nested drilldown.' })));`,
+  ] : []),
 ] : multiRange ? [
   "var phaseValue = 42; inspect('staging-segment:A'); inspect((await tools.staging_fixture({})).visible);",
   "inspect((await tools.bash({ description: 'Read the isolated repository status', command: 'git --no-optional-locks status --short --branch' })).stdout.text);",
@@ -332,7 +341,7 @@ async function fakeResponse(response, step, requests, probe, summary, programs, 
     const program = (programs ?? (autoStage ? autoPrograms : phasePrograms))[step]
     calls = program ? [['run_code', { code: program, description: 'Run phase acceptance step' }]] : []
   }
-  if (phase && !multiRange && !mergeCards && !autoStage && step === 1) calls.push(['run_code', { code: phaseSibling, description: 'Run sibling in same assistant message' }])
+  if (phase && !multiRange && !mergeCards && !drilldownCards && !autoStage && step === 1) calls.push(['run_code', { code: phaseSibling, description: 'Run sibling in same assistant message' }])
   const delta = calls.length ? { role: 'assistant', tool_calls: calls.map(([name, args], index) => ({
     index, id: `fixture-call-${requests.length - 1}-${index}`, type: 'function', function: { name, arguments: JSON.stringify(args) },
   })) } : { role: 'assistant', content: summary ? 'Native checkpoint for synthetic records.' : 'DONE' }
@@ -506,7 +515,7 @@ async function run(group, enabled, failSave = false, options = {}) {
       { id: 'agent-default-model', config: { provider: 'gmd', model } },
       { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions', baseURL, headers: { Authorization: 'Bearer loopback-fixture' }, models: [{ id: model, contextWindow: 65536, maxTokens: 2048 }] } } } },
       { insert: [{ id: 'staging-fixture', name: fixturePath, config: {
-        splitBlocks: references && !failSave, phase, multiRange, nativePrune, nativeHandoff, pressureCheck, autoStage, snapshotReview: snapshotReview || search,
+        splitBlocks: references && !failSave, phase, multiRange, nativePrune, nativeHandoff, pressureCheck, autoStage, interleave: drilldownCards, snapshotReview: snapshotReview || search,
         ...(safeCancel ? { cancel: { snapshotPath: join(home, 'storages', 'context-staging', 'snapshots.sqlite'), stop: stopAfterSnapshot, prune: pruneAfterSnapshot } } : {}),
       } }] },
       ...(manualCleanup ? [{ insert: [
@@ -695,14 +704,14 @@ async function run(group, enabled, failSave = false, options = {}) {
   }
 }
 
-const off = mergeCards || snapshotReview || dedup || safeCancel || search || hybrid || backfill ? undefined : await run('off', false)
+const off = mergeCards || drilldownCards || snapshotReview || dedup || safeCancel || search || hybrid || backfill ? undefined : await run('off', false)
 const on = await run('on', true, false, hybrid ? { embedding: 'local' } : {})
 const hybridOffline = hybrid ? await run('hybrid-offline', true, false, { embedding: 'offline' }) : undefined
 const hybridMissing = hybrid ? await run('hybrid-missing-config', true, false, { embedding: 'missing' }) : undefined
 const hybridExtensionFailure = hybrid ? await run('hybrid-extension-failure', true, false, {
   embedding: 'local', sqliteVecPath: join(root, 'missing-sqlite-vec.dylib'),
 }) : undefined
-const failed = !workspaceLifecycle && !snapshotReview && !search && !hybrid && !dedup && !safeCancel && !backfill && !nativeHandoff && !real && !multiRange && !mergeCards && !autoStage && (native || phase) ? await run('save-failure', true, true) : undefined
+const failed = !workspaceLifecycle && !snapshotReview && !search && !hybrid && !dedup && !safeCancel && !backfill && !nativeHandoff && !real && !multiRange && !mergeCards && !drilldownCards && !autoStage && (native || phase) ? await run('save-failure', true, true) : undefined
 const body = (group, index) => JSON.stringify(group.requests[index].messages)
 function toolMessages(request) { return request.messages.filter(message => message.role === 'tool') }
 function toolCalls(request) { return request.messages.flatMap(message => message.tool_calls ?? []) }
@@ -984,6 +993,7 @@ if (phase) {
   else if (pressureCheck) verifyPressureCheck()
   else if (batch) verifyBatch()
   else if (mergeCards) verifyMerge()
+  else if (drilldownCards) verifyDrilldown()
   else if (multiRange) verifyMultiRange()
   else verifyPhase()
   process.exit(0)
@@ -1062,6 +1072,65 @@ function mergeReceipt(request) {
   }
 }
 
+function mergeReceipts(request) {
+  return (request?.messages ?? []).filter(message => message.role === 'tool' && typeof message.content === 'string')
+    .flatMap(message => message.content.split('\n').filter(text => text.startsWith('{"id":"cs-') && text.includes('"children"')))
+    .map(text => JSON.parse(text))
+}
+
+function verifyDrilldown() {
+  const parentRequest = on.requests.findIndex(request => mergeReceipts(request).length === 1)
+  const rootRequest = on.requests.findIndex(request => mergeReceipts(request).length === 2)
+  assert(parentRequest > 2 && rootRequest > parentRequest, 'Expected both the child merge and the root merge on outbound requests')
+  const [parent] = mergeReceipts(on.requests[parentRequest])
+  const [previousParent, root] = mergeReceipts(on.requests[rootRequest])
+  assert.equal(previousParent.id, parent.id)
+  assert.equal(parent.children.length, 2)
+  assert.equal(root.children.length, 2)
+  assert.equal(root.children[0], parent.id)
+  const beforeParent = body(on, parentRequest - 1)
+  const afterParent = body(on, parentRequest)
+  const cardTexts = request => request.messages.filter(message => message.role === 'user' && typeof message.content !== 'string').map(message => {
+    const content = Array.isArray(message.content) ? message.content : []
+    return content.filter(block => block?.type === 'text').map(block => block.text).join('')
+  }).filter(text => text.startsWith('Context staging card '))
+  assert.equal(cardTexts(on.requests[parentRequest - 1]).length, 2)
+  const parentCards = cardTexts(on.requests[parentRequest])
+  assert.equal(parentCards.length, 1)
+  assert(parentCards[0].startsWith(`Context staging card ${parent.id}\n${parentConclusion}`))
+  for (const suffix of ['A', 'B']) {
+    const childBody = childSeed(suffix).repeat(14)
+    assert(beforeParent.includes(childBody), `Child ${suffix} did not reach the pre-merge request`)
+    assert(!afterParent.includes(childBody), `Child ${suffix} remained on the post-merge request`)
+  }
+  assert.equal(afterParent.split(`Context staging card ${parent.id}`).length - 1, 1)
+  assert(afterParent.includes(parentConclusion))
+  for (const fact of preservedFacts) assert(afterParent.includes(fact))
+  const beforeRoot = body(on, rootRequest - 1)
+  const afterRoot = body(on, rootRequest)
+  const childC = root.children[1]
+  assert.equal(cardTexts(on.requests[rootRequest - 1]).length, 2)
+  assert(cardTexts(on.requests[rootRequest - 1]).some(text => text.startsWith(`Context staging card ${parent.id}\n`)))
+  assert(beforeRoot.includes(childSeed('C').repeat(14)))
+  const rootCards = cardTexts(on.requests[rootRequest])
+  assert.equal(rootCards.length, 1)
+  assert(rootCards[0].startsWith(`Context staging card ${root.id}\nRoot conclusion for nested drilldown.`))
+  assert(!rootCards[0].includes(parentConclusion) && !rootCards[0].includes(childSeed('C').repeat(14)))
+  assert.equal(afterRoot.split(`Context staging card ${root.id}`).length - 1, 1)
+  assert(afterRoot.includes('Root conclusion for nested drilldown.'))
+  assert(afterRoot.includes('Interleaved user instruction for drilldown.'))
+  for (const fact of [...preservedFacts, 'Unverified: drilldown C remaining check.']) assert(afterRoot.includes(fact))
+  for (const id of [parent.id, childC]) assert(afterRoot.includes(id))
+  for (const request of on.requests) {
+    assert(!JSON.stringify(request).includes(hidden))
+    const callIds = new Set(toolCalls(request).map(call => call.id))
+    assert(toolMessages(request).every(result => callIds.has(result.tool_call_id)))
+  }
+  if (real) assert(on.responses.length === on.requests.length && on.responses.every(response => response.status === 200))
+  console.log(JSON.stringify({ drilldownCards, mode: real ? 'gmd/summarymodel' : 'scripted loopback responder',
+    requests: on.requests.length, parentRequest, rootRequest, parent: parent.id, root: root.id, children: root.children.length }))
+}
+
 function verifyMerge() {
   const committed = on.requests.findIndex(request => mergeReceipt(request))
   assert(committed >= 2, 'Expected a merge receipt on the actual next request')
@@ -1097,7 +1166,7 @@ function verifyMerge() {
     assert(toolMessages(request).every(result => callIds.has(result.tool_call_id)))
   }
   if (real) assert(on.responses.length === on.requests.length && on.responses.every(response => response.status === 200))
-  console.log(JSON.stringify({ mergeCards, mode: real ? 'gmd/summarymodel' : 'scripted loopback responder',
+  console.log(JSON.stringify({ mergeCards, drilldownCards, mode: real ? 'gmd/summarymodel' : 'scripted loopback responder',
     before: totals(on, committed - 1), after: totals(on, committed), firstReopenedRequest: firstReopened + 1,
     selectiveReadback: true, evidenceDigest: digest(original) }))
 }

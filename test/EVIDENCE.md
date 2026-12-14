@@ -369,6 +369,23 @@ Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过
 
 隔离 Web 中拦截 `/api/context-staging/cards` 后重开同一会话，只出现一条非阻塞错误提示，原生行全部保持可见且没有隐藏规则；解除拦截并刷新后卡片与折叠恢复。浏览操作前清空浏览器网络日志，切换极简、原位展开、收起与跳转后无任何网络请求；同一会话 v4 日志压缩文件的 SHA-256 前后一致。测试后已关闭隔离 Web 进程与测试浏览器会话。
 
+## #25 从最高层卡片逐级展开
+
+前置 #24（bf41f61）已合并到当前工作树。隔离 headless 与 Web profile 均在工作树忽略目录内，外层为普通 `workspace-write`，DSH `0.3.0-rc.2`。浏览器验收只读取脚本化环回验收生成的合成嵌套会话与插件 SQLite，没有调用推理或嵌入服务，没有连接日常 profile。
+
+| 命令或操作 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test test/drilldown.test.js` 红轮 | 1 | 4 项客户端行为测试失败：缺少展开子项、子卡片默认收起、个人收益与无障碍标签 |
+| `npm test` | 0 | 44 项通过，其中既有 40 项全部通过，新增 4 项覆盖默认只显示最高层父卡片、逐层展开、子卡片默认收起、穿插原位、独立当次收益、只看已有摘要、子卡片原过程与返回父卡片、收起后恢复默认及中英标签 |
+| `node test/acceptance.js --drilldown-cards` | 0 | `.acceptance-BQJCfV`，15 次脚本化环回请求；第 10 次请求中 A、B 子卡片被中间父卡片替代，第 14 次请求中中间父卡片与 C 被最高层父卡片替代，仅保留 1 条最高层卡片消息，穿插用户指令仍在，未出现隐藏原文标记 |
+| `node test/acceptance.js --merge-cards` | 0 | `.acceptance-iX3t0g`，13 次脚本化请求；既有合并、重开与逐级回读通过，证据摘要 `343dba326911b2e000ba0be08dcd944fdcecec0106f83cf553a434bf059e677c` |
+| `node test/acceptance.js --multi-range` | 0 | `.acceptance-IKhdVN`，开关两组各 6 次脚本化请求；既有跨区间保留与排除断言通过 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-C0aUvh`，13 次脚本化请求；既有同源快照共享、重开回读与跨会话拒绝通过 |
+| `node --check index.js`、`client.js`、`test/staging.test.js`、`test/drilldown.test.js`、`test/acceptance.js`、`test/fixture.js`；`npm pack --dry-run --ignore-scripts`（工作树内 npm 缓存） | 0 | 语法检查通过，打包清单 8 个文件 |
+
+隔离 Web 验收将 `.acceptance-BQJCfV` 的合成会话复制到临时 Web profile，并在测试 Chrome（CDP 39227）查看。默认仅显示最高层父卡片（合并卡片，预计 325 → 158 Token，节省 167，51.4%，子项 2），两张直接子卡片不渲染。点击最高层「展开子项（2）」后只出现下一层：中间父卡片与独立阶段 C 在各自原位置以收起的子卡片显示，中间父卡片显示自身节省约 272 Token，C 显示自身节省约 178 Token，孙卡片 A、B 仍不渲染。展开中间父卡片后，A、B 才出现且均默认收起，分别显示自身节省约 504、495 Token；可见聊天顺序为 A 卡片、穿插用户指令、B 卡片、穿插用户指令、中间父卡片、C 卡片、最高层父卡片，穿插消息保持原位。子卡片「展开详情」显示 A 自己的完整收益 699 → 195 Token、节省 504（72.1%）与自身风险条目，不混入父卡片或累计收益。「跳到原过程」只移除 A 对应原始行的隐藏规则（隐藏行 3 → 2），按钮切换为「收起原过程」；「返回父卡片」聚焦到父卡片节点。收起中间父卡片后 A、B 消失且原过程隐藏规则恢复；收起并重新展开最高层后，所有子卡片重新默认收起，A、B 不再保留详情展开状态。最高层既有的原位展开/收起原文、原记录+卡片/折叠原记录、极简/完整均通过。
+
+浏览前清空浏览器网络日志，依次执行展开、逐层展开、展开详情、跳到原过程、返回父卡片、收起、重开及最高层模式切换后，网络面板保持 `No requests captured`。同一会话 v4 日志压缩文件的 SHA-256 前后均为 `2b7c6b658a42cb456ef1b62ffa7b6dcb59be719e31aa482531bfd6e0957f602b`。另将浏览后的隔离副本与验收原始副本分别通过本地脚本化环回响应器（`127.0.0.1`，模型名 `summarymodel`，非真实推理）重开，实际出站请求中排除宿主注入的 system-reminder 后 33 条会话消息逐字一致，摘要 `b1e3dbc7287b53e89b7f677826677b8c3941ce8e53fca81e02c1e1c2f1e9d539`；出站只含 1 条最高层父卡片消息，不含 A、C 子卡片正文、中间父卡片正文或隐藏原文标记，穿插用户指令仍在。没有调用真实模型或嵌入服务，也没有在线回退。测试后已关闭隔离 Web 进程、删除临时启动日志并关闭测试浏览器会话。
 ## Issue #16 手动清理与历史缺失
 
 验收使用普通 `workspace-write`。隔离 headless profile 通过现有 overlay 离线安装 bundle。手动清理轮用环回脚本响应器驱动工具序列，额外加载宿主原生 HTTP 服务。真实推理回归预检模型归属后，仅向本地 `gmd/summarymodel` 发请求。两轮均未调用嵌入服务。
@@ -913,3 +930,30 @@ Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过
 | `node test/acceptance.js --multi-range` | 0 | 工件 `.acceptance-bpF4Ay`，关闭/开启组各 6 次脚本化请求，messageBytes 55,313 → 44,315，既有跨区间断言通过 |
 
 缺口与边界：按本轮要求未重跑真实推理或浏览器交互；客户端行为由上述自动化 CardView 测试覆盖，未产生新的浏览器截图。Git 索引仍为合并未暂存状态。
+
+## PR #52 工作树整合复验：#25 逐级展开并入最新 #24 / origin/main
+
+在既有 PR #52 工作树（`issue/25-drilldown-cards`）整合 `origin/main`（含 PR #51 的最新 #24）与 #25。仅编辑本工作树，未改动 Git 元数据、未提交或推送；合并冲突仍保留在索引中待根会话统一处理。
+
+- `client.js`：保留 #24 的父卡限定（`isConfirmedCard`、`hasFullCardNode`、仅已确认且当前时间线存在完整节点的父卡才折叠子卡）、清理/缺失卡片提示、状态提示、极简/完整与原记录+卡片模式、原位展开；并入 #25 的 `drilled`/`details` 状态与逐层展开控件。多父关系按所有合格父卡计算可见性：任一已可见且已展开的合格父卡可显示共享子卡；收起一个父卡时只清理不再可达的后代状态；返回父卡片优先聚焦当前仍展开且可见的父卡。子卡原位跳转仍只改本卡展开状态并沿用已加载摘要；每张卡片只显示自身当次 `benefit`。
+- `package.json`：`npm test` 合并为 `node --test test/staging.test.js test/client.test.js test/drilldown.test.js`。
+- `test/fixture.js`、`test/acceptance.js`：合并 #25 的 `interleave` / `--drilldown-cards` 与主线 `snapshotReview`、`cancel`、`--manual-cleanup` 等夹具和开关；`off` / `failed` 条件取双方并集。
+- `test/client.test.js`：保留主线 4 项客户端回归，新增 3 项交叉回归（多父关系、另一父卡仍展开时保留分支与焦点、未确认/清理父卡原生可见、逐卡收益/原过程隐藏恢复/模式切换不发起请求）。同步在 `test/drilldown.test.js` 的合成时间线快照中补入真实完整卡片节点，以符合“存在完整节点”的主线契约。
+- `README.md`：自动合并保留 #25 的逐级展开说明与验收命令，以及主线新增章节。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| 红轮（整合修正前）：`node --test test/client.test.js test/drilldown.test.js` | 1 | 10 fail / 1 pass：主线 4 项父卡限定回归与 3 项新增交叉回归均失败，`drilldown.test.js` 3 项展开行为失败（子卡未按已确认完整父卡隐藏） |
+| 绿轮：`node --test test/client.test.js test/drilldown.test.js` | 0 | 11 项通过、0 失败；新增覆盖多父共享子卡、有效父卡焦点返回、未确认/缺失父卡、逐卡收益与原过程/模式切换零请求 |
+| `npm test` | 0 | 155 项通过、0 失败（主线 staging 144 项 + 主线客户端 4 项 + #25 drilldown 4 项 + 新增交叉 3 项）。工作树 node_modules 内本地复用 sqlite-vec 0.1.9 运行嵌入回归，无在线回退 |
+| `node test/acceptance.js --drilldown-cards` | 0 | 工件 `.acceptance-N2f3IN/on`，15 次脚本化环回请求；第 10 次请求出现中间父卡（`cs-5716d6db…`），第 14 次出现根父卡（`cs-cdf5e949…`）；根合并后仅 1 条根卡片、穿插指令仍在、A/B/C 子卡正文未进入后续请求，隐藏原文标记未出现 |
+| `node test/acceptance.js --merge-cards` | 0 | 工件 `.acceptance-RxmuDl/on`，13 次脚本化请求，既有合并/重开/逐级回读通过，evidenceDigest `343dba32…` |
+| `node test/acceptance.js --multi-range` | 0 | 工件 `.acceptance-Evorg6/{off,on}`，两组各 6 次请求，messageBytes 55,317 → 44,319，既有跨区间断言通过 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | 工件 `.acceptance-YKAGCn/on`，13 次请求；去重、两次回读与两次跨会话拒绝通过 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | 工件 `.acceptance-PUMbrt/on`，31 次请求；未认证 401、运行中 409、释放快照/保留卡片/缺失与重开断言通过 |
+| 语法检查 `node --check`（index.js、client.js、client/drilldown/acceptance/fixture/staging 测试）；`npm pack --dry-run --ignore-scripts` | 0 | 7 个 JS 文件语法通过；打包清单 8 个文件 |
+| 隔离 Web 合成会话（测试 Chrome 默认包装后台标签，未传显式 `--cdp`、未重启浏览器） | 0 | 截图与状态 JSON 归档在 `test/.acceptance-ui-reconcile25/`（忽略目录）。默认仅显示 1 张根完整卡片，直接子卡未渲染；展开根后仅中间父卡与 C 以收起子卡渲染，孙卡 A/B 仍不渲染；展开中间父卡后 A/B 以收起子卡出现。DOM 顺序为 A 卡片 → 穿插用户指令 → B 卡片 → 穿插用户指令 → 中间父卡 → C 卡片 → 根卡片，穿插消息原位保持。A 卡片详情仅显示自身 699 → 195 Token、节省 504（72.1%）与自身风险；A 跳到原过程后隐藏行由 3 → 2、按钮变收起原过程；返回父卡片后 `document.activeElement` 为中间父卡 section（`cs-0566c739…`）。再收起原过程恢复 3 条隐藏；收起中间父卡后 A/B 消失且状态清除，重开后 A/B 默认收起；收起并重开根后恢复仅直接子卡收起。根极简/完整、原记录+卡片（隐藏 0）、折叠原记录（隐藏 3）、原位展开（隐藏 0）、收起原文（隐藏 3）均通过。浏览前清空网络日志后全程 `No requests captured`、页面 errors 为空；合成 session v4 日志 SHA-256 `731544fa…` 与插件 snapshots.sqlite SHA-256 `324dcf0c…` 前后一致。隔离副本将提交状态依次改为 unknown/pending/unsubmitted 后刷新，5 张卡片均为 `full` 原生可见、隐藏行 0、无“展开子项”按钮，分别显示对应状态提示（截图 `01-root-default.png`…`10-unconfirmed-*.png`） |
+
+隔离 Web 使用独立临时 HOME/profile，插件以 `link:` 安装到隔离 web profile；合成会话来自脚本化验收工件 `.acceptance-lEcO5e/on` 的副本，未连接日常 profile、未调用真实推理或嵌入服务。验证结束后关闭了隔离 Web 进程、测试 Chrome 会话标签并删除临时 HOME；保留脱敏截图与状态文件。
+
+缺口与边界：仍为合并未暂存/未提交状态（索引中 `client.js`、`package.json`、`test/EVIDENCE.md`、`test/acceptance.js`、`test/fixture.js` 待根会话暂存合并）；未运行真实推理或真实嵌入，Web 未新增模型请求，仅验证脚本化环回与隔离浏览器行为。按 Modern Web Guidance（accessibility/html）复核了现有 `aria-expanded`/`aria-pressed`、`focus({preventScroll:true})` 后 `scrollIntoView` 与 `prefers-reduced-motion` 降级，未新增额外 UI。

@@ -81,7 +81,7 @@ function createRuntime() {
   }
 }
 
-function createClient(cards) {
+function createClient(cards, options = {}) {
   const runtime = createRuntime()
   let definition
   let cardView
@@ -94,8 +94,11 @@ function createClient(cards) {
   }
   const sandbox = {
     window: { __ModuleLoader__: { load(registered) { definition = registered } }, matchMedia: () => ({ matches: false }) },
-    document: { querySelector: () => null, getElementById: () => null },
-    requestAnimationFrame: () => {},
+    document: {
+      querySelector: options.querySelector ?? (() => null),
+      getElementById: options.getElementById ?? (id => options.elements?.get(id) ?? null),
+    },
+    requestAnimationFrame: options.requestAnimationFrame ?? (() => {}),
     URLSearchParams,
     encodeURIComponent,
     decodeURIComponent,
@@ -413,4 +416,198 @@ test('committed multi-layer parent paths fold through each qualifying immediate 
     const childRendered = renderCard(client, chat, 'card-20')
     assert.ok(childRendered, 'child is not folded by a committed middle parent whose full node is absent from the timeline')
   }
+})
+
+function buttonElement(tree, label) {
+  return findElements(tree, element => element.type === 'button' && textOf(element) === label)[0]
+}
+
+function cardDomId(sessionId, id) {
+  return `dsh-context-staging-card-${encodeURIComponent(sessionId)}-${encodeURIComponent(id)}`
+}
+
+function clickButton(client, chat, key, label) {
+  const rendered = renderCard(client, chat, key)
+  assert.ok(rendered, 'Expected rendered card for ' + key)
+  const button = buttonElement(rendered, label)
+  assert.ok(button, 'Expected button ' + label + ' in: ' + textOf(rendered).slice(0, 400))
+  button.props.onClick()
+}
+
+test('drilldown honors multiple qualifying parents, preserves another open branch, and focuses the active parent', async () => {
+  const sid = 'session-client-test'
+  const cards = [
+    makeCard(ids.root, 40, { status: 'committed', kind: 'parent', children: [ids.child], childCount: 1, entries: [{ seq: 20, type: 'tool/result' }] }),
+    makeCard(ids.middle, 50, { status: 'committed', kind: 'parent', children: [ids.child], childCount: 1, entries: [{ seq: 20, type: 'tool/result' }] }),
+    makeCard(ids.child, 20, { status: 'committed', kind: 'parent', children: [ids.other], childCount: 1, entries: [{ seq: 20, type: 'tool/result' }] }),
+    makeCard(ids.other, 10, { status: 'committed', kind: 'output', entries: [{ seq: 10, type: 'tool/result' }] }),
+  ]
+  const elements = new Map()
+  const focused = []
+  const scrolled = []
+  for (const id of [ids.root, ids.middle, ids.child, ids.other]) {
+    const domId = cardDomId(sid, id)
+    elements.set(domId, { id: domId, focus() { focused.push(this.id) }, scrollIntoView() { scrolled.push(this.id) } })
+  }
+  const client = createClient(cards, { elements, requestAnimationFrame: callback => { callback(); return 1 } })
+  const chat = buildChat(client, [
+    { cardId: ids.root, seq: 40, parent: true, children: [ids.child] },
+    { cardId: ids.middle, seq: 50, parent: true, children: [ids.child] },
+    { cardId: ids.child, seq: 20, parent: true, children: [ids.other] },
+    { cardId: ids.other, seq: 10 },
+  ], [10, 20])
+  for (const key of ['card-40', 'card-50', 'card-20', 'card-10']) renderCard(client, chat, key)
+  await settle()
+  assert.ok(renderCard(client, chat, 'card-40'), 'first qualifying parent renders')
+  assert.ok(renderCard(client, chat, 'card-50'), 'second qualifying parent renders')
+  assert.equal(renderCard(client, chat, 'card-20'), null, 'shared child is folded until at least one qualifying parent opens')
+  assert.equal(renderCard(client, chat, 'card-10'), null, 'grandchild is folded behind its own parent')
+
+  clickButton(client, chat, 'card-40', client.t('drillChildren', { count: 1 }))
+  let child = renderCard(client, chat, 'card-20')
+  assert.ok(child, 'opening one qualifying parent reveals the shared child')
+  assert.equal(findElements(child, element => element.type === 'section')[0].props['data-context-staging-node'], 'child')
+  assert.equal(renderCard(client, chat, 'card-10'), null, 'opening an ancestor does not auto-open the grandchild branch')
+  clickButton(client, chat, 'card-20', client.t('backParent'))
+  assert.equal(focused.at(-1), cardDomId(sid, ids.root), 'back navigation focuses the parent that revealed the child')
+
+  clickButton(client, chat, 'card-50', client.t('drillChildren', { count: 1 }))
+  clickButton(client, chat, 'card-20', client.t('drillChildren', { count: 1 }))
+  assert.ok(renderCard(client, chat, 'card-10'), 'grandchild becomes available after its parent opens')
+
+  clickButton(client, chat, 'card-40', client.t('collapseChildren'))
+  assert.ok(renderCard(client, chat, 'card-20'), 'collapsing one parent keeps the child visible through another open parent')
+  assert.ok(renderCard(client, chat, 'card-10'), 'state for a branch still reachable through another parent is preserved')
+  clickButton(client, chat, 'card-20', client.t('backParent'))
+  assert.equal(focused.at(-1), cardDomId(sid, ids.middle), 'back navigation targets the still-open qualifying parent')
+
+  clickButton(client, chat, 'card-50', client.t('collapseChildren'))
+  assert.equal(renderCard(client, chat, 'card-20'), null, 'collapsing the last open parent hides the shared child')
+  assert.equal(renderCard(client, chat, 'card-10'), null, 'hidden descendants are cleared with the closed branch')
+  clickButton(client, chat, 'card-50', client.t('drillChildren', { count: 1 }))
+  child = renderCard(client, chat, 'card-20')
+  assert.ok(child, 'reopening the parent restores the direct child')
+  assert.equal(renderCard(client, chat, 'card-10'), null, 'reopened child starts collapsed again')
+  assert.equal(client.requests.length, 1, 'all drilldown interactions reuse the loaded card summaries')
+})
+
+test('unconfirmed and cleaned parents stay natively visible and never fold children through drilldown', async () => {
+  for (const [status, notice] of [['pending', '尚未确认'], ['unsubmitted', '未提交'], ['unknown', '结果未知']]) {
+    const cards = [
+      makeCard(ids.root, 30, { status, kind: 'parent', children: [ids.child], childCount: 1, entries: [{ seq: 20, type: 'tool/result' }] }),
+      makeCard(ids.child, 20, { status: 'committed', kind: 'output' }),
+    ]
+    const client = createClient(cards)
+    const chat = buildChat(client, [
+      { cardId: ids.root, seq: 30, parent: true, children: [ids.child] },
+      { cardId: ids.child, seq: 20 },
+    ], [20])
+    renderCard(client, chat, 'card-30')
+    renderCard(client, chat, 'card-20')
+    await settle()
+    const root = renderCard(client, chat, 'card-30')
+    const child = renderCard(client, chat, 'card-20')
+    assert.ok(root, status + ' parent stays visible')
+    assert.match(textOf(root), new RegExp(notice))
+    assert.doesNotMatch(styles(root), /data-chat-node-key/, status + ' parent injects no folding CSS')
+    assert.ok(buttons(root).includes('原位展开'))
+    assert.ok(!buttons(root).includes(client.t('drillChildren', { count: 1 })), status + ' parent offers no drill action')
+    assert.ok(child, status + ' parent does not fold native child')
+    assert.equal(findElements(child, element => element.type === 'section')[0].props['data-context-staging-node'], 'full')
+  }
+
+  const childOnly = [makeCard(ids.child, 20, { status: 'committed', kind: 'output' })]
+  const client = createClient(childOnly)
+  const chat = buildChat(client, [
+    { cardId: ids.root, seq: 30, parent: true, children: [ids.child] },
+    { cardId: ids.child, seq: 20 },
+  ], [20])
+  renderCard(client, chat, 'card-30')
+  renderCard(client, chat, 'card-20')
+  await settle()
+  const missing = renderCard(client, chat, 'card-30')
+  assert.ok(missing, 'cleaned parent still explains that its saved summary is unavailable')
+  assert.match(textOf(missing), /这张卡片的摘要已清理或暂不可用/)
+  assert.doesNotMatch(styles(missing), /data-chat-node-key/)
+  await settle()
+  const nativeChild = renderCard(client, chat, 'card-20')
+  assert.ok(nativeChild, 'child of a cleaned parent remains reachable')
+  assert.equal(findElements(nativeChild, element => element.type === 'section')[0].props['data-context-staging-node'], 'full')
+})
+
+test('drilldown keeps each card benefit local and preserves original reveal, view modes and focus return', async () => {
+  const sid = 'session-client-test'
+  const cards = [
+    makeCard(ids.root, 40, {
+      status: 'committed', kind: 'parent', title: '根卡片', conclusion: '根结论正文。', carry: ['根未决。'],
+      children: [ids.child], childCount: 1,
+      entries: [{ seq: 20, type: 'tool/result' }, { seq: 30, type: 'tool/result' }],
+      benefit: { before: 400, after: 128, saved: 272, ratio: 0.68 },
+    }),
+    makeCard(ids.child, 20, {
+      status: 'committed', kind: 'output', title: '子卡片', conclusion: '子结论正文。', carry: ['子风险。'],
+      entries: [{ seq: 20, type: 'tool/result' }],
+      benefit: { before: 300, after: 180, saved: 120, ratio: 0.4 },
+    }),
+  ]
+  const elements = new Map()
+  const focused = []
+  for (const id of [ids.root, ids.child]) {
+    const domId = cardDomId(sid, id)
+    elements.set(domId, { id: domId, focus() { focused.push(this.id) }, scrollIntoView() {} })
+  }
+  const client = createClient(cards, { elements, requestAnimationFrame: callback => { callback(); return 1 } })
+  const chat = buildChat(client, [
+    { cardId: ids.root, seq: 40, parent: true, children: [ids.child] },
+    { cardId: ids.child, seq: 20 },
+  ], [20, 30])
+  renderCard(client, chat, 'card-40')
+  renderCard(client, chat, 'card-20')
+  await settle()
+  let root = renderCard(client, chat, 'card-40')
+  assert.ok(root)
+  assert.match(styles(root), /native-20/)
+  assert.match(styles(root), /native-30/)
+  assert.match(textOf(root), /400 → 128 Token · 节省 272（68%）/)
+  assert.equal(renderCard(client, chat, 'card-20'), null)
+
+  clickButton(client, chat, 'card-40', client.t('drillChildren', { count: 1 }))
+  let child = renderCard(client, chat, 'card-20')
+  root = renderCard(client, chat, 'card-40')
+  assert.ok(child)
+  assert.match(textOf(child), /子结论正文/)
+  assert.match(textOf(child), /120/)
+  assert.doesNotMatch(textOf(child), /272|68%|根结论正文/)
+  assert.match(styles(root), /native-20/)
+  assert.equal(client.requests.length, 1)
+
+  clickButton(client, chat, 'card-20', client.t('expandDetails'))
+  child = renderCard(client, chat, 'card-20')
+  assert.equal(findElements(child, element => element.type === 'section')[0].props['data-context-staging-node'], 'full')
+  assert.match(textOf(child), /300 → 180 Token · 节省 120（40%）/)
+  assert.match(textOf(child), /子风险/)
+  assert.doesNotMatch(textOf(child), /根未决|272|68%/)
+  const fetchesBefore = client.requests.length
+
+  clickButton(client, chat, 'card-20', client.t('jumpOriginal'))
+  child = renderCard(client, chat, 'card-20')
+  root = renderCard(client, chat, 'card-40')
+  assert.ok(buttons(child).includes(client.t('hideOriginal')))
+  assert.doesNotMatch(styles(root), /"native-20"/, 'revealing one child original removes only that child hidden rule')
+  assert.match(styles(root), /"native-30"/)
+
+  clickButton(client, chat, 'card-20', client.t('backParent'))
+  assert.equal(focused.at(-1), cardDomId(sid, ids.root), 'back navigation focuses the visible parent card')
+  clickButton(client, chat, 'card-20', client.t('hideOriginal'))
+  root = renderCard(client, chat, 'card-40')
+  assert.match(styles(root), /"native-20"/, 'hiding the child original restores the parent hidden rule')
+
+  clickButton(client, chat, 'card-40', '原记录 + 卡片')
+  root = renderCard(client, chat, 'card-40')
+  assert.doesNotMatch(styles(root), /data-chat-node-key/, 'original + card mode keeps native rows visible')
+  assert.ok(buttons(root).includes('折叠原记录'))
+  clickButton(client, chat, 'card-40', '折叠原记录')
+  root = renderCard(client, chat, 'card-40')
+  assert.match(styles(root), /"native-20"/)
+  assert.equal(client.requests.length, fetchesBefore, 'revealing originals and switching view modes never fetch or call a model')
 })
