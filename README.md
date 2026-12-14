@@ -17,6 +17,8 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 插件先把卡片和恢复依据写入 SQLite，再通过公开的 `Session.append()` 原位替换单个 `tool/result`。原事件与展示投影逐块一致时，保存该会话的原事件序号和内容校验值。投影与原事件不同时，保存实际被替换的文本块。原有 SQLite 快照仍可直接读取。回读使用当前会话内的记录，定点核对原事件和内容校验值。官方 Spill 预览按展示内容恢复，外置全文仍由宿主管理。
 
+同一会话中新写入的必要展示副本按完整内容复用。各卡片继续持有自己的 ID、来源事件和结论。内容或会话不同会使用不同副本。Spill 定位符作为展示内容的一部分保留，读回权限来自当前会话及卡片 ID。
+
 替换沿用原调用 ID、结果元数据和 DSH 的 `compaction/prune` 计量。保存失败时请求继续包含原结果。回读会作为新的工具输出进入模型上下文。SQLite 记录先于替换提交，若宿主拒绝提交，已写入记录仍可留在数据库中。
 
 ### PTC 阶段
@@ -89,6 +91,7 @@ node test/acceptance.js --native
 node test/acceptance.js --native --native-handoff
 node test/acceptance.js --native --native-handoff --real
 node test/acceptance.js --native --session-reference
+node test/acceptance.js --native --dedup-snapshots
 node test/acceptance.js --native --session-reference --history=10000
 node test/spill-acceptance.js
 node test/acceptance.js

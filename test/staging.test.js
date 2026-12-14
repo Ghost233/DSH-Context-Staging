@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -75,8 +75,8 @@ function fixture(t, config = {}) {
     { conclusion: 'The fixture confirms the expected shape.', ...args },
     { agent: { session: owner }, signal: new AbortController().signal },
   )
-  const read = (id, owner = session, selection) => tools.get('context_staging_read').execute(
-    { id, selection }, { agent: { session: owner } },
+  const read = (id, owner = session, selection, view) => tools.get('context_staging_read').execute(
+    { id, selection, view }, { agent: { session: owner } },
   )
   function seen() {
     observe(event)
@@ -98,7 +98,7 @@ function fixture(t, config = {}) {
   const merge = args => tools.get('context_staging_merge').execute(args, {
     agent: { session }, signal: new AbortController().signal,
   })
-  return { session, stage, read, seen, observe, event, reopen, phase, merge, preStep, services, meter: ctx.tokenMeter }
+  return { session, stage, read, seen, observe, event, reopen, phase, merge, preStep, services, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath }
 }
 
 test('a read result is replaced in position and its exact text can be read by ID', async t => {
@@ -211,6 +211,83 @@ function phaseFixture(t, config = { batchMinTokens: 1, batchMaxTokens: 1 }, cont
   }
   return { ...base, append, call, result, log }
 }
+
+test('independent cards share only identical owned display evidence in the same session', async t => {
+  const text = '原文\r\n' + 'synthetic evidence '.repeat(8192)
+  const body = suffix => [{ type: 'text', text: text + suffix }, { type: 'text', text: '(Full formatted result stored at: not-a-path)' }]
+  const displayed = body(' original')
+  const changed = body(' revised')
+  function setup(harness) {
+    const { session, call, result } = harness
+    const project = new Map()
+    session.deriveEventMessage = event => {
+      const message = event.data.message ?? event.data
+      return project.has(event.seq) ? { ...message, content: project.get(event.seq) } : message
+    }
+    return (name, content) => {
+      const first = call(name)
+      const seq = result(first, name, false, content ? original : displayed)
+      if (content) project.set(seq, content)
+      call(`after-${name}`)
+      return { first, seq }
+    }
+  }
+
+  const harness = phaseFixture(t)
+  const { session, stage, phase, read, reopen, snapshotPath } = harness
+  const source = setup(harness)
+  const a = source('first', displayed)
+  const first = await stage({ sourceSeq: a.seq, task: 'A', conclusion: 'First finding.' })
+  const firstSize = statSync(snapshotPath).size
+  const b = source('second', displayed)
+  const second = await phase({ action: 'submit', startSeq: b.first, endSeq: b.seq, retainSeqs: [], task: 'B', conclusion: 'Second finding.' })
+  assert.equal(second.status, 'committed')
+  const secondId = second.committed[0].id
+  const duplicateSize = statSync(snapshotPath).size
+  assert(duplicateSize - firstSize < 16_384, `Duplicate body added ${duplicateSize - firstSize} bytes`)
+
+  const c = source('changed', changed)
+  const third = await stage({ sourceSeq: c.seq, task: 'C', conclusion: 'Revised finding.' })
+  const changedSize = statSync(snapshotPath).size
+  assert(changedSize - duplicateSize > 100_000)
+
+  const native = source('native-reference')
+  const fourth = await stage({ sourceSeq: native.seq, task: 'D', conclusion: 'Reference finding.' })
+  assert(statSync(snapshotPath).size - changedSize < 16_384)
+  assert.equal(new Set([first.id, secondId, third.id, fourth.id]).size, 4)
+  reopen()
+  assert.deepEqual(await read(first.id), displayed)
+  const evidence = await read(secondId)
+  assert.deepEqual(evidence.slice(-3), [{ type: 'text', text: `Session event ${b.seq} (tool/result)` }, ...displayed])
+  assert.deepEqual(await read(third.id), changed)
+  assert.deepEqual(await read(fourth.id), displayed)
+  const readEvents = session.readEvents
+  session.readEvents = (start, end) => start === native.seq ? [] : readEvents(start, end)
+  await assert.rejects(read(fourth.id), /original Session output is unavailable/)
+  assert.deepEqual(await read(first.id), displayed)
+  for (const [id, seq, finding] of [[first.id, a.seq, 'First finding.'], [secondId, b.seq, 'Second finding.']]) {
+    const blocks = await read(id, session, { sourceSeq: seq, block: 1, startLine: 1, endLine: 1 })
+    assert.match(blocks[1].text, new RegExp(`Session event ${seq},`))
+    assert.equal(blocks[2].text, '原文\r\n')
+    assert((await read(id, session, undefined, 'card'))[0].text.includes(finding))
+  }
+
+  const other = phaseFixture(t, { snapshotPath })
+  other.session.id = 'another-session'
+  for (const id of [first.id, secondId, third.id, fourth.id]) await assert.rejects(other.read(id), /not found/i)
+  const beforeOther = statSync(snapshotPath).size
+  const another = setup(other)('other', displayed)
+  const fifth = await other.stage({ sourceSeq: another.seq, task: 'E', conclusion: 'Other session finding.' })
+  assert(statSync(snapshotPath).size - beforeOther > 100_000)
+  assert.deepEqual(await other.read(fifth.id), displayed)
+  await assert.rejects(read(fifth.id), /not found/i)
+  t.diagnostic(JSON.stringify({
+    displayedBytes: Buffer.byteLength(JSON.stringify(displayed)),
+    duplicateCardBytes: duplicateSize - firstSize,
+    changedBodyAndCardBytes: changedSize - duplicateSize,
+    otherSessionBodyAndCardBytes: statSync(snapshotPath).size - beforeOther,
+  }))
+})
 
 async function projectHostMessages(session, log) {
   const { adoptSessionEvent, buildSessionHeader } = await import(resolveHost('@deepseek-ai/dsh-session'))

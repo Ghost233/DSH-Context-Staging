@@ -104,16 +104,6 @@ function recoveryContent(event, content) {
   return displayed === JSON.stringify(event.data.message.content) ? { sha256: digest(displayed) } : content
 }
 
-async function restoreContent(session, seq, type, saved) {
-  if (Array.isArray(saved)) return saved
-  const [event] = await session.readEvents(seq, seq + 1)
-  if (event?.seq === seq && event.type === type && event.surfaceOp === 'append') {
-    const { content } = event.data.message
-    if (digest(JSON.stringify(content)) === saved.sha256) return content
-  }
-  throw new Error('The original Session output is unavailable for this saved ID')
-}
-
 function selectPhase(session, events, readSeq, retainSeqs, retainBySeq, pendingSources) {
   const surface = session.surface.nodes
   const skipped = []
@@ -241,6 +231,10 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
           content TEXT NOT NULL, card TEXT NOT NULL,
           PRIMARY KEY (session_id, id)
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS snapshot_bodies (
+          session_id TEXT NOT NULL, sha256 TEXT NOT NULL, content TEXT NOT NULL,
+          PRIMARY KEY (session_id, sha256)
+        ) STRICT, WITHOUT ROWID;
       `)
     } catch (error) {
       connection.close()
@@ -251,9 +245,54 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
   }
   ctx.effect(() => () => database?.close())
 
+  function saveBody(connection, sessionId, content) {
+    // Only necessary copies are arrays. Verified Session references stay as-is.
+    if (!Array.isArray(content)) return content
+    const text = JSON.stringify(content)
+    const snapshotHash = digest(text)
+    const result = connection.prepare(`
+      INSERT INTO snapshot_bodies (session_id, sha256, content) VALUES (?, ?, ?)
+      ON CONFLICT (session_id, sha256) DO NOTHING
+    `).run(sessionId, snapshotHash, text)
+    if (!result.changes && !connection.prepare(`
+      SELECT 1 FROM snapshot_bodies WHERE session_id = ? AND sha256 = ? AND content = ?
+    `).get(sessionId, snapshotHash, text)) throw new Error('Conflicting display snapshot content')
+    return { snapshotHash }
+  }
+
   function save(session, id, seq, saved, card) {
-    db().prepare('INSERT INTO snapshots (session_id, id, source_seq, content, card) VALUES (?, ?, ?, ?, ?)')
-      .run(session.id, id, seq, JSON.stringify(saved), card)
+    const connection = db()
+    // A card and its owned bodies commit together, including inside a phase batch.
+    connection.exec('SAVEPOINT save_card')
+    try {
+      const record = { ...saved }
+      if (record.output) record.output = saveBody(connection, session.id, record.output)
+      if (record.entries) record.entries = record.entries.map(entry => ({
+        ...entry, content: saveBody(connection, session.id, entry.content),
+      }))
+      connection.prepare('INSERT INTO snapshots (session_id, id, source_seq, content, card) VALUES (?, ?, ?, ?, ?)')
+        .run(session.id, id, seq, JSON.stringify(record), card)
+      connection.exec('RELEASE save_card')
+    } catch (error) {
+      connection.exec('ROLLBACK TO save_card; RELEASE save_card')
+      throw error
+    }
+  }
+
+  async function restoreContent(session, seq, type, saved) {
+    if (Array.isArray(saved)) return saved
+    if (saved.snapshotHash) {
+      const row = db().prepare('SELECT content FROM snapshot_bodies WHERE session_id = ? AND sha256 = ?')
+        .get(session.id, saved.snapshotHash)
+      if (!row) throw new Error('The displayed snapshot is unavailable for this saved ID')
+      return JSON.parse(row.content)
+    }
+    const [event] = await session.readEvents(seq, seq + 1)
+    if (event?.seq === seq && event.type === type && event.surfaceOp === 'append') {
+      const { content } = event.data.message
+      if (digest(JSON.stringify(content)) === saved.sha256) return content
+    }
+    throw new Error('The original Session output is unavailable for this saved ID')
   }
 
   function removePhase(state, candidate) {
@@ -828,7 +867,7 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
       if (selection !== undefined) {
         const source = Array.isArray(saved.entries)
           ? saved.entries.find(entry => entry.seq === selection?.sourceSeq && entry.type === 'tool/result')
-          : (selection?.sourceSeq ?? row.source_seq) === row.source_seq && { seq: row.source_seq, type: 'tool/result', content: saved }
+          : (selection?.sourceSeq ?? row.source_seq) === row.source_seq && { seq: row.source_seq, type: 'tool/result', content: saved.output ?? saved }
         if (!source) throw new Error('The requested source is not an archived tool result in this card')
         const displayed = await restoreContent(session, source.seq, source.type, source.content)
         const excerpts = extractDisplay(source.seq, displayed, [selection])
