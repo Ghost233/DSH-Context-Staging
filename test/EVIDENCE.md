@@ -253,3 +253,20 @@
 | `node test/acceptance.js --pressure-check` | 0 | `.acceptance-TJFNo0`，两组各 6 次请求，持续越线期间仅首次提交 |
 | `node test/acceptance.js --native --native-handoff` | 0 | `.acceptance-pBseqb`，关闭组 6 次及开启组 9 次请求，单条历史提示及重开回读通过 |
 | `node test/acceptance.js --auto-stage` | 0 | `.acceptance-AxxVUi`，两组各 5 次请求。重开的首个请求为 48,329 → 39,789 消息字节，已确认结论只出现一次，未决范围仍在 |
+
+# Issue #12 工作区继承与停用回读
+
+基准 `ceb06ef`，分支 `issue/12-workspace-inherit`，DSH `0.3.0-rc.1`，外层文件权限为 `workspace-write`。验收复用隔离 headless profile 和合成工具输出。
+
+| 命令 | 退出码 | 结果 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="workspace compression" test/staging.test.js`（实现前） | 1 | 工作区开启仍被全局关闭挡住，工作区停用也未生效。 |
+| `node --check index.js`、`node --check test/acceptance.js`、`npm test` | 0 | 38 项通过，覆盖逐项继承、阈值、重载清零、旧范围跳过、提交中途停用和按 ID 回读。 |
+| `node test/acceptance.js --native --workspace-lifecycle` | 0 | `.acceptance-U8xkp3`。安装与全部 DSH 进程退出 0。关闭对照 4 请求，工作区开启组共 10 请求，其中停用重开 4 请求、重新开启重开 2 请求。 |
+| `node test/acceptance.js --native --native-handoff` | 0 | `.acceptance-o9iuRH`。官方裁剪和摘要后仍可回读，关闭组 6 请求、开启组 9 请求。 |
+| `node test/acceptance.js --batch` | 0 | `.acceptance-B7WfMS`。批量阈值现有回归通过。 |
+| `node test/acceptance.js --auto-stage` | 0 | `.acceptance-4x6CNJ`。自然结束登记和接续回归通过。 |
+| `node test/spill-acceptance.js` | 0 | `.acceptance-nXspf0`。正式 Spill、插件关闭、无预算、无后端、Spill 失败与插件保存失败六组通过。 |
+| `node test/acceptance.js --native --workspace-lifecycle --real` | 1 | 启动时固定环回 `/v1/models` 未确认 `gmd/summarymodel`，在推理前退出。未转发任何模型请求。 |
+
+同一会话在工作区压缩开启时生成卡片，随后以工作区压缩及全局召回均关闭的配置读取同一 ID，展示文本逐字相同，SHA-256 为 `6d9645221045211467b10c3ca7ab8b44ce2cf454f90c4eb42541cd9c70dfdfb8`。重新启用后，在没有新增结果时，提交工具返回没有可用的已读输出。脚本化响应器只固定工具序列并记录宿主实际请求。真实模型验收仍待可验证的本地路由。所有验收作业均已收集，隔离 DSH 子进程均已报告退出。当前沙箱禁止 `/bin/ps`，因此没有独立的系统进程表复核。
