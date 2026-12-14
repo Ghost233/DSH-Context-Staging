@@ -1,19 +1,27 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { access, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { delimiter, dirname, join, resolve } from 'node:path'
+import { verifyCleanup } from './cleanup-acceptance.js'
 
 const real = process.argv.includes('--real')
 const stopAfterSnapshot = process.argv.includes('--safe-cancel-stop')
 const pruneAfterSnapshot = process.argv.includes('--safe-cancel-prune')
 const safeCancel = stopAfterSnapshot || pruneAfterSnapshot || process.argv.includes('--safe-cancel')
 const native = safeCancel || process.argv.includes('--native')
+const snapshotReview = process.argv.includes('--snapshot-review')
+assert(!snapshotReview || (native && !real), 'Use --native with --snapshot-review for scripted isolated validation')
 const nativeHandoff = process.argv.includes('--native-handoff')
+const workspaceLifecycle = process.argv.includes('--workspace-lifecycle')
+assert(!workspaceLifecycle || (native && !nativeHandoff), 'Use --native with --workspace-lifecycle')
 assert(!nativeHandoff || native, 'Use --native with --native-handoff')
 const references = process.argv.includes('--session-reference')
+const manualCleanup = process.argv.includes('--manual-cleanup')
+const dedup = manualCleanup || process.argv.includes('--dedup-snapshots')
+assert(!dedup || (native && !real && !references), 'Use --native --dedup-snapshots with the scripted native-tool harness')
 const pressureCheck = process.argv.includes('--pressure-check')
 const batch = pressureCheck || process.argv.includes('--batch')
 const retainLines = process.argv.includes('--retain-lines')
@@ -30,6 +38,7 @@ assert(Number.isInteger(history) && history >= 0 && history <= 10000 && (!histor
 const verifyIndex = process.argv.indexOf('--verify')
 const verifyDir = verifyIndex < 0 ? undefined : process.argv[verifyIndex + 1]
 assert(verifyIndex < 0 || verifyDir, 'Pass the capture directory after --verify')
+assert(!dedup || !verifyDir, 'Run dedup acceptance in an isolated host to measure storage growth')
 const cli = process.env.DSH_INSTALL_DIR && resolve(process.env.DSH_INSTALL_DIR, 'lib/bin.js')
 assert(verifyDir || cli, 'Set DSH_INSTALL_DIR to the installed DSH CLI package')
 const node = process.env.DSH_NODE_EXECUTABLE || process.execPath
@@ -41,9 +50,13 @@ const gateway = 'http://127.0.0.1:54841/v1'
 const visible = native ? '02e98a7dd4b06f2c' : 'fixture-display-7c643ea1'
 const hidden = 'fixture-uninspected-dc90af03'
 const card = 'Context staging card cs-'
+const correction = { conclusion: 'The current temperature increased.', change: 'Record 103 now reports increased temperature.' }
 const truncation = 'Output was truncated'
 const digest = value => createHash('sha256').update(value).digest('hex')
 const reportPrefix = 'STAGING-REFERENCE '
+const dedupFindings = ['First task confirmed stable records.', 'Second task found consistent temperatures.']
+const savedIds = request => request.messages.filter(message => message.role === 'tool')
+  .map(message => /^Saved output (cs-[a-f0-9-]+)\.$/.exec(message.content)?.[1]).filter(Boolean)
 const inspectProgram = 'const item = await tools.staging_fixture({}); inspect(item.visible);'
 const stageProgram = "var stagingId = null; try { const result = await tools.context_staging_stage({ conclusion: 'The fixture contains temperature records.' }); stagingId = result.id; inspect(result); } catch (e) { inspect(e.message); }"
 const readProgram = 'if (stagingId) inspect(await tools.context_staging_read({ id: stagingId })); else inspect("baseline");'
@@ -103,7 +116,7 @@ const prompt = (safeCancel ? [
   `Each staging call must use exactly ${JSON.stringify({ conclusion: cancelConclusion })}. Omit sourceSeq.`,
   'The first two calls may be interrupted. Continue the sequence when you see a fixture message.',
   'Then use context_staging_read with the saved ID shown in a staging result. Respond only DONE and do not quote results.',
-] : autoStage ? [
+] : snapshotReview ? ['Run the scripted source review test.'] : autoStage ? [
   'Use three separate run_code steps exactly as shown. Never repeat the inspected text in reasoning or final response. If a tool reports skipped, continue.',
   ...autoPrograms.map((program, index) => `${index + 1}. ${program}`),
   'Then respond only DONE.',
@@ -133,7 +146,7 @@ if (real && !verifyDir) {
   assert(data.some(item => item.id === model && item.owned_by === 'ghostmodeldeck'), 'The local GMD route is unavailable')
 }
 
-function fakeResponse(response, step, requests, probe, summary, programs) {
+function fakeResponse(response, step, requests, probe, summary, programs, workspaceRun) {
   const code = [inspectProgram, stageProgram, readProgram][step]
   const id = JSON.stringify(requests.at(-1).messages).match(/Saved output (cs-[a-f0-9-]+)/)?.[1] ?? 'baseline'
   let name = native ? ['staging_fixture', 'context_staging_stage', 'context_staging_read'][step] : code && 'run_code'
@@ -157,7 +170,31 @@ function fakeResponse(response, step, requests, probe, summary, programs) {
     name = summary ? undefined : ['staging_fixture', 'context_staging_stage', 'staging_fixture', 'staging_pressure_fixture', savedId && 'context_staging_read', undefined, 'context_staging_read'][step]
     args = step === 1 ? { conclusion: 'The fixture confirms temperature records.' } : step === 4 || step === 6 ? { id: savedId } : {}
   }
+  if (snapshotReview) {
+    const latest = requests.at(-1)
+    const probeStep = step === 4 ? 3 : 6
+    const currentSeq = Number(resultFor(latest, 'staging_review_fixture', call => call.id === `fixture-call-${probeStep}-0`)?.content)
+    const correctionId = step === 11 ? JSON.parse(resultFor(latest, 'context_staging_review', call => call.id === 'fixture-call-9-0').content).correctionId : undefined
+    name = ['staging_fixture', 'context_staging_stage', 'staging_fixture', 'staging_review_fixture', 'context_staging_review',
+      'staging_fixture', 'staging_review_fixture', 'context_staging_review', 'context_staging_read', 'context_staging_review',
+      'context_staging_read', 'context_staging_read'][step]
+    args = [{}, { conclusion: 'The fixture contains temperature records.' }, {}, {}, { id, currentSeq },
+      { updated: true }, {}, { id, currentSeq }, { id }, { id, currentSeq, correction }, { id }, { id: correctionId, view: 'card' }][step]
+  }
+  if (workspaceRun === 'disabled') {
+    name = ['staging_fixture', 'context_staging_stage', 'context_staging_read'][step]
+    args = [{}, { conclusion: 'Attempt to stage while disabled.' }, { id }][step]
+  } else if (workspaceRun === 're-enabled') {
+    name = step === 0 ? 'context_staging_stage' : undefined
+    args = { conclusion: 'Attempt to stage prior output.' }
+  }
   let calls = name ? [[name, args]] : []
+  if (dedup) {
+    const steps = programs ?? dedupFindings.flatMap((conclusion, index) => [
+      ['staging_fixture', {}], ['context_staging_stage', { task: `task-${index}`, conclusion }],
+    ])
+    calls = steps.slice(step, step + 1)
+  }
   if (phase) {
     const program = (programs ?? (autoStage ? autoPrograms : phasePrograms))[step]
     calls = program ? [['run_code', { code: program, description: 'Run phase acceptance step' }]] : []
@@ -185,6 +222,9 @@ async function run(group, enabled, failSave = false) {
   let resumeStarted
   let resumeToFirstRequestMs
   let conversationSteps = 0
+  let workspaceRun
+  const storageSizes = []
+  const snapshotPath = join(root, group, 'home', 'storages', 'context-staging', 'snapshots.sqlite')
   const server = createServer(async (request, response) => {
     try {
       if (resumeStarted !== undefined) resumeToFirstRequestMs ??= performance.now() - resumeStarted
@@ -196,10 +236,14 @@ async function run(group, enabled, failSave = false) {
       const data = JSON.parse(bytes)
       assert.equal(data.model, model)
       requests.push(data)
+      if (dedup) storageSizes.push(await stat(snapshotPath).then(info => info.size, error => {
+        if (error.code !== 'ENOENT') throw error
+        return 0
+      }))
       const summary = nativeHandoff && JSON.stringify(data.messages.at(-1)?.content).includes('Output only the checkpoint text')
       if (!real) {
         const step = summary ? -1 : resumePrograms ? requests.length - 1 - resumeRequestIndex : conversationSteps++
-        return fakeResponse(response, step, requests, references && !failSave, summary, resumePrograms)
+        return fakeResponse(response, step, requests, references && !failSave, summary, resumePrograms, workspaceRun)
       }
       const upstream = await fetch(`${gateway}/chat/completions`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: bytes,
@@ -244,7 +288,7 @@ async function run(group, enabled, failSave = false) {
     const profile = JSON.parse(await readFile(join(home, 'profiles', 'headless', 'package.json'), 'utf8'))
     assert(profile.dsh.profile.bundles.includes('dsh-context-staging'))
     const patch = join(home, 'acceptance.yml')
-    await writeFile(patch, JSON.stringify([
+    const overlay = [
       ...['settings', 'llm-deepseek', 'llm-deepseek-account', 'session-title-llm', 'deepseek-auth', 'web-search-deepseek', 'web-deepseek-api', 'llm-retry'].map(id => ({ id, disabled: true })),
       { id: 'tool-registry-native', disabled: !native },
       { id: 'tool-registry-ptc', disabled: native },
@@ -253,9 +297,13 @@ async function run(group, enabled, failSave = false) {
       { id: 'agent-default-model', config: { provider: 'gmd', model } },
       { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions', baseURL, headers: { Authorization: 'Bearer loopback-fixture' }, models: [{ id: model, contextWindow: 65536, maxTokens: 2048 }] } } } },
       { insert: [{ id: 'staging-fixture', name: fixturePath, config: {
-        splitBlocks: references && !failSave, phase, multiRange, nativePrune, nativeHandoff, pressureCheck, autoStage,
+        splitBlocks: references && !failSave, phase, multiRange, nativePrune, nativeHandoff, pressureCheck, autoStage, snapshotReview,
         ...(safeCancel ? { cancel: { snapshotPath: join(home, 'storages', 'context-staging', 'snapshots.sqlite'), stop: stopAfterSnapshot, prune: pruneAfterSnapshot } } : {}),
       } }] },
+      ...(manualCleanup ? [{ insert: [
+        { id: 'cleanup-webserver', name: '@deepseek-ai/dsh-host-webserver', config: { host: '127.0.0.1', port: 0 } },
+        { id: 'staging-cleanup-probe', name: resolve(import.meta.dirname, 'cleanup-probe.js') },
+      ] }] : []),
       ...(nativeHandoff || pressureCheck ? [
         { id: 'compaction-basic', disabled: false, config: { auto: true, thresholdRatio: 0.45, retainTokens: 200, headroomTokens: 4096, maxTokens: 1024, summarizationProvider: 'gmd', summarizationModel: model } },
         { id: 'tool-result-pruner', config: { thresholdChars: 3200, headChars: 800, tailChars: 800 } },
@@ -271,7 +319,19 @@ async function run(group, enabled, failSave = false) {
         ...(phase && !batch ? { batchMinTokens: 1, batchMaxTokens: 1 } : {}),
         ...(pressureCheck ? { batchMinTokens: 8000, batchMaxTokens: 8000 } : {}),
       } }] : []),
-    ], null, 2))
+    ]
+    const workspacePath = await realpath(cwd)
+    const configureWorkspace = async active => {
+      await writeFile(patch, JSON.stringify([...overlay.filter(row => row.id !== 'context-staging'), {
+        id: 'context-staging', config: {
+          enabled: !active, autoRecall: false,
+          snapshotPath: join(home, 'storages', 'context-staging', 'snapshots.sqlite'),
+          workspaceOverrides: { [workspacePath]: { enabled: active } },
+        },
+      }], null, 2))
+    }
+    if (workspaceLifecycle) await configureWorkspace(enabled)
+    else await writeFile(patch, JSON.stringify(overlay, null, 2))
     const started = performance.now()
     const child = spawn(node, [cli, '--profile', 'headless', '--patch', patch, '--json', prompt], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000 })
     let stdout = ''
@@ -282,7 +342,7 @@ async function run(group, enabled, failSave = false) {
     const elapsedMs = Math.round(performance.now() - started)
     let resumeCode
     let resumeError
-    if ((references && !failSave) || ((nativeHandoff || mergeCards) && enabled) || autoStage) {
+    if ((references && !failSave) || ((nativeHandoff || mergeCards) && enabled) || autoStage || dedup) {
       assert.equal(code, 0, stderr || stdout)
       const { sessionId } = JSON.parse(stdout.split('\n').find(line => line.startsWith('{"type":"session"')) ?? '{}')
       assert(sessionId, 'First run did not publish a Session ID')
@@ -304,6 +364,15 @@ async function run(group, enabled, failSave = false) {
         assert(savedId, 'The original result was never saved')
         resumePrompt = `Call context_staging_read with id ${savedId}, then reply only DONE. Do not quote the recovered text.`
       }
+      if (dedup) {
+        const ids = savedIds(requests.at(-1))
+        assert.equal(new Set(ids).size, 2)
+        resumePrograms = ids.flatMap(id => [
+          ['context_staging_read', { id, view: 'card' }],
+          ['context_staging_read', { id, view: 'evidence' }],
+        ])
+        resumeRequestIndex = requests.length
+      }
       resumeStarted = performance.now()
       const resumed = spawn(node, [cli, '--profile', 'headless', '--patch', patch, '--json', '--session-id', sessionId, resumePrompt], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000 })
       let resumedOut = ''
@@ -316,6 +385,68 @@ async function run(group, enabled, failSave = false) {
       await writeFile(join(root, group, 'reopened.jsonl'), resumedOut)
       await writeFile(join(root, group, 'reopened-stderr.txt'), resumedError)
       console.log(JSON.stringify({ group, resumeCode, history, resumeToFirstRequestMs }))
+      if (dedup) {
+        assert.equal(reopenedCode, 0, resumeError)
+        resumePrograms = resumePrograms.filter(([, { view }]) => view === 'evidence')
+          .map(([tool, { id }]) => [tool, { id }])
+        resumeRequestIndex = requests.length
+        const foreign = spawn(node, [cli, '--profile', 'headless', '--patch', patch, '--json', resumePrompt], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000 })
+        let foreignOut = ''
+        let foreignError = ''
+        foreign.stdout.setEncoding('utf8').on('data', text => { foreignOut += text })
+        foreign.stderr.setEncoding('utf8').on('data', text => { foreignError += text })
+        const [foreignCode] = await once(foreign, 'close')
+        assert.equal(foreignCode, 0, foreignError)
+        const foreignSession = JSON.parse(foreignOut.split('\n').find(line => line.startsWith('{"type":"session"')) ?? '{}')
+        assert(foreignSession.sessionId && foreignSession.sessionId !== sessionId)
+        if (manualCleanup) {
+          await verifyCleanup(snapshotPath, sessionId, savedIds(requests[4]), async (steps, reopen = false) => {
+            resumePrograms = steps
+            resumeRequestIndex = requests.length
+            const probe = spawn(node, [cli, '--profile', 'headless', '--patch', patch, '--json',
+              ...(reopen ? ['--session-id', sessionId] : []), 'Run the scheduled acceptance tools.'],
+              { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000 })
+            let out = ''
+            let err = ''
+            probe.stdout.on('data', text => { out += text })
+            probe.stderr.on('data', text => { err += text })
+            const [code] = await once(probe, 'close')
+            assert.equal(code, 0, err || out)
+            const request = requests.at(-1)
+            if (reopen) {
+              const entry = out.split('\n').find(line => line.startsWith('{"type":"session"'))
+              assert.equal(JSON.parse(entry).sessionId, sessionId)
+              assert.equal(savedIds(request).length, 2)
+            }
+            return request.messages.filter(message => message.role === 'tool').slice(-steps.length).map(message => message.content)
+          })
+        }
+      }
+    }
+    if (workspaceLifecycle && enabled) {
+      assert.equal(code, 0, stderr)
+      const { sessionId } = JSON.parse(stdout.split('\n').find(line => line.startsWith('{"type":"session"')) ?? '{}')
+      const savedId = JSON.stringify(requests).match(/Saved output (cs-[a-f0-9-]+)/)?.[1]
+      assert(sessionId && savedId, 'The enabled workspace must save a card before reopening')
+      async function transition(active, label, message) {
+        await configureWorkspace(active)
+        workspaceRun = label
+        conversationSteps = 0
+        const first = requests.length
+        const resumed = spawn(node, [cli, '--profile', 'headless', '--patch', patch, '--json', '--session-id', sessionId, message],
+          { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000 })
+        let out = ''
+        let err = ''
+        resumed.stdout.setEncoding('utf8').on('data', text => { out += text })
+        resumed.stderr.setEncoding('utf8').on('data', text => { err += text })
+        const [resumedCode] = await once(resumed, 'close')
+        await writeFile(join(root, group, `${label}.jsonl`), out)
+        await writeFile(join(root, group, `${label}-stderr.txt`), err)
+        console.log(JSON.stringify({ workspace: label, resumedCode, requests: requests.length - first }))
+        assert.equal(resumedCode, 0, err)
+      }
+      await transition(false, 'disabled', 'Workspace disabled test. Call staging_fixture, then context_staging_stage with conclusion "Attempt to stage while disabled." even if disabled, then context_staging_read with id ' + savedId + '. Use separate steps. Never quote results. Finish with DONE.')
+      await transition(true, 're-enabled', 'Workspace re-enabled test. Call context_staging_stage now with conclusion "Attempt to stage prior output." and no other tools, then respond only DONE.')
     }
     await writeFile(join(root, group, 'stdout.jsonl'), stdout)
     await writeFile(join(root, group, 'stderr.txt'), stderr)
@@ -327,19 +458,19 @@ async function run(group, enabled, failSave = false) {
     if (resumeCode !== undefined) assert.equal(resumeCode, 0, resumeError)
     if (phase) assert(!stdout.includes('sandbox-unavailable'), 'Built-in PTC could not start its nested sandbox')
     if (enabled && !failSave) await access(join(home, 'storages', 'context-staging', 'snapshots.sqlite'))
-    return { requests, responses, elapsedMs }
+    return { requests, responses, elapsedMs, storageSizes }
   } finally {
     server.closeAllConnections()
     await new Promise(resolve => server.close(resolve))
   }
 }
 
-const off = mergeCards || safeCancel ? undefined : await run('off', false)
+const off = mergeCards || snapshotReview || dedup || safeCancel ? undefined : await run('off', false)
 const on = await run('on', true)
-const failed = !safeCancel && !nativeHandoff && !real && !multiRange && !mergeCards && !autoStage && (native || phase) ? await run('save-failure', true, true) : undefined
+const failed = !workspaceLifecycle && !snapshotReview && !dedup && !safeCancel && !nativeHandoff && !real && !multiRange && !mergeCards && !autoStage && (native || phase) ? await run('save-failure', true, true) : undefined
 const body = (group, index) => JSON.stringify(group.requests[index].messages)
-const toolMessages = request => request.messages.filter(message => message.role === 'tool')
-const toolCalls = request => request.messages.flatMap(message => message.tool_calls ?? [])
+function toolMessages(request) { return request.messages.filter(message => message.role === 'tool') }
+function toolCalls(request) { return request.messages.flatMap(message => message.tool_calls ?? []) }
 const results = request => toolMessages(request).map(message => message.content)
 if (safeCancel) {
   const stderr = await readFile(join(root, 'on', 'stderr.txt'), 'utf8')
@@ -372,6 +503,44 @@ if (safeCancel) {
   assert.equal(resultFor(on.requests.at(-1), 'context_staging_read')?.content, original.content)
   console.log(JSON.stringify({ mode: real ? 'gmd/summarymodel' : 'scripted loopback responder', stopAfterSnapshot, pruneAfterSnapshot, observations,
     requests: on.requests.length, recoveredBytes: Buffer.byteLength(original.content), recoveredSha256: digest(original.content) }))
+  process.exit(0)
+}
+if (snapshotReview) {
+  const seen = (step, tool) => resultFor(on.requests[step], tool, call => call.id === `fixture-call-${step - 1}-0`)?.content
+  const [unchanged, changed, corrected] = [5, 8, 10].map(step => JSON.parse(seen(step, 'context_staging_review')))
+  assert.equal(unchanged.status, 'unchanged')
+  assert.equal(unchanged.id, seen(2, 'context_staging_stage').match(/Saved output (cs-[a-f0-9-]+)/)[1])
+  assert.equal(changed.status, 'changed')
+  assert.match(changed.message, /block 1, line 104/)
+  assert(changed.message.includes('historical conclusion is unchanged'))
+  const original = seen(1, 'staging_fixture')
+  assert.equal(seen(9, 'context_staging_read'), original)
+  assert.equal(corrected.status, 'corrected')
+  assert(seen(11, 'context_staging_read').startsWith(original))
+  assert(seen(11, 'context_staging_read').includes(`Confirmed correction: ${corrected.correctionId}`))
+  assert(seen(12, 'context_staging_read').includes(correction.change))
+  assert(seen(12, 'context_staging_read').includes(`Corrects ${unchanged.id}`))
+  console.log(JSON.stringify({ snapshotReview, displayedResults: [unchanged.status, changed.status, corrected.status], historicalReadExact: true, correctionHint: true }))
+  process.exit(0)
+}
+if (manualCleanup) process.exit(0)
+if (dedup) {
+  const sources = [1, 3].map(index => toolMessages(on.requests[index]).at(-1))
+  const originalText = sources[0].content
+  assert.equal(sources[1].content, originalText)
+  const ids = savedIds(on.requests[4])
+  for (const [index, id] of ids.entries()) {
+    const request = on.requests[6 + index * 2]
+    assert(toolMessages(request).at(-1).content.includes(dedupFindings[index]))
+    assert.equal(toolMessages(on.requests[7 + index * 2]).at(-1).content, originalText)
+    const replacement = toolMessages(on.requests[4]).find(message => message.tool_call_id === sources[index].tool_call_id)
+    assert(replacement?.content.startsWith(`Context staging card ${id}\n${dedupFindings[index]}`))
+  }
+  assert(results(on.requests.at(-1)).filter(text => text.includes('Saved output ID not found in this session')).length === 2)
+  const secondCardBytes = on.storageSizes[4] - on.storageSizes[2]
+  const bodyBytes = Buffer.byteLength(originalText)
+  assert(secondCardBytes < bodyBytes)
+  console.log(JSON.stringify({ dedup, readbacks: ids.length, crossSessionRejections: 2, bodyBytes, secondCardBytes }))
   process.exit(0)
 }
 if (nativeHandoff) {
@@ -693,6 +862,23 @@ assert.equal(body(on, staged).split(card).length - 1, 1)
 assert(body(on, staged).length < body(off, control).length)
 const recovered = on.requests.slice(staged + 1).map(request => resultFor(request, 'context_staging_read', call => !native || JSON.parse(call.function.arguments).id === id)).find(Boolean)
 assert.equal(recovered?.content, before.content, 'The read tool must return exactly what the fixture first displayed')
+if (workspaceLifecycle) {
+  const disabledStarts = on.requests.findIndex(request => JSON.stringify(request.messages).includes('Workspace disabled test.'))
+  const reopenedStarts = on.requests.findIndex(request => JSON.stringify(request.messages).includes('Workspace re-enabled test.'))
+  assert(disabledStarts > staged && reopenedStarts > disabledStarts)
+  const disabled = on.requests[reopenedStarts - 1]
+  const reopened = on.requests.at(-1)
+  const stageResults = request => toolCalls(request).filter(call => call.function.name === 'context_staging_stage')
+    .map(call => toolMessages(request).find(message => message.tool_call_id === call.id)?.content)
+  assert(stageResults(disabled).some(text => text?.includes('Context staging is disabled')))
+  assert(stageResults(reopened).some(text => text?.includes('No eligible tool output has been read')))
+  const reads = toolCalls(disabled).filter(call => call.function.name === 'context_staging_read' && JSON.parse(call.function.arguments).id === id)
+  assert(reads.length >= 2, 'The same ID must be read before and after disabling compression')
+  assert.equal(toolMessages(disabled).find(message => message.tool_call_id === reads.at(-1).id)?.content, before.content)
+  assert.equal(stageResults(reopened).filter(text => text?.includes('Saved output')).length, 1)
+  console.log(JSON.stringify({ workspaceLifecycle, mode: real ? 'gmd/summarymodel' : 'scripted loopback responder', sameSession: true,
+    displayDigest: digest(before.content), disabledReadMatches: true, reopenedHistorySkipped: true }))
+}
 if (references) {
   for (const [group, enabled] of [[off, false], [on, true]]) {
     const reports = referenceReports(group)

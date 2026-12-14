@@ -3,7 +3,8 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const inject = ['tools']
 
-export function apply(ctx, { splitBlocks = false, phase = false, multiRange = false, nativePrune = false, nativeHandoff = false, pressureCheck = false, autoStage = false, cancel } = {}) {
+export function apply(ctx, { splitBlocks = false, phase = false, multiRange = false, nativePrune = false, nativeHandoff = false, pressureCheck = false, autoStage = false, snapshotReview = false, cancel } = {}) {
+  if (snapshotReview) registerReviewFixture(ctx)
   if (cancel?.prune) ctx.inject(['toolResultPruner'], scope => registerCancellationFixture(scope, cancel))
   else if (cancel) registerCancellationFixture(ctx, cancel)
   if (nativeHandoff || pressureCheck) {
@@ -21,20 +22,20 @@ export function apply(ctx, { splitBlocks = false, phase = false, multiRange = fa
   ctx.tools.register({
     name: 'staging_fixture',
     description: 'Return synthetic fixture data for the context staging test.',
-    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    parameters: { type: 'object', properties: snapshotReview ? { updated: { type: 'boolean' } } : {}, additionalProperties: false },
     output: {
       schema: { type: 'object', required: ['visible', 'hidden'], properties: { visible: { type: 'string' }, hidden: { type: 'string' } } },
       render: (_args, value) => {
         const [, ...records] = value.visible.split('\n')
-        records[103] = 'record 103 temperature stable checksum 02e98a7dd4b06f2c'
+        records[103] = `record 103 temperature ${value.visible.startsWith('updated') ? 'increased' : 'stable'} checksum 02e98a7dd4b06f2c`
         const text = records.join('\n').slice(0, 7300)
         const notice = 'Output was truncated by the fixture.  \n'
         return splitBlocks ? [{ type: 'text', text }, { type: 'text', text: notice }] : [{ type: 'text', text: `${text}\n${notice}` }]
       },
     },
-    async execute() {
+    async execute({ updated }) {
       const lines = Array.from({ length: 1100 }, (_, index) => `record ${index} temperature stable checksum ${index * 127}\n`)
-      return { visible: `fixture-display-7c643ea1\n${lines.join('')}`, hidden: 'fixture-uninspected-dc90af03'.repeat(1000) }
+      return { visible: `${updated ? 'updated' : 'fixture-display-7c643ea1'}\n${lines.join('')}`, hidden: 'fixture-uninspected-dc90af03'.repeat(1000) }
     },
   })
 }
@@ -95,6 +96,21 @@ function registerCancellationFixture(ctx, { snapshotPath, stop, prune }) {
     const result = await next()
     if (boundary === 'after-commit') observeAndSteer(agent, boundary)
     return result
+  })
+}
+
+function registerReviewFixture(ctx) {
+  const latest = new WeakMap()
+  ctx.on('session/event', (session, event) => {
+    if (event.type === 'tool/result' && event.surfaceOp === 'append' &&
+      event.data.message.content[0]?.text?.startsWith('record 0 temperature stable checksum 0')) latest.set(session, event.seq)
+  })
+  ctx.tools.register({
+    name: 'staging_review_fixture',
+    description: 'Provide the latest synthetic source event sequence.',
+    parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },
+    async execute(_args, { agent: { session } }) { return String(latest.get(session)) },
   })
 }
 

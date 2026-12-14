@@ -44,7 +44,10 @@ async function crashBundle(group) {
   const source = await readFile(join(bundle, 'index.js'), 'utf8')
   const saved = "      const canceled = checkBeforeAppend(session, check, nextSeq, generation, matches)"
   const [anchor, fault] = {
-    'snapshot-write': ["      connection.exec('COMMIT')", '      process.kill(process.pid, "SIGKILL")'],
+    'snapshot-write': [
+      "      connection.exec('COMMIT')\n    } catch (error) {\n      connection.exec('ROLLBACK')\n      throw error\n    }\n  }\n\n  function settle",
+      '      process.kill(process.pid, "SIGKILL")',
+    ],
     'snapshot-saved': [saved, '      process.kill(process.pid, "SIGKILL")'],
     'replacement-durable': ['if (await ctx.sessions.flush(session)) settle(session, ids)',
       'if (await ctx.sessions.flush(session)) process.kill(process.pid, "SIGKILL")'],
@@ -67,10 +70,10 @@ function fakeResponse(response, step, requests, checkExpiry, readArgs, reopened 
   const name = reopened ? readArgs && 'context_staging_read'
     : ['staging_fixture', 'context_staging_stage', 'context_staging_read'][step]
       ?? (checkExpiry ? ['read', 'context_staging_read', undefined, 'context_staging_read', 'context_staging_read',
-        ranged ? 'context_staging_read' : undefined][step - 3] : undefined)
+        ranged ? 'context_staging_read' : undefined, ranged ? 'context_staging_review' : undefined][step - 3] : undefined)
   const locator = name === 'read' ? spillLocator(result(requests[1], 'staging_fixture')) : undefined
   const args = readArgs ?? [{}, { conclusion: 'The fixture contains temperature records.' }, { id }, { file_path: locator }, { id }, undefined, { id }, { id: legacyId },
-    { id, selection: { block: 1, startLine: 1, endLine: 2 } }][step]
+    { id, selection: { block: 1, startLine: 1, endLine: 2 } }, { id }][step]
   const delta = name ? { role: 'assistant', tool_calls: [{ index: 0, id: `fixture-call-${requests.length - 1}`, type: 'function', function: { name, arguments: JSON.stringify(args) } }] } : { role: 'assistant', content: 'DONE' }
   const chunk = choices => JSON.stringify({ object: 'chat.completion.chunk', id: `fixture-${step}`, created: 0, model, choices })
   response.writeHead(200, { 'Content-Type': 'text/event-stream' })
@@ -331,6 +334,10 @@ for (const [group, requests] of Object.entries(groups)) {
       assert(excerpt.includes('Output was truncated by the fixture.  \n'))
       const originalNotice = initial.slice(initial.lastIndexOf('\n\n(Omitted ') + 2)
       assert(originalNotice.startsWith('(Omitted ') && excerpt.endsWith(originalNotice), 'Ranged read must reproduce the original Spill notice')
+      const review = JSON.parse(result(requests[10], 'context_staging_review'))
+      assert.equal(review.status, 'unverified')
+      assert.match(review.message, /historical conclusion is unchanged/i)
+      assert(!review.correctionId)
     }
     assert.equal(JSON.parse(await readFile(join(root, group, 'expiry.json'), 'utf8')).deleted, true)
   }
