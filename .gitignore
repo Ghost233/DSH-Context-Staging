@@ -1,3 +1,5 @@
 /test/.acceptance-*/
 /test/.probe/
 /test/.staging-*/
+/test/.quota-acceptance-*/
+/test/.quota-pause-acceptance-*/
