@@ -1,17 +1,32 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { access, mkdir, mkdtemp, readFile, stat, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { delimiter, dirname, join, resolve } from 'node:path'
+import { verifyCleanup } from './cleanup-acceptance.js'
 
 const real = process.argv.includes('--real')
-const native = process.argv.includes('--native')
+const stopAfterSnapshot = process.argv.includes('--safe-cancel-stop')
+const pruneAfterSnapshot = process.argv.includes('--safe-cancel-prune')
+const safeCancel = stopAfterSnapshot || pruneAfterSnapshot || process.argv.includes('--safe-cancel')
+const native = safeCancel || process.argv.includes('--native')
+const snapshotReview = process.argv.includes('--snapshot-review')
+assert(!snapshotReview || (native && !real), 'Use --native with --snapshot-review for scripted isolated validation')
+const search = process.argv.includes('--search')
+assert(!search || (native && !real), 'Use --native with --search for scripted isolated validation')
+const hybrid = process.argv.includes('--hybrid')
+assert(!hybrid || (native && !real), 'Use --native with --hybrid for scripted isolated validation')
+const backfill = process.argv.includes('--backfill')
+assert(!backfill || (native && !real), 'Use --native with --backfill for scripted isolated validation')
 const nativeHandoff = process.argv.includes('--native-handoff')
+const workspaceLifecycle = process.argv.includes('--workspace-lifecycle')
+assert(!workspaceLifecycle || (native && !nativeHandoff), 'Use --native with --workspace-lifecycle')
 assert(!nativeHandoff || native, 'Use --native with --native-handoff')
 const references = process.argv.includes('--session-reference')
-const dedup = process.argv.includes('--dedup-snapshots')
+const manualCleanup = process.argv.includes('--manual-cleanup')
+const dedup = manualCleanup || process.argv.includes('--dedup-snapshots')
 assert(!dedup || (native && !real && !references), 'Use --native --dedup-snapshots with the scripted native-tool harness')
 const pressureCheck = process.argv.includes('--pressure-check')
 const batch = pressureCheck || process.argv.includes('--batch')
@@ -20,8 +35,9 @@ const multiRange = batch || retainLines || process.argv.includes('--multi-range'
 const nativePrune = process.argv.includes('--multi-range-prune')
 assert(!nativePrune || (multiRange && !batch && !retainLines), 'Use --multi-range-prune with --multi-range')
 const mergeCards = process.argv.includes('--merge-cards')
+const drilldownCards = process.argv.includes('--drilldown-cards')
 const autoStage = process.argv.includes('--auto-stage')
-const phase = mergeCards || multiRange || autoStage || process.argv.includes('--phase')
+const phase = mergeCards || drilldownCards || multiRange || autoStage || process.argv.includes('--phase')
 assert(!phase || !native, 'Phase acceptance requires the built-in PTC runtime')
 const history = Number(process.argv.find(value => value.startsWith('--history='))?.split('=')[1] ?? 0)
 assert(!references || (native && !real), 'Session probes require the scripted native-tool harness')
@@ -38,9 +54,27 @@ const bundle = resolve(import.meta.dirname, '..')
 const fixturePath = resolve(import.meta.dirname, 'fixture.js')
 const model = 'summarymodel'
 const gateway = 'http://127.0.0.1:54841/v1'
+const embeddingModel = 'embeddinggemma-2-f16'
+const hybridConclusionA = '温度记录确认传感器读数稳定可靠。'
+const hybridConclusionB = '部署流水线在构建阶段成功完成。'
+const hybridTaskA = '传感器温度排查'
+const hybridTaskB = '发布构建记录'
+const hybridCarryA = ['Unverified: long-term drift.']
+const hybridSynonymQuery = '设备发热怎么办'
+const backfillCards = [
+  { conclusion: hybridConclusionA, task: hybridTaskA, carry: hybridCarryA },
+  { conclusion: hybridConclusionB, task: hybridTaskB },
+  { conclusion: '网络路由配置确认链路稳定。', task: '网络链路排查' },
+  { conclusion: '数据库备份完成并校验通过。', task: '备份校验记录' },
+  { conclusion: '温度记录确认传感器读数稳定可靠。', task: '传感器发热温控复核' },
+  { conclusion: '日志轮转策略已经启用。', task: '日志策略检查' },
+]
+const backfillCardText = card => [card.task, card.conclusion, ...(card.carry ?? [])].join('\n')
+const backfillKeywordQuery = '温度'
 const visible = native ? '02e98a7dd4b06f2c' : 'fixture-display-7c643ea1'
 const hidden = 'fixture-uninspected-dc90af03'
 const card = 'Context staging card cs-'
+const correction = { conclusion: 'The current temperature increased.', change: 'Record 103 now reports increased temperature.' }
 const truncation = 'Output was truncated'
 const digest = value => createHash('sha256').update(value).digest('hex')
 const reportPrefix = 'STAGING-REFERENCE '
@@ -72,15 +106,23 @@ const phasePrograms = batch ? [
   ...batchConclusions.map((conclusion, index) =>
     `const ranges = await tools.staging_range_fixture({}); const receipt = await tools.context_staging_phase({ ...${JSON.stringify({ ...submit, conclusion })}, ranges: [ranges[${index}]] }); ${index ? 'var batchIds = receipt.committed?.map(item => item.id); ' : pressureCheck ? 'await tools.staging_pressure_fixture({}); ' : ''}inspect(JSON.stringify(receipt));`),
   'if (batchIds) { const recovered = []; for (const id of batchIds) { const blocks = await tools.context_staging_read({ id }); recovered.push(["A", "B"].filter(segment => blocks.some(block => block.text.includes("staging-segment:" + segment)))); } inspect(JSON.stringify(recovered)); }',
-] : mergeCards ? [
+] : mergeCards || drilldownCards ? [
   "inspect(await tools.context_staging_phase({ action: 'mark' }));",
   "inspect((await tools.staging_fixture({})).visible.slice(0, 2600));",
   childPhase('A', preservedFacts.slice(0, 1)),
+  ...(drilldownCards ? ["inspect(await tools.staging_interleave_fixture({}));"] : []),
   "inspect(await tools.context_staging_phase({ action: 'mark' }));",
   "inspect((await tools.staging_fixture({})).visible.slice(2600, 5200));",
   childPhase('B', preservedFacts.slice(1)),
+  ...(drilldownCards ? ["inspect(await tools.staging_interleave_fixture({}));"] : []),
   `if (childA && childB) inspect(JSON.stringify(await tools.context_staging_merge({ action: 'recommend', task: '${mergeTask}' })));`,
-  `if (childA && childB) inspect(JSON.stringify(await tools.context_staging_merge({ action: 'submit', childIds: [childA, childB], conclusion: '${parentConclusion}' })));`,
+  `var parentP = null; if (childA && childB) { parentP = await tools.context_staging_merge({ action: 'submit', childIds: [childA, childB], conclusion: '${parentConclusion}' }); inspect(JSON.stringify(parentP)); }`,
+  ...(drilldownCards ? [
+    "inspect(await tools.context_staging_phase({ action: 'mark' }));",
+    "inspect((await tools.staging_fixture({})).visible.slice(5200, 6500));",
+    childPhase('C', ['Unverified: drilldown C remaining check.']),
+    `if (parentP && childC) inspect(JSON.stringify(await tools.context_staging_merge({ action: 'submit', childIds: [parentP.id, childC], conclusion: 'Root conclusion for nested drilldown.' })));`,
+  ] : []),
 ] : multiRange ? [
   "var phaseValue = 42; inspect('staging-segment:A'); inspect((await tools.staging_fixture({})).visible);",
   "inspect((await tools.bash({ description: 'Read the isolated repository status', command: 'git --no-optional-locks status --short --branch' })).stdout.text);",
@@ -100,7 +142,13 @@ const phasePrograms = batch ? [
   'inspect({ phaseValue }); if (phaseId) { const blocks = await tools.context_staging_read({ id: phaseId }); inspect(blocks.some(block => block.text.includes("fixture-display-7c643ea1"))); }',
 ]
 const phaseSibling = 'inspect("fixture-paired-sibling");'
-const prompt = (autoStage ? [
+const cancelConclusion = 'The fixture contains temperature records.'
+const prompt = (snapshotReview || search || hybrid || backfill ? ['Run the scripted source review test.'] : safeCancel ? [
+  `Call staging_fixture exactly once. Then call context_staging_stage ${pruneAfterSnapshot ? 2 : 3} times in separate steps.`,
+  `Each staging call must use exactly ${JSON.stringify({ conclusion: cancelConclusion })}. Omit sourceSeq.`,
+  'The first two calls may be interrupted. Continue the sequence when you see a fixture message.',
+  'Then use context_staging_read with the saved ID shown in a staging result. Respond only DONE and do not quote results.',
+] : snapshotReview ? ['Run the scripted source review test.'] : autoStage ? [
   'Use three separate run_code steps exactly as shown. Never repeat the inspected text in reasoning or final response. If a tool reports skipped, continue.',
   ...autoPrograms.map((program, index) => `${index + 1}. ${program}`),
   'Then respond only DONE.',
@@ -129,12 +177,42 @@ if (real && !verifyDir) {
   const { data } = await response.json()
   assert(data.some(item => item.id === model && item.owned_by === 'ghostmodeldeck'), 'The local GMD route is unavailable')
 }
+if ((hybrid || backfill) && !verifyDir) {
+  const response = await fetch(`${gateway}/models`, { redirect: 'error', signal: AbortSignal.timeout(5000) })
+  assert(response.ok, `GMD model listing returned ${response.status}`)
+  const { data } = await response.json()
+  const route = data.find(item => item.id === embeddingModel && item.owned_by === 'ghostmodeldeck')
+  assert(route, 'The local GMD embedding model route is unavailable')
+  const probe = await fetch(`${gateway}/embeddings`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: embeddingModel, input: ['route probe'] }), redirect: 'error', signal: AbortSignal.timeout(30000),
+  })
+  assert(probe.ok, `GMD embedding route probe returned ${probe.status}`)
+  const payload = await probe.json()
+  const vector = payload?.data?.[0]?.embedding
+  assert(Array.isArray(vector) && vector.length === 768 && vector.every(Number.isFinite), 'The local GMD embedding route returned no usable vector')
+}
 
-function fakeResponse(response, step, requests, probe, summary, programs) {
+let activeBackfillState
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+async function waitForBackfill(predicate, label, timeoutMs = 60000) {
+  const started = performance.now()
+  while (!predicate()) {
+    if (performance.now() - started > timeoutMs) throw new Error(`Timed out waiting for ${label}`)
+    await sleep(20)
+  }
+}
+
+async function fakeResponse(response, step, requests, probe, summary, programs, workspaceRun) {
   const code = [inspectProgram, stageProgram, readProgram][step]
   const id = JSON.stringify(requests.at(-1).messages).match(/Saved output (cs-[a-f0-9-]+)/)?.[1] ?? 'baseline'
   let name = native ? ['staging_fixture', 'context_staging_stage', 'context_staging_read'][step] : code && 'run_code'
   let args = native ? [{}, { conclusion: 'The fixture contains temperature records.' }, { id }][step] : { code, description: 'Run context staging acceptance step' }
+  if (safeCancel) {
+    const readStep = pruneAfterSnapshot ? 3 : 4
+    name = ['staging_fixture', ...Array(readStep - 1).fill('context_staging_stage'), 'context_staging_read'][step]
+    args = step === 0 ? {} : step === readStep ? { id } : { conclusion: cancelConclusion }
+  }
   if (probe) {
     const reports = requests[step].messages.filter(message => message.role === 'tool' && message.content.startsWith(reportPrefix))
       .map(message => JSON.parse(message.content.slice(reportPrefix.length)))
@@ -149,6 +227,109 @@ function fakeResponse(response, step, requests, probe, summary, programs) {
     name = summary ? undefined : ['staging_fixture', 'context_staging_stage', 'staging_fixture', 'staging_pressure_fixture', savedId && 'context_staging_read', undefined, 'context_staging_read'][step]
     args = step === 1 ? { conclusion: 'The fixture confirms temperature records.' } : step === 4 || step === 6 ? { id: savedId } : {}
   }
+  if (snapshotReview) {
+    const latest = requests.at(-1)
+    const probeStep = step === 4 ? 3 : 6
+    const currentSeq = Number(resultFor(latest, 'staging_review_fixture', call => call.id === `fixture-call-${probeStep}-0`)?.content)
+    const correctionId = step === 11 ? JSON.parse(resultFor(latest, 'context_staging_review', call => call.id === 'fixture-call-9-0').content).correctionId : undefined
+    name = ['staging_fixture', 'context_staging_stage', 'staging_fixture', 'staging_review_fixture', 'context_staging_review',
+      'staging_fixture', 'staging_review_fixture', 'context_staging_review', 'context_staging_read', 'context_staging_review',
+      'context_staging_read', 'context_staging_read'][step]
+    args = [{}, { conclusion: 'The fixture contains temperature records.' }, {}, {}, { id, currentSeq },
+      { updated: true }, {}, { id, currentSeq }, { id }, { id, currentSeq, correction }, { id }, { id: correctionId, view: 'card' }][step]
+  }
+  if (search) {
+    const latest = requests.at(-1)
+    const toolResults = latest.messages.filter(message => message.role === 'tool').map(message => message.content)
+    const savedIds = toolResults.filter(content => typeof content === 'string' && content.startsWith('Saved output '))
+      .map(content => content.match(/Saved output (cs-[^.\s]+)/)?.[1]).filter(Boolean)
+    const [firstId, secondId] = savedIds
+    const currentSeq = toolResults.filter(content => typeof content === 'string' && /^\d+$/.test(content)).at(-1)
+    const searchLong = suffix => `${suffix}。`.repeat(30)
+    name = ['staging_fixture', 'context_staging_stage', 'staging_fixture', 'context_staging_stage', 'context_staging_merge',
+      'staging_fixture', 'staging_review_fixture', 'context_staging_review', 'context_staging_search', 'context_staging_search',
+      'context_staging_search', 'context_staging_search', 'context_staging_search', 'context_staging_search', 'context_staging_search',
+      'context_staging_read', 'context_staging_read'][step]
+    args = [
+      {},
+      { conclusion: searchLong('Alpha 独有证据 温度校准'), task: 'search-task', carry: ['Unverified: restart behavior.'] },
+      {},
+      { conclusion: searchLong('Beta 独有证据 压力检查'), task: 'search-task', carry: ['Failure: calibration failed.'] },
+      { action: 'submit', childIds: [firstId, secondId], conclusion: searchLong('温度排查汇总 结论') },
+      { updated: true },
+      {},
+      { id: firstId, currentSeq: Number(currentSeq), correction: { conclusion: '纠正后的温度结论 已更新', change: '读数增加。' } },
+      { query: 'restart' },
+      { query: '独有证据' },
+      { query: '温度' },
+      { type: 'correction' },
+      { updated: true },
+      { id: secondId },
+      { query: '独有证据', page: 2, pageSize: 1 },
+      { id: secondId, view: 'card' },
+      { id: firstId },
+    ][step]
+  }
+  if (hybrid) {
+    name = ['staging_fixture', 'context_staging_stage', 'staging_fixture', 'context_staging_stage',
+      'context_staging_search', 'context_staging_search', 'context_staging_search'][step]
+    args = [
+      {},
+      { conclusion: hybridConclusionA, task: hybridTaskA, carry: hybridCarryA },
+      {},
+      { conclusion: hybridConclusionB, task: hybridTaskB },
+      { query: '温度' },
+      { query: hybridSynonymQuery },
+      { query: '部署流水线' },
+    ][step]
+  }
+  if (backfill) {
+    const state = activeBackfillState
+    if (step < 12) {
+      name = step % 2 === 0 ? 'staging_fixture' : 'context_staging_stage'
+      args = step % 2 === 0 ? {} : backfillCards[(step - 1) / 2]
+    } else if (step === 12) {
+      name = 'context_staging_search'
+      args = { query: backfillKeywordQuery }
+    } else if (step === 13) {
+      state.online = true
+      name = 'context_staging_search'
+      args = { query: hybridSynonymQuery, pageSize: 10, maxTokens: 5000 }
+    } else if (step === 14) {
+      await waitForBackfill(() => state.onlineCardRequests.length >= 2 && state.activeCards === 0, 'first natural backfill batch')
+      await sleep(300)
+      state.checkpoints.push(state.onlineCardRequests.length)
+      name = 'context_staging_search'
+      args = { query: hybridSynonymQuery, pageSize: 10, maxTokens: 5000 }
+    } else if (step === 15) {
+      await waitForBackfill(() => state.onlineCardRequests.length >= 4 && state.activeCards === 0, 'semantic query backfill batch')
+      await sleep(300)
+      state.checkpoints.push(state.onlineCardRequests.length)
+      name = 'context_staging_backfill'
+      args = {}
+    } else if (step === 16) {
+      state.checkpoints.push(state.onlineCardRequests.length)
+      name = 'context_staging_search'
+      args = { query: hybridSynonymQuery, pageSize: 10, maxTokens: 5000 }
+    } else if (step === 17) {
+      const beforeWait = state.onlineRequests
+      await sleep(1000)
+      state.noPollingAdded = state.onlineRequests - beforeWait
+      state.checkpoints.push(state.onlineCardRequests.length)
+      name = undefined
+      args = {}
+    } else {
+      name = undefined
+      args = {}
+    }
+  }
+  if (workspaceRun === 'disabled') {
+    name = ['staging_fixture', 'context_staging_stage', 'context_staging_read'][step]
+    args = [{}, { conclusion: 'Attempt to stage while disabled.' }, { id }][step]
+  } else if (workspaceRun === 're-enabled') {
+    name = step === 0 ? 'context_staging_stage' : undefined
+    args = { conclusion: 'Attempt to stage prior output.' }
+  }
   let calls = name ? [[name, args]] : []
   if (dedup) {
     const steps = programs ?? dedupFindings.flatMap((conclusion, index) => [
@@ -160,7 +341,7 @@ function fakeResponse(response, step, requests, probe, summary, programs) {
     const program = (programs ?? (autoStage ? autoPrograms : phasePrograms))[step]
     calls = program ? [['run_code', { code: program, description: 'Run phase acceptance step' }]] : []
   }
-  if (phase && !multiRange && !mergeCards && !autoStage && step === 1) calls.push(['run_code', { code: phaseSibling, description: 'Run sibling in same assistant message' }])
+  if (phase && !multiRange && !mergeCards && !drilldownCards && !autoStage && step === 1) calls.push(['run_code', { code: phaseSibling, description: 'Run sibling in same assistant message' }])
   const delta = calls.length ? { role: 'assistant', tool_calls: calls.map(([name, args], index) => ({
     index, id: `fixture-call-${requests.length - 1}-${index}`, type: 'function', function: { name, arguments: JSON.stringify(args) },
   })) } : { role: 'assistant', content: summary ? 'Native checkpoint for synthetic records.' : 'DONE' }
@@ -168,21 +349,38 @@ function fakeResponse(response, step, requests, probe, summary, programs) {
   response.writeHead(200, { 'Content-Type': 'text/event-stream' })
   response.write(`data: ${chunk([{ index: 0, delta, finish_reason: null }])}\n\n`)
   response.end(`data: ${chunk([{ index: 0, delta: {}, finish_reason: calls.length ? 'tool_calls' : 'stop' }])}\n\ndata: [DONE]\n\n`)
+  if (activeBackfillState) activeBackfillState.responseEnds[step] = performance.now()
 }
 
-async function run(group, enabled, failSave = false) {
+async function run(group, enabled, failSave = false, options = {}) {
   if (verifyDir) {
     const load = async name => JSON.parse(await readFile(join(root, group, name), 'utf8'))
     const timing = await load('timing.json').catch(error => { if (error.code !== 'ENOENT') throw error })
-    return { requests: await load('requests.json'), responses: await load('usage.json'), elapsedMs: timing?.elapsedMs }
+    return {
+      requests: await load('requests.json'), responses: await load('usage.json'), elapsedMs: timing?.elapsedMs,
+      embeddingRequests: await load('embedding-requests.json').catch(() => []),
+      backfillMetrics: backfill ? await load('backfill-metrics.json').catch(() => undefined) : undefined,
+    }
   }
   const requests = []
   const responses = []
+  const embeddingRequests = []
+  let backfillState
+  if (backfill) {
+    backfillState = {
+      online: false, arrivals: [], responseEnds: [], activeCards: 0, maxActiveCards: 0,
+      onlineCardRequests: [], cardTexts: new Set(backfillCards.map(backfillCardText)),
+      allBodies: [], offlineAttempts: 0, onlineRequests: 0, checkpoints: [], noPollingAdded: null,
+    }
+    activeBackfillState = backfillState
+  }
+  let embeddingServer
   let resumePrograms
   let resumeRequestIndex
   let resumeStarted
   let resumeToFirstRequestMs
   let conversationSteps = 0
+  let workspaceRun
   const storageSizes = []
   const snapshotPath = join(root, group, 'home', 'storages', 'context-staging', 'snapshots.sqlite')
   const server = createServer(async (request, response) => {
@@ -195,6 +393,7 @@ async function run(group, enabled, failSave = false) {
       const bytes = Buffer.concat(parts)
       const data = JSON.parse(bytes)
       assert.equal(data.model, model)
+      if (backfillState) backfillState.arrivals[requests.length] = performance.now()
       requests.push(data)
       if (dedup) storageSizes.push(await stat(snapshotPath).then(info => info.size, error => {
         if (error.code !== 'ENOENT') throw error
@@ -203,7 +402,7 @@ async function run(group, enabled, failSave = false) {
       const summary = nativeHandoff && JSON.stringify(data.messages.at(-1)?.content).includes('Output only the checkpoint text')
       if (!real) {
         const step = summary ? -1 : resumePrograms ? requests.length - 1 - resumeRequestIndex : conversationSteps++
-        return fakeResponse(response, step, requests, references && !failSave, summary, resumePrograms)
+        return await fakeResponse(response, step, requests, references && !failSave, summary, resumePrograms, workspaceRun)
       }
       const upstream = await fetch(`${gateway}/chat/completions`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: bytes,
@@ -230,6 +429,65 @@ async function run(group, enabled, failSave = false) {
     await mkdir(home, { recursive: true })
     await mkdir(cwd, { recursive: true })
     if (phase) await writeFile(join(cwd, 'phase.txt'), 'fixture-nested-read\n')
+    let embeddingConfig = {}
+    if ((hybrid || backfill) && enabled && !failSave) {
+      const embeddingMode = options.embedding ?? 'local'
+      if (embeddingMode === 'offline') {
+        const closed = createServer()
+        closed.listen(0, '127.0.0.1')
+        await once(closed, 'listening')
+        const closedPort = closed.address().port
+        await new Promise(resolve => closed.close(resolve))
+        embeddingConfig = { embeddingBaseUrl: `http://127.0.0.1:${closedPort}/v1`, embeddingModel, embeddingTimeoutMs: 500 }
+      } else if (embeddingMode !== 'missing') {
+        embeddingServer = createServer(async (request, response) => {
+          let cardInput = null
+          try {
+            if (request.method !== 'POST' || request.url !== '/v1/embeddings') { response.writeHead(404).end(); return }
+            const parts = []
+            for await (const part of request) parts.push(part)
+            const raw = Buffer.concat(parts)
+            const body = JSON.parse(raw.toString('utf8'))
+            embeddingRequests.push(body)
+            if (backfillState) {
+              backfillState.allBodies.push(body)
+              const inputs = Array.isArray(body.input) ? body.input : [body.input]
+              if (!backfillState.online) {
+                backfillState.offlineAttempts++
+                response.writeHead(503).end('offline')
+                return
+              }
+              backfillState.onlineRequests++
+              if (inputs.length === 1 && backfillState.cardTexts.has(inputs[0])) {
+                cardInput = inputs[0]
+                backfillState.activeCards++
+                backfillState.maxActiveCards = Math.max(backfillState.maxActiveCards, backfillState.activeCards)
+                backfillState.onlineCardRequests.push(cardInput)
+              }
+            }
+            if (cardInput) await sleep(120)
+            const upstream = await fetch(`${gateway}/embeddings`, {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: raw,
+              redirect: 'error', signal: AbortSignal.timeout(30000),
+            })
+            const bytes = Buffer.from(await upstream.arrayBuffer())
+            response.writeHead(upstream.status, { 'Content-Type': upstream.headers.get('content-type') ?? 'application/json' })
+            response.end(bytes)
+            if (cardInput) backfillState.activeCards--
+          } catch (error) {
+            if (cardInput) backfillState.activeCards--
+            if (response.headersSent) response.destroy()
+            else response.writeHead(502).end(error.message)
+          }
+        })
+        embeddingServer.listen(0, '127.0.0.1')
+        await once(embeddingServer, 'listening')
+        embeddingConfig = {
+          embeddingBaseUrl: `http://127.0.0.1:${embeddingServer.address().port}/v1`, embeddingModel, embeddingTimeoutMs: 5000,
+          ...(options.sqliteVecPath ? { sqliteVecPath: options.sqliteVecPath } : {}),
+        }
+      }
+    }
     const toolPath = dirname(node)
     const env = {
       PATH: [join(toolPath, 'bin'), toolPath, process.env.PATH ?? '/usr/bin:/bin'].join(delimiter),
@@ -248,7 +506,7 @@ async function run(group, enabled, failSave = false) {
     const profile = JSON.parse(await readFile(join(home, 'profiles', 'headless', 'package.json'), 'utf8'))
     assert(profile.dsh.profile.bundles.includes('dsh-context-staging'))
     const patch = join(home, 'acceptance.yml')
-    await writeFile(patch, JSON.stringify([
+    const overlay = [
       ...['settings', 'llm-deepseek', 'llm-deepseek-account', 'session-title-llm', 'deepseek-auth', 'web-search-deepseek', 'web-deepseek-api', 'llm-retry'].map(id => ({ id, disabled: true })),
       { id: 'tool-registry-native', disabled: !native },
       { id: 'tool-registry-ptc', disabled: native },
@@ -256,23 +514,44 @@ async function run(group, enabled, failSave = false) {
       { id: 'ptc-runtime', config: { maxOutputBytes: 8192 } },
       { id: 'agent-default-model', config: { provider: 'gmd', model } },
       { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions', baseURL, headers: { Authorization: 'Bearer loopback-fixture' }, models: [{ id: model, contextWindow: 65536, maxTokens: 2048 }] } } } },
-      { insert: [{ id: 'staging-fixture', name: fixturePath, config: { splitBlocks: references && !failSave, phase, multiRange, nativePrune, nativeHandoff, pressureCheck, autoStage } }] },
+      { insert: [{ id: 'staging-fixture', name: fixturePath, config: {
+        splitBlocks: references && !failSave, phase, multiRange, nativePrune, nativeHandoff, pressureCheck, autoStage, interleave: drilldownCards, snapshotReview: snapshotReview || search,
+        ...(safeCancel ? { cancel: { snapshotPath: join(home, 'storages', 'context-staging', 'snapshots.sqlite'), stop: stopAfterSnapshot, prune: pruneAfterSnapshot } } : {}),
+      } }] },
+      ...(manualCleanup ? [{ insert: [
+        { id: 'cleanup-webserver', name: '@deepseek-ai/dsh-host-webserver', config: { host: '127.0.0.1', port: 0 } },
+        { id: 'staging-cleanup-probe', name: resolve(import.meta.dirname, 'cleanup-probe.js') },
+      ] }] : []),
       ...(nativeHandoff || pressureCheck ? [
         { id: 'compaction-basic', disabled: false, config: { auto: true, thresholdRatio: 0.45, retainTokens: 200, headroomTokens: 4096, maxTokens: 1024, summarizationProvider: 'gmd', summarizationModel: model } },
         { id: 'tool-result-pruner', config: { thresholdChars: 3200, headChars: 800, tailChars: 800 } },
       ] : []),
-      ...(nativePrune ? [{ id: 'tool-result-pruner', config: { thresholdChars: 3200, headChars: 800, tailChars: 800 } }] : []),
+      ...(nativePrune || pruneAfterSnapshot ? [{ id: 'tool-result-pruner', config: { thresholdChars: 3200, headChars: 800, tailChars: 800 } }] : []),
       ...(references ? [
         { insert: [{ id: 'staging-reference-probe', name: resolve(import.meta.dirname, 'reference-probe.js'), config: { history } }] },
         { id: 'tool-result-pruner', config: { thresholdChars: 900, headChars: 400, tailChars: 400 } },
       ] : []),
-      ...(!enabled || failSave || pressureCheck || (phase && !batch) ? [{ id: 'context-staging', config: {
+      ...(!enabled || failSave || pressureCheck || (phase && !batch) || hybrid || backfill ? [{ id: 'context-staging', config: {
         enabled: autoStage || enabled, autoStage: !autoStage || enabled,
         snapshotPath: failSave ? home : join(home, 'storages', 'context-staging', 'snapshots.sqlite'),
         ...(phase && !batch ? { batchMinTokens: 1, batchMaxTokens: 1 } : {}),
         ...(pressureCheck ? { batchMinTokens: 8000, batchMaxTokens: 8000 } : {}),
+        ...(backfill ? { backfillBatchSize: 2, backfillConcurrency: 1 } : {}),
+        ...embeddingConfig,
       } }] : []),
-    ], null, 2))
+    ]
+    const workspacePath = await realpath(cwd)
+    const configureWorkspace = async active => {
+      await writeFile(patch, JSON.stringify([...overlay.filter(row => row.id !== 'context-staging'), {
+        id: 'context-staging', config: {
+          enabled: !active, autoRecall: false,
+          snapshotPath: join(home, 'storages', 'context-staging', 'snapshots.sqlite'),
+          workspaceOverrides: { [workspacePath]: { enabled: active } },
+        },
+      }], null, 2))
+    }
+    if (workspaceLifecycle) await configureWorkspace(enabled)
+    else await writeFile(patch, JSON.stringify(overlay, null, 2))
     const started = performance.now()
     const child = spawn(node, [cli, '--profile', 'headless', '--patch', patch, '--json', prompt], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000 })
     let stdout = ''
@@ -340,7 +619,54 @@ async function run(group, enabled, failSave = false) {
         assert.equal(foreignCode, 0, foreignError)
         const foreignSession = JSON.parse(foreignOut.split('\n').find(line => line.startsWith('{"type":"session"')) ?? '{}')
         assert(foreignSession.sessionId && foreignSession.sessionId !== sessionId)
+        if (manualCleanup) {
+          await verifyCleanup(snapshotPath, sessionId, savedIds(requests[4]), async (steps, reopen = false) => {
+            resumePrograms = steps
+            resumeRequestIndex = requests.length
+            const probe = spawn(node, [cli, '--profile', 'headless', '--patch', patch, '--json',
+              ...(reopen ? ['--session-id', sessionId] : []), 'Run the scheduled acceptance tools.'],
+              { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000 })
+            let out = ''
+            let err = ''
+            probe.stdout.on('data', text => { out += text })
+            probe.stderr.on('data', text => { err += text })
+            const [code] = await once(probe, 'close')
+            assert.equal(code, 0, err || out)
+            const request = requests.at(-1)
+            if (reopen) {
+              const entry = out.split('\n').find(line => line.startsWith('{"type":"session"'))
+              assert.equal(JSON.parse(entry).sessionId, sessionId)
+              assert.equal(savedIds(request).length, 2)
+            }
+            return request.messages.filter(message => message.role === 'tool').slice(-steps.length).map(message => message.content)
+          })
+        }
       }
+    }
+    if (workspaceLifecycle && enabled) {
+      assert.equal(code, 0, stderr)
+      const { sessionId } = JSON.parse(stdout.split('\n').find(line => line.startsWith('{"type":"session"')) ?? '{}')
+      const savedId = JSON.stringify(requests).match(/Saved output (cs-[a-f0-9-]+)/)?.[1]
+      assert(sessionId && savedId, 'The enabled workspace must save a card before reopening')
+      async function transition(active, label, message) {
+        await configureWorkspace(active)
+        workspaceRun = label
+        conversationSteps = 0
+        const first = requests.length
+        const resumed = spawn(node, [cli, '--profile', 'headless', '--patch', patch, '--json', '--session-id', sessionId, message],
+          { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000 })
+        let out = ''
+        let err = ''
+        resumed.stdout.setEncoding('utf8').on('data', text => { out += text })
+        resumed.stderr.setEncoding('utf8').on('data', text => { err += text })
+        const [resumedCode] = await once(resumed, 'close')
+        await writeFile(join(root, group, `${label}.jsonl`), out)
+        await writeFile(join(root, group, `${label}-stderr.txt`), err)
+        console.log(JSON.stringify({ workspace: label, resumedCode, requests: requests.length - first }))
+        assert.equal(resumedCode, 0, err)
+      }
+      await transition(false, 'disabled', 'Workspace disabled test. Call staging_fixture, then context_staging_stage with conclusion "Attempt to stage while disabled." even if disabled, then context_staging_read with id ' + savedId + '. Use separate steps. Never quote results. Finish with DONE.')
+      await transition(true, 're-enabled', 'Workspace re-enabled test. Call context_staging_stage now with conclusion "Attempt to stage prior output." and no other tools, then respond only DONE.')
     }
     await writeFile(join(root, group, 'stdout.jsonl'), stdout)
     await writeFile(join(root, group, 'stderr.txt'), stderr)
@@ -352,20 +678,277 @@ async function run(group, enabled, failSave = false) {
     if (resumeCode !== undefined) assert.equal(resumeCode, 0, resumeError)
     if (phase) assert(!stdout.includes('sandbox-unavailable'), 'Built-in PTC could not start its nested sandbox')
     if (enabled && !failSave) await access(join(home, 'storages', 'context-staging', 'snapshots.sqlite'))
-    return { requests, responses, elapsedMs, storageSizes }
+    if (hybrid) await writeFile(join(root, group, 'embedding-requests.json'), JSON.stringify(embeddingRequests, null, 2))
+    let backfillMetrics
+    if (backfillState) {
+      backfillMetrics = {
+        arrivals: backfillState.arrivals, responseEnds: backfillState.responseEnds,
+        maxActiveCards: backfillState.maxActiveCards, onlineCardRequests: backfillState.onlineCardRequests,
+        allInputs: backfillState.allBodies.flatMap(body => Array.isArray(body.input) ? body.input : [body.input]),
+        models: [...new Set(backfillState.allBodies.map(body => body.model))],
+        offlineAttempts: backfillState.offlineAttempts, onlineRequests: backfillState.onlineRequests,
+        checkpoints: backfillState.checkpoints, noPollingAdded: backfillState.noPollingAdded,
+      }
+      await writeFile(join(root, group, 'backfill-metrics.json'), JSON.stringify(backfillMetrics, null, 2))
+      await writeFile(join(root, group, 'embedding-requests.json'), JSON.stringify(embeddingRequests, null, 2))
+    }
+    return { requests, responses, elapsedMs, storageSizes, embeddingRequests, backfillMetrics }
   } finally {
+    if (embeddingServer) {
+      embeddingServer.closeAllConnections?.()
+      await new Promise(resolve => embeddingServer.close(resolve))
+    }
     server.closeAllConnections()
     await new Promise(resolve => server.close(resolve))
+    if (backfill) activeBackfillState = undefined
   }
 }
 
-const off = mergeCards || dedup ? undefined : await run('off', false)
-const on = await run('on', true)
-const failed = !dedup && !nativeHandoff && !real && !multiRange && !mergeCards && !autoStage && (native || phase) ? await run('save-failure', true, true) : undefined
+const off = mergeCards || drilldownCards || snapshotReview || dedup || safeCancel || search || hybrid || backfill ? undefined : await run('off', false)
+const on = await run('on', true, false, hybrid ? { embedding: 'local' } : {})
+const hybridOffline = hybrid ? await run('hybrid-offline', true, false, { embedding: 'offline' }) : undefined
+const hybridMissing = hybrid ? await run('hybrid-missing-config', true, false, { embedding: 'missing' }) : undefined
+const hybridExtensionFailure = hybrid ? await run('hybrid-extension-failure', true, false, {
+  embedding: 'local', sqliteVecPath: join(root, 'missing-sqlite-vec.dylib'),
+}) : undefined
+const failed = !workspaceLifecycle && !snapshotReview && !search && !hybrid && !dedup && !safeCancel && !backfill && !nativeHandoff && !real && !multiRange && !mergeCards && !drilldownCards && !autoStage && (native || phase) ? await run('save-failure', true, true) : undefined
 const body = (group, index) => JSON.stringify(group.requests[index].messages)
-const toolMessages = request => request.messages.filter(message => message.role === 'tool')
-const toolCalls = request => request.messages.flatMap(message => message.tool_calls ?? [])
+function toolMessages(request) { return request.messages.filter(message => message.role === 'tool') }
+function toolCalls(request) { return request.messages.flatMap(message => message.tool_calls ?? []) }
 const results = request => toolMessages(request).map(message => message.content)
+if (safeCancel) {
+  const stderr = await readFile(join(root, 'on', 'stderr.txt'), 'utf8')
+  const observations = stderr.split('\n').filter(line => line.startsWith('STAGING-CANCEL '))
+    .map(line => JSON.parse(line.slice('STAGING-CANCEL '.length)))
+  assert.deepEqual(observations, [
+    { boundary: 'before-snapshot', snapshots: 0, replacements: 0, fixtureRuns: 1 },
+    { boundary: 'after-snapshot', snapshots: 1, replacements: 0, fixtureRuns: 1 },
+    ...(!pruneAfterSnapshot ? [{ boundary: 'after-commit', snapshots: 1, replacements: 1, fixtureRuns: 1 }] : []),
+  ])
+  const requestAt = boundary => on.requests.find(request => request.messages.some(message =>
+    message.role === 'user' && JSON.stringify(message.content).includes(`Fixture message ${boundary}.`)))
+  const before = requestAt('before-snapshot')
+  const after = pruneAfterSnapshot ? on.requests.find(request => results(request).some(text =>
+    text.includes('surface changed before submission. Saved output'))) : requestAt('after-snapshot')
+  const committed = requestAt('after-commit')
+  const original = resultFor(before, 'staging_fixture')
+  assert(original?.content.includes(visible))
+  const savedId = results(after).join('\n').match(/Saved output (cs-[a-f0-9-]+)/)?.[1]
+  if (pruneAfterSnapshot) {
+    assert.match(stderr, /^STAGING-PRUNE 1$/m)
+    assert.match(resultFor(after, 'staging_fixture')?.content, /tool result middle pruned/)
+    assert(savedId && !on.requests.some(request => resultFor(request, 'staging_fixture')?.content.startsWith(card)))
+  } else {
+    assert.equal(resultFor(after, 'staging_fixture')?.content, original.content)
+    assert.match(resultFor(committed, 'staging_fixture').content, /^Context staging card cs-/)
+    if (stopAfterSnapshot) assert.match(stderr, /^STAGING-STOP user$/m)
+    else assert(savedId && resultFor(committed, 'staging_fixture').content.includes(savedId))
+  }
+  assert.equal(resultFor(on.requests.at(-1), 'context_staging_read')?.content, original.content)
+  console.log(JSON.stringify({ mode: real ? 'gmd/summarymodel' : 'scripted loopback responder', stopAfterSnapshot, pruneAfterSnapshot, observations,
+    requests: on.requests.length, recoveredBytes: Buffer.byteLength(original.content), recoveredSha256: digest(original.content) }))
+  process.exit(0)
+}
+if (snapshotReview) {
+  const seen = (step, tool) => resultFor(on.requests[step], tool, call => call.id === `fixture-call-${step - 1}-0`)?.content
+  const [unchanged, changed, corrected] = [5, 8, 10].map(step => JSON.parse(seen(step, 'context_staging_review')))
+  assert.equal(unchanged.status, 'unchanged')
+  assert.equal(unchanged.id, seen(2, 'context_staging_stage').match(/Saved output (cs-[a-f0-9-]+)/)[1])
+  assert.equal(changed.status, 'changed')
+  assert.match(changed.message, /block 1, line 104/)
+  assert(changed.message.includes('historical conclusion is unchanged'))
+  const original = seen(1, 'staging_fixture')
+  assert.equal(seen(9, 'context_staging_read'), original)
+  assert.equal(corrected.status, 'corrected')
+  assert(seen(11, 'context_staging_read').startsWith(original))
+  assert(seen(11, 'context_staging_read').includes(`Confirmed correction: ${corrected.correctionId}`))
+  assert(seen(12, 'context_staging_read').includes(correction.change))
+  assert(seen(12, 'context_staging_read').includes(`Corrects ${unchanged.id}`))
+  console.log(JSON.stringify({ snapshotReview, displayedResults: [unchanged.status, changed.status, corrected.status], historicalReadExact: true, correctionHint: true }))
+  process.exit(0)
+}
+if (search) {
+  const seen = (step, tool) => resultFor(on.requests[step], tool, call => call.id === `fixture-call-${step - 1}-0`)?.content
+  const firstId = seen(2, 'context_staging_stage').match(/Saved output (cs-[a-f0-9-]+)/)[1]
+  const secondId = seen(4, 'context_staging_stage').match(/Saved output (cs-[a-f0-9-]+)/)[1]
+  const parent = JSON.parse(seen(5, 'context_staging_merge'))
+  assert.deepEqual(parent.children, [firstId, secondId])
+  const review = JSON.parse(seen(8, 'context_staging_review'))
+  assert.equal(review.status, 'corrected')
+  const corrected = review.correctionId
+  const restart = JSON.parse(seen(9, 'context_staging_search'))
+  assert.equal(restart.total, 1)
+  assert.equal(restart.results[0].id, parent.id)
+  assert.deepEqual(restart.results[0].related, [firstId])
+  assert(restart.usedTokens <= restart.tokenBudget && restart.tokenBudget <= 1000)
+  assert.equal(restart.pageSize, 5)
+  const unique = JSON.parse(seen(10, 'context_staging_search'))
+  assert.equal(unique.total, 2)
+  for (const [id, card] of [[firstId, unique.results.find(item => item.id === firstId)], [secondId, unique.results.find(item => item.id === secondId)]]) {
+    assert(card, `Expected search result ${id}`)
+    assert.deepEqual(card.path, [parent.id, id])
+  }
+  const temperature = JSON.parse(seen(11, 'context_staging_search'))
+  assert(temperature.results.some(item => item.id === parent.id))
+  assert(temperature.results.some(item => item.id === firstId && item.correctionId === corrected))
+  assert(temperature.results.some(item => item.id === corrected && item.corrects === firstId))
+  assert(temperature.usedTokens <= temperature.tokenBudget && temperature.tokenBudget <= 1000)
+  assert(temperature.returned <= 5)
+  const byType = JSON.parse(seen(12, 'context_staging_search'))
+  assert.deepEqual(byType.results.map(item => item.id), [corrected])
+  const updated = JSON.parse(seen(13, 'context_staging_search'))
+  assert.deepEqual(updated.results.map(item => item.id), [firstId])
+  const exact = JSON.parse(seen(14, 'context_staging_search'))
+  assert.deepEqual(exact.results.map(item => item.id), [secondId])
+  assert.deepEqual(exact.results[0].path, [parent.id, secondId])
+  const page2 = JSON.parse(seen(15, 'context_staging_search'))
+  assert.equal(page2.total, 2)
+  assert.equal(page2.returned, 1)
+  assert.equal(page2.page, 2)
+  assert.equal(page2.hasMore, false)
+  assert([firstId, secondId].includes(page2.results[0].id))
+  assert(seen(16, 'context_staging_read').includes('Beta 独有证据 压力检查'))
+  assert(seen(17, 'context_staging_read').includes(visible))
+  console.log(JSON.stringify({
+    search, mode: 'scripted loopback responder', cards: [firstId, secondId, parent.id, corrected],
+    chineseKeyword: true, exactId: true, correctionFilter: true, crossLayerDedup: true,
+    paths: true, pagination: [unique.total, page2.returned], budgets: [temperature.usedTokens, temperature.tokenBudget],
+  }))
+  process.exit(0)
+}
+if (hybrid) {
+  const groupSeen = (group, step, tool) => resultFor(group.requests[step], tool, call => call.id === `fixture-call-${step - 1}-0`)?.content
+  const cardIds = group => {
+    const firstId = groupSeen(group, 2, 'context_staging_stage').match(/Saved output (cs-[a-f0-9-]+)/)[1]
+    const secondId = groupSeen(group, 4, 'context_staging_stage').match(/Saved output (cs-[a-f0-9-]+)/)[1]
+    assert(firstId && secondId && firstId !== secondId)
+    return [firstId, secondId]
+  }
+  const [firstId, secondId] = cardIds(on)
+  const keyword = JSON.parse(groupSeen(on, 5, 'context_staging_search'))
+  assert.equal(keyword.searchMode, 'hybrid')
+  assert.equal(keyword.vector.status, 'used')
+  assert.equal(keyword.vector.backend, 'sqlite-vec')
+  assert.equal(keyword.vector.model, embeddingModel)
+  assert.equal(keyword.vector.dimensions, 768)
+  assert.equal(keyword.results[0].id, firstId)
+  const synonym = JSON.parse(groupSeen(on, 6, 'context_staging_search'))
+  assert.equal(synonym.searchMode, 'hybrid')
+  assert.equal(synonym.vector.status, 'used')
+  assert.equal(synonym.vector.backend, 'sqlite-vec')
+  assert.equal(synonym.results[0].id, firstId)
+  assert(synonym.results.some(item => item.id === secondId))
+  assert(!JSON.stringify(synonym).includes('fixture-display-7c643ea1'))
+  const deployed = JSON.parse(groupSeen(on, 7, 'context_staging_search'))
+  assert.equal(deployed.searchMode, 'hybrid')
+  assert.equal(deployed.results[0].id, secondId)
+
+  const expectedInputs = [
+    `${hybridTaskA}\n${hybridConclusionA}\n${hybridCarryA[0]}`,
+    `${hybridTaskB}\n${hybridConclusionB}`,
+    '温度', hybridSynonymQuery, '部署流水线',
+  ]
+  const embeddingRequests = on.embeddingRequests ?? []
+  const inputs = embeddingRequests.flatMap(request => Array.isArray(request.input) ? request.input : [request.input])
+  assert.equal(inputs.length, expectedInputs.length)
+  for (const expected of expectedInputs) {
+    assert.equal(inputs.filter(text => text === expected).length, 1, `Unexpected embedding input: ${expected}`)
+  }
+  assert(embeddingRequests.every(request => request.model === embeddingModel))
+  assert(!inputs.some(text => text.includes(visible) || text.includes(hidden) || text.includes('record 0 temperature')))
+
+  const fallbacks = []
+  for (const [group, label, expectedStatus, expectedReason] of [
+    [hybridOffline, 'offline', 'unavailable', /embedding service/i],
+    [hybridMissing, 'missing-config', 'disabled', /not configured/i],
+    [hybridExtensionFailure, 'extension-failure', 'unavailable', /sqlite-vec|extension/i],
+  ]) {
+    const [groupFirstId, groupSecondId] = cardIds(group)
+    const keywordFallback = JSON.parse(groupSeen(group, 5, 'context_staging_search'))
+    assert.equal(keywordFallback.searchMode, 'fts', label)
+    assert.equal(keywordFallback.vector.status, expectedStatus, label)
+    assert.match(keywordFallback.vector.reason, expectedReason, label)
+    assert.equal(keywordFallback.results[0].id, groupFirstId, label)
+    const synonymFallback = JSON.parse(groupSeen(group, 6, 'context_staging_search'))
+    assert.equal(synonymFallback.searchMode, 'fts', label)
+    assert.equal(synonymFallback.vector.status, expectedStatus, label)
+    assert.equal(synonymFallback.results.length, 0, label)
+    const deployFallback = JSON.parse(groupSeen(group, 7, 'context_staging_search'))
+    assert.equal(deployFallback.searchMode, 'fts', label)
+    assert.equal(deployFallback.results[0].id, groupSecondId, label)
+    if (label !== 'offline') assert.equal((group.embeddingRequests ?? []).length, 0, `${label} attempted an embedding request`)
+    fallbacks.push({ label, searchMode: keywordFallback.searchMode, vectorStatus: keywordFallback.vector.status, reason: keywordFallback.vector.reason })
+  }
+  console.log(JSON.stringify({
+    hybrid: true, mode: 'scripted loopback responder + local GMD embedding proxy', embeddingModel, embeddingDimensions: 768,
+    cards: [firstId, secondId], keywordMode: keyword.searchMode, synonymMode: synonym.searchMode,
+    synonymTop: synonym.results[0].id === firstId, embeddingInputs: inputs.length, rawOutputNotEmbedded: true,
+    fallbacks,
+  }))
+  process.exit(0)
+}
+if (backfill) {
+  const groupSeen = (step, tool) => resultFor(on.requests[step], tool, call => call.id === `fixture-call-${step - 1}-0`)?.content
+  assert.equal(on.requests.length, 18, 'Expected 18 scripted host requests')
+  const cardIds = [2, 4, 6, 8, 10, 12].map(step => groupSeen(step, 'context_staging_stage')?.match(/Saved output (cs-[a-f0-9-]+)/)?.[1])
+  assert(cardIds.every(Boolean), 'Every synthetic card must be saved before recovery')
+  const keywordOffline = JSON.parse(groupSeen(13, 'context_staging_search'))
+  assert.equal(keywordOffline.searchMode, 'fts')
+  assert.equal(keywordOffline.vector.status, 'unavailable')
+  assert.match(keywordOffline.vector.reason, /embedding service/i)
+  assert(keywordOffline.results.some(item => item.id === cardIds[0]))
+  const triggerSearch = JSON.parse(groupSeen(14, 'context_staging_search'))
+  assert(!JSON.stringify(triggerSearch).includes(visible))
+  const secondSearch = JSON.parse(groupSeen(15, 'context_staging_search'))
+  assert.equal(secondSearch.searchMode, 'hybrid')
+  assert.equal(secondSearch.vector.status, 'used')
+  assert.equal(secondSearch.vector.backend, 'sqlite-vec')
+  assert.equal(secondSearch.vector.model, embeddingModel)
+  assert.equal(secondSearch.vector.dimensions, 768)
+  assert.equal(secondSearch.results[0].id, cardIds[0])
+  assert(secondSearch.results.some(item => item.id === cardIds[1]))
+  const manual = JSON.parse(groupSeen(16, 'context_staging_backfill'))
+  assert.equal(manual.status, 'completed')
+  assert.equal(manual.model, embeddingModel)
+  assert.equal(manual.requested, 2)
+  assert.equal(manual.embedded, 2)
+  assert.equal(manual.failed, 0)
+  assert.equal(manual.remaining, 0)
+  const finalSearch = JSON.parse(groupSeen(17, 'context_staging_search'))
+  assert.equal(finalSearch.searchMode, 'hybrid')
+  assert.equal(finalSearch.vector.status, 'used')
+  assert(finalSearch.results.some(item => item.id === cardIds[4]), 'Manual backfill must make the remaining card semantically searchable')
+
+  const metrics = on.backfillMetrics
+  assert(metrics, 'Missing backfill metrics')
+  assert.equal(metrics.maxActiveCards, 1, 'Backfill concurrency must be bounded by configuration')
+  assert.deepEqual(metrics.checkpoints, [2, 4, 6, 6], 'Natural events must respect the batch limit, manual backfill must finish remaining cards, and idle time must not add work')
+  assert.equal(metrics.noPollingAdded, 0, 'Embedding requests must not repeat or poll while idle')
+  assert.equal(metrics.onlineCardRequests.length, 6)
+  for (const card of backfillCards) {
+    const text = backfillCardText(card)
+    assert.equal(metrics.onlineCardRequests.filter(input => input === text).length, 1, `Card text embedded more than once: ${card.task}`)
+  }
+  assert.equal(metrics.onlineRequests, 9, 'Expected six card embeddings and three online query embeddings')
+  assert(metrics.offlineAttempts > 0, 'Offline period should record unavailable local attempts')
+  assert(metrics.models.every(item => item === embeddingModel))
+  assert(!metrics.allInputs.some(input => input.includes(visible) || input.includes(hidden) || input.includes('record 0 temperature') || input.includes('unique-visible-marker')), 'Raw fixture output reached the embedding service')
+  const offlineStages = [1, 3, 5, 7, 9, 11].map(step => metrics.arrivals[step + 1] - metrics.responseEnds[step])
+  assert(offlineStages.every(ms => Number.isFinite(ms) && ms >= 0 && ms < 1500), `Offline card creation waited: ${offlineStages.join(', ')}`)
+  const offlineSearchMs = metrics.arrivals[13] - metrics.responseEnds[12]
+  assert(Number.isFinite(offlineSearchMs) && offlineSearchMs >= 0 && offlineSearchMs < 1500, `Offline full-text search waited ${offlineSearchMs}ms`)
+  console.log(JSON.stringify({
+    backfill: true, mode: 'scripted loopback responder + local GMD embedding proxy', embeddingModel, embeddingDimensions: 768,
+    cards: cardIds.length, checkpoints: metrics.checkpoints, maxActiveCards: metrics.maxActiveCards,
+    onlineCardEmbeddings: metrics.onlineCardRequests.length, onlineQueryEmbeddings: metrics.onlineRequests - metrics.onlineCardRequests.length,
+    offlineAttempts: metrics.offlineAttempts, offlineStageMs: offlineStages.map(ms => Math.round(ms)),
+    offlineSearchMs: Math.round(offlineSearchMs), firstSemanticMode: secondSearch.searchMode,
+    manual: { status: manual.status, requested: manual.requested, embedded: manual.embedded, remaining: manual.remaining },
+    finalSemanticMode: finalSearch.searchMode, noPollingAdded: metrics.noPollingAdded, rawOutputNotEmbedded: true,
+  }))
+  process.exit(0)
+}
+if (manualCleanup) process.exit(0)
 if (dedup) {
   const sources = [1, 3].map(index => toolMessages(on.requests[index]).at(-1))
   const originalText = sources[0].content
@@ -410,6 +993,7 @@ if (phase) {
   else if (pressureCheck) verifyPressureCheck()
   else if (batch) verifyBatch()
   else if (mergeCards) verifyMerge()
+  else if (drilldownCards) verifyDrilldown()
   else if (multiRange) verifyMultiRange()
   else verifyPhase()
   process.exit(0)
@@ -488,6 +1072,65 @@ function mergeReceipt(request) {
   }
 }
 
+function mergeReceipts(request) {
+  return (request?.messages ?? []).filter(message => message.role === 'tool' && typeof message.content === 'string')
+    .flatMap(message => message.content.split('\n').filter(text => text.startsWith('{"id":"cs-') && text.includes('"children"')))
+    .map(text => JSON.parse(text))
+}
+
+function verifyDrilldown() {
+  const parentRequest = on.requests.findIndex(request => mergeReceipts(request).length === 1)
+  const rootRequest = on.requests.findIndex(request => mergeReceipts(request).length === 2)
+  assert(parentRequest > 2 && rootRequest > parentRequest, 'Expected both the child merge and the root merge on outbound requests')
+  const [parent] = mergeReceipts(on.requests[parentRequest])
+  const [previousParent, root] = mergeReceipts(on.requests[rootRequest])
+  assert.equal(previousParent.id, parent.id)
+  assert.equal(parent.children.length, 2)
+  assert.equal(root.children.length, 2)
+  assert.equal(root.children[0], parent.id)
+  const beforeParent = body(on, parentRequest - 1)
+  const afterParent = body(on, parentRequest)
+  const cardTexts = request => request.messages.filter(message => message.role === 'user' && typeof message.content !== 'string').map(message => {
+    const content = Array.isArray(message.content) ? message.content : []
+    return content.filter(block => block?.type === 'text').map(block => block.text).join('')
+  }).filter(text => text.startsWith('Context staging card '))
+  assert.equal(cardTexts(on.requests[parentRequest - 1]).length, 2)
+  const parentCards = cardTexts(on.requests[parentRequest])
+  assert.equal(parentCards.length, 1)
+  assert(parentCards[0].startsWith(`Context staging card ${parent.id}\n${parentConclusion}`))
+  for (const suffix of ['A', 'B']) {
+    const childBody = childSeed(suffix).repeat(14)
+    assert(beforeParent.includes(childBody), `Child ${suffix} did not reach the pre-merge request`)
+    assert(!afterParent.includes(childBody), `Child ${suffix} remained on the post-merge request`)
+  }
+  assert.equal(afterParent.split(`Context staging card ${parent.id}`).length - 1, 1)
+  assert(afterParent.includes(parentConclusion))
+  for (const fact of preservedFacts) assert(afterParent.includes(fact))
+  const beforeRoot = body(on, rootRequest - 1)
+  const afterRoot = body(on, rootRequest)
+  const childC = root.children[1]
+  assert.equal(cardTexts(on.requests[rootRequest - 1]).length, 2)
+  assert(cardTexts(on.requests[rootRequest - 1]).some(text => text.startsWith(`Context staging card ${parent.id}\n`)))
+  assert(beforeRoot.includes(childSeed('C').repeat(14)))
+  const rootCards = cardTexts(on.requests[rootRequest])
+  assert.equal(rootCards.length, 1)
+  assert(rootCards[0].startsWith(`Context staging card ${root.id}\nRoot conclusion for nested drilldown.`))
+  assert(!rootCards[0].includes(parentConclusion) && !rootCards[0].includes(childSeed('C').repeat(14)))
+  assert.equal(afterRoot.split(`Context staging card ${root.id}`).length - 1, 1)
+  assert(afterRoot.includes('Root conclusion for nested drilldown.'))
+  assert(afterRoot.includes('Interleaved user instruction for drilldown.'))
+  for (const fact of [...preservedFacts, 'Unverified: drilldown C remaining check.']) assert(afterRoot.includes(fact))
+  for (const id of [parent.id, childC]) assert(afterRoot.includes(id))
+  for (const request of on.requests) {
+    assert(!JSON.stringify(request).includes(hidden))
+    const callIds = new Set(toolCalls(request).map(call => call.id))
+    assert(toolMessages(request).every(result => callIds.has(result.tool_call_id)))
+  }
+  if (real) assert(on.responses.length === on.requests.length && on.responses.every(response => response.status === 200))
+  console.log(JSON.stringify({ drilldownCards, mode: real ? 'gmd/summarymodel' : 'scripted loopback responder',
+    requests: on.requests.length, parentRequest, rootRequest, parent: parent.id, root: root.id, children: root.children.length }))
+}
+
 function verifyMerge() {
   const committed = on.requests.findIndex(request => mergeReceipt(request))
   assert(committed >= 2, 'Expected a merge receipt on the actual next request')
@@ -523,7 +1166,7 @@ function verifyMerge() {
     assert(toolMessages(request).every(result => callIds.has(result.tool_call_id)))
   }
   if (real) assert(on.responses.length === on.requests.length && on.responses.every(response => response.status === 200))
-  console.log(JSON.stringify({ mergeCards, mode: real ? 'gmd/summarymodel' : 'scripted loopback responder',
+  console.log(JSON.stringify({ mergeCards, drilldownCards, mode: real ? 'gmd/summarymodel' : 'scripted loopback responder',
     before: totals(on, committed - 1), after: totals(on, committed), firstReopenedRequest: firstReopened + 1,
     selectiveReadback: true, evidenceDigest: digest(original) }))
 }
@@ -704,6 +1347,23 @@ assert.equal(body(on, staged).split(card).length - 1, 1)
 assert(body(on, staged).length < body(off, control).length)
 const recovered = on.requests.slice(staged + 1).map(request => resultFor(request, 'context_staging_read', call => !native || JSON.parse(call.function.arguments).id === id)).find(Boolean)
 assert.equal(recovered?.content, before.content, 'The read tool must return exactly what the fixture first displayed')
+if (workspaceLifecycle) {
+  const disabledStarts = on.requests.findIndex(request => JSON.stringify(request.messages).includes('Workspace disabled test.'))
+  const reopenedStarts = on.requests.findIndex(request => JSON.stringify(request.messages).includes('Workspace re-enabled test.'))
+  assert(disabledStarts > staged && reopenedStarts > disabledStarts)
+  const disabled = on.requests[reopenedStarts - 1]
+  const reopened = on.requests.at(-1)
+  const stageResults = request => toolCalls(request).filter(call => call.function.name === 'context_staging_stage')
+    .map(call => toolMessages(request).find(message => message.tool_call_id === call.id)?.content)
+  assert(stageResults(disabled).some(text => text?.includes('Context staging is disabled')))
+  assert(stageResults(reopened).some(text => text?.includes('No eligible tool output has been read')))
+  const reads = toolCalls(disabled).filter(call => call.function.name === 'context_staging_read' && JSON.parse(call.function.arguments).id === id)
+  assert(reads.length >= 2, 'The same ID must be read before and after disabling compression')
+  assert.equal(toolMessages(disabled).find(message => message.tool_call_id === reads.at(-1).id)?.content, before.content)
+  assert.equal(stageResults(reopened).filter(text => text?.includes('Saved output')).length, 1)
+  console.log(JSON.stringify({ workspaceLifecycle, mode: real ? 'gmd/summarymodel' : 'scripted loopback responder', sameSession: true,
+    displayDigest: digest(before.content), disabledReadMatches: true, reopenedHistorySkipped: true }))
+}
 if (references) {
   for (const [group, enabled] of [[off, false], [on, true]]) {
     const reports = referenceReports(group)
