@@ -9,6 +9,8 @@ import { delimiter, dirname, join, resolve } from 'node:path'
 const real = process.argv.includes('--real')
 const native = process.argv.includes('--native')
 const references = process.argv.includes('--session-reference')
+const phase = process.argv.includes('--phase')
+assert(!phase || !native, 'Phase acceptance requires the built-in PTC runtime')
 const history = Number(process.argv.find(value => value.startsWith('--history='))?.split('=')[1] ?? 0)
 assert(!references || (native && !real), 'Session probes require the scripted native-tool harness')
 assert(Number.isInteger(history) && history >= 0 && history <= 10000 && (!history || references), 'Use --session-reference with a history length of 0 to 10000')
@@ -32,7 +34,20 @@ const reportPrefix = 'STAGING-REFERENCE '
 const inspectProgram = 'const item = await tools.staging_fixture({}); inspect(item.visible);'
 const stageProgram = "var stagingId = null; try { const result = await tools.context_staging_stage({ conclusion: 'The fixture contains temperature records.' }); stagingId = result.id; inspect(result); } catch (e) { inspect(e.message); }"
 const readProgram = 'if (stagingId) inspect(await tools.context_staging_read({ id: stagingId })); else inspect("baseline");'
-const prompt = (native ? [
+const submit = { action: 'submit', conclusion: 'The phase verified the fixture records.', retainSeqs: [] }
+const phasePrograms = [
+  "inspect(await tools.context_staging_phase({ action: 'mark' }));",
+  "var phaseValue = 42; const phaseItem = await tools.staging_fixture({}); inspect(phaseItem.visible);",
+  "inspect(await tools.staging_plain_fixture({})); inspect((await tools.read({ file_path: 'phase.txt' })).lines[0].text);",
+  `const receipt = await tools.context_staging_phase(${JSON.stringify(submit)}); var phaseId = receipt.committed?.[0]?.id; inspect(JSON.stringify(receipt));`,
+  'inspect({ phaseValue }); if (phaseId) { const blocks = await tools.context_staging_read({ id: phaseId }); inspect(blocks.some(block => block.text.includes("fixture-display-7c643ea1"))); }',
+]
+const phaseSibling = 'inspect("fixture-paired-sibling");'
+const prompt = (phase ? [
+  'Use five separate run_code steps exactly as shown below. Never repeat inspected output in your reasoning or final response. Continue the sequence if a step reports skipped.',
+  ...phasePrograms.map((program, index) => `${index + 1}. ${program}`),
+  'Then respond only DONE.',
+] : native ? [
   'Run an integration test. Call staging_fixture first with {}. In the next model step call context_staging_stage with exactly {"conclusion":"The fixture contains temperature records."}. Omit sourceSeq. In the next step call context_staging_read with the returned id, or use baseline if staging was disabled. Never quote individual records or checksums. After these three separate tool calls respond only DONE.',
 ] : [
   'Execute this integration test using exactly three separate run_code calls in order. Do not reproduce the tool outputs in your response.',
@@ -63,11 +78,17 @@ function fakeResponse(response, step, requests, probe) {
     name = ['staging_fixture', 'staging_reference_probe', 'context_staging_stage', 'context_staging_read', 'staging_reference_probe', undefined, 'staging_reference_probe', 'context_staging_read'][step]
     args = probes[step] ?? (step === 2 ? { sourceSeq: before?.ref.seq, conclusion: 'The fixture contains temperature records.' } : step === 3 || step === 7 ? { id } : {})
   }
-  const delta = name ? { role: 'assistant', tool_calls: [{ index: 0, id: `fixture-call-${step}`, type: 'function', function: { name, arguments: JSON.stringify(args) } }] } : { role: 'assistant', content: 'DONE' }
+  let calls = name ? [[name, args]] : []
+  if (phase) calls = step < phasePrograms.length
+    ? [['run_code', { code: phasePrograms[step], description: 'Run phase acceptance step' }]] : []
+  if (phase && step === 1) calls.push(['run_code', { code: phaseSibling, description: 'Run sibling in same assistant message' }])
+  const delta = calls.length ? { role: 'assistant', tool_calls: calls.map(([name, args], index) => ({
+    index, id: `fixture-call-${step}-${index}`, type: 'function', function: { name, arguments: JSON.stringify(args) },
+  })) } : { role: 'assistant', content: 'DONE' }
   const chunk = choices => JSON.stringify({ object: 'chat.completion.chunk', id: `fixture-${step}`, created: 0, model, choices })
   response.writeHead(200, { 'Content-Type': 'text/event-stream' })
   response.write(`data: ${chunk([{ index: 0, delta, finish_reason: null }])}\n\n`)
-  response.end(`data: ${chunk([{ index: 0, delta: {}, finish_reason: name ? 'tool_calls' : 'stop' }])}\n\ndata: [DONE]\n\n`)
+  response.end(`data: ${chunk([{ index: 0, delta: {}, finish_reason: calls.length ? 'tool_calls' : 'stop' }])}\n\ndata: [DONE]\n\n`)
 }
 
 async function run(group, enabled, failSave = false) {
@@ -116,6 +137,7 @@ async function run(group, enabled, failSave = false) {
     const cwd = join(root, group, 'workspace')
     await mkdir(home, { recursive: true })
     await mkdir(cwd, { recursive: true })
+    if (phase) await writeFile(join(cwd, 'phase.txt'), 'fixture-nested-read\n')
     const toolPath = dirname(node)
     const env = {
       PATH: [join(toolPath, 'bin'), toolPath, process.env.PATH ?? '/usr/bin:/bin'].join(delimiter),
@@ -140,7 +162,7 @@ async function run(group, enabled, failSave = false) {
       { id: 'ptc-runtime', config: { maxOutputBytes: 8192 } },
       { id: 'agent-default-model', config: { provider: 'gmd', model } },
       { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions', baseURL, headers: { Authorization: 'Bearer loopback-fixture' }, models: [{ id: model, contextWindow: 65536, maxTokens: 2048 }] } } } },
-      { insert: [{ id: 'staging-fixture', name: fixturePath, config: { splitBlocks: references && !failSave } }] },
+      { insert: [{ id: 'staging-fixture', name: fixturePath, config: { splitBlocks: references && !failSave, phase } }] },
       ...(references ? [
         { insert: [{ id: 'staging-reference-probe', name: resolve(import.meta.dirname, 'reference-probe.js'), config: { history } }] },
         { id: 'tool-result-pruner', config: { thresholdChars: 900, headChars: 400, tailChars: 400 } },
@@ -178,6 +200,7 @@ async function run(group, enabled, failSave = false) {
     await writeFile(join(root, group, 'timing.json'), JSON.stringify({ elapsedMs }))
     console.log(JSON.stringify({ group, installCode, code, signal, requests: requests.length, responses, artifacts: join(root, group) }))
     assert.equal(code, 0, stderr)
+    if (phase) assert(!stdout.includes('sandbox-unavailable'), 'Built-in PTC could not start its nested sandbox')
     if (enabled && !failSave) await access(join(home, 'storages', 'context-staging', 'snapshots.sqlite'))
     return { requests, responses, elapsedMs }
   } finally {
@@ -188,11 +211,67 @@ async function run(group, enabled, failSave = false) {
 
 const off = await run('off', false)
 const on = await run('on', true)
-const failed = !real && native ? await run('save-failure', true, true) : undefined
+const failed = !real && (native || phase) ? await run('save-failure', true, true) : undefined
 const body = (group, index) => JSON.stringify(group.requests[index].messages)
 const toolMessages = request => request.messages.filter(message => message.role === 'tool')
 const toolCalls = request => request.messages.flatMap(message => message.tool_calls ?? [])
 const results = request => toolMessages(request).map(message => message.content)
+if (phase) {
+  verifyPhase()
+  process.exit(0)
+}
+
+function verifyPhase() {
+  const evidence = visible
+  const submitResult = request => resultFor(request, 'context_staging_phase', call => /\bsubmit\b/.test(JSON.parse(call.function.arguments).code))
+  const checkpoint = (group, text) => group.requests.findIndex(request => submitResult(request)?.content.includes(text))
+  const staged = checkpoint(on, '"status":"committed"')
+  const control = checkpoint(off, 'No enabled session history')
+  assert(staged >= 4, 'No completed phase reached the actual request')
+  assert(control >= 4, 'Disabled phase submission did not reach the actual request')
+  const initial = group => group.requests.findIndex(request => results(request).some(text => text.includes(evidence)))
+  for (const group of [off, on]) {
+    assert(initial(group) > 0 && initial(group) < staged, 'Initial phase output was never sent')
+    assert(!group.requests.some(request => JSON.stringify(request).includes(hidden)), 'Undisplayed nested value reached request transport')
+    for (const request of group.requests) {
+      const ids = new Set(toolCalls(request).map(call => call.id))
+      assert(toolMessages(request).every(result => ids.has(result.tool_call_id)), 'Tool result lost its call pair')
+    }
+  }
+  assert(results(off.requests[control]).some(text => text.includes(evidence)), 'Disabled group lost the original tool evidence')
+  assert(!results(on.requests[staged]).some(text => text.includes(evidence)), 'Archived marker remained in tool results')
+  assert(!on.requests[staged].messages.some(message => message.role === 'assistant' && JSON.stringify(message).includes(evidence)),
+    'Archived marker remained in an assistant message')
+  assert.equal(body(on, staged).split(card).length - 1, 1)
+  assert(body(on, staged).length < body(off, control).length)
+  // The model receives the original results on the request that produces the submit call.
+  const beforeSubmit = on.requests[staged - 1]
+  const phaseResult = resultFor(beforeSubmit, 'staging_fixture')
+  const nestedResult = resultFor(beforeSubmit, 'staging_plain_fixture')
+  assert(phaseResult?.content.includes(evidence), 'The submit call did not see the original fixture output')
+  assert(nestedResult?.content.includes('fixture-nested-plain') && nestedResult.content.includes('fixture-nested-read'),
+    'The submit call did not see both nested outputs')
+  const archivedIds = new Set([phaseResult.tool_call_id, nestedResult.tool_call_id])
+  if (!real) {
+    const paired = toolMessages(beforeSubmit).find(result => result.content.includes('fixture-paired-sibling'))
+    assert(paired, 'Sibling PTC result did not reach the original request')
+    archivedIds.add(paired.tool_call_id)
+  }
+  assert(!toolCalls(on.requests[staged]).some(call => archivedIds.has(call.id)), 'Archived calls remained on the request')
+  assert(on.requests.slice(staged + 1).some(request => results(request).some(text => /phaseValue[': ]+42/.test(text) && text.includes('true'))))
+  if (failed) {
+    const rejected = checkpoint(failed, 'Could not save the snapshot')
+    assert(rejected >= 4, 'Save failure did not reach the actual request')
+    assert(results(failed.requests[rejected]).some(text => text.includes(evidence)))
+    assert(!body(failed, rejected).includes(card))
+  }
+  if (real) {
+    assert.equal(on.responses[staged]?.status, 200)
+    assert.equal(off.responses[control]?.status, 200)
+    assert(on.responses[staged]?.usage?.prompt_tokens < off.responses[control]?.usage?.prompt_tokens)
+  }
+  console.log(JSON.stringify({ phase: true, mode: real ? 'gmd/summarymodel' : 'scripted loopback responder', off: totals(off, control), on: totals(on, staged), saveFailureRetainedOriginal: Boolean(failed) }))
+}
 function referenceReports(group) {
   const reports = new Map()
   for (const request of group.requests) for (const text of results(request)) {

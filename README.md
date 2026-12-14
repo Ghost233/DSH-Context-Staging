@@ -1,6 +1,6 @@
 # DSH Context Staging
 
-给已读的工具输出建立一张结论卡片。工具结果在后续模型请求的原位置替换为卡片，原来展示给模型的文本及宿主截断提示可以按 ID 回读。现阶段覆盖一份成功的纯文本工具输出。
+给已读的工具输出或已形成结论的连续 PTC 阶段建立卡片。后续请求用卡片替换原位置的已收起内容。按 ID 可回读当时的展示文本、宿主截断提示和阶段的外层调用。
 
 ## 使用
 
@@ -19,6 +19,16 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 替换沿用原调用 ID、结果元数据和 DSH 的 `compaction/prune` 计量。保存失败时请求继续包含原结果。回读会作为新的工具输出进入模型上下文。SQLite 记录先于替换提交，若宿主拒绝提交，已写入记录仍可留在数据库中。
 
+### 连续 PTC 阶段
+
+用 `context_staging_phase({ action: "mark" })` 提前登记起点，或提交时通过 `startSeq` 和可选的 `endSeq` 指定包含端点的 Session 事件区间。默认末尾在最近一次已提交助手消息之前。首次提交未给起点时，从当前插件实例在本会话观察到的第一个事件起算。后续默认接在上一次收起的末尾。登记只在当前插件实例内有效。
+
+结论固定后，通过 `context_staging_phase({ action: "submit", conclusion, retainSeqs })` 提交。结论应包含仍有效的约束、重要操作事实及未决事项。`retainSeqs` 使用模型可见的外层 Session 事件序号，命中某条调用或结果时保留整组。明确无需额外保留时传 `[]`。保留界面或工具日志里的副作用证据时，请同时在结论中注明该操作及对应事件。
+
+返回 `registered`、`committed` 或 `skipped`，并列出已替换区间、跳过的区间及原因。一次提交只写一张卡片。跳过位置两侧均有符合条件的组时，较早位置显示同一 ID 的引用，完整结论出现一次。估算节省量使用 DSH Token 计量，只计算本次实际收起的消息和新增卡片文本。保留的消息继续留在原位置。
+
+阶段提交以同一助手消息发起的全部 `run_code` 调用和对应外层结果为一组。配对不完整、结果失败、原文要求保留、宿主已经改变原位置，或调用消息含有普通助手正文时，保留整组。用户消息、有效约束和附加上下文仍由宿主处理。阶段提交只使用 Session 事件引用或必要展示副本及公开的批量 `Session.append()`。回读保留文本块与空白，并用事件序号标注调用及结果。PTC 执行环境、嵌套工具返回值、分发记录和原生压缩流程继续由 DSH 管理。
+
 ## 验收
 
 ```sh
@@ -29,6 +39,8 @@ node test/acceptance.js --native --session-reference --history=10000
 node test/spill-acceptance.js
 node test/acceptance.js
 node test/acceptance.js --real
+node test/acceptance.js --phase
+node test/acceptance.js --phase --real
 node test/acceptance.js --real --verify test/.acceptance-<capture>
 ```
 

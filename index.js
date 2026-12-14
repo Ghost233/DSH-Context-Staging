@@ -11,6 +11,95 @@ const textBlock = {
 }
 const digest = text => createHash('sha256').update(text).digest('hex')
 
+const sequence = { type: 'integer' }
+const sequenceRange = { startSeq: sequence, endSeq: sequence }
+const isSequence = seq => Number.isSafeInteger(seq) && seq >= 0
+const isText = block => block.type === 'text'
+
+function recoveryContent(event, content) {
+  const displayed = JSON.stringify(content)
+  return displayed === JSON.stringify(event.data.message.content) ? { sha256: digest(displayed) } : content
+}
+
+async function restoreContent(session, seq, type, saved) {
+  if (Array.isArray(saved)) return saved
+  const [event] = await session.readEvents(seq, seq + 1)
+  if (event?.seq === seq && event.type === type && event.surfaceOp === 'append') {
+    const { content } = event.data.message
+    if (digest(JSON.stringify(content)) === saved.sha256) return content
+  }
+  throw new Error('The original Session output is unavailable for this saved ID')
+}
+
+function selectPhase(session, events, readSeq, retainSeqs) {
+  const surface = session.surface.nodes
+  const skipped = []
+  const runs = []
+  let run
+  let group
+  function skip(first, last, reason) {
+    skipped.push({ startSeq: first, endSeq: last, reason })
+    run = undefined
+  }
+  function finishGroup() {
+    if (!group) return
+    const { entries, pending, reason } = group
+    const first = entries[0].event.seq
+    const last = entries.at(-1).event.seq
+    const nextPosition = run ? run.position + run.entries.length : -1
+    if (surface[nextPosition] !== first) run = undefined
+    const position = run ? nextPosition : surface.indexOf(first)
+    const current = position >= 0 && entries.every(({ event }, index) => surface[position + index] === event.seq)
+    const ineligible = reason
+      || (pending.size ? 'Incomplete PTC call group' : undefined)
+      || (last >= readSeq ? 'PTC results have not been read by a later assistant step' : undefined)
+      || (entries.some(({ event }) => retainSeqs.has(event.seq)) ? 'Requested original retention' : undefined)
+    if (ineligible) skip(first, last, ineligible)
+    else if (!current) skip(first, last, 'PTC group changed on the current request surface')
+    else {
+      if (!run) runs.push(run = { position, entries: [] })
+      for (const entry of entries) run.entries.push(entry)
+    }
+    group = undefined
+  }
+
+  for (const event of events) {
+    if (!event.surfaceOp) continue
+    if (event.surfaceOp !== 'append') {
+      finishGroup()
+      continue
+    }
+    const message = session.deriveEventMessage(event)
+    if (event.type === 'tool/result' && group) {
+      const source = group.entries[0].event.data
+      const callId = message?.source?.callId
+      if (event.data.turn === source.turn && event.data.step === source.step && group.pending.delete(callId)) {
+        group.entries.push({ event, message })
+        if (message.role !== 'tool' || message.isError || event.data.error ||
+          !message.content.length || !message.content.every(isText)) {
+          group.reason ||= 'PTC group contains a failed or unsupported result'
+        }
+        continue
+      }
+      group.reason ||= 'PTC results do not match their initiating call group'
+    }
+    finishGroup()
+    const calls = message?.role === 'assistant' ? message.content.filter(block => block.type === 'tool-call') : []
+    if (calls.length) {
+      const pending = new Set(calls.map(call => call.id))
+      const unsupported = calls.some(call => call.name !== 'run_code' || typeof call.id !== 'string')
+        || pending.size !== calls.length || event.data.interrupted
+        || message.content.some(block => !['tool-call', 'reasoning'].includes(block.type) && !(isText(block) && !block.text.trim()))
+      group = { entries: [{ event, message }], pending, reason: unsupported ? 'Unsupported or protected assistant call group' : undefined }
+    } else {
+      const reason = event.type === 'tool/result' ? 'Result without its initiating message in the selected range' : 'Message preserved outside a PTC call group'
+      skip(event.seq, event.seq, reason)
+    }
+  }
+  finishGroup()
+  return { runs, skipped }
+}
+
 export function apply(ctx, { enabled = true, snapshotPath } = {}) {
   const sessions = new WeakMap()
   let database
@@ -39,23 +128,27 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
   }
   ctx.effect(() => () => database?.close())
 
+  function save(session, id, seq, saved, card) {
+    db().prepare('INSERT INTO snapshots (session_id, id, source_seq, content, card) VALUES (?, ?, ?, ?, ?)')
+      .run(session.id, id, seq, JSON.stringify(saved), card)
+  }
+
   if (enabled) ctx.on('session/event', (session, event) => {
+    let state = sessions.get(session)
+    if (!state) {
+      state = { candidates: new Set(), readSeq: -1, firstSeq: event.seq }
+      sessions.set(session, state)
+    }
+    if (event.type === 'user/message' && event.surfaceOp === 'append') state.userSeq = event.seq
     if (event.type === 'tool/result' && event.surfaceOp === 'append') {
       const { message } = event.data
       if (message.isError || !message.content.length || message.content.some(block => block.type !== 'text')) return
-      let state = sessions.get(session)
-      if (!state) {
-        state = { candidates: new Set(), readSeq: -1, latest: undefined }
-        sessions.set(session, state)
-      }
       state.candidates.add(event.seq)
       state.latest = event.seq
     } else if (event.type === 'assistant/message' && !event.data.interrupted) {
-      const state = sessions.get(session)
-      if (state) state.readSeq = event.seq
+      state.readSeq = event.seq
     } else if (event.surfaceOp?.op === 'replace') {
-      const state = sessions.get(session)
-      if (state) for (const seq of event.sourceEventSeqs) state.candidates.delete(seq)
+      for (const seq of event.sourceEventSeqs) state.candidates.delete(seq)
     }
   })
 
@@ -96,14 +189,8 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
       if (ctx.tokenMeter.estimateMessage(replacement) >= shadowedTokenCount) {
         throw new Error('The card must use less context than the original output')
       }
-      const displayed = JSON.stringify(original.content)
-      // Raw-equivalent results are recoverable from their immutable Session event.
-      // A projection can change later, so preserve its displayed blocks when they differ.
-      const saved = displayed === JSON.stringify(event.data.message.content)
-        ? JSON.stringify({ sha256: digest(displayed) }) : displayed
       try {
-        db().prepare('INSERT INTO snapshots (session_id, id, source_seq, content, card) VALUES (?, ?, ?, ?, ?)')
-          .run(session.id, id, seq, saved, content[0].text)
+        save(session, id, seq, recoveryContent(event, original.content), content[0].text)
       } catch (error) {
         ctx.logger?.warn('Context staging snapshot save failed', error)
         throw new Error('Could not save the snapshot. The original output remains in context.')
@@ -119,8 +206,100 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
   })
 
   ctx.tools.register({
+    name: 'context_staging_phase',
+    description: 'Mark a future phase or submit an already-read phase of complete run_code interactions. Include effective constraints, important operations and unresolved work in the conclusion.',
+    parameters: {
+      type: 'object', required: ['action'], additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['mark', 'submit'] },
+        startSeq: { ...sequence, description: 'Inclusive start. Defaults to the marked start, then the next event after the previous submitted phase, then the first observed event.' },
+        endSeq: { ...sequence, description: 'Inclusive end. Defaults to just before the latest completed assistant message.' },
+        conclusion: { type: 'string', description: 'Required for submit. Use a settled conclusion.' },
+        retainSeqs: { type: 'array', items: sequence, description: 'Required for submit. Preserve the entire group containing each listed event. Use [] to confirm no additional groups need to remain.' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object', required: ['status'],
+        properties: {
+          status: { type: 'string', enum: ['registered', 'committed', 'skipped'] },
+          startSeq: sequence,
+          reason: { type: 'string' },
+          estimatedSaved: { type: 'number' },
+          committed: { type: 'array', items: { type: 'object', properties: { ...sequenceRange, id: { type: 'string' } } } },
+          skipped: { type: 'array', items: { type: 'object', properties: { ...sequenceRange, reason: { type: 'string' } } } },
+        },
+      },
+      render: (_args, receipt) => [{ type: 'text', text: JSON.stringify(receipt) }],
+    },
+    async execute({ action, conclusion, retainSeqs, startSeq, endSeq }, exec) {
+      const session = exec.agent?.session
+      const state = session && sessions.get(session)
+      if (!enabled || !state) return { status: 'skipped', reason: 'No enabled session history' }
+      exec.signal.throwIfAborted()
+      if (action === 'mark') {
+        state.mark = session.seq
+        return { status: 'registered', startSeq: state.mark }
+      }
+      if (typeof conclusion !== 'string' || !conclusion.trim() || !Array.isArray(retainSeqs)) {
+        return { status: 'skipped', reason: 'Submit requires a conclusion and an explicit retainSeqs list' }
+      }
+      const readSeq = state.readSeq
+      const userSeq = state.userSeq
+      const first = startSeq ?? state.mark ?? state.nextStart ?? state.firstSeq
+      const last = endSeq ?? readSeq - 1
+      if (!isSequence(first) || !isSequence(last) || first < state.firstSeq || last >= session.seq || last < first
+        || retainSeqs.some(seq => !isSequence(seq) || seq < first || seq > last)) {
+        return { status: 'skipped', reason: 'Select a valid observed range and keep retention inside it' }
+      }
+      const events = await session.readEvents(first, last + 1)
+      exec.signal.throwIfAborted()
+      if (state.userSeq !== userSeq) return { status: 'skipped', reason: 'A user message arrived before submission' }
+      const { runs, skipped } = selectPhase(session, events, readSeq, new Set(retainSeqs))
+      if (!runs.length) return { status: 'skipped', reason: 'No complete eligible PTC groups', skipped }
+      const id = `cs-${randomUUID()}`
+      const card = [`Context staging card ${id}`, conclusion, 'Read original with context_staging_read.'].join('\n')
+      const saved = []
+      const committed = []
+      let estimatedSaved = 0
+      const replacements = runs.map(({ entries }, index) => {
+        const seqs = entries.map(({ event }) => event.seq)
+        const startSeq = seqs[0]
+        const endSeq = seqs.at(-1)
+        const content = [{ type: 'text', text: index === runs.length - 1 ? card : `PTC evidence archived with ${id}.` }]
+        const cardMessage = { id: `${id}-${startSeq}`, role: 'user', source: { kind: 'context-staging' }, content }
+        for (const { event, message } of entries) {
+          estimatedSaved += ctx.tokenMeter.estimateMessage(message)
+          saved.push({ seq: event.seq, type: event.type, content: recoveryContent(event, message.content) })
+        }
+        estimatedSaved -= ctx.tokenMeter.estimateMessage(cardMessage)
+        committed.push({ id, startSeq, endSeq })
+        return ['user/message', cardMessage, {
+          surfaceOp: { op: 'replace', startSeq, endSeq }, sourceEventSeqs: seqs,
+        }]
+      })
+      if (estimatedSaved <= 0) return { status: 'skipped', reason: 'The card must use less context than the original phase', skipped }
+      try {
+        save(session, id, saved[0].seq, { entries: saved }, card)
+      } catch (error) {
+        ctx.logger?.warn('Context staging phase snapshot save failed', error)
+        return { status: 'skipped', reason: 'Could not save the snapshot. The original phase remains in context.', skipped }
+      }
+      try {
+        session.append(replacements)
+      } catch (error) {
+        ctx.logger?.warn('Context staging phase replacement failed', error)
+        return { status: 'skipped', reason: 'The Session rejected the phase replacement', skipped }
+      }
+      state.nextStart = Math.max(state.nextStart ?? first, committed.at(-1).endSeq + 1)
+      if (state.mark !== undefined && state.mark >= first && state.mark <= last) state.mark = undefined
+      return { status: 'committed', committed, skipped, estimatedSaved }
+    },
+  })
+
+  ctx.tools.register({
     name: 'context_staging_read',
-    description: 'Read the exact displayed text of a saved output ID from this session.',
+    description: 'Read an archived output or phase from this session. Text blocks retain their displayed content and phase records include their original Session event sequences.',
     parameters: {
       type: 'object', required: ['id'], additionalProperties: false, properties: { id: { type: 'string' } },
     },
@@ -131,13 +310,17 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
       const row = db().prepare('SELECT source_seq, content FROM snapshots WHERE session_id = ? AND id = ?').get(session.id, id)
       if (!row) throw new Error('Saved output ID not found in this session')
       const saved = JSON.parse(row.content)
-      if (Array.isArray(saved)) return saved
-      const [event] = await session.readEvents(row.source_seq, row.source_seq + 1)
-      if (event?.seq === row.source_seq && event.type === 'tool/result' && event.surfaceOp === 'append') {
-        const { content } = event.data.message
-        if (digest(JSON.stringify(content)) === saved.sha256) return content
+      if (Array.isArray(saved.entries)) {
+        const blocks = []
+        for (const { seq, type, content } of saved.entries) {
+          blocks.push({ type: 'text', text: `Session event ${seq} (${type})` })
+          for (const block of await restoreContent(session, seq, type, content)) {
+            blocks.push(isText(block) ? block : { type: 'text', text: JSON.stringify(block) })
+          }
+        }
+        return blocks
       }
-      throw new Error('The original Session output is unavailable for this saved ID')
+      return restoreContent(session, row.source_seq, 'tool/result', saved)
     },
   })
 }

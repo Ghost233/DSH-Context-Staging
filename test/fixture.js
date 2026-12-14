@@ -1,6 +1,13 @@
 export const inject = ['tools']
 
-export function apply(ctx, { splitBlocks = false } = {}) {
+export function apply(ctx, { splitBlocks = false, phase = false } = {}) {
+  if (phase) ctx.tools.register({
+    name: 'staging_plain_fixture',
+    description: 'Return a plain text marker for nested PTC acceptance.',
+    parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },
+    async execute() { return 'fixture-nested-plain' },
+  })
   ctx.tools.register({
     name: 'staging_fixture',
     description: 'Return synthetic fixture data for the context staging test.',
