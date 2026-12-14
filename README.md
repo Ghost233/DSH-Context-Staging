@@ -33,6 +33,12 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 卡片提供「极简」、 「原记录 + 卡片」和「原位展开」。「原记录 + 卡片」保留完整原生对话并追加卡片；「原位展开」只移除本卡片对应的客户端隐藏样式，原始行仍由官方组件渲染，省略提示、失败状态及官方折叠组交互保持可用。折叠与浏览只读取插件卡片摘要和当前会话 DOM，不调用模型或回读工具，也不写入会话日志。客户端取不到卡片索引时显示非阻塞提示，原生会话记录继续可用。
 
+### 逐级展开父卡片
+
+合并后的最高层父卡片默认展示结论、风险与未决项和当次压缩收益。标题栏的「展开子项」按钮按卡片引用只展开下一层直接子卡片；子卡片在各自原始聊天位置以收起状态显示，连续子卡片默认收起，穿插消息保持原位。每张子卡片可单独展开详情、继续展开它的下一层子项、跳到原过程（原位显示该子卡片对应的原始行并滚动到首行）或返回父卡片。收起父卡片会同时收起其下各层并清除这些子卡片的展开状态，再次展开时仍默认收起。
+
+每张卡片只展示自身当次替换的预计 Token 与净收益，不累计子卡片收益。展开、收起、查看详情、跳到原过程与返回父卡片只修改当前会话的聊天 DOM 状态并沿用已加载的卡片摘要，不调用模型、不调用回读工具、不发起新的读取请求，也不写入会话日志。
+
 ### PTC 阶段
 
 用 `context_staging_phase({ action: "mark" })` 提前登记起点，或提交时通过 `startSeq` 和可选的 `endSeq` 指定包含端点的 Session 事件区间。默认末尾在最近一次已提交助手消息之前。首次提交未给起点时，从当前插件实例在本会话观察到的第一个事件起算。后续默认接在上一次收起的末尾。登记只在当前插件实例内有效。
@@ -121,6 +127,7 @@ node test/acceptance.js --pressure-check
 node test/acceptance.js --batch --real
 node test/acceptance.js --merge-cards
 node test/acceptance.js --merge-cards --real
+node test/acceptance.js --drilldown-cards
 node test/acceptance.js --retain-lines
 node test/acceptance.js --retain-lines --real
 node test/spill-acceptance.js --ranged
