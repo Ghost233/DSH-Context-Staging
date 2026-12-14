@@ -1,6 +1,6 @@
 # DSH Context Staging
 
-给已读的工具输出或已形成结论的连续 PTC 阶段建立卡片。后续请求用卡片替换原位置的已收起内容。按 ID 可回读当时的展示文本、宿主截断提示和阶段的外层调用。
+给已读的工具输出或已形成结论的 PTC 阶段建立卡片。一个阶段可以选中多个不连续区间。后续请求用卡片替换原位置的已收起内容。按 ID 可回读当时的展示文本、宿主截断提示和阶段的外层调用。
 
 ## 使用
 
@@ -19,11 +19,22 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 替换沿用原调用 ID、结果元数据和 DSH 的 `compaction/prune` 计量。保存失败时请求继续包含原结果。回读会作为新的工具输出进入模型上下文。SQLite 记录先于替换提交，若宿主拒绝提交，已写入记录仍可留在数据库中。
 
-### 连续 PTC 阶段
+### PTC 阶段
 
 用 `context_staging_phase({ action: "mark" })` 提前登记起点，或提交时通过 `startSeq` 和可选的 `endSeq` 指定包含端点的 Session 事件区间。默认末尾在最近一次已提交助手消息之前。首次提交未给起点时，从当前插件实例在本会话观察到的第一个事件起算。后续默认接在上一次收起的末尾。登记只在当前插件实例内有效。
 
 结论固定后，通过 `context_staging_phase({ action: "submit", conclusion, retainSeqs })` 提交。结论应包含仍有效的约束、重要操作事实及未决事项。`retainSeqs` 使用模型可见的外层 Session 事件序号，命中某条调用或结果时保留整组。明确无需额外保留时传 `[]`。保留界面或工具日志里的副作用证据时，请同时在结论中注明该操作及对应事件。
+
+若同一阶段穿插了其他任务，用 `ranges` 提交各个已确认区间。每段提供 `startSeq` 和 `endSeq`，包含两端。区间必须互不重叠，并与单段参数 `startSeq`、`endSeq` 互斥。每组调用和结果必须在一个区间内配对，`retainSeqs` 也必须落在所选区间内。宿主替换过的区间整体跳过，其余合格区间照常提交。
+
+```js
+context_staging_phase({
+  action: "submit",
+  ranges: [{ startSeq: 20, endSeq: 24 }, { startSeq: 38, endSeq: 42 }],
+  conclusion: "两段调查均已完成。",
+  retainSeqs: [],
+})
+```
 
 返回 `registered`、`committed` 或 `skipped`，并列出已替换区间、跳过的区间及原因。一次提交只写一张卡片。跳过位置两侧均有符合条件的组时，较早位置显示同一 ID 的引用，完整结论出现一次。估算节省量使用 DSH Token 计量，只计算本次实际收起的消息和新增卡片文本。保留的消息继续留在原位置。
 
@@ -41,10 +52,16 @@ node test/acceptance.js
 node test/acceptance.js --real
 node test/acceptance.js --phase
 node test/acceptance.js --phase --real
+node test/acceptance.js --multi-range
+node test/acceptance.js --multi-range --multi-range-prune
+node test/acceptance.js --multi-range --real
+node test/acceptance.js --multi-range --multi-range-prune --real
 node test/acceptance.js --real --verify test/.acceptance-<capture>
 ```
 
 运行验收需设置 `DSH_INSTALL_DIR` 为本机 DSH CLI 包目录，以及 `DSH_NODE_EXECUTABLE` 为本机 DSH 使用的 Node。脚本安装 bundle 到工作树下独立的 headless profile，校验默认数据库路径，并保留合成数据的请求和 usage。非 `--real` 模式用同进程的脚本化环回响应器。`--real` 只转发到 `http://127.0.0.1:54841/v1` 的 GMD `summarymodel`，若路由未验证或不可用即失败。`--verify` 读取已有捕获文件并执行同一套断言。
+
+PTC 验收在临时 headless overlay 中关闭内层文件沙箱，以兼容运行验收的外层 `workspace-write`。`--multi-range-prune` 在提交前调用官方裁剪器，让其中一段失效，再核对其余独立区间的提交和下一次请求。
 
 `--session-reference` 在宿主实际替换及官方工具结果裁剪后重开同一会话，核对原事件、显示投影和请求。`--history=10000` 增加合成的仅日志历史，并分开记录宿主重开和定点读取。Spill 测试覆盖实际预览、无预算、无后端、官方保存失败、插件保存失败以及外置文件消失后的回读。记录见 [验收证据](test/EVIDENCE.md)。
 
