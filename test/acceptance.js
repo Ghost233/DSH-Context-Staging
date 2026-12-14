@@ -1,0 +1,301 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { access, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
+import { delimiter, dirname, join, resolve } from 'node:path'
+
+const real = process.argv.includes('--real')
+const native = process.argv.includes('--native')
+const references = process.argv.includes('--session-reference')
+const history = Number(process.argv.find(value => value.startsWith('--history='))?.split('=')[1] ?? 0)
+assert(!references || (native && !real), 'Session probes require the scripted native-tool harness')
+assert(Number.isInteger(history) && history >= 0 && history <= 10000 && (!history || references), 'Use --session-reference with a history length of 0 to 10000')
+const verifyIndex = process.argv.indexOf('--verify')
+const verifyDir = verifyIndex < 0 ? undefined : process.argv[verifyIndex + 1]
+assert(verifyIndex < 0 || verifyDir, 'Pass the capture directory after --verify')
+const cli = process.env.DSH_INSTALL_DIR && resolve(process.env.DSH_INSTALL_DIR, 'lib/bin.js')
+assert(verifyDir || cli, 'Set DSH_INSTALL_DIR to the installed DSH CLI package')
+const node = process.env.DSH_NODE_EXECUTABLE || process.execPath
+const root = verifyDir ? resolve(verifyDir) : await mkdtemp(join(import.meta.dirname, '.acceptance-'))
+const bundle = resolve(import.meta.dirname, '..')
+const fixturePath = resolve(import.meta.dirname, 'fixture.js')
+const model = 'summarymodel'
+const gateway = 'http://127.0.0.1:54841/v1'
+const visible = native ? '02e98a7dd4b06f2c' : 'fixture-display-7c643ea1'
+const hidden = 'fixture-uninspected-dc90af03'
+const card = 'Context staging card cs-'
+const truncation = 'Output was truncated'
+const digest = value => createHash('sha256').update(value).digest('hex')
+const reportPrefix = 'STAGING-REFERENCE '
+const inspectProgram = 'const item = await tools.staging_fixture({}); inspect(item.visible);'
+const stageProgram = "var stagingId = null; try { const result = await tools.context_staging_stage({ conclusion: 'The fixture contains temperature records.' }); stagingId = result.id; inspect(result); } catch (e) { inspect(e.message); }"
+const readProgram = 'if (stagingId) inspect(await tools.context_staging_read({ id: stagingId })); else inspect("baseline");'
+const prompt = (native ? [
+  'Run an integration test. Call staging_fixture first with {}. In the next model step call context_staging_stage with exactly {"conclusion":"The fixture contains temperature records."}. Omit sourceSeq. In the next step call context_staging_read with the returned id, or use baseline if staging was disabled. Never quote individual records or checksums. After these three separate tool calls respond only DONE.',
+] : [
+  'Execute this integration test using exactly three separate run_code calls in order. Do not reproduce the tool outputs in your response.',
+  `First run exactly: ${inspectProgram}` ,
+  `Second run exactly: ${stageProgram}` ,
+  `Third run exactly: ${readProgram}` ,
+  'After completing those calls, respond only DONE.',
+]).join('\n')
+
+if (real && !verifyDir) {
+  const response = await fetch(`${gateway}/models`, { redirect: 'error', signal: AbortSignal.timeout(5000) })
+  assert(response.ok, `GMD model listing returned ${response.status}`)
+  const { data } = await response.json()
+  assert(data.some(item => item.id === model && item.owned_by === 'ghostmodeldeck'), 'The local GMD route is unavailable')
+}
+
+function fakeResponse(response, step, requests, probe) {
+  const code = [inspectProgram, stageProgram, readProgram][step]
+  const id = JSON.stringify(requests.at(-1).messages).match(/Saved output (cs-[a-f0-9-]+)/)?.[1] ?? 'baseline'
+  let name = native ? ['staging_fixture', 'context_staging_stage', 'context_staging_read'][step] : code && 'run_code'
+  let args = native ? [{}, { conclusion: 'The fixture contains temperature records.' }, { id }][step] : { code, description: 'Run context staging acceptance step' }
+  if (probe) {
+    const reports = requests[step].messages.filter(message => message.role === 'tool' && message.content.startsWith(reportPrefix))
+      .map(message => JSON.parse(message.content.slice(reportPrefix.length)))
+    const before = reports.find(report => report.phase === 'before')
+    const after = reports.find(report => report.phase === 'after')
+    const probes = { 1: { phase: 'before' }, 4: { phase: 'after', ref: before?.ref }, 6: { phase: 'reopened', ref: before?.ref, replacementSeq: after?.replacementSeq } }
+    name = ['staging_fixture', 'staging_reference_probe', 'context_staging_stage', 'context_staging_read', 'staging_reference_probe', undefined, 'staging_reference_probe', 'context_staging_read'][step]
+    args = probes[step] ?? (step === 2 ? { sourceSeq: before?.ref.seq, conclusion: 'The fixture contains temperature records.' } : step === 3 || step === 7 ? { id } : {})
+  }
+  const delta = name ? { role: 'assistant', tool_calls: [{ index: 0, id: `fixture-call-${step}`, type: 'function', function: { name, arguments: JSON.stringify(args) } }] } : { role: 'assistant', content: 'DONE' }
+  const chunk = choices => JSON.stringify({ object: 'chat.completion.chunk', id: `fixture-${step}`, created: 0, model, choices })
+  response.writeHead(200, { 'Content-Type': 'text/event-stream' })
+  response.write(`data: ${chunk([{ index: 0, delta, finish_reason: null }])}\n\n`)
+  response.end(`data: ${chunk([{ index: 0, delta: {}, finish_reason: name ? 'tool_calls' : 'stop' }])}\n\ndata: [DONE]\n\n`)
+}
+
+async function run(group, enabled, failSave = false) {
+  if (verifyDir) {
+    const load = async name => JSON.parse(await readFile(join(root, group, name), 'utf8'))
+    const timing = await load('timing.json').catch(error => { if (error.code !== 'ENOENT') throw error })
+    return { requests: await load('requests.json'), responses: await load('usage.json'), elapsedMs: timing?.elapsedMs }
+  }
+  const requests = []
+  const responses = []
+  let resumeStarted
+  let resumeToFirstRequestMs
+  const server = createServer(async (request, response) => {
+    try {
+      if (resumeStarted !== undefined) resumeToFirstRequestMs ??= performance.now() - resumeStarted
+      assert.equal(request.method, 'POST')
+      assert.equal(request.url, '/v1/chat/completions')
+      const parts = []
+      for await (const part of request) parts.push(part)
+      const bytes = Buffer.concat(parts)
+      const data = JSON.parse(bytes)
+      assert.equal(data.model, model)
+      requests.push(data)
+      if (!real) return fakeResponse(response, requests.length - 1, requests, references && !failSave)
+      const upstream = await fetch(`${gateway}/chat/completions`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: bytes,
+        redirect: 'error', signal: AbortSignal.timeout(120000),
+      })
+      response.writeHead(upstream.status, { 'Content-Type': upstream.headers.get('Content-Type') || 'text/plain' })
+      const chunks = []
+      for await (const chunk of upstream.body) { chunks.push(chunk); response.write(chunk) }
+      const wire = Buffer.concat(chunks).toString()
+      const usages = wire.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)).usage).filter(Boolean)
+      responses.push({ status: upstream.status, usage: usages.at(-1) ?? null })
+      response.end()
+    } catch (error) {
+      if (response.headersSent) response.destroy()
+      else response.writeHead(500).end(error.message)
+    }
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  try {
+    const baseURL = `http://127.0.0.1:${server.address().port}/v1`
+    const home = join(root, group, 'home')
+    const cwd = join(root, group, 'workspace')
+    await mkdir(home, { recursive: true })
+    await mkdir(cwd, { recursive: true })
+    const toolPath = dirname(node)
+    const env = {
+      PATH: [join(toolPath, 'bin'), toolPath, process.env.PATH ?? '/usr/bin:/bin'].join(delimiter),
+      HOME: home, TMPDIR: home, DSH_HOME: home, DSH_AGENTS_HOME: home, DSH_TELEMETRY_DISABLED: '1',
+      NO_PROXY: '127.0.0.1', XDG_CACHE_HOME: home, XDG_CONFIG_HOME: home, XDG_DATA_HOME: home,
+      npm_config_store_dir: join(home, 'pnpm-store'),
+    }
+    const install = spawn(node, [cli, 'plugin', '--profile', 'headless', 'add', `link:${bundle}`, '--offline', '--ignore-scripts'], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000 })
+    let installLog = ''
+    install.stdout.on('data', text => { installLog += text })
+    install.stderr.on('data', text => { installLog += text })
+    const [installCode] = await once(install, 'close')
+    await writeFile(join(root, group, 'install.txt'), installLog)
+    assert.equal(installCode, 0, installLog)
+    const profile = JSON.parse(await readFile(join(home, 'profiles', 'headless', 'package.json'), 'utf8'))
+    assert(profile.dsh.profile.bundles.includes('dsh-context-staging'))
+    const patch = join(home, 'acceptance.yml')
+    await writeFile(patch, JSON.stringify([
+      ...['settings', 'llm-deepseek', 'llm-deepseek-account', 'session-title-llm', 'deepseek-auth', 'web-search-deepseek', 'web-deepseek-api', 'llm-retry'].map(id => ({ id, disabled: true })),
+      { id: 'tool-registry-native', disabled: !native },
+      { id: 'tool-registry-ptc', disabled: native },
+      { id: 'ptc-runtime', config: { maxOutputBytes: 8192 } },
+      { id: 'agent-default-model', config: { provider: 'gmd', model } },
+      { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions', baseURL, headers: { Authorization: 'Bearer loopback-fixture' }, models: [{ id: model, contextWindow: 65536, maxTokens: 2048 }] } } } },
+      { insert: [{ id: 'staging-fixture', name: fixturePath, config: { splitBlocks: references && !failSave } }] },
+      ...(references ? [
+        { insert: [{ id: 'staging-reference-probe', name: resolve(import.meta.dirname, 'reference-probe.js'), config: { history } }] },
+        { id: 'tool-result-pruner', config: { thresholdChars: 900, headChars: 400, tailChars: 400 } },
+      ] : []),
+      ...(!enabled || failSave ? [{ id: 'context-staging', config: { enabled, snapshotPath: failSave ? home : join(home, 'disabled.sqlite') } }] : []),
+    ], null, 2))
+    const started = performance.now()
+    const child = spawn(node, [cli, '--profile', 'headless', '--patch', patch, '--json', prompt], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000 })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8').on('data', text => { stdout += text })
+    child.stderr.setEncoding('utf8').on('data', text => { stderr += text })
+    const [code, signal] = await once(child, 'close')
+    const elapsedMs = Math.round(performance.now() - started)
+    if (references && !failSave) {
+      assert.equal(code, 0, stderr || stdout)
+      const { sessionId } = JSON.parse(stdout.split('\n').find(line => line.startsWith('{"type":"session"')) ?? '{}')
+      assert(sessionId, 'First run did not publish a Session ID')
+      resumeStarted = performance.now()
+      const resumed = spawn(node, [cli, '--profile', 'headless', '--patch', patch, '--json', '--session-id', sessionId, 'Probe the original reference.'], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000 })
+      let resumedOut = ''
+      let resumedError = ''
+      resumed.stdout.setEncoding('utf8').on('data', text => { resumedOut += text })
+      resumed.stderr.setEncoding('utf8').on('data', text => { resumedError += text })
+      const [resumeCode] = await once(resumed, 'close')
+      await writeFile(join(root, group, 'reopened.jsonl'), resumedOut)
+      await writeFile(join(root, group, 'reopened-stderr.txt'), resumedError)
+      console.log(JSON.stringify({ group, resumeCode, history, resumeToFirstRequestMs }))
+      assert.equal(resumeCode, 0, resumedError || resumedOut)
+    }
+    await writeFile(join(root, group, 'stdout.jsonl'), stdout)
+    await writeFile(join(root, group, 'stderr.txt'), stderr)
+    await writeFile(join(root, group, 'requests.json'), JSON.stringify(requests, null, 2))
+    await writeFile(join(root, group, 'usage.json'), JSON.stringify(responses, null, 2))
+    await writeFile(join(root, group, 'timing.json'), JSON.stringify({ elapsedMs }))
+    console.log(JSON.stringify({ group, installCode, code, signal, requests: requests.length, responses, artifacts: join(root, group) }))
+    assert.equal(code, 0, stderr)
+    if (enabled && !failSave) await access(join(home, 'storages', 'context-staging', 'snapshots.sqlite'))
+    return { requests, responses, elapsedMs }
+  } finally {
+    server.closeAllConnections()
+    await new Promise(resolve => server.close(resolve))
+  }
+}
+
+const off = await run('off', false)
+const on = await run('on', true)
+const failed = !real && native ? await run('save-failure', true, true) : undefined
+const body = (group, index) => JSON.stringify(group.requests[index].messages)
+const toolMessages = request => request.messages.filter(message => message.role === 'tool')
+const toolCalls = request => request.messages.flatMap(message => message.tool_calls ?? [])
+const results = request => toolMessages(request).map(message => message.content)
+function referenceReports(group) {
+  const reports = new Map()
+  for (const request of group.requests) for (const text of results(request)) {
+    if (!text.startsWith(reportPrefix)) continue
+    const report = JSON.parse(text.slice(reportPrefix.length))
+    reports.set(report.phase, report)
+  }
+  assert.deepEqual([...reports.keys()], ['before', 'after', 'reopened'])
+  return reports
+}
+function callsTool(call, name) {
+  if (native) return call.function.name === name
+  if (call.function.name !== 'run_code') return false
+  return JSON.parse(call.function.arguments).code.includes(`tools.${name}(`)
+}
+function resultFor(request, name, predicate) {
+  const ids = new Set(toolCalls(request).filter(call => callsTool(call, name) && (!predicate || predicate(call))).map(call => call.id))
+  return toolMessages(request).find(message => ids.has(message.tool_call_id))
+}
+const initial = group => group.requests.findIndex(request => results(request).some(text => text.includes(visible)))
+for (const group of [off, on]) {
+  assert(!group.requests.some(request => JSON.stringify(request).includes(hidden)), 'Undisplayed PTC object reached the transport')
+  assert(!body(group, 0).includes(visible))
+  assert(initial(group) > 0, 'No transport request contained the initial displayed marker')
+  assert(results(group.requests[initial(group)]).some(text => text.includes(visible) && text.includes(truncation)), 'Upstream truncation marker was missing')
+}
+const control = off.requests.findIndex(request => results(request).some(text => text.includes('Context staging is disabled')))
+const staged = on.requests.findIndex(request => results(request).some(text => text.startsWith(card)))
+assert(control > initial(off), 'Disabled-group staging result did not reach the receiver')
+assert(staged > initial(on), 'Enabled-group card did not reach the receiver')
+const before = toolMessages(on.requests[initial(on)]).find(message => message.content.includes(visible))
+const after = toolMessages(on.requests[staged]).find(message => message.content.startsWith(card))
+assert.equal(resultFor(on.requests[initial(on)], 'staging_fixture')?.tool_call_id, before.tool_call_id)
+const stagedAck = resultFor(on.requests[staged], 'context_staging_stage', call => {
+  const response = toolMessages(on.requests[staged]).find(message => message.tool_call_id === call.id)
+  return response?.content.includes('Saved output cs-')
+})
+const id = after.content.match(/^Context staging card (cs-[a-f0-9-]+)\n/)?.[1]
+assert(id && stagedAck?.content.includes(id), 'Card ID must match the staging tool acknowledgement')
+assert.equal(after.tool_call_id, before.tool_call_id)
+assert(body(off, control).includes(visible))
+assert(!body(off, control).includes(card))
+assert(!body(on, staged).includes(visible))
+assert.equal(body(on, staged).split(card).length - 1, 1)
+assert(body(on, staged).length < body(off, control).length)
+const recovered = on.requests.slice(staged + 1).map(request => resultFor(request, 'context_staging_read', call => !native || JSON.parse(call.function.arguments).id === id)).find(Boolean)
+assert.equal(recovered?.content, before.content, 'The read tool must return exactly what the fixture first displayed')
+if (references) {
+  for (const [group, enabled] of [[off, false], [on, true]]) {
+    const reports = referenceReports(group)
+    const first = reports.get('before')
+    const original = results(group.requests[initial(group)]).find(text => text.includes(visible))
+    assert.equal(first.wireDigest, digest(original))
+    assert.equal(first.blocks, 2)
+    assert.equal(first.rawDigest, first.projectedDigest)
+    assert.equal(first.onSurface, true)
+    assert.equal(toolCalls(group.requests.at(-1)).filter(call => callsTool(call, 'staging_fixture')).length, 1)
+    assert(reports.get('reopened').pointRead.historyEvents > history, 'Requested history did not survive the restart')
+    for (const phase of ['after', 'reopened']) {
+      const report = reports.get(phase)
+      assert.deepEqual(report.ref, first.ref)
+      assert.equal(report.rawDigest, first.rawDigest)
+      assert.equal(report.projectedDigest, first.projectedDigest)
+      assert.equal(report.foreignRejected, true)
+      assert.equal(report.onSurface, false)
+      assert.equal(report.officialPrune, !enabled)
+      assert.equal(report.cardOnSurface, enabled)
+    }
+    if (!enabled) {
+      const reopened = group.requests.at(-1)
+      const replaced = resultFor(reopened, 'staging_fixture')?.content
+      assert(replaced?.includes('[... tool result middle pruned ...]'))
+      assert(!replaced.includes(visible), 'Pruned middle must be absent from the reopened request')
+    }
+    if (enabled) assert.equal(resultFor(group.requests.at(-1), 'context_staging_read')?.content, original)
+    console.log(JSON.stringify({ reference: enabled ? 'plugin replacement' : 'official prune', reports: [...reports.values()].map(({ ref, ...report }) => report) }))
+  }
+}
+if (failed) {
+  const rejected = failed.requests.find(request => results(request).some(text => text.includes('Could not save the snapshot')))
+  assert(rejected && results(rejected).includes(before.content), 'Snapshot failure must retain the original on the next request')
+  assert(!results(rejected).some(text => text.startsWith(card)))
+}
+for (const group of [off, on]) {
+  for (const request of group.requests) {
+    const calls = new Set(toolCalls(request).map(call => call.id))
+    assert(request.messages.filter(message => message.role === 'tool').every(result => calls.has(result.tool_call_id)))
+  }
+}
+if (real) {
+  assert.equal(on.responses[staged]?.status, 200)
+  assert.equal(off.responses[control]?.status, 200)
+  assert(on.responses[staged]?.usage?.prompt_tokens < off.responses[control]?.usage?.prompt_tokens, 'GMD did not report fewer input tokens')
+}
+function totals(group, index) {
+  const sum = key => group.responses.reduce((total, response) => total + (response.usage?.[key] ?? 0), 0)
+  return {
+    comparisonRequest: index + 1, requestCount: group.requests.length,
+    elapsedMs: group.elapsedMs ?? null,
+    messageBytes: Buffer.byteLength(body(group, index)),
+    promptTokens: group.responses[index]?.usage?.prompt_tokens ?? null,
+    totalPromptTokens: real ? sum('prompt_tokens') : null,
+    totalCompletionTokens: real ? sum('completion_tokens') : null,
+  }
+}
+console.log(JSON.stringify({ mode: real ? 'gmd/summarymodel' : 'scripted loopback responder', off: totals(off, control), on: totals(on, staged), originalAndReadbackEqual: true, saveFailureRetainedOriginal: failed ? true : undefined }))
