@@ -36,7 +36,11 @@ context_staging_phase({
 })
 ```
 
-返回 `registered`、`committed` 或 `skipped`，并列出已替换区间、跳过的区间及原因。一次提交只写一张卡片。跳过位置两侧均有符合条件的组时，较早位置显示同一 ID 的引用，完整结论出现一次。估算节省量使用 DSH Token 计量，只计算本次实际收起的消息和新增卡片文本。保留的消息继续留在原位置。
+阶段工具返回 `registered`、`committed` 或 `skipped`。`registered` 的 `pending` 列出本次登记区间，`estimatedSaved` 是本会话待处理阶段累计的预计净节省量。达到 `threshold` 后复核当前请求中的源区间，再用一次 Session 批量替换提交仍有效的阶段。`committed` 列出整批已替换区间及卡片 ID。每个阶段拥有自己的结论和卡片。一阶段含多个区间时，较早位置显示同一 ID 的引用，完整结论出现一次。
+
+门槛按宿主报告的有效模型窗口计算，默认取 5% 向上取整并限制在 2,000 到 8,000 Token。可在插件 `config` 调整 `batchRatio`、`batchMinTokens`、`batchMaxTokens`。缺少窗口值时先登记，等待后续有容量信息的提交。待处理阶段保存在本次会话的运行内存中。
+
+预计净节省量使用 DSH Token 计量，按可见原件减去卡片、引用与回读说明。要求保留的组继续留在原位。已登记的调用组归属首次登记的阶段，重叠的后续提交只计其余合格组。宿主替换已登记阶段的任一源事件，或后续提交明确要求保留其中的原件时，撤销该阶段的计量。提交前还会复核源事件位置和当前投影。
 
 需要继续使用某段原文时，在提交中加入 `retain`。例如 `retain: [{ sourceSeq: 42, block: 1, startLine: 3, endLine: 5 }]` 选择工具结果事件 42 的第 1 个展示文本块内第 3 至 5 行。块号和行号从 1 开始，行号在每块重新计数，包含端点。省略两个行号可保留整块。片段保留输入中的空白和换行，与结论和卡片 ID 一起进入同一条消息。每段注明 Session 事件号、展示坐标和整份展示内容的 SHA-256。原输出转换后，展示行号只对应转换后的块。
 
@@ -81,13 +85,13 @@ node test/acceptance.js --multi-range
 node test/acceptance.js --multi-range --multi-range-prune
 node test/acceptance.js --multi-range --real
 node test/acceptance.js --multi-range --multi-range-prune --real
-
+node test/acceptance.js --batch
+node test/acceptance.js --batch --real
 node test/acceptance.js --merge-cards
 node test/acceptance.js --merge-cards --real
 node test/acceptance.js --retain-lines
 node test/acceptance.js --retain-lines --real
 node test/spill-acceptance.js --ranged
-in
 node test/acceptance.js --real --verify test/.acceptance-<capture>
 ```
 
