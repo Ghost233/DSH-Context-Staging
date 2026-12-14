@@ -43,14 +43,16 @@ function fixture(t, config = {}) {
   const disposers = []
   const routes = new Map()
   const root = mkdtempSync(join(import.meta.dirname, '.staging-'))
+  const sessionMap = new Map()
+  const agentMap = new Map()
   const ctx = {
     tools: { register(tool) { tools.set(tool.name, tool); return () => tools.delete(tool.name) } },
     get: name => services[name],
     on(event, fn) { listeners.set(event, fn) },
     effect(fn) { disposers.push(fn()) },
     inject(names, fn) { if (names.every(name => this[name])) fn(this) },
-    sessions: { get: id => id === session.id ? session : undefined },
-    agents: { get: id => id === session.id ? agent : undefined },
+    sessions: { get: id => sessionMap.get(id) },
+    agents: { get: id => agentMap.get(id) },
     webServer: { register(route) { routes.set(route.path, route); return () => routes.delete(route.path) } },
     tokenMeter: { estimateMessage: message => JSON.stringify(message.content).length },
   }
@@ -79,6 +81,8 @@ function fixture(t, config = {}) {
       listeners.get('session/event')(this, { seq: 21, type: 'tool/result', ...inputs[1][2], data: inputs[1][1] })
     },
   }
+  sessionMap.set(session.id, session)
+  agentMap.set(session.id, agent)
   const observe = value => listeners.get('session/event')(session, value)
   const stage = (args = {}, owner = session) => tools.get('context_staging_stage').execute(
     { conclusion: 'The fixture confirms the expected shape.', ...args },
@@ -117,7 +121,51 @@ function fixture(t, config = {}) {
     await route.handler({ method, url: path + query, headers }, res)
     return { status: res.status, body }
   }
-  return { session, agent, stage, read, seen, observe, event, reopen, phase, merge, preStep, services, storage, listeners, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath }
+  async function quota(method = 'GET', payload) {
+    const path = '/api/context-staging/storage/quota'
+    const route = routes.get(path)
+    assert.ok(route, 'The Settings quota route is registered')
+    assert.equal(route.auth, 'required')
+    let body
+    const res = { writeHead(status) { this.status = status }, end(text) { body = text && JSON.parse(text) } }
+    const req = {
+      method, url: path, headers: {},
+      async *[Symbol.asyncIterator]() { if (payload !== undefined) yield Buffer.from(JSON.stringify(payload)) },
+    }
+    await route.handler(req, res)
+    return { status: res.status, body }
+  }
+  function addSession(id, { status = 'idle', time, ownDisplay = false } = {}) {
+    const extraAgent = { status }
+    const extraEvent = {
+      seq: 17, type: 'tool/result', surfaceOp: 'append', ...(time === undefined ? {} : { time }),
+      data: { turn: 1, step: 1, message: { role: 'tool', source: { callId: 'source-call' }, content: original, isError: false } },
+    }
+    const projected = [{ type: 'text', text: `  projected ${original[0].text}` }, original[1]]
+    const extra = {
+      id, seq: 20, surface: { nodes: [17] },
+      async readEvents() { return [extraEvent] },
+      deriveEventMessage: value => ownDisplay ? { ...value.data.message, content: projected } : value.data.message,
+      append(inputs) {
+        this.surface.nodes = [21]
+        listeners.get('session/event')(this, { seq: 21, type: 'tool/result', ...inputs[1][2], data: inputs[1][1] })
+      },
+    }
+    sessionMap.set(id, extra)
+    agentMap.set(id, extraAgent)
+    const controller = {
+      session: extra, agent: extraAgent, event: extraEvent,
+      observe: value => listeners.get('session/event')(extra, value),
+      stage(args = {}) { return stage(args, extra) },
+      read(cardId, view) { return read(cardId, extra, undefined, view) },
+      seen() {
+        controller.observe(extraEvent)
+        controller.observe({ seq: 18, type: 'assistant/message', data: { turn: 2, step: 1 } })
+      },
+    }
+    return controller
+  }
+  return { session, agent, stage, read, seen, observe, event, reopen, phase, merge, preStep, services, storage, quota, addSession, listeners, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath }
 }
 
 test('Settings protects plugin data while the host agent is running', async t => {
@@ -1256,4 +1304,191 @@ test('an invalid display coordinate preserves the entire call group without inje
   assert.equal((await read(id, session, { sourceSeq: safeResult, block: 2 }))[2].text, original[1].text)
   await assert.rejects(read(id, session, { sourceSeq: protectedResult, block: 1 }), /not an archived tool result/i)
   await assert.rejects(read(id, session, { sourceSeq: safeResult, block: 99 }), /out of bounds/i)
+})
+
+const defaultStageKinds = ['archived-evidence', 'archived-cards', 'inactive-evidence']
+const defaultReclaimStages = defaultStageKinds.map(kind => ({ kind, enabled: true }))
+const defaultQuotaPolicy = {
+  quotaBytes: 2 * 1024 ** 3, warningLowRatio: 0.8, warningHighRatio: 0.9,
+  reclaimRatio: 0.95, reclaimTargetRatio: 0.8, stages: defaultReclaimStages,
+}
+
+test('storage quota defaults are adjustable, persist across reopen and reset', async t => {
+  const { quota, reopen } = fixture(t)
+  const initial = await quota()
+  assert.equal(initial.status, 200)
+  assert.deepEqual(initial.body.policy, defaultQuotaPolicy)
+  assert.deepEqual(initial.body.defaults, defaultQuotaPolicy)
+  assert.deepEqual(initial.body.usage, { totalBytes: 0, quotaBytes: defaultQuotaPolicy.quotaBytes, ratio: 0 })
+  assert.equal(initial.body.level, 0)
+  assert.deepEqual(initial.body.notices, [])
+  assert.equal(initial.body.lastReclaim, null)
+  assert.equal((await quota('PUT', { quotaBytes: 0 })).status, 400)
+  assert.equal((await quota('PUT', { warningLowRatio: 0.91, warningHighRatio: 0.9 })).status, 400)
+  assert.equal((await quota('PUT', { reclaimTargetRatio: 0.96, reclaimRatio: 0.95 })).status, 400)
+  assert.equal((await quota('PUT', { stages: [{ kind: 'archived-evidence', enabled: true }] })).status, 400)
+  const stages = [
+    { kind: 'inactive-evidence', enabled: true },
+    { kind: 'archived-cards', enabled: false },
+    { kind: 'archived-evidence', enabled: true },
+  ]
+  const updated = await quota('PUT', {
+    quotaBytes: 100_000, warningLowRatio: 0.7, warningHighRatio: 0.85,
+    reclaimRatio: 0.9, reclaimTargetRatio: 0.75, stages,
+  })
+  assert.equal(updated.status, 200)
+  const policy = {
+    quotaBytes: 100_000, warningLowRatio: 0.7, warningHighRatio: 0.85,
+    reclaimRatio: 0.9, reclaimTargetRatio: 0.75, stages,
+  }
+  assert.deepEqual(updated.body.policy, policy)
+  reopen()
+  assert.deepEqual((await quota()).body.policy, policy)
+  const reset = await quota('PUT', { reset: true })
+  assert.equal(reset.status, 200)
+  assert.deepEqual(reset.body.policy, defaultQuotaPolicy)
+  assert.equal((await quota('POST', { quotaBytes: 50_000 })).status, 405)
+})
+
+test('crossing warnings fire once and write-first auto reclaim reaches its target', async t => {
+  const probe = fixture(t)
+  const probeSession = probe.addSession('probe', { time: 10, ownDisplay: true })
+  probeSession.seen()
+  await probeSession.stage()
+  const measured = (await probe.storage()).body.totalBytes
+  assert.ok(measured > 0)
+  const shared = fixture(t, { quotaBytes: Math.ceil(measured / 0.85) })
+  const target = shared.addSession('target', { time: 20, ownDisplay: true })
+  target.seen()
+  const { id } = await target.stage()
+  const report = await shared.quota()
+  assert.equal(report.status, 200)
+  assert.equal(report.body.level, 1)
+  assert.deepEqual(report.body.notices.map(notice => notice.kind), ['warning-low'])
+  assert.equal(report.body.usage.totalBytes, measured)
+  const firstId = report.body.notices[0].id
+  assert.deepEqual((await shared.quota()).body.notices.map(notice => notice.id), [firstId])
+  const percent = Math.ceil(measured / 0.92)
+  const high = await shared.quota('PUT', { quotaBytes: percent })
+  assert.equal(high.status, 200)
+  assert.deepEqual(high.body.notices.map(notice => notice.kind), ['warning-low', 'warning-high'])
+  const highId = high.body.notices[1].id
+  const same = await shared.quota('PUT', { quotaBytes: percent })
+  assert.deepEqual(same.body.notices.map(notice => notice.id), [firstId, highId])
+  shared.reopen()
+  const reopened = await shared.quota('PUT', { quotaBytes: percent })
+  assert.deepEqual(reopened.body.notices.map(notice => notice.id), [firstId, highId])
+  const reclaim = await shared.quota('PUT', { quotaBytes: Math.ceil(measured / 0.96) })
+  assert.equal(reclaim.status, 200)
+  const reclaimNotice = reclaim.body.notices.filter(notice => notice.kind === 'reclaim')
+  assert.equal(reclaimNotice.length, 1)
+  assert.ok(reclaimNotice[0].freedBytes > 0)
+  assert.equal(reclaimNotice[0].reachedTarget, true)
+  assert.ok(reclaim.body.usage.totalBytes <= reclaim.body.policy.quotaBytes * reclaim.body.policy.reclaimTargetRatio)
+  assert.equal(reclaim.body.lastReclaim.reachedTarget, true)
+  assert.equal(reclaim.body.lastReclaim.freedBytes, reclaimNotice[0].freedBytes)
+  assert.equal(reclaim.body.usage.ratio <= 0.8, true)
+  const card = await target.read(id, 'card')
+  assert.match(card[0].text, new RegExp(`Context staging card ${id}`))
+  await assert.rejects(target.read(id, 'evidence'), /original display snapshot is missing/i)
+  const repeat = await shared.quota('PUT', { quotaBytes: Math.ceil(measured / 0.96) })
+  assert.equal(repeat.body.notices.filter(notice => notice.kind === 'reclaim').length, 1)
+  assert.equal(repeat.body.notices.length, reclaim.body.notices.length)
+})
+
+test('a write that crosses the reclaim watermark is saved first and then reclaimed', async t => {
+  const probe = fixture(t)
+  const probeSession = probe.addSession('probe', { time: 10, ownDisplay: true })
+  probeSession.seen()
+  await probeSession.stage()
+  const measured = (await probe.storage()).body.totalBytes
+  const env = fixture(t, { quotaBytes: Math.ceil(measured / 0.96) })
+  const controller = env.addSession('writer', { time: 100, ownDisplay: true })
+  controller.seen()
+  const { id } = await controller.stage()
+  const report = await env.quota()
+  assert.equal(report.body.lastReclaim.freedBytes > 0, true)
+  assert.equal(report.body.lastReclaim.reachedTarget, true)
+  assert.ok(report.body.usage.totalBytes <= report.body.policy.quotaBytes * report.body.policy.reclaimTargetRatio)
+  assert.deepEqual(report.body.notices.map(notice => notice.kind), ['warning-low', 'warning-high', 'reclaim'])
+  assert.match((await controller.read(id, 'card'))[0].text, new RegExp(`Context staging card ${id}`))
+  await assert.rejects(controller.read(id, 'evidence'), /original display snapshot is missing/i)
+})
+
+test('automatic reclaim follows archive order, LRU inactive sessions and protects running sessions', async t => {
+  const env = fixture(t)
+  env.services.workspaceRegistry = { archivedSessionIds: ['arch-oldest', 'arch-newer', 'archived-running'] }
+  const make = async (id, time, status = 'idle') => {
+    const controller = env.addSession(id, { time, status, ownDisplay: true })
+    controller.seen()
+    const { id: cardId } = await controller.stage()
+    return { ...controller, cardId }
+  }
+  const archOldest = await make('arch-oldest', 100)
+  const archNewer = await make('arch-newer', 150)
+  const archivedRunning = await make('archived-running', 120, 'running')
+  const activeOld = await make('active-old', 200)
+  const activeNew = await make('active-new', 400)
+  const running = await make('running-oldest', 50, 'running')
+  const before = (await env.storage()).body
+  assert.equal(before.sessions.length, 6)
+  const total = before.totalBytes
+  const reclaim = await env.quota('PUT', { quotaBytes: Math.ceil((total * 0.5) / 0.8) })
+  assert.equal(reclaim.status, 200)
+  const actions = reclaim.body.lastReclaim.actions
+  assert.deepEqual(actions.map(action => [action.kind, action.sessionId]), [
+    ['archived-evidence', 'arch-oldest'],
+    ['archived-evidence', 'arch-newer'],
+    ['archived-cards', 'arch-oldest'],
+    ['archived-cards', 'arch-newer'],
+    ['inactive-evidence', 'active-old'],
+    ['inactive-evidence', 'active-new'],
+  ])
+  assert.ok(reclaim.body.lastReclaim.reachedTarget)
+  assert.ok(reclaim.body.usage.totalBytes <= reclaim.body.policy.quotaBytes * 0.8)
+  await assert.rejects(env.read(archOldest.cardId, archOldest.session, undefined, 'card'), /historical card may have been deleted/i)
+  assert.match((await env.read(activeOld.cardId, activeOld.session, undefined, 'card'))[0].text, new RegExp(`Context staging card ${activeOld.cardId}`))
+  await assert.rejects(env.read(activeOld.cardId, activeOld.session, undefined, 'evidence'), /original display snapshot is missing/i)
+  await assert.rejects(env.read(activeNew.cardId, activeNew.session, undefined, 'evidence'), /original display snapshot is missing/i)
+  assert.equal((await running.read(running.cardId))[0].text, `  projected ${original[0].text}`)
+  assert.equal((await archivedRunning.read(archivedRunning.cardId))[0].text, `  projected ${original[0].text}`)
+  assert.ok(actions.every(action => action.sessionId !== 'archived-running' && action.sessionId !== 'running-oldest'))
+})
+
+test('reclaim stages can be disabled and reordered and restored to defaults', async t => {
+  const env = fixture(t)
+  env.services.workspaceRegistry = { archivedSessionIds: ['arch-a'] }
+  const seed = async (id, time, status = 'idle') => {
+    const controller = env.addSession(id, { time, status, ownDisplay: true })
+    controller.seen()
+    const { id: cardId } = await controller.stage()
+    return { ...controller, cardId }
+  }
+  const archived = await seed('arch-a', 100)
+  const inactiveOld = await seed('inactive-old', 200)
+  const running = await seed('inactive-running', 50, 'running')
+  const total = (await env.storage()).body.totalBytes
+  const customStages = [
+    { kind: 'inactive-evidence', enabled: true },
+    { kind: 'archived-evidence', enabled: false },
+    { kind: 'archived-cards', enabled: true },
+  ]
+  const configured = await env.quota('PUT', {
+    quotaBytes: Math.ceil(total / 0.6), reclaimRatio: 0.9, reclaimTargetRatio: 0.8, stages: customStages,
+  })
+  assert.equal(configured.status, 200)
+  assert.deepEqual(configured.body.policy.stages, customStages)
+  const trigger = await env.quota('PUT', { quotaBytes: Math.ceil((total - 1) / 0.95) })
+  assert.equal(trigger.status, 200)
+  const actions = trigger.body.lastReclaim.actions
+  assert.deepEqual(actions.map(action => [action.kind, action.sessionId]), [['inactive-evidence', 'inactive-old']])
+  assert.equal(trigger.body.lastReclaim.reachedTarget, true)
+  assert.match((await env.read(archived.cardId, archived.session, undefined, 'card'))[0].text, new RegExp(`Context staging card ${archived.cardId}`))
+  assert.match((await env.read(archived.cardId, archived.session, undefined, 'evidence'))[0].text, /projected\s+unique-visible-marker/)
+  assert.equal((await running.read(running.cardId))[0].text, `  projected ${original[0].text}`)
+  const reset = await env.quota('PUT', { reset: true })
+  assert.equal(reset.status, 200)
+  assert.deepEqual(reset.body.policy, defaultQuotaPolicy)
+  assert.match((await env.read(inactiveOld.cardId, inactiveOld.session, undefined, 'card'))[0].text, new RegExp(`Context staging card ${inactiveOld.cardId}`))
+  await assert.rejects(env.read(inactiveOld.cardId, inactiveOld.session, undefined, 'evidence'), /original display snapshot is missing/i)
 })
