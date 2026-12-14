@@ -253,3 +253,20 @@
 | `node test/acceptance.js --pressure-check` | 0 | `.acceptance-TJFNo0`，两组各 6 次请求，持续越线期间仅首次提交 |
 | `node test/acceptance.js --native --native-handoff` | 0 | `.acceptance-pBseqb`，关闭组 6 次及开启组 9 次请求，单条历史提示及重开回读通过 |
 | `node test/acceptance.js --auto-stage` | 0 | `.acceptance-AxxVUi`，两组各 5 次请求。重开的首个请求为 48,329 → 39,789 消息字节，已确认结论只出现一次，未决范围仍在 |
+
+## Issue #11 旧快照复核与明确纠正
+
+基准 `ceb06ef`，分支 `issue/11-snapshot-compare`。在普通 `workspace-write` 下使用隔离 headless DSH、独立 profile、工作区和存储。脚本化环回响应器固定合成输入和工具调用，记录真实宿主请求。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="explicit reread" test/staging.test.js` | 1 → 0 | 红轮缺复核入口，绿轮同源一致时返回原 ID，并只做单事件读取 |
+| `node --test --test-name-pattern="explicit correction" test/staging.test.js` | 1 | 红轮仅报告变化，尚无明确纠正结果 |
+| `node --test --test-name-pattern="changing only" test/staging.test.js` | 1 | 红轮把临时定位符轮换误报为展示证据变化 |
+| `npm test` | 0 | 37 项通过，覆盖安装态工具注册、未读拒绝、同会话隔离、明确纠正重试、重开后旧证据回读和父卡原样返回 |
+| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-bLkLBN`。安装与宿主退出均为 0。13 次实际请求观测到 `unchanged`、`changed`、`corrected`，差异定位到第 1 块第 104 行。确认前回读与初次展示逐字一致，确认后附独立纠正 ID |
+| `node test/acceptance.js --native --session-reference` | 0 | `.acceptance-YK1Dp6`。关闭及开启组各 9 次请求并成功重开，保存失败组 4 次请求 |
+| `node test/spill-acceptance.js --ranged` | 0 | `.acceptance-s0RFe4`。6 组安装与宿主均退出 0。官方临时文件删除并确认 `ENOENT` 后，重开仍可逐字读取完整预览和指定片段，显式复核返回 `unverified` |
+| `node --test test/cost-benchmark.test.js` | 0 | 1 项通过 |
+
+本地 GMD 模型目录返回 HTTP 200，确认 `summarymodel` 由 `ghostmodeldeck` 提供。最小本地推理探测在 15 秒预算内超时，退出 1。本轮停在该探测，隔离宿主的行为证据来自脚本化响应。未回退到在线服务，未调用嵌入服务。

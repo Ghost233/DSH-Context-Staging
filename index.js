@@ -24,12 +24,13 @@ const selectionProperties = {
 const selectionSchema = {
   type: 'object', required: ['sourceSeq', 'block'], additionalProperties: false, properties: selectionProperties,
 }
+const displayedLines = text => text.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g) ?? ['']
 
 function extractDisplay(sourceSeq, content, selections) {
   const blocks = new Map()
   function blockAt(index) {
     if (!blocks.has(index)) {
-      const lines = content[index].text.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g) ?? ['']
+      const lines = displayedLines(content[index].text)
       blocks.set(index, { lines, ranges: [] })
     }
     return blocks.get(index)
@@ -112,6 +113,18 @@ async function restoreContent(session, seq, type, saved) {
     if (digest(JSON.stringify(content)) === saved.sha256) return content
   }
   throw new Error('The original Session output is unavailable for this saved ID')
+}
+
+function archivedResult(row, saved, sourceSeq) {
+  if (Array.isArray(saved.entries)) return saved.entries.find(entry => entry.seq === sourceSeq && entry.type === 'tool/result')
+  if (!saved.children && (sourceSeq ?? row.source_seq) === row.source_seq) {
+    return { seq: row.source_seq, type: 'tool/result', content: saved.output ?? saved }
+  }
+}
+
+function comparisonText({ text }) {
+  // Compare the preview and its omission notice without interpreting the temporary locator.
+  return text.replace(/^(\((?:(?:Omitted \d+ bytes\.|More bytes were omitted\.).*)? Full formatted result stored at: ).+?(\. Use read[^\r\n]*\))(?=\r?$)/gm, '$1<temporary locator>$2')
 }
 
 function selectPhase(session, events, readSeq, retainSeqs, retainBySeq, pendingSources) {
@@ -241,6 +254,10 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
           content TEXT NOT NULL, card TEXT NOT NULL,
           PRIMARY KEY (session_id, id)
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS corrections (
+          session_id TEXT NOT NULL, card_id TEXT NOT NULL, correction_id TEXT NOT NULL,
+          PRIMARY KEY (session_id, card_id)
+        ) STRICT;
       `)
     } catch (error) {
       connection.close()
@@ -254,6 +271,14 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
   function save(session, id, seq, saved, card) {
     db().prepare('INSERT INTO snapshots (session_id, id, source_seq, content, card) VALUES (?, ?, ?, ?, ?)')
       .run(session.id, id, seq, JSON.stringify(saved), card)
+  }
+
+  function latestCorrection(session, id) {
+    return db().prepare(`
+      SELECT snapshots.id, snapshots.source_seq, snapshots.card FROM corrections
+      JOIN snapshots ON snapshots.session_id = corrections.session_id AND snapshots.id = corrections.correction_id
+      WHERE corrections.session_id = ? AND corrections.card_id = ?
+    `).get(session.id, id)
   }
 
   function removePhase(state, candidate) {
@@ -804,6 +829,108 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
   })
 
   ctx.tools.register({
+    name: 'context_staging_review',
+    description: 'Explicitly compare a saved display snapshot with an already-read result from the same source. Supply the current event only after confirming its source. Official temporary references are never opened.',
+    parameters: {
+      type: 'object', required: ['id'], additionalProperties: false,
+      properties: {
+        id: { type: 'string', description: 'Historical card ID.' },
+        sourceSeq: { ...sequence, description: 'Historical result event to compare for a phase card.' },
+        currentSeq: { ...sequence, description: 'Current result event from the confirmed same source. Omit if the source is unavailable or identity is uncertain.' },
+        correction: {
+          type: 'object', required: ['conclusion', 'change'], additionalProperties: false,
+          description: 'Only supply after reviewing the evidence and confirming a correction to the historical conclusion.',
+          properties: {
+            conclusion: { type: 'string', description: 'Confirmed updated conclusion.' },
+            change: { type: 'string', description: 'What changed and why this revises the historical conclusion.' },
+          },
+        },
+      },
+    },
+    output: {
+      schema: { type: 'object', required: ['id', 'status', 'message'], properties: {
+        id: { type: 'string' },
+        status: { type: 'string', enum: ['unchanged', 'changed', 'unverified', 'corrected'] },
+        correctionId: { type: 'string' },
+        message: { type: 'string' },
+      } },
+      render: (_args, receipt) => [{ type: 'text', text: JSON.stringify(receipt) }],
+    },
+    async execute({ id, sourceSeq, currentSeq, correction }, exec) {
+      const session = exec.agent?.session
+      if (!session) throw new Error('A session is required')
+      const row = db().prepare('SELECT source_seq, content FROM snapshots WHERE session_id = ? AND id = ?').get(session.id, id)
+      if (!row) throw new Error('Saved output ID not found in this session')
+      const unverified = reason => ({ id, status: 'unverified', message: `${reason} The historical conclusion is unchanged.` })
+      const state = sessions.get(session)
+      if (!isSequence(currentSeq) || !state?.candidates.has(currentSeq) || currentSeq >= state.readSeq) {
+        return unverified('No eligible current result has been read from a confirmed source.')
+      }
+      const userSeq = state.userSeq
+      const historical = archivedResult(row, JSON.parse(row.content), sourceSeq)
+      if (!historical) return unverified('Select a historical result event or read the relevant child card.')
+      let before, event
+      try {
+        before = await restoreContent(session, historical.seq, historical.type, historical.content)
+        event = (await session.readEvents(currentSeq, currentSeq + 1))[0]
+      } catch {
+        return unverified('The historical display snapshot or current result could not be retrieved.')
+      }
+      exec.signal.throwIfAborted()
+      if (state.userSeq !== userSeq || state.nativeCompaction ||
+        event?.seq !== currentSeq || event.type !== 'tool/result' || event.surfaceOp !== 'append' ||
+        currentSeq === historical.seq || !state.candidates.has(currentSeq) || surfacePosition(session, session.surface.nodes, currentSeq) < 0) {
+        return unverified('The current result is unavailable on the request surface.')
+      }
+      const current = session.deriveEventMessage(event)
+      const after = current?.content
+      if (current?.role !== 'tool' || current.isError || !after?.length || !after.every(isText)) {
+        return unverified('The current result cannot be compared as displayed text.')
+      }
+      const previousText = before.map(comparisonText)
+      const currentText = after.map(comparisonText)
+      const firstDifference = previousText.findIndex((text, index) => text !== currentText[index])
+      if (firstDifference < 0 && previousText.length === currentText.length) {
+        return { id, status: 'unchanged', message: 'Displayed evidence matches the historical snapshot. Reuse this card. Omitted or temporary content was not verified.' }
+      }
+      const block = firstDifference < 0 ? before.length + 1 : firstDifference + 1
+      const oldLines = displayedLines(previousText[block - 1] ?? '')
+      const newLines = displayedLines(currentText[block - 1] ?? '')
+      const firstLine = oldLines.findIndex((text, index) => text !== newLines[index])
+      const line = firstLine < 0 ? Math.min(oldLines.length, newLines.length) + 1 : firstLine + 1
+      const position = block <= Math.min(before.length, after.length) ? `block ${block}, line ${line}` : `block ${block}`
+      const difference = `Displayed text first differs at ${position} (${before.length} historical blocks, ${after.length} current blocks). Omitted or temporary content was not verified.`
+      if (correction === undefined) return { id, status: 'changed', message: `${difference} The historical conclusion is unchanged.` }
+      if (!correction?.conclusion?.trim() || !correction?.change?.trim()) {
+        throw new Error('Provide the confirmed conclusion and explain what changed.')
+      }
+      const updated = `${correction.conclusion}\nCorrects ${id} (historical event ${historical.seq}, current event ${currentSeq}).\n${correction.change}\n${difference}`
+      const corrected = correctionId => ({ id, status: 'corrected', correctionId, message: `Confirmed correction ${correctionId} for ${id}. ${difference}` })
+      const connection = db()
+      connection.exec('BEGIN IMMEDIATE')
+      try {
+        const latest = latestCorrection(session, id)
+        if (latest?.source_seq === currentSeq && latest.card === cardText(latest.id, updated, [])) {
+          connection.exec('COMMIT')
+          return corrected(latest.id)
+        }
+        const correctionId = `cs-${randomUUID()}`
+        const recovered = recoveryContent(event, after)
+        save(session, correctionId, currentSeq, Array.isArray(recovered) ? { output: recovered } : recovered, cardText(correctionId, updated, []))
+        connection.prepare(`
+          INSERT INTO corrections (session_id, card_id, correction_id) VALUES (?, ?, ?)
+          ON CONFLICT(session_id, card_id) DO UPDATE SET correction_id = excluded.correction_id
+        `).run(session.id, id, correctionId)
+        connection.exec('COMMIT')
+        return corrected(correctionId)
+      } catch (error) {
+        connection.exec('ROLLBACK')
+        throw error
+      }
+    },
+  })
+
+  ctx.tools.register({
     name: 'context_staging_read',
     description: 'Read a single card or its archived evidence from this session. Parent cards list child IDs for separate reads.',
     parameters: {
@@ -824,16 +951,18 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
       const row = db().prepare('SELECT source_seq, content, card FROM snapshots WHERE session_id = ? AND id = ?').get(session.id, id)
       if (!row) throw new Error('Saved output ID not found in this session')
       const saved = JSON.parse(row.content)
-      if (view === 'card' || (saved.children && selection === undefined)) return [{ type: 'text', text: row.card }]
+      const withCorrection = blocks => {
+        const correction = latestCorrection(session, id)
+        return correction ? [...blocks, { type: 'text', text: `Confirmed correction: ${correction.id}. Read it separately with context_staging_read.` }] : blocks
+      }
+      if (view === 'card' || (saved.children && selection === undefined)) return withCorrection([{ type: 'text', text: row.card }])
       if (selection !== undefined) {
-        const source = Array.isArray(saved.entries)
-          ? saved.entries.find(entry => entry.seq === selection?.sourceSeq && entry.type === 'tool/result')
-          : (selection?.sourceSeq ?? row.source_seq) === row.source_seq && { seq: row.source_seq, type: 'tool/result', content: saved }
+        const source = archivedResult(row, saved, selection?.sourceSeq)
         if (!source) throw new Error('The requested source is not an archived tool result in this card')
         const displayed = await restoreContent(session, source.seq, source.type, source.content)
         const excerpts = extractDisplay(source.seq, displayed, [selection])
         if (!excerpts) throw new Error('The displayed block or line range is out of bounds')
-        return [{ type: 'text', text: 'Partial readback. Other displayed blocks or lines may be omitted.' }, ...excerpts]
+        return withCorrection([{ type: 'text', text: 'Partial readback. Other displayed blocks or lines may be omitted.' }, ...excerpts])
       }
       if (Array.isArray(saved.entries)) {
         const blocks = []
@@ -843,9 +972,9 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
             blocks.push(isText(block) ? block : { type: 'text', text: JSON.stringify(block) })
           }
         }
-        return blocks
+        return withCorrection(blocks)
       }
-      return restoreContent(session, row.source_seq, 'tool/result', saved.output ?? saved)
+      return withCorrection(await restoreContent(session, row.source_seq, 'tool/result', saved.output ?? saved))
     },
   })
 }

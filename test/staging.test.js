@@ -26,7 +26,7 @@ test('the installed DSH registry accepts every staging tool definition', { skip:
     } },
     effect() {},
   }, { enabled: false })
-  assert.deepEqual(registered, ['context_staging_stage', 'context_staging_phase', 'context_staging_merge', 'context_staging_read'])
+  assert.deepEqual(registered, ['context_staging_stage', 'context_staging_phase', 'context_staging_merge', 'context_staging_review', 'context_staging_read'])
 })
 
 const original = [
@@ -98,7 +98,11 @@ function fixture(t, config = {}) {
   const merge = args => tools.get('context_staging_merge').execute(args, {
     agent: { session }, signal: new AbortController().signal,
   })
-  return { session, stage, read, seen, observe, event, reopen, phase, merge, preStep, services, meter: ctx.tokenMeter }
+  const review = (args, owner = session) => tools.get('context_staging_review').execute(args, {
+    agent: { session: owner }, signal: new AbortController().signal,
+  })
+  const readCard = id => tools.get('context_staging_read').execute({ id, view: 'card' }, { agent: { session } })
+  return { session, stage, read, readCard, review, seen, observe, event, reopen, phase, merge, preStep, services, meter: ctx.tokenMeter }
 }
 
 test('a read result is replaced in position and its exact text can be read by ID', async t => {
@@ -211,6 +215,83 @@ function phaseFixture(t, config = { batchMinTokens: 1, batchMaxTokens: 1 }, cont
   }
   return { ...base, append, call, result, log }
 }
+
+test('an explicit reread of identical displayed evidence reuses the historical card', async t => {
+  const { stage, result, call, review, readCard, log, session } = phaseFixture(t)
+  const earlier = result(call('before'), 'before')
+  call('stage')
+  const { id } = await stage({ sourceSeq: earlier })
+  const card = await readCard(id)
+  const currentSeq = result(call('same'), 'same')
+  call('review')
+  const readEvents = session.readEvents
+  session.readEvents = (start, end) => {
+    assert.equal(end, start + 1)
+    assert.ok([earlier, currentSeq].includes(start))
+    return readEvents(start, end)
+  }
+  const before = log.length
+  const receipt = await review({ id, currentSeq })
+  assert.equal(receipt.status, 'unchanged')
+  assert.equal(receipt.id, id)
+  assert.equal(log.length, before)
+  assert.deepEqual(await readCard(id), card)
+})
+
+test('changed or unverified evidence leaves history intact until explicit correction', async t => {
+  const { stage, result, call, review, read, readCard, reopen, merge, append, session, log } = phaseFixture(t)
+  const earlier = result(call('before'), 'before')
+  call('stage')
+  const { id } = await stage({ sourceSeq: earlier, conclusion: 'Historical finding. '.repeat(20) })
+  const second = result(call('second'), 'second')
+  call('stage-again')
+  const sibling = await stage({ sourceSeq: second, conclusion: 'Sibling finding. '.repeat(20) })
+  const parent = await merge({ action: 'submit', childIds: [id, sibling.id], conclusion: 'Parent conclusion.' })
+  const historicalCard = await readCard(id)
+  const parentCard = await readCard(parent.id)
+  const changed = [{ type: 'text', text: 'Current evidence.' }]
+  const currentSeq = result(call('current'), 'current', false, changed)
+  const correction = { conclusion: 'Updated finding.', change: 'The measured value increased.' }
+  assert.equal((await review({ id, currentSeq, correction })).status, 'unverified')
+  call('ready')
+  assert.equal((await review({ id })).status, 'unverified')
+  assert.equal((await review({ id, currentSeq })).status, 'changed')
+  assert.deepEqual(await readCard(id), historicalCard)
+  await assert.rejects(review({ id, currentSeq, correction }, { ...session, id: 'another-session' }), /not found/i)
+  const confirmed = await review({ id, currentSeq, correction })
+  assert.equal(confirmed.status, 'corrected')
+  assert.equal((await review({ id, currentSeq, correction })).correctionId, confirmed.correctionId)
+  const beforeReference = log.length
+  append('user/message', { role: 'user', content: [{ type: 'text', text: `See card ${id}` }] })
+  assert.equal(log.length, beforeReference + 1)
+  reopen()
+  const historical = await readCard(id)
+  assert.deepEqual(historical.slice(0, 1), historicalCard)
+  assert.equal(historical.length, 2)
+  assert.ok(historical[1].text.includes(confirmed.correctionId))
+  assert.deepEqual((await read(id)).slice(0, original.length), original)
+  const correctionCard = (await readCard(confirmed.correctionId))[0].text
+  assert.ok(correctionCard.includes(id))
+  assert.ok(correctionCard.includes(correction.conclusion))
+  assert.ok(correctionCard.includes(correction.change))
+  assert.deepEqual(await read(confirmed.correctionId), changed)
+  assert.deepEqual(await readCard(parent.id), parentCard)
+})
+
+test('changing only an official-style temporary locator leaves the displayed evidence unchanged', async t => {
+  const { stage, result, call, review, read } = phaseFixture(t)
+  const preview = locator => [{ type: 'text', text: `${original[0].text}\n\n(Omitted 400 bytes. Full formatted result stored at: ${locator}. Use read to inspect it.)` }]
+  const before = preview('opaque-before')
+  const first = result(call('before'), 'before', false, before)
+  call('stage')
+  const { id } = await stage({ sourceSeq: first })
+  const currentSeq = result(call('current'), 'current', false, preview('opaque-current'))
+  call('review')
+  const receipt = await review({ id, currentSeq })
+  assert.equal(receipt.status, 'unchanged')
+  assert.match(receipt.message, /temporary content was not verified/i)
+  assert.deepEqual(await read(id), before)
+})
 
 async function projectHostMessages(session, log) {
   const { adoptSessionEvent, buildSessionHeader } = await import(resolveHost('@deepseek-ai/dsh-session'))

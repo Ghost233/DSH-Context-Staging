@@ -81,11 +81,20 @@ const { id, children, skipped } = await tools.context_staging_merge({
 
 使用 `context_staging_read({ id, view: "card" })` 查看父卡片及其直接子卡片 ID，按需要逐个查看下层。对有原始证据的卡片使用 `view: "evidence"` 或省略 `view`。回读只读取指定卡片或其证据，恢复后得到的工具结果也可在新阶段收起。
 
+### 复查旧快照
+
+使用原生工具重新读取来源。确认同源并读完结果后，传旧卡 ID 和当前结果的 Session 事件号给 `context_staging_review({ id, currentSeq })`。阶段卡还需传旧结果事件号 `sourceSeq`。合并卡请选取有对应证据的子卡。来源身份不确定、原生读取失败或临时资料过期时，省略 `currentSeq`，复核会明确返回 `unverified`。
+
+`unchanged` 表示已展示的证据一致，可继续使用原卡。`changed` 指出第一处展示差异，旧结论保持原样。复核只比较当时的展示快照和本次已经读到的展示结果。官方预览中的临时定位符可轮换，省略内容和临时全文的状态仍未核实。
+
+复核确认需要纠正旧结论时，用相同的事件号再次调用，加入 `correction: { conclusion, change }`，写下更新后的结论和修改依据。返回的 `correctionId` 可单独回读。旧卡的正文和证据原样返回，并附一条指向最新明确纠正的提示。普通引用和父卡阅读按各自的卡片内容显示。
+
 ## 验收
 
 ```sh
 npm test
 node test/acceptance.js --native
+node test/acceptance.js --native --snapshot-review
 node test/acceptance.js --native --native-handoff
 node test/acceptance.js --native --native-handoff --real
 node test/acceptance.js --native --session-reference

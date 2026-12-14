@@ -8,6 +8,8 @@ import { delimiter, dirname, join, resolve } from 'node:path'
 
 const real = process.argv.includes('--real')
 const native = process.argv.includes('--native')
+const snapshotReview = process.argv.includes('--snapshot-review')
+assert(!snapshotReview || (native && !real), 'Use --native with --snapshot-review for scripted isolated validation')
 const nativeHandoff = process.argv.includes('--native-handoff')
 assert(!nativeHandoff || native, 'Use --native with --native-handoff')
 const references = process.argv.includes('--session-reference')
@@ -38,6 +40,7 @@ const gateway = 'http://127.0.0.1:54841/v1'
 const visible = native ? '02e98a7dd4b06f2c' : 'fixture-display-7c643ea1'
 const hidden = 'fixture-uninspected-dc90af03'
 const card = 'Context staging card cs-'
+const correction = { conclusion: 'The current temperature increased.', change: 'Record 103 now reports increased temperature.' }
 const truncation = 'Output was truncated'
 const digest = value => createHash('sha256').update(value).digest('hex')
 const reportPrefix = 'STAGING-REFERENCE '
@@ -94,7 +97,7 @@ const phasePrograms = batch ? [
   'inspect({ phaseValue }); if (phaseId) { const blocks = await tools.context_staging_read({ id: phaseId }); inspect(blocks.some(block => block.text.includes("fixture-display-7c643ea1"))); }',
 ]
 const phaseSibling = 'inspect("fixture-paired-sibling");'
-const prompt = (autoStage ? [
+const prompt = (snapshotReview ? ['Run the scripted source review test.'] : autoStage ? [
   'Use three separate run_code steps exactly as shown. Never repeat the inspected text in reasoning or final response. If a tool reports skipped, continue.',
   ...autoPrograms.map((program, index) => `${index + 1}. ${program}`),
   'Then respond only DONE.',
@@ -142,6 +145,17 @@ function fakeResponse(response, step, requests, probe, summary, programs) {
     const savedId = JSON.stringify(requests).match(/Saved output (cs-[a-f0-9-]+)/)?.[1]
     name = summary ? undefined : ['staging_fixture', 'context_staging_stage', 'staging_fixture', 'staging_pressure_fixture', savedId && 'context_staging_read', undefined, 'context_staging_read'][step]
     args = step === 1 ? { conclusion: 'The fixture confirms temperature records.' } : step === 4 || step === 6 ? { id: savedId } : {}
+  }
+  if (snapshotReview) {
+    const latest = requests.at(-1)
+    const probeStep = step === 4 ? 3 : 6
+    const currentSeq = Number(resultFor(latest, 'staging_review_fixture', call => call.id === `fixture-call-${probeStep}-0`)?.content)
+    const correctionId = step === 11 ? JSON.parse(resultFor(latest, 'context_staging_review', call => call.id === 'fixture-call-9-0').content).correctionId : undefined
+    name = ['staging_fixture', 'context_staging_stage', 'staging_fixture', 'staging_review_fixture', 'context_staging_review',
+      'staging_fixture', 'staging_review_fixture', 'context_staging_review', 'context_staging_read', 'context_staging_review',
+      'context_staging_read', 'context_staging_read'][step]
+    args = [{}, { conclusion: 'The fixture contains temperature records.' }, {}, {}, { id, currentSeq },
+      { updated: true }, {}, { id, currentSeq }, { id }, { id, currentSeq, correction }, { id }, { id: correctionId, view: 'card' }][step]
   }
   let calls = name ? [[name, args]] : []
   if (phase) {
@@ -238,7 +252,7 @@ async function run(group, enabled, failSave = false) {
       { id: 'ptc-runtime', config: { maxOutputBytes: 8192 } },
       { id: 'agent-default-model', config: { provider: 'gmd', model } },
       { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions', baseURL, headers: { Authorization: 'Bearer loopback-fixture' }, models: [{ id: model, contextWindow: 65536, maxTokens: 2048 }] } } } },
-      { insert: [{ id: 'staging-fixture', name: fixturePath, config: { splitBlocks: references && !failSave, phase, multiRange, nativePrune, nativeHandoff, pressureCheck, autoStage } }] },
+      { insert: [{ id: 'staging-fixture', name: fixturePath, config: { splitBlocks: references && !failSave, phase, multiRange, nativePrune, nativeHandoff, pressureCheck, autoStage, snapshotReview } }] },
       ...(nativeHandoff || pressureCheck ? [
         { id: 'compaction-basic', disabled: false, config: { auto: true, thresholdRatio: 0.45, retainTokens: 200, headroomTokens: 4096, maxTokens: 1024, summarizationProvider: 'gmd', summarizationModel: model } },
         { id: 'tool-result-pruner', config: { thresholdChars: 3200, headChars: 800, tailChars: 800 } },
@@ -317,13 +331,31 @@ async function run(group, enabled, failSave = false) {
   }
 }
 
-const off = mergeCards ? undefined : await run('off', false)
+const off = mergeCards || snapshotReview ? undefined : await run('off', false)
 const on = await run('on', true)
-const failed = !nativeHandoff && !real && !multiRange && !mergeCards && !autoStage && (native || phase) ? await run('save-failure', true, true) : undefined
+const failed = !snapshotReview && !nativeHandoff && !real && !multiRange && !mergeCards && !autoStage && (native || phase) ? await run('save-failure', true, true) : undefined
 const body = (group, index) => JSON.stringify(group.requests[index].messages)
-const toolMessages = request => request.messages.filter(message => message.role === 'tool')
-const toolCalls = request => request.messages.flatMap(message => message.tool_calls ?? [])
+function toolMessages(request) { return request.messages.filter(message => message.role === 'tool') }
+function toolCalls(request) { return request.messages.flatMap(message => message.tool_calls ?? []) }
 const results = request => toolMessages(request).map(message => message.content)
+if (snapshotReview) {
+  const seen = (step, tool) => resultFor(on.requests[step], tool, call => call.id === `fixture-call-${step - 1}-0`)?.content
+  const [unchanged, changed, corrected] = [5, 8, 10].map(step => JSON.parse(seen(step, 'context_staging_review')))
+  assert.equal(unchanged.status, 'unchanged')
+  assert.equal(unchanged.id, seen(2, 'context_staging_stage').match(/Saved output (cs-[a-f0-9-]+)/)[1])
+  assert.equal(changed.status, 'changed')
+  assert.match(changed.message, /block 1, line 104/)
+  assert(changed.message.includes('historical conclusion is unchanged'))
+  const original = seen(1, 'staging_fixture')
+  assert.equal(seen(9, 'context_staging_read'), original)
+  assert.equal(corrected.status, 'corrected')
+  assert(seen(11, 'context_staging_read').startsWith(original))
+  assert(seen(11, 'context_staging_read').includes(`Confirmed correction: ${corrected.correctionId}`))
+  assert(seen(12, 'context_staging_read').includes(correction.change))
+  assert(seen(12, 'context_staging_read').includes(`Corrects ${unchanged.id}`))
+  console.log(JSON.stringify({ snapshotReview, displayedResults: [unchanged.status, changed.status, corrected.status], historicalReadExact: true, correctionHint: true }))
+  process.exit(0)
+}
 if (nativeHandoff) {
   const checkpoint = 'automatically generated checkpoint condensing an earlier span'
   const hint = 'Context Staging history remains available.'
