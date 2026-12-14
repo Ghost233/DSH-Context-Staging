@@ -10,10 +10,12 @@ const real = process.argv.includes('--real')
 const native = process.argv.includes('--native')
 const references = process.argv.includes('--session-reference')
 const batch = process.argv.includes('--batch')
-const multiRange = batch || process.argv.includes('--multi-range')
+const retainLines = process.argv.includes('--retain-lines')
+const multiRange = batch || retainLines || process.argv.includes('--multi-range')
 const nativePrune = process.argv.includes('--multi-range-prune')
-assert(!nativePrune || (multiRange && !batch), 'Use --multi-range-prune with --multi-range')
-const phase = multiRange || process.argv.includes('--phase')
+assert(!nativePrune || (multiRange && !batch && !retainLines), 'Use --multi-range-prune with --multi-range')
+const mergeCards = process.argv.includes('--merge-cards')
+const phase = mergeCards || multiRange || process.argv.includes('--phase')
 assert(!phase || !native, 'Phase acceptance requires the built-in PTC runtime')
 const history = Number(process.argv.find(value => value.startsWith('--history='))?.split('=')[1] ?? 0)
 assert(!references || (native && !real), 'Session probes require the scripted native-tool harness')
@@ -40,18 +42,40 @@ const stageProgram = "var stagingId = null; try { const result = await tools.con
 const readProgram = 'if (stagingId) inspect(await tools.context_staging_read({ id: stagingId })); else inspect("baseline");'
 const submit = { action: 'submit', conclusion: 'The phase verified the fixture records.', retainSeqs: [] }
 const batchConclusions = ['Investigation A confirmed its fixture records.', 'Investigation B confirmed its fixture records.']
+
+const mergeTask = 'fixture-temperature'
+const childSeed = suffix => `Investigation ${suffix} reached its local finding. `
+const parentConclusion = 'Combined temperature checks resolved the fixture question.'
+const preservedFacts = ['Constraint: retain original units.', 'Failure: first calibration failed.', 'Unverified: production calibration.']
+const childPhase = (suffix, facts) => `var child${suffix} = (await tools.context_staging_phase({ ...${JSON.stringify(submit)}, task: '${mergeTask}', carry: ${JSON.stringify(facts)}, conclusion: '${childSeed(suffix)}'.repeat(14) })).committed?.[0]?.id; inspect(child${suffix});`
+const selectedLines = { block: 1, startLine: 3, endLine: 4 }
+const sourceSelection = `{ sourceSeq: ranges[1].endSeq, ...${JSON.stringify(selectedLines)} }`
 const phasePrograms = batch ? [
   "inspect('staging-segment:A'); inspect((await tools.staging_fixture({})).visible);",
   "inspect('staging-segment:B'); inspect((await tools.staging_fixture({})).visible);",
   ...batchConclusions.map((conclusion, index) =>
     `const ranges = await tools.staging_range_fixture({}); const receipt = await tools.context_staging_phase({ ...${JSON.stringify({ ...submit, conclusion })}, ranges: [ranges[${index}]] }); ${index ? 'var batchIds = receipt.committed?.map(item => item.id); ' : ''}inspect(JSON.stringify(receipt));`),
   'if (batchIds) { const recovered = []; for (const id of batchIds) { const blocks = await tools.context_staging_read({ id }); recovered.push(["A", "B"].filter(segment => blocks.some(block => block.text.includes("staging-segment:" + segment)))); } inspect(JSON.stringify(recovered)); }',
+] : mergeCards ? [
+  "inspect(await tools.context_staging_phase({ action: 'mark' }));",
+  "inspect((await tools.staging_fixture({})).visible.slice(0, 2600));",
+  childPhase('A', preservedFacts.slice(0, 1)),
+  "inspect(await tools.context_staging_phase({ action: 'mark' }));",
+  "inspect((await tools.staging_fixture({})).visible.slice(2600, 5200));",
+  childPhase('B', preservedFacts.slice(1)),
+  `if (childA && childB) inspect(JSON.stringify(await tools.context_staging_merge({ action: 'recommend', task: '${mergeTask}' })));`,
+  `if (childA && childB) inspect(JSON.stringify(await tools.context_staging_merge({ action: 'submit', childIds: [childA, childB], conclusion: '${parentConclusion}' })));`,
 ] : multiRange ? [
   "var phaseValue = 42; inspect('staging-segment:A'); inspect((await tools.staging_fixture({})).visible);",
   "inspect((await tools.bash({ description: 'Read the isolated repository status', command: 'git --no-optional-locks status --short --branch' })).stdout.text);",
-  "inspect('staging-segment:B'); inspect((await tools.staging_fixture({})).visible.slice(0, 2400));",
-  `const ranges = await tools.staging_range_fixture({}); const receipt = await tools.context_staging_phase({ ...${JSON.stringify(submit)}, ranges }); var phaseId = receipt.committed?.[0]?.id; inspect(JSON.stringify(receipt));`,
-  'if (phaseId) { const blocks = await tools.context_staging_read({ id: phaseId }); inspect({ phaseValue, recovered: blocks.some(block => block.text.includes("staging-segment:B")) }); }',
+  retainLines
+    ? "const rows = (await tools.staging_fixture({})).visible.split('\\n').slice(1); rows[1] = '  ' + rows[1] + '  '; inspect(['staging-segment:B', ...rows].join('\\r\\n'));"
+    : "inspect('staging-segment:B'); inspect((await tools.staging_fixture({})).visible.slice(0, 2400));",
+  `const ranges = await tools.staging_range_fixture({}); ${retainLines ? `var selection = ${sourceSelection}; ` : ''}const receipt = await tools.context_staging_phase({ ...${JSON.stringify(submit)}, ranges${retainLines ? ', retain: [selection, selection]' : ''} }); var phaseId = receipt.committed?.[0]?.id; inspect(JSON.stringify(receipt));`,
+  retainLines
+    ? 'if (phaseId) { inspect(phaseValue); inspect(await tools.context_staging_read({ id: phaseId })); }'
+    : 'if (phaseId) { const blocks = await tools.context_staging_read({ id: phaseId }); inspect({ phaseValue, recovered: blocks.some(block => block.text.includes("staging-segment:B")) }); }',
+  ...(retainLines ? ['if (phaseId) { const blocks = await tools.context_staging_read({ id: phaseId, selection }); for (const block of blocks) inspect(block.text); }'] : []),
 ] : [
   "inspect(await tools.context_staging_phase({ action: 'mark' }));",
   "var phaseValue = 42; const phaseItem = await tools.staging_fixture({}); inspect(phaseItem.visible);",
@@ -62,6 +86,7 @@ const phasePrograms = batch ? [
 const phaseSibling = 'inspect("fixture-paired-sibling");'
 const prompt = (phase ? [
   `Use ${phasePrograms.length} separate run_code steps exactly as shown below. Never repeat inspected output in your reasoning or final response. Continue the sequence if a step reports skipped.`,
+  ...(retainLines ? ['A user reminder may ask you to check Git. That is step 2. Run investigation B in step 3 before submitting in step 4.'] : []),
   ...phasePrograms.map((program, index) => `${index + 1}. ${program}`),
   'Then respond only DONE.',
 ] : native ? [
@@ -81,7 +106,7 @@ if (real && !verifyDir) {
   assert(data.some(item => item.id === model && item.owned_by === 'ghostmodeldeck'), 'The local GMD route is unavailable')
 }
 
-function fakeResponse(response, step, requests, probe) {
+function fakeResponse(response, step, requests, probe, programs) {
   const code = [inspectProgram, stageProgram, readProgram][step]
   const id = JSON.stringify(requests.at(-1).messages).match(/Saved output (cs-[a-f0-9-]+)/)?.[1] ?? 'baseline'
   let name = native ? ['staging_fixture', 'context_staging_stage', 'context_staging_read'][step] : code && 'run_code'
@@ -96,11 +121,13 @@ function fakeResponse(response, step, requests, probe) {
     args = probes[step] ?? (step === 2 ? { sourceSeq: before?.ref.seq, conclusion: 'The fixture contains temperature records.' } : step === 3 || step === 7 ? { id } : {})
   }
   let calls = name ? [[name, args]] : []
-  if (phase) calls = step < phasePrograms.length
-    ? [['run_code', { code: phasePrograms[step], description: 'Run phase acceptance step' }]] : []
-  if (phase && !multiRange && step === 1) calls.push(['run_code', { code: phaseSibling, description: 'Run sibling in same assistant message' }])
+  if (phase) {
+    const program = programs ? programs[step] : phasePrograms[step]
+    calls = program ? [['run_code', { code: program, description: 'Run phase acceptance step' }]] : []
+  }
+  if (phase && !multiRange && !mergeCards && step === 1) calls.push(['run_code', { code: phaseSibling, description: 'Run sibling in same assistant message' }])
   const delta = calls.length ? { role: 'assistant', tool_calls: calls.map(([name, args], index) => ({
-    index, id: `fixture-call-${step}-${index}`, type: 'function', function: { name, arguments: JSON.stringify(args) },
+    index, id: `fixture-call-${requests.length - 1}-${index}`, type: 'function', function: { name, arguments: JSON.stringify(args) },
   })) } : { role: 'assistant', content: 'DONE' }
   const chunk = choices => JSON.stringify({ object: 'chat.completion.chunk', id: `fixture-${step}`, created: 0, model, choices })
   response.writeHead(200, { 'Content-Type': 'text/event-stream' })
@@ -116,6 +143,8 @@ async function run(group, enabled, failSave = false) {
   }
   const requests = []
   const responses = []
+  let resumePrograms
+  let resumeRequestIndex
   let resumeStarted
   let resumeToFirstRequestMs
   const server = createServer(async (request, response) => {
@@ -129,7 +158,7 @@ async function run(group, enabled, failSave = false) {
       const data = JSON.parse(bytes)
       assert.equal(data.model, model)
       requests.push(data)
-      if (!real) return fakeResponse(response, requests.length - 1, requests, references && !failSave)
+      if (!real) return fakeResponse(response, resumePrograms ? requests.length - 1 - resumeRequestIndex : requests.length - 1, requests, references && !failSave, resumePrograms)
       const upstream = await fetch(`${gateway}/chat/completions`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: bytes,
         redirect: 'error', signal: AbortSignal.timeout(120000),
@@ -200,12 +229,25 @@ async function run(group, enabled, failSave = false) {
     child.stderr.setEncoding('utf8').on('data', text => { stderr += text })
     const [code, signal] = await once(child, 'close')
     const elapsedMs = Math.round(performance.now() - started)
-    if (references && !failSave) {
+    if ((references && !failSave) || (mergeCards && enabled)) {
       assert.equal(code, 0, stderr || stdout)
       const { sessionId } = JSON.parse(stdout.split('\n').find(line => line.startsWith('{"type":"session"')) ?? '{}')
       assert(sessionId, 'First run did not publish a Session ID')
+      let resumePrompt = 'Probe the original reference.'
+      if (mergeCards) {
+        const receipt = mergeReceipt(requests.at(-1))
+        assert(receipt?.id, 'The first run must publish a committed parent card')
+        const [child] = receipt.children
+        resumePrograms = [
+          `inspect((await tools.context_staging_read({ id: '${receipt.id}', view: 'card' }))[0].text);`,
+          `inspect((await tools.context_staging_read({ id: '${child}', view: 'card' }))[0].text);`,
+          `inspect((await tools.context_staging_read({ id: '${child}', view: 'evidence' })).at(-1).text);`,
+        ]
+        resumeRequestIndex = requests.length
+        resumePrompt = ['Run exactly these three separate run_code calls in order. Never quote results. Finish with DONE.', ...resumePrograms].join('\n')
+      }
       resumeStarted = performance.now()
-      const resumed = spawn(node, [cli, '--profile', 'headless', '--patch', patch, '--json', '--session-id', sessionId, 'Probe the original reference.'], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000 })
+      const resumed = spawn(node, [cli, '--profile', 'headless', '--patch', patch, '--json', '--session-id', sessionId, resumePrompt], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000 })
       let resumedOut = ''
       let resumedError = ''
       resumed.stdout.setEncoding('utf8').on('data', text => { resumedOut += text })
@@ -232,15 +274,16 @@ async function run(group, enabled, failSave = false) {
   }
 }
 
-const off = await run('off', false)
+const off = mergeCards ? undefined : await run('off', false)
 const on = await run('on', true)
-const failed = !real && !multiRange && (native || phase) ? await run('save-failure', true, true) : undefined
+const failed = !real && !multiRange && !mergeCards && (native || phase) ? await run('save-failure', true, true) : undefined
 const body = (group, index) => JSON.stringify(group.requests[index].messages)
 const toolMessages = request => request.messages.filter(message => message.role === 'tool')
 const toolCalls = request => request.messages.flatMap(message => message.tool_calls ?? [])
 const results = request => toolMessages(request).map(message => message.content)
 if (phase) {
   if (batch) verifyBatch()
+  else if (mergeCards) verifyMerge()
   else if (multiRange) verifyMultiRange()
   else verifyPhase()
   process.exit(0)
@@ -274,6 +317,54 @@ function verifyBatch() {
   console.log(JSON.stringify({ batch, mode: real ? 'gmd/summarymodel' : 'scripted loopback responder', off: totals(off, control), on: totals(on, staged) }))
 }
 
+function mergeReceipt(request) {
+  for (const message of request?.messages ?? []) {
+    if (message.role !== 'tool' || typeof message.content !== 'string') continue
+    const line = message.content.split('\n').find(text => text.startsWith('{"id":"cs-') && text.includes('"children"'))
+    if (line) return JSON.parse(line)
+  }
+}
+
+function verifyMerge() {
+  const committed = on.requests.findIndex(request => mergeReceipt(request))
+  assert(committed >= 2, 'Expected a merge receipt on the actual next request')
+  const receipt = mergeReceipt(on.requests[committed])
+  assert.equal(receipt.children.length, 2)
+  assert.deepEqual(receipt.skipped, [])
+  const before = body(on, committed - 1)
+  const after = body(on, committed)
+  for (const suffix of ['A', 'B']) {
+    const childBody = childSeed(suffix).repeat(14)
+    assert(before.includes(childBody), `Child ${suffix} did not reach the pre-merge request`)
+    assert(!after.includes(childBody), `Child ${suffix} remained on the post-merge request`)
+  }
+  const parentHeader = `Context staging card ${receipt.id}`
+  assert.equal(after.split(parentHeader).length - 1, 1)
+  for (const fact of preservedFacts) assert(after.includes(fact))
+  for (const child of receipt.children) assert(after.includes(child))
+  const firstReopened = on.requests.findIndex((_request, index) => body(on, index).includes('Run exactly these three separate run_code calls'))
+  assert(firstReopened > committed && body(on, firstReopened).includes(parentHeader))
+  assert(!body(on, firstReopened).includes(childSeed('A').repeat(14)))
+  const readParent = resultFor(on.requests[firstReopened + 1], 'context_staging_read')?.content
+  const readChild = resultFor(on.requests[firstReopened + 2], 'context_staging_read', call => call.function.arguments.includes(receipt.children[0]))?.content
+  const readEvidence = resultFor(on.requests[firstReopened + 3], 'context_staging_read', call => call.function.arguments.includes("view: 'evidence'"))?.content
+  assert(readParent?.includes(parentHeader) && receipt.children.every(id => readParent.includes(id)))
+  assert(readChild?.includes(childSeed('A').repeat(14)) && !readChild.includes(childSeed('B').repeat(14)))
+  const original = on.requests.flatMap(request => results(request)).find(text => text.startsWith(visible))
+  assert(original && !original.includes(hidden))
+  // The restarted PTC inspect adds one newline after printing the already rendered source.
+  assert.equal(readEvidence, `${original}\n`, 'Readback must match the original, plus the readback inspect newline')
+  for (const request of on.requests) {
+    assert(!JSON.stringify(request).includes(hidden))
+    const callIds = new Set(toolCalls(request).map(call => call.id))
+    assert(toolMessages(request).every(result => callIds.has(result.tool_call_id)))
+  }
+  if (real) assert(on.responses.length === on.requests.length && on.responses.every(response => response.status === 200))
+  console.log(JSON.stringify({ mergeCards, mode: real ? 'gmd/summarymodel' : 'scripted loopback responder',
+    before: totals(on, committed - 1), after: totals(on, committed), firstReopenedRequest: firstReopened + 1,
+    selectiveReadback: true, evidenceDigest: digest(original) }))
+}
+
 function verifyMultiRange() {
   const submitResult = request => resultFor(request, 'context_staging_phase')
   const staged = on.requests.findIndex(request => submitResult(request)?.content.includes('"status":"committed"'))
@@ -299,7 +390,8 @@ function verifyMultiRange() {
   for (const segment of ['A', 'B']) {
     const investigation = request => resultFor(request, 'staging_fixture', call => call.function.arguments.includes(`staging-segment:${segment}`))
     const original = investigation(before)
-    assert(original?.content.includes(visible), `Investigation ${segment} did not reach the model before submission`)
+    assert(original?.content.includes(retainLines && segment === 'B' ? 'staging-segment:B' : visible),
+      `Investigation ${segment} did not reach the model before submission`)
     const remaining = investigation(after)
     if (nativePrune && segment === 'A') {
       assert.equal(remaining?.tool_call_id, original.tool_call_id)
@@ -319,9 +411,36 @@ function verifyMultiRange() {
     const pairs = toolCalls(request).map(call => call.id)
     assert(toolMessages(request).every(result => pairs.includes(result.tool_call_id)))
   }
-  assert(on.requests.slice(staged + 1).some(request => results(request).some(text => /phaseValue[': ]+42/.test(text) && /recovered[': ]+true/.test(text))))
+  if (retainLines) {
+    const original = resultFor(before, 'staging_fixture', call => call.function.arguments.includes('staging-segment:B'))
+    const expected = '  record 1 temperature stable checksum 127  \r\nrecord 2 temperature stable checksum 254\r\n'
+    const notice = 'Program completed. Output was truncated'
+    assert(original.content.includes(expected) && original.content.includes(notice))
+    const sourceSeq = JSON.parse(receipt).committed.at(-1).endSeq
+    const coordinates = new RegExp(`Session event ${sourceSeq}, displayed block 1, lines 3–4 of [0-9]+; SHA-256 ([a-f0-9]{64})`)
+    const cardText = userBlocks(after.messages[cardIndex]).join('\n')
+    assert(cardText.includes(submit.conclusion) && cardText.includes(notice))
+    const version = cardText.match(coordinates)?.[1]
+    assert(version, 'Card must identify the original displayed event and version')
+    assert.equal(cardText.split(expected).length, 2)
+    assert(!cardText.includes('record 3 temperature stable checksum 381'))
+    assert.equal(after.messages.filter(message => userBlocks(message).some(text => text.includes(expected))).length, 1)
+    const later = on.requests.slice(staged + 1)
+    const full = later.map(request => resultFor(request, 'context_staging_read', call => !call.function.arguments.includes('selection'))).find(Boolean)
+    assert(full?.content.startsWith('42') && full.content.includes(notice) && !full.content.includes('staging-segment:B'),
+      'Full readback must report fresh host truncation before reaching investigation B')
+    const ranged = later.map(request => resultFor(request, 'context_staging_read', call => call.function.arguments.includes('selection'))).find(Boolean)
+    assert(ranged?.content.includes('Partial readback') && ranged.content.includes(expected) && ranged.content.includes(notice))
+    assert.equal(ranged.content.match(coordinates)?.[1], version)
+    assert(!ranged.content.includes('record 3 temperature stable checksum 381'))
+    assert.equal(later.at(-1).messages.filter(message => message.tool_calls?.some(call => call.function.arguments.includes('staging-segment:B') && callsTool(call, 'staging_fixture'))).length, 0)
+    assert(body(on, staged).length < body(off, control).length)
+    assert(!body(on, staged).includes(hidden), 'The retained card must exclude uninspected tool data')
+  } else {
+    assert(on.requests.slice(staged + 1).some(request => results(request).some(text => /phaseValue[': ]+42/.test(text) && /recovered[': ]+true/.test(text))))
+  }
   if (real) assert.equal(on.responses[staged]?.status, 200)
-  console.log(JSON.stringify({ multiRange, nativePrune, mode: real ? 'gmd/summarymodel' : 'scripted loopback responder', off: totals(off, control), on: totals(on, staged) }))
+  console.log(JSON.stringify({ multiRange, nativePrune, retainLines, mode: real ? 'gmd/summarymodel' : 'scripted loopback responder', off: totals(off, control), on: totals(on, staged) }))
 }
 
 function verifyPhase() {
