@@ -254,6 +254,48 @@
 | `node test/acceptance.js --native --native-handoff` | 0 | `.acceptance-pBseqb`，关闭组 6 次及开启组 9 次请求，单条历史提示及重开回读通过 |
 | `node test/acceptance.js --auto-stage` | 0 | `.acceptance-AxxVUi`，两组各 5 次请求。重开的首个请求为 48,329 → 39,789 消息字节，已确认结论只出现一次，未决范围仍在 |
 
+## Issue #13 新消息或停止时安全取消
+
+分支 `issue/13-safe-cancel`，基准 `ceb06ef`。本轮在 DSH `0.3.0-rc.2`、Node `24.22.3` 及普通 `workspace-write` 下运行，沿用临时 headless overlay 和合成材料。版本声明覆盖已有验收记录的 `0.3.0-rc.1` 与本轮实测的 `0.3.0-rc.2`。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern "queued input cancels" test/staging.test.js` | 先 1 后 0 | 基线在消息进入收件箱时仍替换单项。修复后原文继续可用，后续可重新提交 |
+| `node --test --test-name-pattern "after batch snapshots|pressure yields to native" test/staging.test.js` | 红轮 1 | 基线在晚到的新消息和原生替换前先提交批次，遮蔽了应由宿主保留的位置 |
+| `npm test` | 0 | 40 项全通过，含实际工具注册和 Session 投影。覆盖收件箱新消息、批次保存后取消并以同 ID 重试、压力让行、自然结束遇停止、配置重载、会话停用、合并前重新核对展示及既有回归 |
+| `node test/acceptance.js --safe-cancel` | 0 | `.acceptance-bvrrLU`。6 条隔离宿主出站请求。快照前观察到 0 张归档、0 次替换，保存后 1 张归档、0 次替换，重试提交后 1 张归档、1 次替换。每个检查点源工具累计执行 1 次 |
+| `node test/acceptance.js --safe-cancel-stop` | 0 | `.acceptance-4rXjje`。6 条出站请求，宿主记下 `turn/end` 已中断，原因为 `user`。停止后原文继续出站，随后重试只替换一次，源工具只执行一次 |
+| `node test/acceptance.js --safe-cancel-prune` | 0 | `.acceptance-ZMpy5N`。5 条出站请求。插件保存后官方结果裁剪实际替换 1 次，后续仍出站官方预览，插件卡片未替换该预览，原归档按 ID 可读取 |
+| `node test/acceptance.js --safe-cancel --real` | 0 | `.acceptance-qOw6eQ`。本地 GMD `summarymodel` 六次 HTTP 200，三处中断检查、相同归档 ID、单次源工具执行及逐字回读通过 |
+| `node test/acceptance.js --batch`、`--pressure-check`、`--native --native-handoff` | 0 | `.acceptance-jPaUvR`、`.acceptance-IGIrdK`、`.acceptance-Uziq2Q`。跨门槛批量、提前压力检查及原生摘要后的重开回读通过 |
+| `node test/acceptance.js --auto-stage`、`--phase`、`--merge-cards` | 0 | `.acceptance-Hkh7n7`、`.acceptance-3QaJAC`、`.acceptance-Tqt81t`。正常完成复用、保存失败保留原文、合并及重开回读通过 |
+| `node test/acceptance.js --multi-range`、`--multi-range --multi-range-prune`、`--retain-lines` | 0 | `.acceptance-6fYSrN`、`.acceptance-ubXzav`、`.acceptance-3Dh7pU`。独立区间、原生裁剪共存和逐行保留通过 |
+| `node test/acceptance.js --native`、`node test/acceptance.js`、`node test/acceptance.js --native --session-reference`、`--native --session-reference --history=10000` | 0 | `.acceptance-081MbY`、`.acceptance-PxKtLH`、`.acceptance-N7Z1fj`、`.acceptance-pWdICw`。既有单项入口和原始会话引用回读通过 |
+| `node test/spill-acceptance.js`、`node test/spill-acceptance.js --ranged` | 0 | `.acceptance-2KBykH`、`.acceptance-UENf66`。官方 Spill、失败隔离、过期后重开及局部回读通过 |
+| `node --check` 校验 `index.js`、`test/acceptance.js`、`test/fixture.js`、`test/staging.test.js` | 0 | 四份脚本语法通过 |
+
+三项新增隔离案例实际安装和宿主进程均退出 `0`。回读逐字匹配首次发送给模型的 7,340 字节，合成文本 SHA-256 为 `6d9645221045211467b10c3ca7ab8b44ce2cf454f90c4eb42541cd9c70dfdfb8`。三个案例使用脚本化环回应答，验证实际 DSH 工具、Session 事件和出站投影。未调用嵌入服务。
+
+真实推理在请求前核实 `summarymodel` 由本地 GMD 提供，转发固定至 `127.0.0.1:54841/v1`，拒绝重定向。第五次请求中的原工具结果已替换为同 ID 的卡片，第六次请求逐字包含回读原文。输入从第四次的 10,464 Token 降到第五次的 8,396 Token。两次请求间包含正常工具回执和新消息，不作为独立压缩收益基准。真实捕获完成前的最后两处实现收尾仅涉及插件重载清除内存引用及原生替换后清理归档重试记录，三项脚本化隔离案例均用收尾后的源码复跑。
+
+简化核查复用 `Session.readEvents`、`deriveEventMessage`、`surface.nodes`、`contentGeneration` 及原有 `Session.append` 批次。取消后通过原有快照主键复用归档，只在重试位置发生变化时更新位置元数据。无需迁移。合并推荐定点验证实际卡片正文，避免把未提交快照的预计事件位置解释成当前卡片。
+
+# Issue #12 工作区继承与停用回读
+
+基准 `ceb06ef`，分支 `issue/12-workspace-inherit`，DSH `0.3.0-rc.1`，外层文件权限为 `workspace-write`。验收复用隔离 headless profile 和合成工具输出。
+
+| 命令 | 退出码 | 结果 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="workspace compression" test/staging.test.js`（实现前） | 1 | 工作区开启仍被全局关闭挡住，工作区停用也未生效。 |
+| `node --check index.js`、`node --check test/acceptance.js`、`npm test` | 0 | 38 项通过，覆盖逐项继承、阈值、重载清零、旧范围跳过、提交中途停用和按 ID 回读。 |
+| `node test/acceptance.js --native --workspace-lifecycle` | 0 | `.acceptance-U8xkp3`。安装与全部 DSH 进程退出 0。关闭对照 4 请求，工作区开启组共 10 请求，其中停用重开 4 请求、重新开启重开 2 请求。 |
+| `node test/acceptance.js --native --native-handoff` | 0 | `.acceptance-o9iuRH`。官方裁剪和摘要后仍可回读，关闭组 6 请求、开启组 9 请求。 |
+| `node test/acceptance.js --batch` | 0 | `.acceptance-B7WfMS`。批量阈值现有回归通过。 |
+| `node test/acceptance.js --auto-stage` | 0 | `.acceptance-4x6CNJ`。自然结束登记和接续回归通过。 |
+| `node test/spill-acceptance.js` | 0 | `.acceptance-nXspf0`。正式 Spill、插件关闭、无预算、无后端、Spill 失败与插件保存失败六组通过。 |
+| `node test/acceptance.js --native --workspace-lifecycle --real` | 1 | 启动时固定环回 `/v1/models` 未确认 `gmd/summarymodel`，在推理前退出。未转发任何模型请求。 |
+
+同一会话在工作区压缩开启时生成卡片，随后以工作区压缩及全局召回均关闭的配置读取同一 ID，展示文本逐字相同，SHA-256 为 `6d9645221045211467b10c3ca7ab8b44ce2cf454f90c4eb42541cd9c70dfdfb8`。重新启用后，在没有新增结果时，提交工具返回没有可用的已读输出。脚本化响应器只固定工具序列并记录宿主实际请求。真实模型验收仍待可验证的本地路由。所有验收作业均已收集，隔离 DSH 子进程均已报告退出。当前沙箱禁止 `/bin/ps`，因此没有独立的系统进程表复核。
 ## Issue #11 旧快照复核与明确纠正
 
 基准 `ceb06ef`，分支 `issue/11-snapshot-compare`。在普通 `workspace-write` 下使用隔离 headless DSH、独立 profile、工作区和存储。脚本化环回响应器固定合成输入和工具调用，记录真实宿主请求。
@@ -271,7 +313,246 @@
 
 本地 GMD 模型目录返回 HTTP 200，确认 `summarymodel` 由 `ghostmodeldeck` 提供。最小本地推理探测在 15 秒预算内超时，退出 1。本轮停在该探测，隔离宿主的行为证据来自脚本化响应。未回退到在线服务，未调用嵌入服务。
 
-## Issue #19 会话内卡片检索
+## #10 同源独立卡片与会话内原文去重
+
+基准 `ceb06ef`，隔离 DSH `0.3.0-rc.1`，外层 `workspace-write`。脚本化宿主验收使用环回应答和合成数据。批量与压力回归仅在各自的临时测试仓库中初始化 Git。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="independent cards share" test/staging.test.js` 红轮 | 1 | 第二张卡重复写入相同正文，SQLite 文件增加 155,648 B |
+| `node --test --test-name-pattern="independent cards share" test/staging.test.js` 绿轮及 `npm test` | 0 | 35 项通过。155,765 B 的自有展示快照被单卡和阶段卡引用，第二张卡增加 0 B。仅正文变化及不同会话的相同正文均分别增加 155,648 B。重开后验证独立 ID、不同结论、源事件号和逐字回读。原 Session 事件缺失时报错，即使已有相同的自有副本 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-I3qesa`，隔离宿主共 13 次请求。两条 7,340 B 的相同可靠原事件分别替换并保留调用归属，第二卡文件增量 0 B。重开后回读两份正文及两条结论，同工作区的新会话通过两张卡 ID 回读均被拒绝 |
+| `node test/acceptance.js --native --session-reference` | 0 | `.acceptance-LkIKY5`，官方裁剪、插件替换、重开定点回读和保存失败保留原文通过 |
+| `node test/spill-acceptance.js` | 0 | `.acceptance-3fbAJL`，六组成功退出。官方临时文件过期后，原事件和旧 SQLite 预览对照在同一会话重开后均可回读 |
+| `node test/acceptance.js --batch` | 0 | `.acceptance-SX6swF`，两组各 6 次请求，两个任务分别回读 |
+| `node test/acceptance.js --merge-cards` | 0 | `.acceptance-PfyLMY`，共 13 次请求，父卡和子卡重开后可追溯 |
+| `node test/acceptance.js --pressure-check` | 0 | `.acceptance-1VxvMc`，两组各 6 次请求，持续越线期间只在首次越线时提交 |
+| `node test/acceptance.js --real --native` | 1 | `.acceptance-XfTIxU/off`，本地 `gmd/summarymodel` 清单预检通过。关闭组第一条请求返回 HTTP 200，第二条发生 `UND_ERR_SOCKET`，隔离宿主退出 1。启用组尚未启动，未获真实推理对照 |
+
+空间增量为 SQLite 文件大小差，受页分配影响。安装态宿主覆盖可靠 Session 引用路径。需要复制的文本投影由单元夹具模拟，使用真实 SQLite 文件和公开工具入口进行读写。本轮推理只访问本地环回 GMD，脚本化响应器不执行模型推理。
+
+## #15 设置存储占用、归档与删除
+
+前置 `a2397f4`，宿主 `0.3.0-rc.2`，隔离 headless 与 Web profile 均位于工作树内。外层权限为普通 `workspace-write`。
+
+| 命令或操作 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="Settings reports" test/staging.test.js` 红轮 | 1 | 设置路由尚未注册 |
+| `node --test --test-name-pattern="independent cards share" test/staging.test.js` 红轮 | 1 | 设置路由拒绝所有删除，尚未区分缺少确认和已确认请求 |
+| `node --test --test-name-pattern="backfills|in-flight staging" test/staging.test.js` 红轮 | 1 | 旧内联原文误计入卡片字节；在途关闭和归档测试通过 |
+| `npm test` | 0 | 38 项通过。必要快照 155,765 B，同会话第二张卡只增加卡片计量。删除的计量差等于目标贡献，其他会话照常回读。重复删除保持计量；旧内联快照重开和迁移后仍逐字回读 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-FRiy85`，安装、首次进程和重开退出 0。13 次脚本请求，两次回读和两次跨会话拒绝 |
+| `node test/spill-acceptance.js` | 0 | `.acceptance-ORTJgG`，六组和 Spill 重开均成功。外置全文过期后，从官方原事件与自有内联快照分别恢复合成展示预览 |
+| `node test/acceptance.js --native --real` | 0 | `.acceptance-LroKah`，开关各 4 次请求，均由环回 `gmd/summarymodel` 返回 HTTP 200；比较请求输入 Token 为 10,187 → 7,961。路由清单预检确认 `owned_by=ghostmodeldeck` |
+| 隔离 Web 认证路由探针 | 0 | 认证前 HTTP 401，认证后 HTTP 200。公开归档返回成功且计量一致。删除缺少确认返回 HTTP 400，确认后释放 248 B，重复删除释放 0 B |
+| 隔离有窗口 Web 设置操作 | 0 | 「通用设置 → 数据管理」显示纯引用 524 B，其中快照 0 B；展示快照样本显示 2,398 B，其中卡片与引用 391 B、快照 2,007 B。两组归档和取消保持计量，确认后均显示 0 B。最终客户端验证确认警告关联、打开时焦点在取消、取消后返回本行、删除后聚焦刷新 |
+| `node --check index.js`、`node --check client.js`、`node --check test/staging.test.js`、`npm pack --dry-run --ignore-scripts` | 0 | 语法检查和发布清单通过，包含 Client 入口 |
+
+Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过隔离启动链接换取一次测试浏览器登录。报告省略启动令牌、会话 ID 及请求原文。首次探针因绝对路径夹具被识别为同一 Client 包而退出 1，改用独立夹具 package 后通过。初次 Web CLI 帮助探测在准备日常 profile 时被 `workspace-write` 拒绝，后续启动均使用隔离 profile。
+
+存储报告使用自有 SQLite 行的 UTF-8 内容负载，释放后的数据库页可复用。当前插件无全文索引和向量资产，两列为 0。宿主没有公开的永久会话删除事件，设置中的确认动作负责删除插件资料。本轮没有调用嵌入服务。
+
+## Issue #16 手动清理与历史缺失
+
+验收使用普通 `workspace-write`。隔离 headless profile 通过现有 overlay 离线安装 bundle。手动清理轮用环回脚本响应器驱动工具序列，额外加载宿主原生 HTTP 服务。真实推理回归预检模型归属后，仅向本地 `gmd/summarymodel` 发请求。两轮均未调用嵌入服务。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="Settings protects" test/staging.test.js` 红轮 | 1 | 占用接口缺少运行中状态，新增保护断言失败 |
+| `node --test --test-name-pattern="releasing display evidence\|backfills the usage" test/staging.test.js` 红轮 | 1 | 原接口拒绝释放展示原文请求，HTTP 400 |
+| `node --test --test-name-pattern="deleting one historical card" test/staging.test.js` 红轮 | 1 | 原接口无法识别按卡片清理请求，HTTP 400 |
+| 五个变更的 JavaScript 入口执行 `node --check`，随后 `npm test` | 0 | 41 项全部通过。覆盖三种运行保护、旧内联证据、同哈希重新写入、父卡与共享快照，以及逐段回读 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-WSJoeT/on`。31 次脚本请求。未认证 HTTP 401，运行中删除 HTTP 409。释放 67 B 自有快照，保留 567 B 卡片资料。重开同一宿主会话，原文缺失、卡片缺失和宿主历史保留均已核对 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-nzyOYx/on`。安装和重开退出 0，13 次脚本请求，两次逐字回读与两次跨会话拒绝 |
+| `node test/spill-acceptance.js` | 0 | `.acceptance-ph7VrX`，六组隔离宿主和 Spill 重开成功。验证外置全文过期后原事件引用及自有内联快照仍可按原展示恢复 |
+| `node test/acceptance.js --native --real` | 0 | `.acceptance-oh7pGB`。开关各四次请求，八次均由 GMD 环回返回 HTTP 200。比较请求输入 Token 为 10,093 → 7,816 |
+
+手动清理回读夹具在隔离插件库中播种旧格式内联快照。现代去重快照的最后引用回收与父卡不变由公开 Settings 路由和回读工具的定向测试覆盖。清理轮和 Spill 共存轮分别运行。设置页已完成源码 UX 审查、焦点修正与语法检查。
+
+使用测试 Chrome 的 `agent-browser` 有窗口会话，在 `.acceptance-dEiieo/on` 的隔离 Web profile 实际点击设置。证据经过脱敏。
+
+| 可见设置页操作 | 实际结果 |
+| --- | --- |
+| 打开展示快照确认、取消、刷新 | 初始焦点为「取消」，取消后回到「释放展示快照」，刷新完成后焦点回到「刷新」。合成占用保持 177 B |
+| 确认释放展示快照 | 快照从 127 B 降至 0 B，保留 84 B 卡片与引用。反馈与刷新焦点均得到验证 |
+| 输入不存在的卡片 ID，再改成有效 ID | 显示找不到卡片且保留占用。删除一张后剩余卡片占用由 84 B 降至 42 B |
+| 确认删除该会话全部插件数据 | 显示清理成功，报告为 0 B |
+| 直接删除旧内联快照卡 | 首轮显示操作失败，定向 `node --test --test-name-pattern="backfills the usage" test/staging.test.js` 退出 1 并复现 HTTP 500。修正数组类型识别，重启隔离 Web 后复验，卡片及其 58 B 快照均释放，焦点回到「刷新」 |
+
+浏览器最终错误检查无输出。测试标签已关闭，隔离 Web 两次进程均以 SIGTERM 停止，端口核查无监听，测试 Chrome 仍在原端口响应。
+
+## Issue #17 跨水位预警与按序自动释放
+
+验收使用普通 `workspace-write`。单元测试使用合成展示投影，让插件保存自有展示快照以验证原文释放与卡片删除的区别。隔离 DSH 验收安装工作树插件到独立 headless profile，使用脚本化环回响应器和合成探针；真实推理轮只转发到本地 GMD 环回端口，预检确认 `summarymodel` 归属 `ghostmodeldeck`，未调用嵌入服务。设置页新增额度、水位、类别开关与排序、恢复默认和回收报告，已通过 `node --check client.js`；本轮未运行有窗口浏览器交互检查。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="quota defaults\|crossing warnings\|automatic reclaim\|reclaim stages" test/staging.test.js` 红轮 | 1 | 旧插件缺少 Settings 额度路由，新增额度默认与三组回收用例失败 |
+| `npm test` | 0 | 46 项通过。新增覆盖默认 2 GiB 与可调比例、跨线与重启后不重复通知、写入先保存再按实占回收、归档原文→归档剩余资料→非归档 LRU 原文顺序、运行中归档与非归档会话保护、禁用/重排类别及恢复默认 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-5zyNyG`。三段隔离 DSH 各启动退出 0，分别 12/12/4 次脚本请求。默认上限 2147483648，80%/90% 通知各一次且重复检查与重开不追加；运行中会话触发回收时 0 字节释放且卡片回读保留。重开后旧归档会话仅释放一份 255 B 卡片资料并达到目标，运行中的新会话资料保留；自定义顺序与开关持久化，恢复默认生效；宿主重开原会话报告卡片缺失。合成官方会话与 Spill 哨兵文件的内容摘要和 mtime 全程不变 |
+| `node test/quota-acceptance.js --real` | 0 | `.quota-acceptance-ht1rse`。本地 `gmd/summarymodel` 六次请求均为 HTTP 200。模型实际调用暂存和额度探针工具，记录 default 2 GiB 策略，`warning-low`、`warning-high`、`reclaim` 各一次，运行中会话受保护未释放资料 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-xaxE6g/on`。既有手动清理回归通过：未认证 401、运行中删除 409、释放 67 B 自有快照并保留 567 B 卡片资料、重开提示缺失原文/缺失卡片且宿主历史保留 |
+| `node test/acceptance.js --native --real` | 0 | `.acceptance-Zp8abl`。既有真实推理回归开关各 4 次请求均为本地 GMD HTTP 200，比较请求输入 Token 10,328 → 7,861 |
+| `node --check index.js`、`node --check client.js`、`node --check test/staging.test.js`、`node --check test/quota-probe.js`、`node --check test/quota-acceptance.js` | 0 | 入口、设置页与测试脚本语法检查通过 |
+
+**范围与简化。** 自动释放与水位检查只读写插件自有 SQLite 中的 `snapshots`、`snapshot_bodies`、`storage_usage`、`storage_policy`、`storage_state`、`storage_notices` 和 `session_meta`。归档顺序优先读取公开 `workspaceRegistry.archivedSessionIds`，不可用时回退到插件观察到的归档通知顺序；最近使用时间来自插件观察到的会话事件和自有资料写入。运行状态通过公开 `agents` 服务只读查询。隔离脚本构造的官方会话/Spill 哨兵文件未被扫描、删除或续期。真实隔离轮中普通工具结果与展示投影一致，因此记录的是引用资料（卡片字节）；自有展示快照的原文释放由单元测试的投影差异夹具覆盖。简化复核移除了回收函数中未使用的策略参数，复用了既有存储清理、触发器和发布路由。所有验收子进程均已等待退出，后台 HTTP 服务器在脚本 finally 中关闭，无新增后台任务或常驻进程。
+
+## Issue #18 无法降至上限时暂停并自动恢复
+
+验收使用普通 `workspace-write`。单元测试使用合成的多会话夹具构造单次写入超额、全部释放类别关闭和运行中会话受保护三种情况，并覆盖扩额与释放两条恢复路径。隔离 DSH 验收安装工作树插件到独立 headless profile，使用脚本化环回响应器和合成探针，并开启官方 Spill 策略与本地外置后端；真实推理轮预检确认本地 `gmd/summarymodel` 归属 `ghostmodeldeck`，只转发到 GMD 环回端口，未调用嵌入服务。设置页新增暂停提示与暂停/恢复存储通知，已通过 `node --check client.js`；本轮未运行有窗口浏览器交互检查。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="an over-quota write\|protected running data\|storage pause skips" test/staging.test.js` 红轮 | 1 | 旧插件缺少暂停状态与重恢复判定，3 项新增用例失败 |
+| `npm test` | 0 | 50 项通过。新增覆盖单次超额写入保留且后续 `context_staging_stage` 拒绝并保存源事件不变；全类别关闭时暂停提示一次、重复检查与重开不重复；运行中受保护资料阻止释放时暂停，结束后经公开删除路由释放资料自动恢复；阶段 `submit`/`record`、合并提交在暂停时跳过且不移除源材料，扩额后重试同批材料提交成功；压力触发的批量提交在暂停期间保持原位；设置页额度状态初始 `paused=false` |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-prRc0X`。隔离 DSH `expand` 轮 17 次脚本请求、`release` 两轮 5+10 次请求均退出 0。先写卡片再关闭全部释放类别并设置 0.6 比例额度，第二次写入后占用量 522 B 超过 435 B 额度并暂停；超额卡片可读回且源材料保持，官方 Spill 预览含定位符；暂停期间 `context_staging_stage` 返回暂停错误且未保存新卡，原生 `read` 用官方定位符取回被省略标记和截断提示；存储状态查询可用；扩额至 2 GiB 后同进程内继续成功保存第 3 张卡片。释放轮中归档旧会话资料占用释放 258 B 后同进程内恢复并成功保存新卡。两轮合成的官方会话与 Spill 哨兵文件摘要和 mtime 全程不变 |
+| `node test/quota-pause-acceptance.js --real` | 0 | `.quota-pause-acceptance-nlDlNA`。隔离 DSH 经预检的本地 `gmd/summarymodel` 共 13 次请求，全部 HTTP 200；模型实际调用暂存、额度探针与宿主工具，观察到 `paused=true`，超额后拒绝新压缩并保留官方 Spill 预览，扩容后收到 `resumed` 通知并继续保存卡片，共 3 张卡片；官方会话/Spill 哨兵不变 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-nVYCSo`。既有 #17 三段隔离 DSH 回归通过，通知序列与运行中保护行为保持不变，自定义策略持久化、默认恢复与哨兵检查通过 |
+| `node test/quota-acceptance.js --real` | 0 | `.quota-acceptance-5sFvlL`。既有 #17 真实推理回归经本地 `gmd/summarymodel` 6 次请求均为 HTTP 200，通知为 `warning-low`、`warning-high`、`reclaim`，运行中会话资料保留 |
+| `node test/spill-acceptance.js` | 0 | `.acceptance-hEoviG`。既有官方 Spill 六组共存回归通过，首次展示、外置、显式原生读取和过期后插件回读行为不变 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-LkN0Jx/on`。既有手动清理回归通过：未认证 401、运行中删除 409、释放 67 B 自有快照并保留 567 B 卡片资料、重开提示缺失原文/缺失卡片且宿主历史保留 |
+| `node --check index.js`、`node --check client.js`、`node --check test/staging.test.js`、`node --check test/quota-probe.js`、`node --check test/quota-pause-acceptance.js` | 0 | 入口、设置页与测试脚本语法检查通过 |
+
+**范围与简化。** 复用插件既有 SQLite `storage_state` 键值与 `storage_notices` 表，没有新增表、路由或迁移；`checkStorage` 在既有回收后按最终占用超过 `quotaBytes` 进入暂停，占用回到额度内即恢复，状态变化各记录一次 `paused`/`resumed` 通知并在 `GET /api/context-staging/storage/quota` 返回 `paused`。新增压缩拦截集中在 `context_staging_stage`、`context_staging_phase` 的 `submit`/`record`、`context_staging_merge` 的 `submit` 以及压力批量提交入口，均在保存前检查；保存失败仍走原有错误与跳过路径，不改动上下文替换顺序。`context_staging_read`、设置与存储查询、宿主原生展示、外置和读取没有新限制。测试探针只通过插件公开的认证存储删除路由释放隔离会话数据；README 已补充暂停、恢复、状态字段与新验收命令。所有验收子进程均已等待退出，HTTP 服务器在脚本 finally 中关闭，无新增后台任务或常驻进程。
+
+## PR #38 整合 origin/main 复验（issue #11 与 #10/#15–#18）
+
+在现有 PR #38 工作树内解决 `index.js`、`test/acceptance.js`、`test/staging.test.js` 与 `test/EVIDENCE.md` 的合并冲突：保留纠正表与复核工具，同时保留去重快照正文、占用计量、手动清理、跨水位回收与额度暂停。纠正卡写入受额度暂停约束，并在提交后执行额度检查；删除卡片、删除会话与归档卡片回收同时移除对应的纠正关系，释放展示原文保留旧卡与更新提示。
+
+红轮使用仅解决冲突、未加入暂停与关系清理的插件副本 `test/.probe/reconcile-red` 运行新增兼容测试，退出 1：暂停期间纠正写入未被拒绝；删除卡片与会话后 `corrections` 关系未清理，仍剩余 1 行。绿轮为最终合并版本。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="confirmed correction\|manual cleanup removes correction" test/.probe/reconcile-red/staging.test.js` 红轮 | 1 | 3 项中 1 项通过、2 项失败：暂停期间纠正未拒绝；会话清理后纠正关系仍为 1 |
+| `npm test` | 0 | 56 项通过。新增 3 项覆盖：纠正卡复用同会话相同展示正文，`snapshotBytes` 不变而 `cardBytes` 增加；重复确认幂等；旧卡正文与父卡逐字不变并附纠正提示；暂停拒绝新纠正且不写数据，只读复核仍可用，扩额后新纠正成功；释放展示原文后旧卡保留提示、回读与复核明确 `unverified`；删除共享正文的见证卡仍保留纠正证据，删除纠正卡后关系解除、提示消失并回收正文；删除会话后 `corrections` 为 0 |
+| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-EOb0MB/on`。安装与宿主退出 0，13 次脚本请求；观测 `unchanged`、`changed`、`corrected`，确认前回读逐字一致，确认后旧卡附纠正提示，纠正卡可读 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-FWjGDN/on`。重开退出 0，13 次请求；两条 7,340 B 同源原事件分别回读，第二卡文件增量 0 B，两次跨会话拒绝 |
+| `node test/spill-acceptance.js --ranged` | 0 | `.acceptance-4Bwaul`。六组安装与宿主均退出 0；官方临时全文过期后，原事件引用与自有内联快照对照重开均可逐字回读，Spill 探针 `rangedAfterExpiry=true` |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-dPcvhQ`。`expand` 17 次、`release` 5+10 次脚本请求均退出 0；超额暂停、只读回读、同进程扩额恢复与释放资料恢复、通知序列保持 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-DjDF7N`。三段隔离 DSH 各退出 0；默认 2 GiB、跨线通知、归档回收 255 B、恢复默认及哨兵检查保持 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-j5yhac/on`。31 次请求；未认证 401、运行中删除 409、释放 67 B 自有快照、保留 567 B 卡片资料；重开提示缺失原文、缺失卡片且宿主历史保留 |
+| `node --check index.js`、`node --check test/acceptance.js`、`node --check test/staging.test.js`、`node --check client.js` | 0 | 语法检查通过 |
+
+本轮隔离验收全部使用脚本化环回响应器与合成夹具，未调用真实推理或嵌入服务，未修改日常环境。合并冲突由工作树文件解决，未操作 Git 元数据。
+
+## PR #39 整合 origin/main 复验（issue #12 工作区继承与复查开关）
+
+在现有 PR #39 工作树解决 `README.md`、`index.js`、`test/EVIDENCE.md`、`test/acceptance.js` 与 `test/staging.test.js` 的合并冲突：保留 #10 去重快照、#11 复核纠正、#15 存储占用、#16 手动清理、#17 跨水位回收、#18 额度暂停，以及 #12 全局与工作区独立继承、停用清零未执行候选、重开不追溯和按 ID 回读。`apply` 的 `resolveSettings` 与快照/配额/设置路由共存，停用与归档继续释放会话状态，压力批量提交同时检查插件是否已卸载。
+
+复查纠正卡写入补上用户开关约束：`context_staging_review` 的只读复核与 `context_staging_read` 在关闭压缩后仍可用；带 `correction` 的写入在停用或工作区覆盖停用时明确返回 `Context staging is disabled`，在途执行在插件停用后也不再写入。额度暂停继续返回暂停原因，手动清理释放展示原文后继续返回 `unverified` 且不写数据。
+
+红轮为临时移除上述两处开关判断的版本，绿轮为最终合并版本。
+
+| 命令或操作 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern='disabling workspace compression rejects\|in-flight correction cannot' test/staging.test.js` 红轮 | 1 | 2 项全部失败：工作区停用时纠正未被拒绝（Missing expected rejection）；在途纠正返回 `database is not open` 而非停用原因 |
+| 同上绿轮 | 0 | 2 项全部通过。工作区停用后同 ID 原文逐字回读、显式复核可用、纠正写入被拒绝且占用与旧卡不变；重新开启后可纠正；在途停用拒绝写入；暂停返回 `/paused/i`，手动清理缺失原文返回 `unverified` |
+| `npm test` | 0 | 62 项全部通过，包含安装态注册、工作区覆盖继承、停用回读、去重、复核纠正、清理与额度暂停回归 |
+| `node test/acceptance.js --native --workspace-lifecycle` | 0 | `.acceptance-70GYcd`。关闭对照 4 请求，工作区开启组 10 请求；停用重开 4 请求、重新开启重开 2 请求，安装与宿主均退出 0；同会话同 ID 回读一致，展示摘要 `6d9645221045211467b10c3ca7ab8b44ce2cf454f90c4eb42541cd9c70dfdfb8`，重开不追溯历史输出 |
+| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-r4Y02b/on`。13 次脚本请求，观测 `unchanged`、`changed`、`corrected`，旧卡回读逐字一致并附纠正提示 |
+| `node test/acceptance.js --batch` | 0 | `.acceptance-6CseZ7`。两组各 6 次请求，比较请求消息字节 58,573 → 41,939 |
+| `node test/acceptance.js --auto-stage` | 0 | `.acceptance-E421Sf`。两组各 5 次请求并成功重开，比较请求消息字节 49,382 → 40,842 |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-AqI2fJ`。`expand` 17 次、`release` 5+10 次脚本请求；超额暂停、暂停期回读、扩额与释放后同进程恢复，通知序列 `paused`/`resumed` 保持 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-vQ41G9`。三段隔离 DSH 分别 12/12/4 次请求；默认 2 GiB、跨线通知、归档回收 255 B、自定义顺序持久化与恢复默认，官方哨兵未变 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-mq2RJ2/on`。31 次请求；未认证 HTTP 401、运行中删除 HTTP 409、释放 67 B 自有快照并保留 567 B 卡片资料，重开核对原文缺失、卡片缺失与宿主历史保留 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-risX60/on`。13 次请求，两条 7,340 B 同源原事件分别回读，第二卡文件增量 0 B，两次跨会话拒绝 |
+| `node test/spill-acceptance.js` | 0 | `.acceptance-rT4Qj7`。六组隔离安装与宿主均退出 0，官方 Spill 与插件回读共存路径保持 |
+| `node test/acceptance.js --native --native-handoff` | 0 | `.acceptance-26Hknj`。关闭组 6 请求、开启组 9 请求并成功重开，官方裁剪/摘要后回读保持 |
+| `node --check index.js`、`node --check client.js`、`node --check test/acceptance.js`、`node --check test/staging.test.js` | 0 | 语法检查通过 |
+
+本轮隔离回归全部使用脚本化环回响应器与合成夹具，未调用真实推理或嵌入服务，未修改日常环境。真实模型对照本轮未重跑；关闭压缩后的纠正写入与显式查询/回读由公开工具入口与隔离 SQLite 夹具核对。合并冲突仅通过工作树文件解决，未操作 Git 元数据、未提交推送。
+
+## PR #40 整合 origin/main 复验（#13 安全取消）
+
+在 issue/13-safe-cancel 工作树解决 README.md、index.js、test/EVIDENCE.md、test/acceptance.js、test/fixture.js 与 test/staging.test.js 的合并冲突，整合 origin/main 的去重快照、旧快照复核与纠正、存储占用、手动清理、跨水位回收、额度暂停和工作区生命周期。保留 #13 的提交前检查、异步保存后让出宿主并复核、已保存证据复用及普通消息/停止/停用/归档取消。重试沿用快照主键，持久化记录只更新替换位置，保留主线的去重正文与释放标记；删除卡片或会话时同步释放会话内暂存状态，避免迟到重试重新创建已清理资料。仅修改工作树文件，未操作 Git 元数据、未提交推送。
+
+| 命令或操作 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `npm test` | 0 | 72 项全部通过（含新增 4 项合并回归），安装态注册、工作区继承、去重、清理、额度暂停与安全取消共同通过 |
+| 新增回归红轮：临时关闭已保存记录保留及批次让出后的提交前复核 | 1 | 3 项新增回归失败（late retry after evidence cleanup、canceled batch retry、archiving a saved batch），证明测试能检出复活证据、重复写入和归档后误提交 |
+| 新增回归绿轮：`node --test --test-name-pattern='late retry after evidence cleanup|canceled batch retry reuses|archiving a saved batch cancels' test/staging.test.js` | 0 | 3 项通过。释放展示原文后的迟到重试保留缺失标记且不重建正文；取消批次重试复用同 ID 与单个去重正文，占用字节不变；归档时已保存批次不提交，额度回收后无残留正文 |
+| 卡片清理红轮：临时仅在删除整个会话时释放状态 | 1 | `late retry after deleting a saved card cannot recreate its evidence` 报 `Missing expected rejection`，重试重建了已删除卡片及自有快照正文 |
+| 卡片清理绿轮：同一测试 | 0 | 删除卡片后释放会话暂存状态，迟到重试被拒绝，快照与正文计数均为 0，占用为 0 |
+| `node test/acceptance.js --safe-cancel` | 0 | `.acceptance-6Uuwrr/on`。6 条出站请求；快照前 0 张归档、0 次替换，保存后 1 张归档、0 次替换，重试提交后 1 张归档、1 次替换；源工具累计执行 1 次，回读 SHA-256 `6d9645221045211467b10c3ca7ab8b44ce2cf454f90c4eb42541cd9c70dfdfb8` |
+| `node test/acceptance.js --safe-cancel-stop` | 0 | `.acceptance-cBo8kZ/on`。6 条出站请求，停止后原文继续出站，随后重试只替换一次，源工具执行一次，回读摘要相同 |
+| `node test/acceptance.js --safe-cancel-prune` | 0 | `.acceptance-1P5Pru/on`。5 条出站请求，插件保存后官方裁剪优先替换 1 次，插件不覆盖官方预览，已保存归档按 ID 可读 |
+| `node test/acceptance.js --native --workspace-lifecycle` | 0 | `.acceptance-5CWSDF`。关闭对照 4 请求，工作区开启组 10 请求；停用重开 4 请求、重新开启重开 2 请求，同会话同 ID 回读一致，重开不追溯历史输出 |
+| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-KOs4wq/on`。13 条脚本请求，`unchanged`、`changed`、`corrected` 全部保持，旧卡逐字回读并附纠正提示 |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-P18rDv`。`expand` 17 次、`release` 5+10 次脚本请求；超额暂停、只读回读、扩额与释放资料后同进程恢复，通知序列保持 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-k8RsNe/on`。31 次请求；未认证 401、运行中删除 409、释放 67 B 自有快照、保留 567 B 卡片资料，重开提示缺失原文与缺失卡片且宿主历史保留 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-mqpVJm/on`。13 次请求，两条 7,340 B 同源结果分别回读，第二卡文件增量 0 B，两次跨会话拒绝 |
+| `node --check index.js`、`node --check client.js`、`node --check test/acceptance.js`、`node --check test/staging.test.js` | 0 | 语法检查通过 |
+
+本轮验收全部使用脚本化环回响应器、合成夹具与隔离 headless DSH，未调用真实推理或嵌入服务，未修改日常环境。真实模型 `--real` 对照本轮未重跑；本地推理与嵌入路由可用性未验证。
+
+### 保存后取消的存储水位检查补丁
+
+复核发现单卡、批次和父卡在保存成功并让出宿主后，如因新消息、停止或表面变化取消提前返回，未执行保存后的水位检查，80%/90%/95% 通知与自动回收可能遗漏。已在三处取消分支同步执行 `runStorageCheck()`，并为 `runStorageCheck`/`checkStorage` 增加卸载保护（`!active` 时不访问数据库）；成功路径保持最终复核后直接同步 `append`，再执行检查，不在最终复核与 `append` 之间新增异步空隙。
+
+| 命令或操作 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| 新增三处取消水位回归红轮：`canceling a saved single card`、`canceling a saved batch`、`canceling a saved merge parent` | 1 | 3 项全部失败：实际通知均为 `[]`，期望分别为 `warning-low/warning-high`、含 `reclaim`、`warning-low/warning-high`，复现取消后漏掉水位检查 |
+| 同一三项回归绿轮 | 0 | 3 项通过。单卡取消跨 80/90 发出两类提醒且无回收，卡片与已保存展示原文仍可读；批次取消跨 95 触发回收尝试并记录 `reclaim`，运行中会话证据受保护、无回收动作、无暂停；父卡取消跨 80/90 发出提醒，父卡可读且子卡证据保留 |
+| `npm test` | 0 | 75 项全部通过（新增 3 项水位回归），既有 72 项回归无退化 |
+| `node test/acceptance.js --safe-cancel` | 0 | `.acceptance-T09StB/on`。6 条请求；源工具 1 次，保存后取消不替换，重试只替换 1 次，回读 7,340 B 摘要 `6d9645221045211467b10c3ca7ab8b44ce2cf454f90c4eb42541cd9c70dfdfb8` |
+| `node test/acceptance.js --safe-cancel-stop` | 0 | `.acceptance-e6ej6G/on`。6 条请求；停止后原文继续，重试替换 1 次，源工具 1 次，回读摘要相同 |
+| `node test/acceptance.js --safe-cancel-prune` | 0 | `.acceptance-1Y1Hvk/on`。5 条请求；原生裁剪优先 1 次，插件不覆盖官方预览，归档按 ID 可读 |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-2IGUYg`。`expand`/`release` 脚本请求均退出 0；超额暂停、回读、扩额与释放恢复、通知序列保持 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-KrpLWb`。三段隔离进程退出 0；默认额度、跨线通知、归档回收 255 B、运行会话保留、自定义顺序与恢复默认、官方哨兵不变 |
+
+补丁后复跑全部使用脚本化环回响应器、合成夹具与隔离 headless DSH，未调用真实推理或嵌入服务，未修改日常环境；未操作 Git 元数据、未暂存、未提交推送。
+
+## Issue #14 崩溃后按在途记录恢复
+
+隔离 DSH `0.3.0-rc.2`、Node `24.22.3`，普通 `workspace-write`。验收仅在临时安装包副本加入故障点。四组首进程均收到 `SIGKILL`，离线安装和同一会话重开均退出 `0`。脚本化轮使用环回应答。真实轮核验 GMD 模型清单，只转发到 `127.0.0.1:54841/v1` 的 `summarymodel`，拒绝重定向。未调用嵌入服务。
+
+| 命令 | 退出码 | 观察 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern "reopen distinguishes" test/staging.test.js` | 1 | 红轮缺少「未提交」状态 |
+| `npm test` | 0 | 41 项通过。新增测试约束恢复只读预计的单事件范围，并核对结果不明时可直接读出必要的展示快照 |
+| `node test/spill-acceptance.js --crash-recovery` | 0 | `.acceptance-gdpMTp`。四组实际请求数为 3、5、5、5，重开时分别保留原预览、保留原预览、保留卡片、保留原预览 |
+| `node test/spill-acceptance.js --crash-recovery --real` | 0 | 最终轮 `.acceptance-fQMMPX`。真实 GMD 请求数为 3、4、4、4，15 次全部 HTTP 200 |
+| `node test/spill-acceptance.js --ranged` | 0 | `.acceptance-1UksT3`。初次外置、显式读取、过期后回读以及插件存储不可用时保留原生展示均通过 |
+| `node test/acceptance.js --safe-cancel --real` | 0 | `.acceptance-hvVj1V`。6 次本地 HTTP 200，回读逐字一致 |
+| `node test/acceptance.js --safe-cancel-prune`、`--batch`、`--merge-cards`、`--native --session-reference --history=10000` | 0 | 官方裁剪让行、阶段批次、合并以及 10,000 条额外日志下的既有定点回读回归通过 |
+| `node --check index.js`、`node --check test/staging.test.js`、`node --check test/spill-acceptance.js` | 0 | 入口及验收脚本语法通过 |
+
+写入中断的 SQLite 事务回滚，留存零条快照及零条在途登记。保存后未替换的快照登记为未提交。替换已由宿主刷盘的卡片继续出现在重开后的真实请求里，插件补记完成。定点读取不可用的样本登记为结果不明。三个已保存样本都能按原 ID 逐字取回当时展示的 1,934–1,935 字节官方预览。四组的官方外置文件在重开前删除，重开结束均为 `ENOENT`。合成源工具和提交工具各只执行一次。
+
+简化核查沿用既有快照 ID、预计替换序号和公开的 `session/created`、`Session.readEvents`、`sessions.flush`。新增登记仅用于在快照事务完成与宿主刷盘之间可靠定位候选。定点核对针对本次替换；原有快照按 ID 回读。早期真实轮在替换已持久化组因模型省略 `view` 参数导致断言退出 `1`，后续通过明确写出两次回读的 JSON 参数完成验收。
+
+驱动记录四组首进程和重开进程均已退出，后台验收任务均已完成。补充的系统进程枚举在 `workspace-write` 下返回 `EPERM`，退出 `1`。
+
+
+## PR #41 整合 origin/main 复验（issue #14 崩溃恢复）
+
+在现有 PR #41 工作树内解决 `index.js`、`test/staging.test.js`、`test/spill-acceptance.js` 与 `test/EVIDENCE.md` 的合并冲突：保留 #13 的三处保存后取消水位检查、批次/单卡/父卡取消重试复用与卸载保护，保留 #15–#18 的额度计量、暂停与手动清理、#11/#10 的纠正与去重快照、#12 的工作区继承与停用回读，同时接入 #14 的 `submissions` 在途登记、`session/created` 定点重开与一次性恢复提示。修复了主线合并后 `const decision` 无法追加恢复提示的真实错误，并为纠正写入排除在途登记、为卡片/会话删除与归档卡片回收同步清理在途行。仅修改工作树文件，未操作 Git 元数据、未暂存、未提交推送。
+
+隔离 DSH `0.3.0-rc.2`、Node `24.22.3`，普通 `workspace-write`。脚本化轮使用环回响应器与合成夹具；真实轮只使用预检通过的本地 `gmd/summarymodel`（`127.0.0.1:54841/v1`，拒绝重定向），未调用嵌入服务，未更改日常环境。
+
+| 命令或操作 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node test/spill-acceptance.js --crash-recovery`（首次合并后） | 1 | `.acceptance-MfyQVx/snapshot-saved`。重开进程退出 1，提示 `Assignment to constant variable.`；恢复提示写入了 `const decision`，说明真实宿主暴露了单元测试未覆盖的提示分支。 |
+| 修复 `let decision` 后再次运行同一命令 | 0 | `.acceptance-XSIDo2`。四组首进程均为 `SIGKILL`，重开进程均退出 0；随后复跑最终轮 `.acceptance-L6Wmnq` |
+| 新增回归红轮探针 `test/.probe/red-correction` 与 `red-cleanup`：`node --test --test-name-pattern='correction writes skip' .../test/staging.test.js` | 1 / 1 | 前者在纠正写入后 `submissions` 仍为 1（`1 !== 0`）；后者手动删除卡片后残留 1 条 `unsubmitted` 在途行。两项新增回归能检出纠正误登记与清理遗漏 |
+| 同一回归绿轮与 `npm test` | 0 | 78 项全部通过。新增覆盖纠正写入不产生在途行、手动删卡/删会话与归档卡片回收清理在途行、阶段卡与父卡在途登记在重开后按卡内文字定点结算、恢复提示只出现一次、不重放或扫描 |
+| `node test/spill-acceptance.js --crash-recovery`（最终轮） | 0 | `.acceptance-L6Wmnq`。四组脚本实际请求数 3、5、5、5；预览字节 1,934、1,934、1,935、1,935，四组外置文件删除后均为 `ENOENT`，三组保存样本可按原 ID 读回展示文本；快照写入组无快照/在途行，保存后未替换组为重开提示，替换持久化组恢复为真实卡片，结果不明组保留未知状态 |
+| `node test/spill-acceptance.js --crash-recovery --real` | 0 | `.acceptance-s0YjWs`。四组真实 GMD 请求数为 3、4、4、4，共 15 次全部 HTTP 200；四组首进程均 `SIGKILL`，重开进程均退出 0 |
+| `node test/acceptance.js --safe-cancel` | 0 | `.acceptance-wxXRa9/on`。6 次请求；快照前 0 归档/0 替换，保存后 1 归档/0 替换，重试提交后 1 归档/1 替换；源工具执行 1 次，回读 7,340 B 摘要 `6d9645221045211467b10c3ca7ab8b44ce2cf454f90c4eb42541cd9c70dfdfb8` |
+| `node test/acceptance.js --safe-cancel-prune` | 0 | `.acceptance-5JvcSF/on`。5 次请求；官方裁剪优先替换 1 次，插件不覆盖官方预览，归档按 ID 可读 |
+| `node test/acceptance.js --safe-cancel-stop` | 0 | `.acceptance-a981TX/on`。6 次请求；停止后原文继续出站，重试只替换 1 次，源工具执行 1 次，回读摘要一致 |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-5WAnnj`。`expand` 17 次、`release` 5+10 次脚本请求；超额暂停、只读回读、扩额与释放资料后同进程恢复，通知序列 `warning-low`,`warning-high`,`reclaim`,`paused`,`resumed` 保持 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-TvseZd`。三段隔离 DSH 分别 12/12/4 次请求；默认 2 GiB、跨线通知、归档回收 255 B、运行中保护、自定义顺序与恢复默认、官方哨兵不变 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-J4GyHT/on`。31 次请求；未认证 401、运行中删除 409、释放 67 B 自有快照并保留 567 B 卡片资料，重开核对原文/卡片缺失与宿主历史保留 |
+| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-4yuekf/on`。13 次请求；`unchanged`、`changed`、`corrected` 全部保持，旧卡逐字回读并附纠正提示 |
+| `node test/acceptance.js --native --workspace-lifecycle` | 0 | `.acceptance-aSJljC`。关闭对照 4 请求，工作区开启组 10 请求（停用重开 4、重新开启 2）；同一会话回读一致，展示摘要相同，重开不追溯历史输出 |
+| `node test/spill-acceptance.js --ranged` | 0 | `.acceptance-H7Kh3N`。六组 Spill 共存与重开通过，官方临时文件过期后原事件引用与自有内联快照均可逐字回读，显式复核返回 `unverified` |
+| `node test/acceptance.js --batch`、`node test/acceptance.js --merge-cards` | 0 | `.acceptance-GYZm36`、`.acceptance-idwZc5/on`。批次 6 次请求与合并 13 次请求回归通过，重开与逐字回读保持 |
+| `node --check index.js`、`node --check test/staging.test.js`、`node --check test/spill-acceptance.js` | 0 | 入口与验收脚本语法通过 |
+
+**范围与简化。** `submissions` 仅引用既有快照主键并随快照保存事务提交；纠正卡写入复用 `save(..., false)`，不参与上下文替换登记。恢复只读取本次在途记录列出的单事件序号并调用 `Session.readEvents`/`deriveEventMessage` 定点核对，不扫描官方历史、不重建官方文件、不调用 `append`；`sessions.flush` 确认宿主刷盘后才删除登记，未确认或取消保留证据并标记未提交/结果不明。删除卡片、删除会话与归档卡片回收同步移除非在途行，保留 #13 的迟到重试与卸载保护。本轮真实推理仅用于崩溃恢复验收，其他验收为脚本化环回；未重新运行配额暂停、清理或工作区的真实模型轮。
+
+## Issue #19 会话内卡片检索（合并前分支记录）
 
 分支 `issue/19-fts-search`，工作树已合并 `#5` 合并卡片与 `#11` 快照复核。全部验证在普通 `workspace-write` 下使用工作树内隔离 headless profile、独立 home/工作区和合成夹具；未改动日常 Station。实际安装的 DSH 为 `0.3.0-rc.2`，按负责人确认把 `engines.dsh` 更新为 `0.3.0-rc.1 || 0.3.0-rc.2`，未使用 `allow-version` 绕过。
 
@@ -293,21 +574,102 @@
 
 本地 GMD 清单 `GET http://127.0.0.1:54841/v1/models` 返回 HTTP 200，仅列出 `embeddinggemma-2-f16`，没有 `gmd/summarymodel`。因此本轮不运行任何真实模型推理实测（包括 `--real` 对照），未回退在线模型，未调用嵌入服务；以上外部行为证据均来自隔离 DSH 的脚本化环回响应器。
 
-## Issue #20 本地向量与全文混合命中
+## 整合 origin/main 后的检索复核（当前工作树）
 
-分支 `issue/20-hybrid-search`，基于已合并 #19/#11 的 `4cc12e1`。全部验证在普通 `workspace-write` 下运行，数据为合成夹具；隔离 headless profile、独立 home、工作区与 SQLite 存储，未改动日常 Station。推理请求使用本地脚本化环回响应器，嵌入请求走本地记录代理并只转发到已先验证的本地 GMD `embeddinggemma-2-f16`（768 维），未回退在线服务。
+工作树 `DSH-Context-Staging/19-fts-search`，分支 `issue/19-fts-search`。仅在工作树内解析 `README.md`、`index.js`、`test/acceptance.js`、`test/staging.test.js`、`test/EVIDENCE.md` 的合并冲突并补回归；未执行 `git add/commit/push` 或修改 Git 元数据。已自动合并的 `package.json`（保留 `engines.dsh: 0.3.0-rc.1 || 0.3.0-rc.2`）、`cordis.patch.yml`、`client.js`、`test/fixture.js`、清理/额度/Spill 辅助文件与 `origin/main` 一致。隔离 headless profile、夹具和临时 home 均在 `test/` 忽略目录内；未改动日常 Station profile。
+
+检索实现沿用插件自有 SQLite 的 `card_index` 与 FTS5 `card_fts`，只按 `session_id` 查询和修复当前会话插件卡片。新增的增量计量在 `storage_usage.index_bytes` 记录卡片索引行与分词文本的 UTF-8 内容字节；触发器和一次性旧库回填随卡片写入、重试、删除、证据释放、会话清理和额度回收同步；展示原文的纯引用（`snapshotHash`）不复制原文、不计原文。冻结的旧卡没有可信创建时间时 `created_at` 为 NULL，结果省略 `createdAt`，时间筛选跳过；旧的 `#19` 预合并 `card_index` schema 会从 `snapshots` 重建而不继承伪造时间。检索查询与 `card_index` JOIN `snapshots`，清理后不会召回已删除正文；删除卡片会移除索引行、修正其他索引行的 `refs`/`corrects` 并清理纠正关系。
 
 | 命令 | 退出码 | 脱敏证据 |
 | --- | ---: | --- |
-| `node --test --test-name-pattern='hybrid search|missing configuration|non-local embedding|offline or failing|slow embedding|only new reduced' test/staging.test.js` 红轮 | 1 | 6 项失败：混合查询仍为 `fts`，回执缺少向量标注，旧卡缺少目标混合行为 |
-| 同一定向命令绿轮 | 0 | 6 项通过。此后新增阶段卡事务嵌入整理测试，完整套件共 49 项 |
-| `npm_config_cache=/tmp/dsh20-npm-cache npm test` | 0 | 49 项全部通过。覆盖 sqlite-vec v0.1.9 实际加载（原始连接加载扩展后 `vec_version()` 与 `card_vectors` 行数）、RRF 融合使双路命中优先、同义改写仅语义命中且会话隔离、配置缺失/扩展加载失败/服务离线/HTTP 503/慢请求超时均回退 `fts`、超时期间暂存不等待、仅新增卡片精简文本被嵌入且旧卡不补齐、阶段卡事务内仅嵌入精简文本、原始输出与引用不进入嵌入请求、非回环地址被拒绝且不发起请求 |
-| `node test/acceptance.js --native --hybrid` | 0 | `.acceptance-Wti9Az`。安装与宿主均退出 0，四组各 8 次脚本化宿主请求。本地组先核对 GMD 模型清单及嵌入探针（768 个有限值），关键词查询与同义改写查询均为 `hybrid`，`vector.status=used`、`backend=sqlite-vec`、`model=embeddinggemma-2-f16`、`dimensions=768`，同义改写首位命中温度卡片；记录到恰好 5 个嵌入输入（两张新增卡片精简文本、三个查询），原始夹具输出未出现在嵌入请求中。离线、缺少配置、扩展加载失败三组均返回 `fts` 并保留关键词命中；同义查询无全文命中时返回 0 条；缺少配置与扩展加载失败组未向嵌入代理发送任何请求 |
-| `node test/acceptance.js --native --search` | 0 | `.acceptance-QQrnn0`。既有 18 次脚本化宿主请求检索验收回归通过；未配置嵌入时回执标注 `disabled`，原中文关键词、精确 ID、筛选、去重、路径与预算行为不变 |
-| `node test/acceptance.js --native` | 0 | `.acceptance-IFEnFw`。关闭/开启/保存失败三组各 4 次请求，安装与宿主均退出 0 |
-| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-httHv9`。13 次请求观测 `unchanged`、`changed`、`corrected`，历史回读与纠正提示回归通过 |
+| `npm test` | 0 | 90 项通过（83 项双方原有回归 + 5 项原 #19 检索用例 + 5 项本次整合新增/迁移用例？实际合计 90）。包含中文/ID/筛选/去重路径/双预算分页/索引损坏回退、纠正与删除后同步、归档卡片回收移除索引、证据释放保留索引与卡片、`indexBytes` 增量计量与纯引用、旧卡未知时间、历史预合并索引迁移、中断重试单条索引与 `createdAt` 保持、额度暂停时检索与回读。 |
+| 红轮：`node --test --test-name-pattern='search index synchronizes|automatic reclaim removes archived card index|legacy cards without|search metering counts|existing storage usage migrates' test/.probe/reconcile-red/test/staging.test.js` | 1 | 5 项新增整合用例全部失败（0 pass / 5 fail）。预修复探针移除了删除与回收路径的索引清理、让旧卡回填使用 `Date.now()`、并在占用报表忽略 `index_bytes`。 |
+| 绿轮：同一 `--test-name-pattern` 对当前 `test/staging.test.js` | 0 | 5 项全部通过（5 pass / 0 fail）。 |
+| `node test/acceptance.js --native --search` | 0 | `.acceptance-USBm5Y/on`。18 次脚本化隔离宿主请求，安装/宿主退出 0；中文关键词、精确 ID、纠正筛选、跨层去重、父到子归属路径、第二页 `total=2 returned=1`、温度回执 `396/1000` Token、检索后按 ID 回读子卡与原始展示通过。 |
+| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-jOPXua/on`。13 次请求，安装/宿主退出 0；`unchanged`/`changed`/`corrected`、历史逐字回读与纠正提示通过。 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-DjegwO/on`。31 次请求，安装/重开/宿主退出 0；未认证 401、运行中 409、释放 67 B 展示快照并保留 567 B 卡片资料、重开提示缺失原文/缺失卡片且宿主历史保留。 |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-8sPKWv`。`expand` 17 次、`release` 5+10 次脚本请求，所有宿主退出 0；超额暂停后保留卡片、官方 Spill 预览可读、扩容同进程恢复写卡；释放轮归档资料释放 514 B（含索引字节）后同进程恢复。 |
+| `node test/spill-acceptance.js --crash-recovery` | 0 | `.acceptance-FTQ2El/snapshot-write` 等四组。每组注入 SIGKILL 隔离 stdout 进程后，同会话 reopened 退出 0；`snapshot-write` 恢复 `recovered=false`，`snapshot-saved`、`replacement-durable`、`outcome-unknown` 均 `recovered=true` 且过期预览可回读。 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-DZJPBY`。三段隔离 DSH 12/12/4 次请求均退出 0；默认 2 GiB 策略、80%/90% 通知去重、运行中会话保护、归档回收（释放 499 B，含索引字节）、自定义顺序持久化与恢复默认、官方哨兵文件不变均通过。 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-tqBiYY/on`。13 次请求，安装/重开退出 0；两条 7,340 B 同源展示各自回读，第二次文件页增量 0 B，两次跨会话回读拒绝。 |
+| `node test/acceptance.js --native` | 0 | `.acceptance-egIf6I/off`、`/on`、`/save-failure` 各 4 次请求，三组安装/宿主退出 0。 |
+| 语法检查：`node --check index.js`、`client.js`、`test/staging.test.js`、`test/acceptance.js`、`test/fixture.js`、`test/cleanup-acceptance.js`、`test/quota-acceptance.js`、`test/quota-pause-acceptance.js`、`test/spill-acceptance.js` | 0 | 全部语法通过。 |
 
-混合检索只接受回环嵌入地址，拒绝重定向，不自动启动模型或读取外部记忆库。仅新增卡片的任务、结论和继承事实组成精简文本送本地嵌入；不发送原始工具输出、历史快照或外置引用，也不解析引用加载文件。全文与本地向量按 RRF（常数 60）融合，沿用归属路径深浅进行跨层去重；缺配置标注 `vector.status=disabled`，扩展/服务失败标注 `unavailable` 与原因并保持全文查询。sqlite-vec 声明为可选依赖 0.1.9，扩展不可用时插件仍可安装与运行。验收结束后无残留测试服务进程；本地 GMD 的既有服务未启动、停止或修改。
+以上脚本验收与红绿测试均在最终源码（含外部删表后重建索引触发器、重置并重新累计索引字节的收尾）上复跑；`index failure` 用例同时核对外部删去 `card_index` 后重建的 `indexBytes` 与占用总额和删前一致。
+
+本地模型路由只读探测：`GET http://127.0.0.1:54841/v1/models` 返回 HTTP 200，列出 `swift-qwen4-35b-a3b-gsq-rco-iq3-s,summarymodel,embeddinggemma-2-f16`。尝试 `node test/acceptance.js --native --real` 时，隔离安装完成但在代理调用 120 秒等待预算内未返回，无请求/退出产物，进程已随调用终止；本轮不声称真实推理验收通过，未回退任何在线服务，未调用嵌入服务。以上隔离 DSH 外部行为证据均来自本地脚本化环回响应器；基础 `#19` 分支的早期运行记录另见上节。
+
+## 按需索引读取与预算边界复核（续）
+
+对象：`index.js`、`README.md`、`test/staging.test.js`。仍只编辑本工作树，未改 Git 元数据，未重试本地真实推理或调用在线/嵌入服务。
+
+- `syncSearchIndex` 改为集合查询：分别只取孤立索引行、缺失索引行和 FTS 缺失/不一致行；健康重开不拉取全部 `snapshots.content`、不逐卡查询/重写 FTS。缺失或损坏时只读取需要回填/修复的行。
+- 检索命中后不再读取整会话 `card_index.*`。命中行直接构造元数据，父路径用 `json_each(card_index.refs)` 按需查父卡，子卡列表只校验已有 ID，纠正关系只查命中卡及沿路径需要的纠正卡；去重家族由命中的向上闭包合并，不再构造全表邻接图。
+- 预算循环在首条结果无法装入时抛出明确错误 `Search token budget … is too small to return the first result`，不返回 `hasMore: true` 且 `nextOffset` 不变的游标，不跳过首条；部分结果能装入时仍返回前进的 `nextOffset`。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `npm test` | 0 | 93 项全部通过（原 90 项回归 + 3 项新增定向用例）。 |
+| 红轮：`node --test --test-name-pattern='healthy reopen exact ID\|index repair fetches only missing\|token budget too small for the first' test/.probe/lazy-red/test/staging.test.js` | 1 | 0 pass / 3 fail。探针沿用修改前旧实现：精确 ID 在 14 卡会话一次读出 14 行；修复一个缺失索引却读取 8 份快照正文；首条预算不足时返回 `{"budget":251,"returned":0,"hasMore":true,"nextOffset":0,"truncatedByTokens":true}`。 |
+| 绿轮：同一 `--test-name-pattern` 对当前 `test/staging.test.js` | 0 | 3 pass / 0 fail：14 卡会话精确 ID 与关键词仅读取命中/必要父子纠正关系；补一个缺失索引只读取 1 份快照正文且 FTS 不再逐行检查；首条装不下时两次调用均明确报错，提高预算后逐项返回全部 3 条，无跳过。 |
+| `node test/acceptance.js --native --search` | 0 | `.acceptance-6FVDhe/on`。18 次脚本化隔离请求，安装/宿主退出 0；中文关键词、精确 ID、纠正筛选、跨层去重、路径、分页 `[2,1]` 与 Token `[396,1000]` 通过。 |
+| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-I7ioip/on`。13 次请求，`unchanged`/`changed`/`corrected` 与历史回读通过。 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-IkPKsr/on`。31 次请求，401/409、释放 67 B 快照并保留 567 B 卡片资料、重开缺失提示通过。 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-naVXws`。三段隔离宿主 12/12/4 请求；归档自动回收 `freedBytes=499`（含索引字节）、恢复默认与哨兵不变通过。 |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-SjSqTV`。`expand` 17 次、`release` 5+10 次请求；暂停期间读回与官方 Spill 预览保留，扩容与释放（`releasedBytes=514`，含索引）后同进程恢复。 |
+| `node --check index.js` | 0 | 语法通过。 |
+
+以上隔离 DSH 证据均为本地脚本化环回响应器；未重试失败的本地 `--real` 轮。
+
+## 整合 origin/main 后的混合检索复核（#20 工作树）
+
+工作树 `DSH-Context-Staging/20-hybrid-search`，分支 `issue/20-hybrid-search`。仅在现有 PR #47 工作树解析 `.gitignore`、`README.md`、`index.js`、`package.json`、`test/EVIDENCE.md`、`test/acceptance.js`、`test/staging.test.js` 冲突并补回归；未执行 `git add/commit/push` 或修改 Git 元数据。已自动合并的 `client.js`、`cordis.patch.yml`、`test/fixture.js`、清理/额度/Spill 辅助文件保持主线内容；保留双方测试与 `engines.dsh: 0.3.0-rc.1 || 0.3.0-rc.2`。所有运行都在工作树内隔离 headless profile、独立 home/工作区和合成夹具中完成，未改动日常 Station。
+
+实现沿用主线按需检索、旧卡未知时间、首项预算防卡页与 #15–18 增量存储计量/回收，将 #20 本地向量接入：
+
+- 仅新增卡片通过 `save` 的 `indexRecord(..., { embed: true })` 请求本地回环嵌入；旧卡重建/回填不嵌入，只发送 `task + conclusion + carry` 精简文本，不发送原始输出、保留片段、历史快照或外置引用，不解析外置文件。查询向量只发送当前查询文本。
+- 仍只接受回环 HTTP(S) 基址，拒绝重定向/凭据/非本地地址；缺少配置为 `disabled`，扩展加载失败、服务离线、超时或返回错误为 `unavailable` 并保留纯全文（索引损坏时降级扫描），不自动启动模型、不读取外部记忆库、不回退在线。
+- `sqlite-vec` 实际加载并创建 `card_vectors`；`card_embedding_map` 记录卡片 rowid、会话、模型、维度和精简文本摘要。`storage_usage.vector_bytes` 由 `card_embedding_map` 触发器增量维护，旧库迁移回填；占用报表/总额、额度回收和删除路径都计入 `vectorBytes`。
+- 删除卡片/会话、归档卡片回收、索引孤立行修复与重建同步删除 `card_embedding_map` 和 `card_vectors` 对应行，并取消该卡片/会话的待处理嵌入等待。延迟返回的嵌入在写入前（事务外与 `BEGIN IMMEDIATE` 内）核对 `card_index` 行仍存在且精简文本摘要一致，因此不会复活已删除/归档清理的卡片或给重建后不同文本的卡片写旧向量。
+- 仅新建路径排队嵌入；中断/取消后的重试命中既有卡片提前返回，不重复调用嵌入也不重复增加 `vector_bytes`。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `npm test` | 0 | 104 项全部通过（合并后双方原有 100 项 + 新增 4 项向量整合回归）。含 sqlite-vec v0.1.9 实际加载与原始连接 `vec_version()`/`card_vectors` 校验、同义改写仅语义命中、RRF 融合、会话隔离、缺配置/扩展失败/离线/HTTP 503/超时回退 `fts`、慢嵌入不阻塞暂存、仅新增精简文本嵌入且旧卡不补齐、阶段卡事务嵌入、`vectorBytes` 增量计量与总额、删卡清理、归档仅释放证据保留向量、归档卡片回收释放向量、延迟返回不复活已删卡片、取消重试单次嵌入、旧卡未知时间、首项超预算、额度暂停可读、索引按需读取回归。 |
+| 红轮探针：`node --test --test-name-pattern='vector bytes are metered\|archived evidence release keeps vectors\|delayed embedding response\|canceled retry of a saved card' test/.probe/merge-red/test/staging.test.js` | 1 | 在忽略目录探针副本中分别屏蔽向量占用读取、删除向量行清理与延迟写入卡片存在/摘要校验后，新增 4 项整合用例为 3 fail / 1 pass（计量、删除/归档回收、延迟返回三组失败；重试去重用例保持通过并作为回归守卫）。 |
+| 同一定向用例在当前源码 | 0 | 4 pass / 0 fail；`npm test` 中同四项通过。 |
+| `node test/acceptance.js --native --hybrid` | 0 | 最终源码复跑 `.acceptance-BSwhAs`（早先同参数运行 `.acceptance-lVpHBc` 结果一致）。四组各 8 次脚本化宿主请求，安装/宿主退出均 0。本地 GMD 模型清单与 `embeddinggemma-2-f16` 路由探针返回 768 个有限值；本地记录代理仅转发到该回环路由。`on` 组关键词与同义改写均为 `hybrid`、`vector.status=used`、`backend=sqlite-vec`、`model=embeddinggemma-2-f16`、`dimensions=768`，同义改写首位命中温度卡；嵌入输入恰好 5 条（两张新增卡片精简文本 + 三个查询），原始夹具输出/隐藏标记未出现在嵌入请求。`hybrid-offline` 返回 `fts`/`unavailable`（`embedding service unavailable`）、`hybrid-missing-config` 返回 `fts`/`disabled`（`embedding service is not configured`）、`hybrid-extension-failure` 返回 `fts`/`unavailable`（`sqlite-vec extension unavailable`），三组均保留关键词命中且同义无全文命中时返回 0 条；缺少配置与扩展失败组未向代理发请求。 |
+| `node test/acceptance.js --native --search` | 0 | 最终源码复跑 `.acceptance-EvVfzK`（早先同参数运行 `.acceptance-jsNXrG` 结果一致）。18 次脚本化宿主请求，安装/宿主退出 0；中文关键词、精确 ID、纠正筛选、跨层去重、父到子路径、分页 `[2,1]` 通过，温度回执 `415/1000` Token（新增 `vector` 标注在未配置嵌入时为 `disabled`，检索行为不变）。 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-c2nS5f`。31 次请求，401/409、释放 67 B 快照并保留 567 B 卡片资料、重开缺失提示且宿主历史保留通过。 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-8Vtv8Q`。三段隔离宿主 12/12/4 次请求均退出 0；默认 2 GiB、水位通知去重、运行中保护、归档自动回收 `freedBytes=499`、自定义顺序持久化与恢复默认、官方哨兵不变通过。 |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-YsWSsO`。`expand` 17 次、`release` 5+10 次脚本请求均退出 0；超额暂停、只读回读、扩额与释放（`releasedBytes=514` 含索引字节）后同进程恢复，通知序列保持。 |
+| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-lMBECZ`。13 次请求，`unchanged`/`changed`/`corrected`、历史逐字回读与纠正提示通过。 |
+| `node test/acceptance.js --native` | 0 | `.acceptance-5q3iKe`。关闭/开启/保存失败三组各 4 次请求，安装与宿主均退出 0。 |
+| 语法检查：`node --check index.js`、`node --check test/staging.test.js`、`node --check test/acceptance.js` | 0 | 全部语法通过。 |
+
+本轮真实推理请求仍只用脚本化本地环回响应器，嵌入只调用本机 `127.0.0.1:54841/v1` 的 `embeddinggemma-2-f16`（经本地记录代理）；未运行 `--real` 真实推理，未调用其他嵌入服务或在线回退，未改动日常环境。以上失败项与通过项均来自实际运行输出；验收结束后无残留测试服务进程。
+
+## 两处整合缺口修正（#20 续）
+
+仍只编辑工作树文件，未操作 Git 元数据。针对复核指出的两处缺口：
+
+- 语义查询：`semanticLookup` 不再对全库 `card_embedding_map` 计数作为 k，也不在 SQL 结果上再逐条 `hitQuery.get` 取卡。新的单条连接查询在 `card_vectors` 的 `embedding MATCH ? AND k = ?` 上直接加 `rowid IN (SELECT card_rowid FROM card_embedding_map WHERE session_id = ? AND model = ?)` 预筛本会话模型，并在同一查询中 JOIN `card_embedding_map`、`card_index`、`snapshots` 返回完整命中行（含 `semantic_distance`），同时在 `card_embedding_map(session_id, model)` 建索引。k 固定用 sqlite-vec 上限 4096 而不是全库数量；命中恰好 4096 且本会话模型映射超过 4096 时，按本会话 rowid 分段（范围条件下推到 rowid IN 子查询内）逐段 KNN 后合并按距离与 ID 排序，避免超过 sqlite-vec k 上限或截断深层页/筛选结果。RRF 融合、分页、标签/来源/任务/类型等筛选仍在完整候选排序上进行，不静默丢弃候选。
+- 向量写入水位检查：`storeCardEmbedding` 仅在事务内复核卡片仍存在且摘要一致并 `COMMIT` 成功后返回 `true`；`queueEmbedding` 仅在该有效写入返回后调用 `runStorageCheck()`。因此卡片被删除/归档或插件卸载后的迟到响应返回 `false` 不触发检查也不复活，单靠向量字节跨过提醒/回收/软上限时会在本次提交后立即预警、回收或暂停。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| 红轮探针（忽略目录 `.probe/gap-red`，移除 KNN 的 rowid IN 预筛并去掉有效向量写入后的 `runStorageCheck`）：`node --test --test-name-pattern='prefilters session vectors\\|preserves semantic ranking\\|vector-only write crossing' test/.probe/gap-red/test/staging.test.js` | 1 | 4 项中 3 fail / 1 pass：其它会话 4096 个更近向量淹没当前会话卡片（查询无预筛且被全库候选遮挡）失败；警告/暂停与归档回收两组只写向量无检查失败；分页/筛选守卫通过。 |
+| 绿轮：同一定向 `--test-name-pattern` 对当前 `test/staging.test.js` | 0 | 4 pass / 0 fail：预筛 + 单条连接查询 SQL 探针（`card_vectors` KNN 查询恰好 1 条、含 rowid IN 本会话模型、无 `card_embedding_map` COUNT(*)、无逐卡 point lookup），4096 其它会话近邻 + 当前会话卡片仍 `hybrid` 且 `vector.matches=1`；7 张卡片同义排序跨 3 页无重复无缺失，任务/类型筛选与筛选后翻页结果正确；纯向量写入跨阈值产生 `warning-low`/`warning-high`/`reclaim`/`paused` 且后续写卡被拒；纯向量写入跨回收水位仅凭该写入使归档卡被 `archived-cards` 回收并释放其向量。 |
+| SQL 探针：本会话 4100 条向量超过 sqlite-vec k 上限 | 0 | 4097+4 分段 KNN 后合并得到 4100 条唯一卡片，按距离升序首条 `c0001`、末条 `c4100`（约 10 ms）；同时验证直接外层 `rowid BETWEEN` 与 rowid IN 并用在 sqlite-vec 0.1.9 会返回空，改用子查询内范围条件后结果完整。 |
+| `npm test` | 0 | 108 项全部通过（原 104 项 + 新增 4 项定向回归），0 失败。 |
+| `node test/acceptance.js --native --hybrid` | 0 | `.acceptance-RpMfhX`。四组各 8 次脚本化宿主请求，安装/宿主退出 0；`on` 组关键词与同义改写均 `hybrid`、`vector.status=used`、`backend=sqlite-vec`、`model=embeddinggemma-2-f16`、`dimensions=768`，同义首位命中温度卡，嵌入输入恰好 5 条且原始夹具输出未进入嵌入请求；离线/缺配置/扩展失败三组分别返回 `fts` + `unavailable`/`disabled`/`unavailable` 并保留关键词命中，缺少配置/扩展失败组未发嵌入请求。 |
+| `node test/acceptance.js --native --search` | 0 | `.acceptance-wxelSG`。18 次请求，中文关键词、精确 ID、纠正筛选、跨层去重、路径、分页 `[2,1]`、温度回执 `415/1000` Token 通过。 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-iyiZ48`。31 次请求，401/409、释放 67 B 快照保留 567 B 卡片资料、重开缺失提示与宿主历史保留通过。 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-R2CY4i`。12/12/4 次请求均退出 0；默认策略、水位通知、运行中保护、归档回收 `freedBytes=499`、自定义顺序与恢复默认通过。 |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-fUnPeH`。`expand` 17 次、`release` 5+10 次请求，释放 `releasedBytes=514`；超额暂停、读回、扩额/释放后同进程恢复通过。 |
+| 语法检查：`node --check index.js`、`node --check test/staging.test.js`、`node --check test/acceptance.js` | 0 | 语法通过。 |
+
+以上隔离 DSH 证据仍只用本地脚本化环回推理与本地 GMD `embeddinggemma-2-f16` 记录代理，未在线回退、未改日常环境；临时红轮探针与 SQL 探针脚本已清理。
 
 ## Issue #21 本地模型恢复后按需补齐
 
@@ -326,18 +688,69 @@
 
 本地 GMD `GET http://127.0.0.1:54841/v1/models` 当时可用并列出 `embeddinggemma-2-f16`（以及 `summarymodel`）；本轮仅探测并实际调用了本地嵌入路由，未调用真实模型推理，未回退在线服务。
 
-## Issue #22 更换不兼容模型后安全重建
+## Issue #21 整合 origin/main 后的按需补齐复核（当前工作树）
 
-分支 `issue/22-rebuild-vectors`，工作树已并入 #21 的 `b9d4e7c`。全部验证在普通 `workspace-write` 下运行，数据为合成夹具；隔离 headless profile、独立 home、工作区与插件 SQLite 均为临时目录，未改动日常 Station。隔离验收中推理由脚本化环回响应器应答（仅使用模型名 `summarymodel`，没有发起真实推理或在线请求）；嵌入只经本地回环代理转发到已先核对的本地 GMD `embeddinggemma-2-f16` 路由（768 维有限值），未回退在线。
+工作树 `DSH-Context-Staging/21-backfill-vectors`，分支 `issue/21-backfill-vectors`。仅在现有工作树解析 `README.md`、`index.js`、`test/acceptance.js`、`test/staging.test.js`、`test/EVIDENCE.md` 合并冲突并补回归；未执行 `git add/commit/push` 或修改 Git 元数据，未改动日常环境。已整合最新主线（含 #20 按会话与模型预筛、4096 以上分段 KNN、`storage_usage` 增量计量与回收、有效向量落库后的水位检查）与 #21 的限量并发补齐、自然触发和 `context_staging_backfill` 手动入口。
+
+实现复核：补齐队列按 `sessionId + cardId` 去重，手动补齐与自然触发的卡片/语义查询共享已有 Promise，不重复发请求；`pumpCardEmbeddings` 受 `backfillConcurrency` 限制并在 `storeCardEmbedding` 返回成功后调用 `runStorageCheck()`；`deleteSearchRows`、孤立索引清理与 `cancelPendingEmbeddings` 移除排队任务并标记在途任务取消，回收归档卡片、删卡/删会话和插件卸载后迟到响应不写向量也不做存储检查；`triggerBackfill` 仅查询当前会话 `card_index` 与 `card_embedding_map` 的缺失项，不读原始会话或快照正文，也没有定时器/空闲轮询。
 
 | 命令 | 退出码 | 脱敏证据 |
 | --- | ---: | --- |
-| `node --test --test-name-pattern='incompatible same-dimension\|restart, primary model\|dimension change' test/staging.test.js` 红轮 | 1 | 新增用例先于实现失败 3 项：切换同维不兼容模型后旧向量未退出且无法在部分重建时保持每张卡仅一次，同模型维度变化未清理重建 |
-| `npm test` 最终绿轮 | 0 | 57 项通过、0 跳过。覆盖同维不兼容模型清理自有向量并逐批重建、仅当前会话卡片参与重建、重建期间全文/卡片/证据/快照保留、其他会话旧向量清除但不重建、重启/仅切主模型/兼容地址变化不重建、同模型维度变化重建、阶段保存事务内清理、手动补齐不重复调度在途已完成卡片；既有混合检索、离线等待、慢请求超时、补齐与会话隔离回归通过 |
-| `node --check index.js && node --check test/staging.test.js && node --check test/rebuild-acceptance.js` | 0 | 语法检查通过 |
-| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/rebuild-acceptance.js` | 0 | 最终工件 `.acceptance-LhWEUZ`。隔离 DSH 安装与各阶段宿主均退出 0。旧空间两会话共 5 条向量（主会话 4、第二会话 1），模型 `embeddinggemma-2-f16`、768 维。同配置重启与仅更换兼容地址两组均 `hybrid`、`vector.status=used`、原模型与 768 维，嵌入输入仅为查询 `温度`，卡片/快照/向量表哈希不变。切换到同维全新模型别名 `embeddinggemma-2-f16-rotated-test`（本地代理对本地 GMD 嵌入做固定正交分量反转）后，两次重建期间查询均为 `fts`、`vector.status=unavailable`，各返回当前会话全部 4 张卡；按 ID 回读卡片结论与证据原文成功。随后 `context_staging_backfill` 返回 `completed, failed=0, remaining=0`，新空间查询为 `hybrid`、`sqlite-vec`、新模型、768 维。旧模型映射剩余 0、孤立向量 0；主会话新向量 4、第二会话 0；卡片索引与快照哈希不变；4 张当前会话卡片各嵌入恰好一次，3 次查询嵌入，卡片并发上限 1，其他会话文本与原始夹具输出均未进入嵌入请求；宿主会话历史解压前后仅追加、宿主配置与工作区未变 |
-| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --hybrid` | 0 | 既有 4 组各 8 次脚本化请求回归通过；在线组 5 个嵌入输入（2 张新卡精简文本、3 个查询），离线/缺配置/扩展失败组回退全文且缺配置与扩展失败组未发嵌入请求 |
-| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --backfill` | 0 | 既有 18 次脚本化请求回归通过，6 张卡各嵌入一次、并发上限 1、检查点 `[2,4,6,6]`、手动补齐 `completed, requested=2, embedded=2, remaining=0`、空闲无新增请求 |
-| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --search` | 0 | 既有 18 次脚本化请求检索回归通过，中文关键词、精确 ID、纠正筛选、跨层去重、路径、分页与预算不变 |
+| 红轮探针（忽略目录 `.probe/reconcile-red` 副本：复用已有嵌入任务改为不匹配、删去搜索触发补齐、删去 `deleteSearchRows` 的取消调用、把卸载清理削弱为仅 `active = false`；探针已清理）：`node --test --test-name-pattern='manual and natural backfill\|deleting a card removes its queued\|reclaiming archived cards cancels\|disposing the plugin drops\|index rebuild after card_index' test/.probe/reconcile-red/test/staging.test.js` | 1 | 5 fail / 0 pass：手动与自然共存返回 `partial` 且重复嵌入；删除/回收/卸载三项均观测到排队任务被继续发送（请求数 2 而非 1）；索引重建后限量补齐等待超时。 |
+| 绿轮：同一定向 `--test-name-pattern` 对当前 `test/staging.test.js` | 0 | 5 pass / 0 fail：手动与自然共享每卡一次嵌入（`requested=2, embedded=2, failed=0, remaining=0`，请求输入 2 条唯一）；删卡与归档回收取消排队任务且迟到响应不复活向量；卸载丢弃排队任务且迟到响应不写入（`totalBytes` 不变、映射 0）；删去 `card_index` 后重建索引，每次语义查询限量补齐 1 张旧卡，最终去重为 2 条卡片嵌入并恢复 `hybrid`，再次手动补齐 `requested=0`。 |
+| `npm test` | 0 | 116 项全部通过、0 失败、0 跳过。覆盖双方原有回归（检索/索引修复/预算、混合检索预筛与 4096+ 分段、向量增量计量、仅释放证据保留向量、归档回收、延迟返回不复活、取消重试不重复嵌入、纯向量写入跨阈值触发预警/回收/暂停、额度暂停与清理）及 #21 补齐/本轮 5 项新增复核用例。 |
+| `node test/acceptance.js --native --backfill` | 0 | `.acceptance-bD9Lw0/on`。隔离 DSH 安装与宿主退出 0，18 次脚本化请求。离线 6 张卡压缩耗时 `[53,30,32,27,25,23]` ms、全文查询 20 ms；恢复后检查点 `[2,4,6,6]`、`maxActiveCards=1`、在线卡片嵌入 6 张（每张精简文本恰好一次）、在线查询嵌入 3 次、离线 503 尝试 18 次；手动补齐 `status=completed, requested=2, embedded=2, failed=0, remaining=0`；首次语义与最终语义均 `hybrid`，空闲 1000 ms 新增请求 0，原始夹具输出未进入嵌入输入。 |
+| `node test/acceptance.js --native --hybrid` | 0 | `.acceptance-05xtDX`。四组各 8 次脚本化请求、安装/宿主退出 0；在线组 `keywordMode=hybrid, synonymMode=hybrid, synonymTop=true`，嵌入输入 5 条且原始输出未嵌入；离线/缺配置/扩展失败分别返回 `fts` + `unavailable`/`disabled`/`unavailable`。 |
+| `node test/acceptance.js --native --search` | 0 | `.acceptance-YsN2RN/on`。18 次脚本化请求、退出 0；中文关键词、精确 ID、纠正筛选、跨层去重、路径、分页 `[2,1]`、温度回执 `415/1000` Token 通过。 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-tx4LKQ/on`。31 次请求、重开退出 0；未认证 401、运行中 409，释放 67 B 快照并保留 567 B 卡片资料，重开提示缺失原文/卡片且宿主历史保留。 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-gtAyR2`。三段隔离宿主 12/12/4 次请求退出 0；默认 2 GiB 策略、水位通知、运行中保护、归档自动回收 `freedBytes=499`、自定义顺序持久化与恢复默认、官方哨兵不变。 |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-NAyvxU`。`expand` 17 次、`release` 5+10 次请求退出 0；暂停期间读回与官方 Spill 预览保留，扩容与释放（`releasedBytes=514`）后同进程恢复。 |
+| `node test/spill-acceptance.js --crash-recovery` | 0 | `.acceptance-Hfa6Q9`。四组注入 SIGKILL 后重开退出 0；`snapshot-write` 恢复 `recovered=false`，`snapshot-saved`、`replacement-durable`、`outcome-unknown` 均 `recovered=true`。 |
+| 语法与差异检查：`node --check index.js`、`test/staging.test.js`、`test/acceptance.js`、`test/fixture.js`、`test/cleanup-acceptance.js`、`test/quota-acceptance.js`、`test/quota-pause-acceptance.js`、`test/spill-acceptance.js`；`git diff --check` | 0 | 全部语法通过，无空白/冲突标记问题。 |
 
-**设计简化复核（simplify-design）。** 沿用现有 `apply` 配置、`card_embedding_map`、`vector_meta`、`card_vectors` 与 `card_index`/FTS/快照，不新增表、字段或迁移；`vector_meta` 增加 `model` 记录当前空间身份，兼容旧库仅含 `dims` 的元数据（同模型同维时采用而不重建）。不兼容判定只依据嵌入模型与维度，不含服务地址，因此重启、仅切主对话模型和兼容地址变化保留向量。空间清理在 `SAVEPOINT` 内只删除插件自有的向量表、向量映射与空间元数据，保留卡片正文、FTS 与快照，不读取原始会话事件；重建复用现有自然事件限量队列与手动补齐，仅查当前会话 `card_index`。隔离验收暴露手动补齐快照后可能重复调度已由在途任务写入完成的卡片，新增按卡片行 digest 跳过已完成任务并补回归用例。未新增业务接口、在线依赖或空闲轮询；验收脚本已关闭本地代理并等待宿主子进程，无残留测试服务进程，本地 GMD 既有服务未启动、停止或修改。
+本地 `GET http://127.0.0.1:54841/v1/models` 返回 `swift-qwen4-35b-a3b-gsq-rco-iq3-s`、`summarymodel` 与 `embeddinggemma-2-f16`；本轮真实推理未运行（推理仅用本地脚本化环回响应器），嵌入仅经本地记录代理调用已确认的本地 `embeddinggemma-2-f16`（768 维），未回退在线服务，未改动日常环境。隔离验收产生的临时目录均在 `test/` 忽略项内；未声称真实 `--real` 推理验收通过。
+
+## Issue #22 整合 origin/main（当前工作树）
+
+工作树 `DSH-Context-Staging/22-rebuild-vectors`，分支 `issue/22-rebuild-vectors`。仅在现有 PR 工作树解析 `README.md`、`index.js`、`test/EVIDENCE.md`、`test/staging.test.js` 合并冲突并补回归；未执行 `git add/commit/push` 或修改 Git 元数据，未改动日常环境。已整合 `origin/main`（`366be3a`，含 #20 按会话与模型预筛及 4096 以上分段 KNN、#21 限量并发补齐与手动入口、#15 存储用量、#16 手动清理、#17 额度回收、#18 额度暂停及相关组件/网关接线），同时保留 #22 的模型与维度空间隔离及安全重建。
+
+实现复核：
+- 将 #22 的 `readVectorMeta`/`setVectorMeta`、`resetVectorSpace`、`syncEmbeddingSpace`、`ensureVectorTable` 逻辑移植到主线重构后的 `db`/`ensureSearchSchema`/向量队列与 `semanticLookup`，保留主线的单条连接查询、`rowid IN` 预筛、>4096 分段合并及 RRF 融合；保留 #21 的 `backfillBatchSize`/`backfillConcurrency`、手动与自然共享队列及有效写入后水位检查。
+- 空间清理只删除插件自有的 `card_vectors`、`card_embedding_map` 与 `vector_meta` 空间键，不触碰 `card_index`、FTS、快照；主线 `card_embedding_map` 增量触发器会随清理释放 `vector_bytes`，重建写入继续增量计量并触发额度水位检查。
+- 主线 `card_index.tokens NOT NULL` 约束下，将 #22 既有用例的会话二合成种子行补齐 `tokens`，不改变验证语义（旧向量随空间清除、其他会话不自动补齐、卡片索引与快照哈希不变）。
+- 新增内存中空间版本守卫：空间清理后递增版本，旧空间或旧维度在途任务迟到返回且维度与当前空间不一致时直接丢弃，不写回新空间、不重置维度元数据；同空间已写入且摘要一致的卡片由 `scheduleCardEmbedding` 直接复用，避免重复计算。
+- 新增两项整合回归：`a late old-dimension embedding task cannot clobber the rebuilt vector space` 覆盖同模型维度变化时旧维度迟到任务丢弃与后续重建；`model switch with queued old tasks keeps the new space clean, meters rebuilt vectors and isolates sessions` 覆盖同维不同模型切换、旧任务在途/排队交叉、迟到响应不写回、向量增量计量与总额、重建后检索、会话隔离及清理释放向量。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| 红轮探针（`test/.probe/rebuild-red` 副本：移除迟到任务空间版本守卫及 `syncEmbeddingSpace` 的空间清理调用；探针已清理）：`node --test --test-name-pattern='late old-dimension embedding task\|model switch with queued old tasks' test/.probe/rebuild-red/test/staging.test.js` | 1 | 2 fail / 0 pass：迟到旧维度任务把已重建的 4 维空间改回 3 维（`dims=3` 计数期望 0 实际 1）；模型切换后旧映射未清理，回填返回 `unavailable`（`card changed or removed`）而非 `completed`。 |
+| `npm test`（最终绿轮） | 0 | 123 项通过、0 失败、0 跳过。含双方原有 116 项、#22 原有 5 项及新增 2 项整合回归（迟到旧维度任务、模型切换叠加旧任务在途/排队、`vectorBytes` 增量计量与清理、会话隔离）。 |
+| `node --check index.js && node --check test/staging.test.js && node --check test/rebuild-acceptance.js && node --check test/acceptance.js` | 0 | 语法检查通过，冲突标记检查为 0。 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/rebuild-acceptance.js` | 0 | 工件 `.acceptance-NXCNcl`。隔离 DSH 与本地脚本化环回推理（未调用真实推理）及本地 GMD `embeddinggemma-2-f16` 代理；旧空间两会话共 5 条向量（主会话 4、第二会话 1），768 维。同配置重启与兼容地址变化均 `hybrid`、`vectorModel=embeddinggemma-2-f16`、仅查询 `温度` 嵌入、向量/卡片索引/快照未变。切换到同维模型别名 `embeddinggemma-2-f16-rotated-test` 后两次重建期间均为 `fts`/`unavailable` 且返回主会话全部 4 张卡，卡片与证据回读可用；手动 `context_staging_backfill` 返回 `completed, failed=0, remaining=0`，最终 `hybrid`/`sqlite-vec`/新模型/768 维；旧模型映射 0、孤立向量 0、主会话新向量 4、第二会话 0；卡片索引与快照哈希不变；当前会话卡片各嵌入一次（4 次、无重复），查询嵌入 3 次，卡片并发上限 1，其他会话与原始输出未进入嵌入请求；宿主会话历史仅追加，宿主配置与工作区未变。 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --hybrid` | 0 | 工件 `.acceptance-fgOBvP`。四组各 8 次请求均退出 0；在线组 `hybrid`、同义改写首位命中、5 个嵌入输入且原始输出未嵌入；离线/缺配置/扩展失败分别回退 `fts` 并报告 `unavailable`/`disabled`/`unavailable`。 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --backfill` | 0 | 工件 `.acceptance-iWmWrK/on`。18 次请求；检查点 `[2,4,6,6]`、`maxActiveCards=1`、在线卡片嵌入 6 次、查询嵌入 3 次、离线尝试 18 次；离线卡片压缩 `[45,29,24,23,30,24]` ms、全文查询 22 ms；手动补齐 `completed, requested=2, embedded=2, remaining=0`，最终 `hybrid`，空闲新增请求 0，原始输出未嵌入。 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --search` | 0 | 工件 `.acceptance-3B5iU7/on`。18 次请求；中文关键词、精确 ID、纠正筛选、跨层去重、路径、分页 `[2,1]` 与预算 `[415,1000]` 通过。 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --manual-cleanup` | 0 | 工件 `.acceptance-9rvbQQ/on`。31 次请求；未认证 401、运行中删除 409、释放 67 B 快照并保留 567 B 卡片资料、重开缺失提示与宿主历史保留通过。 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/quota-acceptance.js` | 0 | 工件 `.quota-acceptance-Z6czGz`。三段宿主 12/12/4 次请求均退出 0；默认 2 GiB、水位通知、运行中保护、归档卡片回收 `freedBytes=499`、自定义顺序持久化与恢复默认、官方哨兵未变。 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/quota-pause-acceptance.js` | 0 | 工件 `.quota-pause-acceptance-6D8MbK`。`expand` 17 次、`release` 5+10 次请求；超额暂停、暂停期读回、扩容与释放（`releasedBytes=514`）后同进程恢复，通知序列完整。 |
+
+本地 `GET http://127.0.0.1:54841/v1/models` 可用并列出 `summarymodel` 与 `embeddinggemma-2-f16`；本轮推理由脚本化环回响应器应答（仅使用模型名 `summarymodel`，未发起真实推理），嵌入仅经本地记录代理调用本地 `embeddinggemma-2-f16`（探针 768 维有限值），未在线回退、未修改日常环境。Probe 目录与日志已清理，隔离工件目录为忽略项。
+
+## Issue #22 整合复核补充（门控查询与元数据快路径）
+
+仍只编辑同一工作树，未执行 `git add/commit/push` 或修改 Git 元数据，未改动日常环境。
+
+- 语义查询竞态：`semanticLookup` 在发出查询嵌入请求前记录空间版本与当前 `vector_meta` 模型/维度；响应后先核对空间版本、库内模型与元数据维度。若期间空间已被新卡或重建更新，则旧查询只返回 `unavailable` 降级全文，不调用 `resetVectorSpace`、不排入重建、不改变当前映射与计量。
+- 元数据快路径：`syncEmbeddingSpace` 在 `vector_meta.model` 已等于当前 `embeddingModel` 时直接沿用现有空间元数据，不再每次 schedule 对 `card_embedding_map` 做两条 `SELECT DISTINCT`；缺少模型元数据的旧库或新库首次核对一次映射后采用或重置，保留原兼容与不兼容处理。
+- 新增门控查询回归：`a query started in the previous space cannot reset the new vector space when it returns late`（3 维旧查询挂起，新卡建立 4 维空间后旧查询返回，核对 4 维映射、向量数、元数据与存储计量不变、无新增嵌入请求、旧查询降级 `fts`）；`healthy embedding space sync uses metadata without scanning the vector map`（追踪 SQL，健康阶段无 `SELECT DISTINCT model/dims FROM card_embedding_map`）；`legacy dims-only vector metadata is adopted once when compatible and reset when incompatible`（兼容旧库不重建，不兼容旧库清理并重建）。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| 红轮探针（`test/.probe/query-scan-red` 副本：移除查询前空间记录与响应后版本/元数据核对，并恢复 `syncEmbeddingSpace` 的每次 `SELECT DISTINCT` 扫描；探针与日志已清理）：`node --test --test-name-pattern='query started in the previous space\|healthy embedding space sync\|legacy dims-only vector metadata' test/.probe/query-scan-red/test/staging.test.js` | 1 | 2 fail / 1 pass：迟到的 3 维旧查询返回 `embedding dimensions changed; rebuilding card vectors`（触发重建而非降级全文）；健康库阶段追踪到 8 条 `SELECT DISTINCT model/dims FROM card_embedding_map`（期望 0）；旧库兼容用例保持通过。 |
+| `npm test`（补充修复后绿轮） | 0 | 126 项通过、0 失败、0 跳过（原 123 项 + 新增 3 项门控查询/元数据快路径/旧库兼容回归）。 |
+| `node --check index.js && node --check test/staging.test.js` | 0 | 语法检查通过。 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/rebuild-acceptance.js` | 0 | 复测工件 `.acceptance-h2vagL`。隔离 DSH 与本地脚本化环回推理/本地 GMD `embeddinggemma-2-f16` 代理：旧空间两会话 5 条 768 维向量；重启与兼容地址变化 `hybrid` 且仅查询嵌入、向量/索引/快照不变；切换到同维模型别名 `embeddinggemma-2-f16-rotated-test` 期间两次 `fts`/`unavailable` 均返回 4 张卡、证据/卡片可读；最终 `backfill completed, failed=0, remaining=0`，`hybrid`/`sqlite-vec`/新模型/768 维，旧模型与孤立向量 0、主会话 4、第二会话 0，索引/快照哈希不变，4 张卡各嵌入一次、查询嵌入 3 次、并发上限 1，其他会话与原始输出未嵌入，宿主配置/历史/工作区未变。 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --hybrid` | 0 | 复测工件 `.acceptance-HSYom9`。四组各 8 次请求退出 0；在线组 `hybrid`、同义首位命中、5 个嵌入输入且原始输出未嵌入；离线/缺配置/扩展失败分别回退 `fts` + `unavailable`/`disabled`/`unavailable`。 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --backfill` | 0 | 复测工件 `.acceptance-ivDQ25/on`。18 次请求；检查点 `[2,4,6,6]`、`maxActiveCards=1`、在线卡片嵌入 6 次、查询嵌入 3 次、离线尝试 18 次；离线卡片压缩 `[44,23,25,23,24,21]` ms、全文查询 23 ms；手动补齐 `completed, requested=2, embedded=2, remaining=0`、最终 `hybrid`、空闲新增请求 0、原始输出未嵌入。 |
+
+本轮推理仍只用本地脚本化环回响应器（仅使用模型名 `summarymodel`，未发起真实推理），嵌入仅经本地代理调用本地 GMD `embeddinggemma-2-f16`，未在线回退、未改日常环境；探针已清理。
