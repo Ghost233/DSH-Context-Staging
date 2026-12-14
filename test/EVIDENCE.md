@@ -325,3 +325,19 @@
 **设计简化复核（simplify-design）。** 沿用现有 `apply` 配置、`save`→`indexRecord` 卡片写入、`card_index` 与 `card_embedding_map`、`search` 的 `semanticLookup` 与向量表结构，不新增数据表或迁移；新增内容仅用于规格要求的可调批量/并发队列（`backfillBatchSize` 默认 8、`backfillConcurrency` 默认 2）和手动补齐入口 `context_staging_backfill`。自然事件只从当前会话 `card_index` 用 `NOT EXISTS` 查询缺失卡片并限量入队，不读取原始会话日志、快照正文或临时目录；任务按会话与卡片 ID 去重，成功后写入映射避免重复计算。手动补齐按批使用 `max(backfillBatchSize, backfillConcurrency)` 的波次以充分利用配置并发，失败时停止后续批次并保留已成功向量。未改变既有禁用、扩展缺失、离线全文回退和超时行为；验收结束后无残留测试服务或子进程，本地 GMD 既有服务未启动、停止或修改。
 
 本地 GMD `GET http://127.0.0.1:54841/v1/models` 当时可用并列出 `embeddinggemma-2-f16`（以及 `summarymodel`）；本轮仅探测并实际调用了本地嵌入路由，未调用真实模型推理，未回退在线服务。
+
+## Issue #22 更换不兼容模型后安全重建
+
+分支 `issue/22-rebuild-vectors`，工作树已并入 #21 的 `b9d4e7c`。全部验证在普通 `workspace-write` 下运行，数据为合成夹具；隔离 headless profile、独立 home、工作区与插件 SQLite 均为临时目录，未改动日常 Station。隔离验收中推理由脚本化环回响应器应答（仅使用模型名 `summarymodel`，没有发起真实推理或在线请求）；嵌入只经本地回环代理转发到已先核对的本地 GMD `embeddinggemma-2-f16` 路由（768 维有限值），未回退在线。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern='incompatible same-dimension\|restart, primary model\|dimension change' test/staging.test.js` 红轮 | 1 | 新增用例先于实现失败 3 项：切换同维不兼容模型后旧向量未退出且无法在部分重建时保持每张卡仅一次，同模型维度变化未清理重建 |
+| `npm test` 最终绿轮 | 0 | 57 项通过、0 跳过。覆盖同维不兼容模型清理自有向量并逐批重建、仅当前会话卡片参与重建、重建期间全文/卡片/证据/快照保留、其他会话旧向量清除但不重建、重启/仅切主模型/兼容地址变化不重建、同模型维度变化重建、阶段保存事务内清理、手动补齐不重复调度在途已完成卡片；既有混合检索、离线等待、慢请求超时、补齐与会话隔离回归通过 |
+| `node --check index.js && node --check test/staging.test.js && node --check test/rebuild-acceptance.js` | 0 | 语法检查通过 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/rebuild-acceptance.js` | 0 | 最终工件 `.acceptance-LhWEUZ`。隔离 DSH 安装与各阶段宿主均退出 0。旧空间两会话共 5 条向量（主会话 4、第二会话 1），模型 `embeddinggemma-2-f16`、768 维。同配置重启与仅更换兼容地址两组均 `hybrid`、`vector.status=used`、原模型与 768 维，嵌入输入仅为查询 `温度`，卡片/快照/向量表哈希不变。切换到同维全新模型别名 `embeddinggemma-2-f16-rotated-test`（本地代理对本地 GMD 嵌入做固定正交分量反转）后，两次重建期间查询均为 `fts`、`vector.status=unavailable`，各返回当前会话全部 4 张卡；按 ID 回读卡片结论与证据原文成功。随后 `context_staging_backfill` 返回 `completed, failed=0, remaining=0`，新空间查询为 `hybrid`、`sqlite-vec`、新模型、768 维。旧模型映射剩余 0、孤立向量 0；主会话新向量 4、第二会话 0；卡片索引与快照哈希不变；4 张当前会话卡片各嵌入恰好一次，3 次查询嵌入，卡片并发上限 1，其他会话文本与原始夹具输出均未进入嵌入请求；宿主会话历史解压前后仅追加、宿主配置与工作区未变 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --hybrid` | 0 | 既有 4 组各 8 次脚本化请求回归通过；在线组 5 个嵌入输入（2 张新卡精简文本、3 个查询），离线/缺配置/扩展失败组回退全文且缺配置与扩展失败组未发嵌入请求 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --backfill` | 0 | 既有 18 次脚本化请求回归通过，6 张卡各嵌入一次、并发上限 1、检查点 `[2,4,6,6]`、手动补齐 `completed, requested=2, embedded=2, remaining=0`、空闲无新增请求 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --search` | 0 | 既有 18 次脚本化请求检索回归通过，中文关键词、精确 ID、纠正筛选、跨层去重、路径、分页与预算不变 |
+
+**设计简化复核（simplify-design）。** 沿用现有 `apply` 配置、`card_embedding_map`、`vector_meta`、`card_vectors` 与 `card_index`/FTS/快照，不新增表、字段或迁移；`vector_meta` 增加 `model` 记录当前空间身份，兼容旧库仅含 `dims` 的元数据（同模型同维时采用而不重建）。不兼容判定只依据嵌入模型与维度，不含服务地址，因此重启、仅切主对话模型和兼容地址变化保留向量。空间清理在 `SAVEPOINT` 内只删除插件自有的向量表、向量映射与空间元数据，保留卡片正文、FTS 与快照，不读取原始会话事件；重建复用现有自然事件限量队列与手动补齐，仅查当前会话 `card_index`。隔离验收暴露手动补齐快照后可能重复调度已由在途任务写入完成的卡片，新增按卡片行 digest 跳过已完成任务并补回归用例。未新增业务接口、在线依赖或空闲轮询；验收脚本已关闭本地代理并等待宿主子进程，无残留测试服务进程，本地 GMD 既有服务未启动、停止或修改。
