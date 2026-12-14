@@ -1,8 +1,33 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import test from 'node:test'
 import { apply } from '../index.js'
+
+const installedDsh = process.env.DSH_INSTALL_DIR
+const resolveHost = installedDsh && createRequire(join(installedDsh, 'package.json')).resolve
+
+test('the installed DSH registry accepts every staging tool definition', { skip: !installedDsh && 'Set DSH_INSTALL_DIR to validate against an installed DSH' }, async t => {
+  const { Context } = await import(resolveHost('@deepseek-ai/cordis'))
+  const { ToolsService, assertObjectJsonSchema } = await import(resolveHost('@deepseek-ai/dsh-tools'))
+  const ctx = new Context()
+  const disposePrompt = ctx.provide('systemPrompt', { tools() {} })
+  const fiber = ctx.plugin(ToolsService)
+  t.after(() => { fiber.dispose(); disposePrompt() })
+  await fiber
+  const registry = ctx.get('tools')
+  const registered = []
+  apply({
+    tools: { register(tool) {
+      assertObjectJsonSchema(tool.parameters)
+      t.after(registry.register(tool))
+      registered.push(tool.name)
+    } },
+    effect() {},
+  }, { enabled: false })
+  assert.deepEqual(registered, ['context_staging_stage', 'context_staging_phase', 'context_staging_read'])
+})
 
 const original = [
   { type: 'text', text: `  unique-visible-marker\n${'original output '.repeat(40)}` },
@@ -60,7 +85,10 @@ function fixture(t, config = {}) {
     listeners.clear()
     apply(ctx, { ...options, enabled: false })
   }
-  return { session, stage, read, seen, observe, event, reopen }
+  const phase = args => tools.get('context_staging_phase').execute(args, {
+    agent: { session }, signal: new AbortController().signal,
+  })
+  return { session, stage, read, seen, observe, event, reopen, phase }
 }
 
 test('a read result is replaced in position and its exact text can be read by ID', async t => {
@@ -135,4 +163,173 @@ test('a projection that differs from its raw event is preserved as the displayed
   reopen()
   session.readEvents = async () => { throw new Error('A projected snapshot needs no event lookup') }
   assert.deepEqual(await read(id), displayed)
+})
+
+function phaseFixture(t, config) {
+  const base = fixture(t, config)
+  const { session, observe } = base
+  const log = []
+  session.seq = 0
+  session.surface.nodes = []
+  session.readEvents = async (first, end) => log.slice(first, end)
+  function append(type, data, meta = { surfaceOp: 'append' }) {
+    const event = { seq: session.seq++, time: Date.now(), type, data, ...meta }
+    log.push(event)
+    if (meta.surfaceOp === 'append') session.surface.nodes.push(event.seq)
+    else if (meta.surfaceOp?.op === 'replace') {
+      const { startSeq, endSeq } = meta.surfaceOp
+      const start = session.surface.nodes.indexOf(startSeq)
+      const end = session.surface.nodes.indexOf(endSeq)
+      assert(start >= 0 && end >= start)
+      session.surface.nodes.splice(start, end - start + 1, event.seq)
+    }
+    observe(event)
+    return event.seq
+  }
+  session.append = inputs => inputs.map(args => append(...args))
+  function call(...ids) {
+    return append('assistant/message', { turn: 1, step: session.seq, message: {
+      role: 'assistant', content: ids.map(id => ({ type: 'tool-call', id, name: 'run_code', arguments: `CODE-${id}` })),
+    } })
+  }
+  function result(startSeq, callId, isError = false) {
+    return append('tool/result', { turn: 1, step: startSeq, message: {
+      role: 'tool', source: { callId }, toolCallId: callId, isError, content: original,
+    } })
+  }
+  return { ...base, append, call, result, log }
+}
+
+test('a marked phase stages complete PTC groups as one recoverable card', async t => {
+  const { session, append, call, result, log, phase, read, reopen } = phaseFixture(t)
+  const user = append('user/message', { role: 'user', content: [{ type: 'text', text: 'Keep my requirement.' }] })
+  const marker = await phase({ action: 'mark' })
+  assert.deepEqual(marker, { status: 'registered', startSeq: 1 })
+  const first = call('one', 'two')
+  result(first, 'two')
+  result(first, 'one')
+  const second = call('three')
+  const last = result(second, 'three')
+  const active = call('submit')
+  const receipt = await phase({ action: 'submit', conclusion: 'Verified the three fixture results.', retainSeqs: [] })
+  assert.equal(receipt.status, 'committed')
+  assert.deepEqual(receipt.committed.map(({ startSeq, endSeq }) => [startSeq, endSeq]), [[first, last]])
+  const [{ id }] = receipt.committed
+  const [unchangedUser, card, unchangedActive] = session.surface.nodes
+  assert.equal(unchangedUser, user)
+  assert.equal(unchangedActive, active)
+  assert.deepEqual(log[card].sourceEventSeqs, [1, 2, 3, 4, 5])
+  const cardEvent = log[card]
+  if (resolveHost) {
+    const { adoptSessionEvent, buildSessionHeader } = await import(resolveHost('@deepseek-ai/dsh-session'))
+    const { Session } = await import(resolveHost('@deepseek-ai/dsh-session-store'))
+    const { ArraySessionData } = await import(resolveHost('@deepseek-ai/dsh-session-data'))
+    const { projectToolUpdates } = await import(resolveHost('@deepseek-ai/dsh-llm'))
+    const { releasedV4SessionFormatCodec } = await import(resolveHost('@deepseek-ai/dsh-session-format-v3-to-v4'))
+    const adopted = adoptSessionEvent(cardEvent)
+    releasedV4SessionFormatCodec.encodeEvent(adopted)
+    const data = new ArraySessionData({ header: buildSessionHeader(session.id), inheritedEventCount: 0, events: [] })
+    const hostSession = Session.fromData(data, { mode: 'create' })
+    hostSession.append(log.map(({ type, data, surfaceOp, sourceEventSeqs }) => [type, data, { surfaceOp, sourceEventSeqs }]))
+    const derived = hostSession.deriveMessages()
+    const outgoing = projectToolUpdates(derived).messages
+    assert.equal(outgoing.filter(message => message.source?.kind === 'context-staging').length, 1)
+    assert.doesNotMatch(JSON.stringify(outgoing), /unique-visible-marker|CODE-one|CODE-two|CODE-three/)
+  }
+  assert.equal(cardEvent.type, 'user/message')
+  assert.equal(cardEvent.data.source.kind, 'context-staging')
+  assert.match(cardEvent.data.content[0].text, /Verified the three fixture results/)
+  const recovered = await read(id)
+  assert(recovered.some(block => block.text.includes('CODE-two')))
+  assert.equal(recovered.filter(block => block.text === original[0].text).length, 3)
+  reopen()
+  assert.deepEqual(await read(id), recovered)
+  await assert.rejects(read(id, { ...session, id: 'other-session' }), /not found/i)
+})
+
+test('retroactive submit skips a partial group, errors, user messages and retained originals', async t => {
+  const { session, append, call, result, phase } = phaseFixture(t)
+  const partial = call('outsideA', 'outsideB')
+  const partialResult = result(partial, 'outsideA')
+  const otherPartialResult = result(partial, 'outsideB')
+  const failed = call('failed')
+  const failure = result(failed, 'failed', true)
+  const safe = call('safe')
+  const safeResult = result(safe, 'safe')
+  const user = append('user/message', { role: 'user', content: [{ type: 'text', text: 'Keep this correction.' }] })
+  const retained = call('retained')
+  const retainedResult = result(retained, 'retained')
+  const active = call('open', 'submit')
+  const args = { action: 'submit', startSeq: partialResult, endSeq: active, conclusion: 'Evidence confirmed.' }
+  assert.equal((await phase(args)).status, 'skipped')
+  const receipt = await phase({ ...args, retainSeqs: [retainedResult] })
+  assert.equal(receipt.status, 'committed')
+  assert.deepEqual(receipt.committed.map(({ startSeq, endSeq }) => [startSeq, endSeq]), [[safe, safeResult]])
+  assert.deepEqual(receipt.skipped.map(({ startSeq }) => startSeq), [partialResult, otherPartialResult, failed, user, retained, active])
+  assert.deepEqual(session.surface.nodes.filter(seq => seq <= active), [partial, partialResult, otherPartialResult, failed, failure, user, retained, retainedResult, active])
+})
+
+test('stage storage failure leaves every source event in place', async t => {
+  const { session, call, result, phase } = phaseFixture(t, { snapshotPath: import.meta.dirname })
+  const startSeq = call('one')
+  result(startSeq, 'one')
+  call('submit')
+  const originalSurface = [...session.surface.nodes]
+  const receipt = await phase({ action: 'submit', startSeq, conclusion: 'Evidence confirmed.', retainSeqs: [] })
+  assert.equal(receipt.status, 'skipped')
+  assert.match(receipt.reason, /could not save/i)
+  assert.deepEqual(session.surface.nodes, originalSurface)
+})
+
+test('a stale native replacement cannot be overwritten by a phase', async t => {
+  const { session, append, call, result, phase } = phaseFixture(t)
+  const stale = call('native')
+  const staleResult = result(stale, 'native')
+  const good = call('good')
+  result(good, 'good')
+  call('submit')
+  const pruned = append('tool/result', { message: { role: 'tool', source: { callId: 'native' }, content: [{ type: 'text', text: 'native prune' }] } }, {
+    surfaceOp: { op: 'replace', startSeq: staleResult, endSeq: staleResult }, sourceEventSeqs: [staleResult],
+  })
+  const receipt = await phase({ action: 'submit', startSeq: stale, conclusion: 'Evidence confirmed.', retainSeqs: [] })
+  assert.equal(receipt.status, 'committed')
+  assert.deepEqual(receipt.committed.map(item => item.startSeq), [good])
+  assert.match(receipt.skipped[0].reason, /changed/i)
+  assert.deepEqual(session.surface.nodes.slice(0, 2), [stale, pruned])
+})
+
+test('model reasoning in an otherwise complete PTC group is recoverable', async t => {
+  const { append, call, result, phase, read } = phaseFixture(t)
+  const startSeq = append('assistant/message', { turn: 1, step: 0, message: { role: 'assistant', content: [
+    { type: 'reasoning', text: 'reasoning-probe' },
+    { type: 'tool-call', id: 'one', name: 'run_code', arguments: '{}' },
+  ] } })
+  result(startSeq, 'one')
+  call('submit')
+  const receipt = await phase({ action: 'submit', startSeq, conclusion: 'Evidence confirmed.', retainSeqs: [] })
+  assert.equal(receipt.status, 'committed')
+  assert((await read(receipt.committed[0].id)).some(block => block.text.includes('reasoning-probe')))
+})
+
+test('a rejected batch preserves both sides of a user message and can be resubmitted', async t => {
+  const { session, append, call, result, phase, log } = phaseFixture(t)
+  const first = call('before')
+  result(first, 'before')
+  const user = append('user/message', { role: 'user', content: [{ type: 'text', text: 'Keep this correction.' }] })
+  const second = call('after')
+  result(second, 'after')
+  call('submit')
+  const originalSurface = [...session.surface.nodes]
+  const originalAppend = session.append
+  const args = { action: 'submit', startSeq: first, conclusion: 'Evidence confirmed.', retainSeqs: [] }
+  session.append = () => { throw new Error('Rejected by fixture') }
+  assert.match((await phase(args)).reason, /session rejected/i)
+  assert.deepEqual(session.surface.nodes, originalSurface)
+  session.append = originalAppend
+  const receipt = await phase(args)
+  assert.equal(receipt.status, 'committed')
+  assert.deepEqual(receipt.committed.map(item => item.startSeq), [first, second])
+  assert.equal(new Set(receipt.committed.map(item => item.id)).size, 1)
+  assert.equal(session.surface.nodes[1], user)
+  assert.equal(session.surface.nodes.filter(seq => log[seq].data.content?.[0]?.text.includes(args.conclusion)).length, 1)
 })

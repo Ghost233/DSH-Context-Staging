@@ -54,3 +54,27 @@
 表中首次读取发生在宿主已恢复日志之后。热读耗时包含探针断言，CPU 与 RSS 为探针区间采样，无法隔离 GC，磁盘字节数未测。插件组读取前，重开进程累计 CPU 约为 953 和 1,083 ms，RSS 约为 202 和 222 MiB。该值包含宿主启动、恢复、请求构建等进程开销。两组样本各一次并与其他验收并发，不用于给出性能上限。
 
 已安装实现中，`dsh-session-store/lib/index.js` 的 `Session.readEvents` 委托给 `dsh-session-data/lib/index.js`。对已加载日志，只有读完整范围会返回缓存的全量快照。单事件范围走 `events.slice(fromSeq, toSeqExclusive)` 并冻结新数组，插件没有扫描或重放全量历史。宿主重开时仍需加载其日志。
+
+## Issue #2 连续阶段验收
+
+工作树基准 `5f397e4`，分支 `issue/2-stage-range`，隔离宿主 `DSH 0.3.0-rc.1`。插件通过已安装的公开 Session 接口读选定范围并提交批量位置替换。阶段沿用首波的会话内 SQLite 记录以及不可变原事件的序号和校验值。宿主日志和工具结果属于独立的证据边界。以下捕获使用合成记录。
+
+| 命令 | 退出码 | 结果 |
+| --- | ---: | --- |
+| `npm test` 红轮 | 1 | 已发布工具中缺少阶段入口。后续补真实 `reasoning` 块用例时，红轮再次重现该组被误跳过 |
+| `npm test` 最终绿轮 | 0 | 12 项通过。覆盖提前登记、事后选择、同消息多调用、部分选中、未闭合组、失败组、保留原文、原生位置已变、原结论只出现一次、保存失败、批量拒绝后重试，以及插件重载后的回读和会话隔离 |
+| `node test/acceptance.js --native` | 0 | 首波对照 `.acceptance-jpE2DL`，三组离线安装与宿主均退出 0。比较请求 13,031 → 5,685 字节。保存失败组继续包含原输出 |
+| `node test/spill-acceptance.js` | 0 | 首波共存对照 `.acceptance-CixqU6`。六组安装及宿主均退出 0，成功 Spill 样本重开也退出 0。核对官方显式 `read`、预览一致性和过期后回读 |
+| `node test/acceptance.js --phase` | 1 | `.acceptance-FUVeCt/off`。隔离安装及宿主退出 0，外层沙箱内的 PTC 初始化退出 71，`sandbox-exec: sandbox_apply: Operation not permitted`。驱动发现该故障后结束 |
+| `node test/acceptance.js --phase --real` | SIGTERM | `.acceptance-jcsQDt/off`。官方环回模型清单验证后，关闭组收到四次本地 GMD HTTP 200，内层 PTC 同样退出 71。确认受阻后取消比较，未获得启用组端到端结果 |
+| `git diff --check`、`node --check index.js`、`node --check test/acceptance.js` | 0 | 工作树改动格式及脚本语法检查通过 |
+
+实际阶段请求验收需要一个允许子进程建立自身 sandbox 的隔离宿主。脚本化响应器用于核对同一助手消息内两条 PTC 调用的配对，真实模型轮只允许通过本机 GMD 环回确认的 `gmd/summarymodel`。请求断言检查首次可见文本、嵌套纯文本和 `read`、只收起外层调用、下一次请求中的单张卡片、变量继续可用、按 ID 回读，以及保存失败保留原记录。受限会话的阶段捕获尚未给出这些外部行为的通过证据。
+
+根会话的隔离验收发现阶段工具 schema 使用了宿主不支持的 `minimum`。使用 `DSH_INSTALL_DIR` 指向安装版后，新增注册测试先以 `npm test` 退出 `1` 复现 `schema.properties.startSeq.minimum`。删除输入与输出共用定义中的 `minimum` 后，实际 Cordis 注册、入参 schema 校验以及阶段卡片的 `adoptSessionEvent` 验证均通过，`npm test` 退出 `0`，13 项通过且无跳过。事件校验接受 `developer/message` 中的插件来源 `context-staging`。输入序号的非负安全整数检查仍在工具执行时运行。
+
+根会话在 `.acceptance-GDjFlI` 继续复验并发现持久化拒绝缺少 `turn` 的阶段卡片。`adoptSessionEvent` 验证消息及表面元数据，V4 持久化编码还要求 `developer/message` 的 `turn` 和 `step` 都为正安全整数。新增测试将实际生成的完整事件依次交给两层校验。红轮 `npm test` 退出 `1`，V4 编码复现 `developer/message turn must be a non-negative safe integer`。卡片沿用替换位置第一条原助手消息的 `turn` 和 `step` 后，`npm test` 退出 `0`，13 项通过且无跳过。纯文本卡片无需工具定义引用字段 `headerSeq`。
+
+根会话的 `.acceptance-xMBwa5` 三组安装及宿主均退出 `0`。启用组第 4 条请求仍有三条原 PTC 结果，第 5 条请求带 `committed` 回执，原工具调用和结果已消失。用户指令包含回读代码的标记字面量，导致全请求字符串匹配误判。验收改为在提交后的工具结果和助手消息中检查标记，并根据各组提交回执确定对照请求。只读复验旧捕获随后在单卡片断言失败，证实这套适配器没有发送阶段结论。
+
+已安装 DSH 的 `Session.deriveMessages()` 会产生 `developer` 消息，但 `projectToolUpdates()` 对 GMD 路由过滤该角色。阶段卡片现通过公开 `user/message` 位置替换提交，来源仍为插件自有的 `context-staging`。这一事件形式沿用宿主原位回送结论的机制，保留原生压缩自己的来源标识。新增回归使用真实 Session、`deriveMessages()`、provider 工具历史投影和 V4 编码。红轮 `npm test` 退出 `1`，实际投影得到零张卡片。绿轮退出 `0`，13 项通过且无跳过，投影含一张卡片且三条已替换调用均未进入投影。旧捕获仍正确报告卡片缺失。
