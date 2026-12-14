@@ -12,9 +12,9 @@ export function apply(ctx) {
     if (policy !== 'required' || ![storagePath, quotaPath].includes(request.url.pathname)) return
     return request.headers.authorization === `Bearer ${token}` ? { kind: 'allow', peer } : { kind: 'deny', status: 401 }
   })
-  async function call(path, method = 'GET', body) {
+  async function call(path, method = 'GET', body, extraHeaders = {}) {
     const url = new URL(path, ctx.webServer.getOrigin())
-    const headers = {}
+    const headers = { ...extraHeaders }
     if (!call.anonymous) headers.Authorization = `Bearer ${token}`
     if (body !== undefined) headers['Content-Type'] = 'application/json'
     const response = await fetch(url, {
@@ -30,7 +30,7 @@ export function apply(ctx) {
     parameters: {
       type: 'object', required: ['action'], additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['status', 'usage', 'set-ratio', 'update', 'reset', 'archive', 'unarchive', 'anonymous-status'] },
+        action: { type: 'string', enum: ['status', 'usage', 'set-ratio', 'update', 'reset', 'archive', 'unarchive', 'anonymous-status', 'delete-session'] },
         ratio: { type: 'number' },
         policy: { type: 'object' },
         sessionId: { type: 'string' },
@@ -58,6 +58,8 @@ export function apply(ctx) {
       } else if (action === 'unarchive') {
         await ctx.parallel('workspace/session-unarchiving', { sessionId })
         result = { status: 200, body: { sessionId, archived: false } }
+      } else if (action === 'delete-session') {
+        result = await call(`${storagePath}?sessionId=${encodeURIComponent(sessionId)}`, 'DELETE', undefined, { 'x-context-staging-confirm': 'delete-session' })
       }
       return `STAGING-QUOTA ${JSON.stringify({ action, ...result })}`
     },
