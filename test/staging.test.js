@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import test from 'node:test'
 import { apply } from '../index.js'
@@ -25,6 +26,8 @@ test('the installed DSH registry accepts every staging tool definition', { skip:
       registered.push(tool.name)
     } },
     effect() {},
+    inject() {},
+    on() {},
   }, { enabled: false })
   assert.deepEqual(registered, ['context_staging_stage', 'context_staging_phase', 'context_staging_merge', 'context_staging_read'])
 })
@@ -38,12 +41,16 @@ function fixture(t, config = {}) {
   const tools = new Map()
   const listeners = new Map()
   const disposers = []
+  const routes = new Map()
   const root = mkdtempSync(join(import.meta.dirname, '.staging-'))
   const ctx = {
     tools: { register(tool) { tools.set(tool.name, tool); return () => tools.delete(tool.name) } },
     get: name => services[name],
     on(event, fn) { listeners.set(event, fn) },
     effect(fn) { disposers.push(fn()) },
+    inject(names, fn) { if (names.every(name => this[name])) fn(this) },
+    sessions: { get: id => id === session.id ? session : undefined },
+    webServer: { register(route) { routes.set(route.path, route); return () => routes.delete(route.path) } },
     tokenMeter: { estimateMessage: message => JSON.stringify(message.content).length },
   }
   const services = {}
@@ -98,8 +105,75 @@ function fixture(t, config = {}) {
   const merge = args => tools.get('context_staging_merge').execute(args, {
     agent: { session }, signal: new AbortController().signal,
   })
-  return { session, stage, read, seen, observe, event, reopen, phase, merge, preStep, services, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath }
+  async function storage(method = 'GET', query = '', headers = {}) {
+    const path = '/api/context-staging/storage'
+    const route = routes.get(path)
+    assert.ok(route, 'The Settings storage route is registered')
+    assert.equal(route.auth, 'required')
+    let body
+    const res = { writeHead(status) { this.status = status }, end(text) { body = text && JSON.parse(text) } }
+    await route.handler({ method, url: path + query, headers }, res)
+    return { status: res.status, body }
+  }
+  return { session, stage, read, seen, observe, event, reopen, phase, merge, preStep, services, storage, listeners, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath }
 }
+
+test('Settings reports plugin bytes for a Session reference without reading official storage', async t => {
+  const { session, stage, seen, storage, reopen } = fixture(t)
+  assert.deepEqual(await storage(), { status: 200, body: { totalBytes: 0, sessions: [] } })
+  seen()
+  await stage()
+  session.readEvents = () => assert.fail('Settings must not read official history')
+  const report = await storage()
+  assert.equal(report.status, 200)
+  const [row] = report.body.sessions
+  assert.equal(row.sessionId, session.id)
+  assert.equal(row.snapshotBytes, 0)
+  assert.equal(row.indexBytes, 0)
+  assert.equal(row.vectorBytes, 0)
+  assert.ok(row.cardBytes > 0 && row.cardBytes < Buffer.byteLength(JSON.stringify(original)))
+  assert.equal(report.body.totalBytes, row.cardBytes)
+  reopen()
+  assert.deepEqual(await storage(), report)
+})
+
+test('Settings backfills the usage of existing inline snapshots across reopen and deletion', async t => {
+  const { session, storage, snapshotPath, reopen, read } = fixture(t)
+  const legacy = JSON.stringify([{ type: 'text', text: '旧快照' }])
+  const previous = new DatabaseSync(snapshotPath)
+  previous.exec(`
+    CREATE TABLE snapshots (
+      session_id TEXT NOT NULL, id TEXT NOT NULL, source_seq INTEGER NOT NULL,
+      content TEXT NOT NULL, card TEXT NOT NULL, PRIMARY KEY (session_id, id)
+    ) STRICT;
+  `)
+  previous.prepare('INSERT INTO snapshots VALUES (?, ?, ?, ?, ?)').run(session.id, 'legacy', 17, legacy, '旧卡片')
+  previous.close()
+  const expected = { sessionId: session.id, cardBytes: 9, snapshotBytes: Buffer.byteLength(legacy), indexBytes: 0, vectorBytes: 0 }
+  assert.deepEqual((await storage()).body, { totalBytes: expected.cardBytes + expected.snapshotBytes, sessions: [expected] })
+  reopen()
+  assert.deepEqual((await storage()).body.sessions, [expected])
+  assert.deepEqual(await read('legacy'), JSON.parse(legacy))
+  const deleted = await storage('DELETE', `?sessionId=${session.id}`, { 'x-context-staging-confirm': 'delete-session' })
+  assert.deepEqual(deleted, { status: 200, body: { totalBytes: 0, sessions: [] } })
+})
+
+test('closing or archiving a session invalidates its in-flight staging without saving the output', async t => {
+  const { session, stage, seen, storage, listeners } = fixture(t)
+  const read = session.readEvents
+  for (const release of [
+    () => listeners.get('workspace/session-archived')({ sessionId: session.id }),
+    () => listeners.get('session/disposed')(session),
+  ]) {
+    seen()
+    session.readEvents = async (...args) => {
+      release()
+      return read(...args)
+    }
+    await assert.rejects(stage(), /session state was released/)
+    assert.deepEqual((await storage()).body, { totalBytes: 0, sessions: [] })
+  }
+})
 
 test('a read result is replaced in position and its exact text can be read by ID', async t => {
   const { session, stage, read, seen, reopen } = fixture(t)
@@ -234,17 +308,21 @@ test('independent cards share only identical owned display evidence in the same 
   }
 
   const harness = phaseFixture(t)
-  const { session, stage, phase, read, reopen, snapshotPath } = harness
+  const { session, stage, phase, read, reopen, snapshotPath, storage, listeners } = harness
   const source = setup(harness)
   const a = source('first', displayed)
   const first = await stage({ sourceSeq: a.seq, task: 'A', conclusion: 'First finding.' })
   const firstSize = statSync(snapshotPath).size
+  const single = (await storage()).body.sessions[0]
+  assert.equal(single.snapshotBytes, Buffer.byteLength(JSON.stringify(displayed)))
   const b = source('second', displayed)
   const second = await phase({ action: 'submit', startSeq: b.first, endSeq: b.seq, retainSeqs: [], task: 'B', conclusion: 'Second finding.' })
   assert.equal(second.status, 'committed')
   const secondId = second.committed[0].id
   const duplicateSize = statSync(snapshotPath).size
   assert(duplicateSize - firstSize < 16_384, `Duplicate body added ${duplicateSize - firstSize} bytes`)
+  assert.equal((await storage()).body.sessions[0].snapshotBytes, single.snapshotBytes)
+  assert.ok((await storage()).body.sessions[0].cardBytes > single.cardBytes)
 
   const c = source('changed', changed)
   const third = await stage({ sourceSeq: c.seq, task: 'C', conclusion: 'Revised finding.' })
@@ -281,6 +359,24 @@ test('independent cards share only identical owned display evidence in the same 
   assert(statSync(snapshotPath).size - beforeOther > 100_000)
   assert.deepEqual(await other.read(fifth.id), displayed)
   await assert.rejects(read(fifth.id), /not found/i)
+  const before = (await storage()).body
+  const owner = before.sessions.find(row => row.sessionId === session.id)
+  assert.equal(owner.snapshotBytes, single.snapshotBytes + Buffer.byteLength(JSON.stringify(changed)))
+  listeners.get('workspace/session-archived')?.({ sessionId: session.id })
+  listeners.get('session/disposed')?.(session)
+  assert.deepEqual((await storage()).body, before)
+  assert.deepEqual(await read(first.id), displayed)
+  const query = `?sessionId=${session.id}`
+  assert.equal((await storage('DELETE', query)).status, 400)
+  assert.deepEqual((await storage()).body, before)
+  const confirmed = { 'x-context-staging-confirm': 'delete-session' }
+  assert.equal((await storage('DELETE', query, confirmed)).status, 200)
+  const after = (await storage()).body
+  assert.deepEqual(after.sessions, before.sessions.filter(row => row.sessionId === other.session.id))
+  assert.equal(before.totalBytes - after.totalBytes, owner.cardBytes + owner.snapshotBytes)
+  assert.deepEqual(await storage('DELETE', query, confirmed), { status: 200, body: after })
+  await assert.rejects(read(first.id), /not found/i)
+  assert.deepEqual(await other.read(fifth.id), displayed)
   t.diagnostic(JSON.stringify({
     displayedBytes: Buffer.byteLength(JSON.stringify(displayed)),
     duplicateCardBytes: duplicateSize - firstSize,

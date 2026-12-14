@@ -271,3 +271,24 @@
 | `node test/acceptance.js --real --native` | 1 | `.acceptance-XfTIxU/off`，本地 `gmd/summarymodel` 清单预检通过。关闭组第一条请求返回 HTTP 200，第二条发生 `UND_ERR_SOCKET`，隔离宿主退出 1。启用组尚未启动，未获真实推理对照 |
 
 空间增量为 SQLite 文件大小差，受页分配影响。安装态宿主覆盖可靠 Session 引用路径。需要复制的文本投影由单元夹具模拟，使用真实 SQLite 文件和公开工具入口进行读写。本轮推理只访问本地环回 GMD，脚本化响应器不执行模型推理。
+
+## #15 设置存储占用、归档与删除
+
+前置 `a2397f4`，宿主 `0.3.0-rc.2`，隔离 headless 与 Web profile 均位于工作树内。外层权限为普通 `workspace-write`。
+
+| 命令或操作 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="Settings reports" test/staging.test.js` 红轮 | 1 | 设置路由尚未注册 |
+| `node --test --test-name-pattern="independent cards share" test/staging.test.js` 红轮 | 1 | 设置路由拒绝所有删除，尚未区分缺少确认和已确认请求 |
+| `node --test --test-name-pattern="backfills|in-flight staging" test/staging.test.js` 红轮 | 1 | 旧内联原文误计入卡片字节；在途关闭和归档测试通过 |
+| `npm test` | 0 | 38 项通过。必要快照 155,765 B，同会话第二张卡只增加卡片计量。删除的计量差等于目标贡献，其他会话照常回读。重复删除保持计量；旧内联快照重开和迁移后仍逐字回读 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-FRiy85`，安装、首次进程和重开退出 0。13 次脚本请求，两次回读和两次跨会话拒绝 |
+| `node test/spill-acceptance.js` | 0 | `.acceptance-ORTJgG`，六组和 Spill 重开均成功。外置全文过期后，从官方原事件与自有内联快照分别恢复合成展示预览 |
+| `node test/acceptance.js --native --real` | 0 | `.acceptance-LroKah`，开关各 4 次请求，均由环回 `gmd/summarymodel` 返回 HTTP 200；比较请求输入 Token 为 10,187 → 7,961。路由清单预检确认 `owned_by=ghostmodeldeck` |
+| 隔离 Web 认证路由探针 | 0 | 认证前 HTTP 401，认证后 HTTP 200。公开归档返回成功且计量一致。删除缺少确认返回 HTTP 400，确认后释放 248 B，重复删除释放 0 B |
+| 隔离有窗口 Web 设置操作 | 0 | 「通用设置 → 数据管理」显示纯引用 524 B，其中快照 0 B；展示快照样本显示 2,398 B，其中卡片与引用 391 B、快照 2,007 B。两组归档和取消保持计量，确认后均显示 0 B。最终客户端验证确认警告关联、打开时焦点在取消、取消后返回本行、删除后聚焦刷新 |
+| `node --check index.js`、`node --check client.js`、`node --check test/staging.test.js`、`npm pack --dry-run --ignore-scripts` | 0 | 语法检查和发布清单通过，包含 Client 入口 |
+
+Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过隔离启动链接换取一次测试浏览器登录。报告省略启动令牌、会话 ID 及请求原文。首次探针因绝对路径夹具被识别为同一 Client 包而退出 1，改用独立夹具 package 后通过。初次 Web CLI 帮助探测在准备日常 profile 时被 `workspace-write` 拒绝，后续启动均使用隔离 profile。
+
+存储报告使用自有 SQLite 行的 UTF-8 内容负载，释放后的数据库页可复用。当前插件无全文索引和向量资产，两列为 0。宿主没有公开的永久会话删除事件，设置中的确认动作负责删除插件资料。本轮没有调用嵌入服务。
