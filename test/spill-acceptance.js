@@ -7,6 +7,7 @@ import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'no
 import { DatabaseSync } from 'node:sqlite'
 
 const verifyIndex = process.argv.indexOf('--verify')
+const ranged = process.argv.includes('--ranged')
 const verifyDir = verifyIndex < 0 ? undefined : process.argv[verifyIndex + 1]
 assert(verifyIndex < 0 || verifyDir, 'Pass the capture directory after --verify')
 const cli = process.env.DSH_INSTALL_DIR && resolve(process.env.DSH_INSTALL_DIR, 'lib/bin.js')
@@ -27,9 +28,11 @@ const disabledGroup = 's-off'
 function fakeResponse(response, step, requests, checkExpiry) {
   const id = JSON.stringify(requests.at(-1).messages).match(/Saved output (cs-[a-f0-9-]+)/)?.[1] ?? 'baseline'
   const name = ['staging_fixture', 'context_staging_stage', 'context_staging_read'][step]
-    ?? (checkExpiry ? ['read', 'context_staging_read', undefined, 'context_staging_read', 'context_staging_read'][step - 3] : undefined)
+    ?? (checkExpiry ? ['read', 'context_staging_read', undefined, 'context_staging_read', 'context_staging_read',
+      ranged ? 'context_staging_read' : undefined][step - 3] : undefined)
   const locator = name === 'read' ? spillLocator(result(requests[1], 'staging_fixture')) : undefined
-  const args = [{}, { conclusion: 'The fixture contains temperature records.' }, { id }, { file_path: locator }, { id }, undefined, { id }, { id: legacyId }][step]
+  const args = [{}, { conclusion: 'The fixture contains temperature records.' }, { id }, { file_path: locator }, { id }, undefined, { id }, { id: legacyId },
+    { id, selection: { block: 1, startLine: 1, endLine: 2 } }][step]
   const delta = name ? { role: 'assistant', tool_calls: [{ index: 0, id: `fixture-call-${step}`, type: 'function', function: { name, arguments: JSON.stringify(args) } }] } : { role: 'assistant', content: 'DONE' }
   const chunk = choices => JSON.stringify({ object: 'chat.completion.chunk', id: `fixture-${step}`, created: 0, model, choices })
   response.writeHead(200, { 'Content-Type': 'text/event-stream' })
@@ -189,7 +192,18 @@ for (const [group, requests] of Object.entries(groups)) {
     assert.equal(result(requests[5], 'context_staging_read'), initial, 'stage ID must recover the exact preview after Spill expiry')
     assert.equal(result(requests[7], 'context_staging_read'), initial, 'Session reference must survive expiry and restart')
     assert.equal(result(requests[8], 'context_staging_read'), initial, 'Legacy SQLite snapshot must survive expiry and restart')
+    if (ranged) {
+      const excerpt = result(requests[9], 'context_staging_read')
+      assert.match(excerpt, /Partial readback.*\nSession event \d+, displayed block 1, lines 1–2 of \d+; SHA-256 [a-f0-9]{64}/)
+      assert(excerpt.includes('record 0 temperature stable checksum 0\nrecord 1 temperature stable checksum 127\n'))
+      assert(!excerpt.includes(visible), 'Ranged read must not recover the omitted middle')
+      assert(!excerpt.includes('record 2 temperature stable checksum 254'))
+      assert(excerpt.includes('\n[...]\n'), 'The original Spill middle boundary must stay visible')
+      assert(excerpt.includes('Output was truncated by the fixture.  \n'))
+      const originalNotice = initial.slice(initial.lastIndexOf('\n\n(Omitted ') + 2)
+      assert(originalNotice.startsWith('(Omitted ') && excerpt.endsWith(originalNotice), 'Ranged read must reproduce the original Spill notice')
+    }
     assert.equal(JSON.parse(await readFile(join(root, group, 'expiry.json'), 'utf8')).deleted, true)
   }
-  console.log(JSON.stringify({ group, spilled, keptOriginal: group === 'stage-failure' || group === disabledGroup, expiredReferenceAndSnapshotReopened: group === 'spill' }))
+  console.log(JSON.stringify({ group, spilled, keptOriginal: group === 'stage-failure' || group === disabledGroup, expiredReferenceAndSnapshotReopened: group === 'spill', rangedAfterExpiry: group === 'spill' && ranged }))
 }
