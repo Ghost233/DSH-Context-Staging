@@ -352,6 +352,23 @@ Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过
 
 存储报告使用自有 SQLite 行的 UTF-8 内容负载，释放后的数据库页可复用。当前插件无全文索引和向量资产，两列为 0。宿主没有公开的永久会话删除事件，设置中的确认动作负责删除插件资料。本轮没有调用嵌入服务。
 
+## #24 在原位置折叠并跳转
+
+前置 #15（3c7317d）已合并到当前工作树。隔离 headless 与 Web profile 均在工作树忽略目录内，外层权限为普通 `workspace-write`，DSH `0.3.0-rc.2`。UI 验收只读取脚本化环回验收生成的合成会话与插件 SQLite，没有调用真实模型或嵌入服务，没有连接日常 profile。
+
+| 命令或操作 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern='Chat card metadata|merged cards report' test/staging.test.js` 红轮 | 1 | 两项均因卡片路由尚未注册失败 |
+| `npm test` | 0 | 40 项通过。新增两项覆盖单输出与合并卡片的摘要、范围、条目、子项数、各自当次收益、无原始输出泄露、会话隔离与缺少参数 400 |
+| `node test/acceptance.js --merge-cards` | 0 | `.acceptance-8jp4y5`，13 次脚本化请求；既有父卡片、重开及逐级回读断言全部通过 |
+| `node test/acceptance.js --multi-range` | 0 | `.acceptance-rUCoEV`，开关两组各 6 次请求；既有跨区间保留与排除断言通过 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-OaBP0q`，13 次脚本化请求；既有同源共享快照、重开回读及跨会话拒绝通过 |
+| `node --check index.js`、`node --check client.js`、`node --check test/staging.test.js` | 0 | 语法检查通过 |
+
+隔离 Web 验收使用脚本化验收生成的三份合成会话（`.acceptance-OrLR0Q`、`.acceptance-i9d4Co`、`.acceptance-SkwHWY`），在临时 Web profile 中安装本工作树插件，复用测试 Chrome（CDP 39227）查看合成会话。父卡片会显示标题、ID、结论、3 条风险与未决、预计 400 → 128 Token、节省 272（68%）及子项 2；子卡片不再重复展示。多区间阶段只显示一张完整卡片和较早位置的一条折叠条，ID 为 `cs-9ac7c98b-4d75-4cc4-8e0b-734d6fa2075d`；卡片显示预计 2,753 → 69 Token、节省 2,684（97.5%）及子项 0。被收起的仅是对应的两段调用，穿插的用户指令与 Git 调用保持可见和原顺序。点击折叠条后焦点落到完整卡片节点；极简模式切换为单行摘要；原记录加卡片模式下折叠条消失、原生内容与卡片同时显示；恢复折叠或原位展开会分别恢复或移除两条隐藏规则。两张独立工具输出卡片各自只隐藏自己的工具结果，并分别显示 1,843 → 43 与 1,843 → 44 Token 的本卡片收益。
+
+隔离 Web 中拦截 `/api/context-staging/cards` 后重开同一会话，只出现一条非阻塞错误提示，原生行全部保持可见且没有隐藏规则；解除拦截并刷新后卡片与折叠恢复。浏览操作前清空浏览器网络日志，切换极简、原位展开、收起与跳转后无任何网络请求；同一会话 v4 日志压缩文件的 SHA-256 前后一致。测试后已关闭隔离 Web 进程与测试浏览器会话。
+
 ## Issue #16 手动清理与历史缺失
 
 验收使用普通 `workspace-write`。隔离 headless profile 通过现有 overlay 离线安装 bundle。手动清理轮用环回脚本响应器驱动工具序列，额外加载宿主原生 HTTP 服务。真实推理回归预检模型归属后，仅向本地 `gmd/summarymodel` 发请求。两轮均未调用嵌入服务。
@@ -837,3 +854,62 @@ Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过
 | `node test/rebuild-acceptance.js` | 0 | 工件 `.acceptance-e10NP6`。旧空间两会话共 5 条 768 维向量；重启与兼容地址变化仅查询嵌入 `['温度']`、向量/卡片索引/快照不变；切换同维别名重建期间两次 `fts/unavailable` 均返回 4 张卡且证据/卡片可读，最终 `backfill completed, failed=0, remaining=0`、`hybrid/sqlite-vec` 新模型 768 维，旧模型/孤立向量 0、主会话 4、第二会话 0，卡片各嵌入 1 次共 4 次、查询嵌入 3 次、并发上限 1、原始输出未嵌入、宿主配置/历史/工作区未变。 |
 
 缺口与边界：本轮仍只使用隔离工作树、合成夹具与本地回环路由；真实推理只经 `recall-acceptance.js --real` 转发到预检后的本地 `gmd/summarymodel`，无在线回退。未改动手动检索的全量分段、分页或补齐重建实现，未复跑其余未受影响的验收脚本（quota/cleanup/spill/--phase 等）；Git 合并索引仍未暂存提交。
+
+## PR #51 整合复核：#24 在原位置折叠并跳转并入 origin/main
+
+工作目录 `/Volumes/外挂/Ghost233HomeRepo/worktrees/DSH-Context-Staging/24-inline-fold`，分支 `issue/24-inline-fold`。仅编辑工作树文件，未执行 Git 元数据操作、未提交或推送；未改动日常 profile。合并冲突文件 `client.js`、`index.js`、`test/staging.test.js`、`test/EVIDENCE.md` 已合入双方功能。`index.js` 保留主线的保存点/事务、恢复栅栏与提交校验，同时保存 #24 的 `kind/title/conclusion/ranges/entries/benefit` 元数据；`listCards` 复用自有 `snapshots` 与 `submissions` 生命周期，不依赖搜索索引即可展示摘要。另修正 #50 的独立自动召回创建会话状态后，压缩关闭时 `context_staging_phase` 仍可能处理提交的回归。
+
+### 红轮与实现修正
+
+| 命令或探针 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| 新增状态断言与“索引失败后摘要仍可读”用例后：`node --test --test-name-pattern='card summaries survive\|reopen distinguishes' test/staging.test.js` | 1 | 红轮：`card.status` 均为 `undefined`（期望 committed/unsubmitted/unknown）；随后为卡片摘要加入 `submissions.status` 与客户端缺失/状态提示 |
+| 修正前 `node test/acceptance.js --multi-range` | 1 | 红轮：关闭组阶段工具因 #50 自动召回已创建会话状态而返回“No complete eligible PTC groups”，`Expected a submit receipt on each outbound request` 断言失败；为阶段工具补上压缩启用检查后通过 |
+| 新增“auto recall does not enable compression tools”用例后 `node --test --test-name-pattern='auto recall does not enable compression' test/staging.test.js` | 0 | 压缩关闭、自动召回开启且 pre-step 已创建状态时，阶段提交返回 skipped / No enabled session history，原事件保留 |
+| `node --check index.js && node --check client.js && node --check test/staging.test.js` | 0 | 语法检查通过；上述四个冲突文件无冲突标记 |
+
+### 回归命令
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `npm test` | 0 | 144 项通过，0 失败、0 跳过（主线 140 + #24 原有 2 + 本轮新增 2）。覆盖卡片元数据、合并收益、状态/清理、索引失败、设置保护、配额与清理、检索、向量与自动召回 |
+| `node test/acceptance.js --merge-cards` | 0 | 工件 `.acceptance-QI728E/on`。13 次脚本化请求，退出码 0；既有父卡片、重开、逐级回读断言通过；evidenceDigest `343dba32…` |
+| `node test/acceptance.js --multi-range` | 0 | 工件 `.acceptance-Y5JDXP`；关闭/开启组各 6 次请求，退出码 0；跨区间保留、插入用户消息与 Git 顺序断言通过；messageBytes 55,313 → 44,315 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | 工件 `.acceptance-LJGZLy/on`。13 次脚本化请求；两次回读、两次跨会话拒绝；第二张同源卡片新增快照 0 B，bodyBytes 7,340 |
+| `node test/recall-acceptance.js` | 0 | 工件 `.recall-A1cs04`。6 个隔离脚本化场景：核心 1 条 45 Token、短确认/无关 0；5 卡 3 条 88/200 Token；工作区/压缩组合开关通过；关闭 0 次；silent=true, collapsed=true；超时部分等待 364 ms、无结果 373 ms、迟到 902 ms 未再注入、冷却嵌入 0 |
+| `node test/recall-acceptance.js --real` | 1 | 本地 `http://127.0.0.1:54841/v1/models` 预检列出 `summarymodel` 与 `embeddinggemma-2-f16`（`owned_by=ghostmodeldeck`）；6 个脚本化场景通过。真实本地 GMD 请求返回 HTTP 200 且新召回事件已注入，但测试脚本在 `local GMD returned usage` 断言处失败（`usage` 为 undefined）；随即停止，未执行真实嵌入探测，无任何在线回退 |
+| `node test/acceptance.js --native --search` | 0 | 工件 `.acceptance-gfAjX2/on`。18 次脚本化请求；中文关键词、精确 ID、纠正筛选、跨层去重、路径、分页 `[2,1]` 与预算 `[415,1000]` 通过 |
+| `node test/acceptance.js --native --hybrid` | 0 | 工件 `.acceptance-ezwqKQ`。4 组各 8 次请求；在线组 embeddingInputs=5、关键词与同义改写均 hybrid、synonymTop=true、原始输出未嵌入；离线/缺配置/扩展失败回退 fts 且后两组无嵌入请求 |
+
+### 隔离 Web 验收（已验证的测试 Chrome CDP 127.0.0.1:39227）
+
+隔离安装的 Web profile 与合成会话均在工作树临时目录内，通过默认 `agent-browser` 包装接入已启动的有窗口测试 Chrome；未启动替代浏览器，未连接日常 profile。验收后已终止隔离 Web 进程并清理临时 home；脱敏截图与探针脚本归档于 `test/.acceptance-ui-reconcile51/`（忽略目录）。
+
+- **多区间（`.acceptance-Y5JDXP` 合成会话）**：折叠态只有一张完整卡片与较早位置的一条折叠条，ID 同为 synthetic `cs-d191…`；完整卡片显示标题回退「上下文摘要」、结论「The phase verified the fixture records.」、风险 0 条、预计 2,753 → 69 Token、节省 2,684（97.5%）、子项 0、原始事件 4 条。仅隐藏 2 条对应 `tool-call` 原生行，穿插的用户指令与 Git 步骤保持原位。点击「跳到完整卡片」后焦点落到完整卡片 `section[id^="dsh-context-staging-card-"]`。
+- **极简 / 原记录 + 卡片 / 原位展开**：极简单行显示结论、节省 2,684 Token、子项 0、风险 0；「原记录 + 卡片」隐藏规则为 0、折叠条消失、原生过程组保留且可交互；「原位展开」隐藏规则为 0，原生行由官方组件继续渲染；恢复折叠后重新出现且仅隐藏对应 2 条原生行。截图：`01-folded.png`、`02-minimal.png`、`03-originals.png`、`04-expanded.png`。
+- **设置页、配额与清理**：在「账号菜单 → 设置 → 通用设置 → 数据管理」看到「上下文暂存占用」、容量上限 2048 MiB、四级水位、释放顺序与类别、会话占用 1,113 B（卡片与引用 904 B、展示快照 0 B、搜索索引 209 B、向量 0 B）。通过公开设置 UI 输入卡片 ID 删除单张卡片后，占用明细归零；刷新会话显示一张非阻塞缺失提示「这张卡片的摘要已清理或暂不可用，原始会话记录仍可使用。」，隐藏规则为 0，原生记录可见且官方过程组仍可展开（`aria-expanded=true`）。截图：`05-settings.png`、`06-settings-after-delete.png`、`07-cleaned-card.png`。
+- **合并父卡片（`.acceptance-QI728E` 合成会话）**：仅显示一张完整父卡片（kind=parent，标题 fixture-temperature），子卡片不重复展示；显示 3 条风险与未决、预计 400 → 128 Token、节省 272（68%）、子项 2、原始事件 4 条及两个子卡片 ID；隐藏 2 条对应原生工具行。截图：`01-merge-cards.png`。
+- **索引失败与状态卡片**：拦截 `*/api/context-staging/cards*` 后重开合并会话，只出现一条非阻塞错误提示「上下文暂存卡片暂时不可用，原始会话记录仍可使用。重试」，隐藏规则为 0，全部原生文本保持可见；解除拦截刷新后父卡片与折叠恢复。隔离插件库中分别写入 `unknown` 与 `unsubmitted` 替换状态后刷新，卡片显示「这次替换结果未知…」/「这次替换未提交…」提示且仍可查看摘要；截图：`02-cards-route-aborted.png`、`03-unknown-status.png`。
+- **浏览不注入**：清空浏览器网络日志后依次切换极简、原记录 + 卡片、原位展开、恢复折叠、跳转，结果 `No requests captured`；同一会话的 `session.v4.jsonl.zstd` 与插件 `snapshots.sqlite` 的 SHA-256 前后一致（`3343c311…`、`6147ec32…`、`8090322d…`）。仅切换模式与读写摘要，不调用模型、回读工具或会话追加。
+- **#50 静默/折叠提示可见效果（`.recall-dKs7Ok/silent` 合成会话）**：提示消息由原生 `input-message` 渲染为 `data-chat-flow-kind="context"`，默认位于收起的轮次过程组内；展开轮次与「已注入上下文」后显示折叠行「上下文注入 context-staging」，点击展开可看到正文（1 clue / 45 tokens）及来源元数据 `{collapsed:true, silent:true, count:1, usedTokens:45, clues:…}`。DSH 公开 `conversation.chat.node` 只按节点类型注册，宿主不读取 `recall.silent`/`recall.collapsed` 字段做差异化视觉；插件未覆盖原生上下文注入节点，保留官方展示入口。截图：`01-recall-hint.png`、`05-recall-turn2-expanded.png`、`06-recall-hint-open.png`。
+
+缺口与边界：`recall-acceptance.js --real` 在本地 `gmd/summarymodel` 的 usage 捕获断言处失败（HTTP 200、召回注入已发生），真实嵌入探测未执行；其余真实推理未运行，所有脚本化验收只使用隔离环回响应器与本地嵌入代理。首次连接测试 Chrome 时误用了显式 `--cdp` 参数，绕过了默认包装并触发了同一测试 Chrome（127.0.0.1:39227）的重启；后续已改用默认包装后台标签完成全部截图与交互验证。Git 索引仍保留合并未暂存状态，待根会话统一提交。
+
+### 追加复核：父卡折叠限定与客户端红绿测试
+
+同一工作树、同批未暂存；仅编辑工作树文件，未操作 Git 元数据，未重试真实推理，未启动或重启浏览器。改动：`client.js`、新增 `test/client.test.js`、`package.json`（`npm test` 纳入客户端测试）、`README.md`、`test/EVIDENCE.md`。
+
+实现要点：
+- `isConfirmedCard` 仅把 `status` 为 `committed` 或缺失/null（兼容旧卡）视为已确认；`hasFullCardNode` 在当前 `order`/`nodeStore` 中查找 `kind=context-staging-card`、`data.full === true` 且 `data.cardId` 匹配的完整节点。`parentOfCard` 仅当父卡已确认且当前时间线存在该完整节点时折叠子卡，遍历全部父关系（任一合格父卡即可折叠）、排除自引用；多层路径按直接父卡各自条件判定。
+- `canFold` 仅在卡片已确认、处于折叠模式且未原位展开时计算条目集合与隐藏键；未提交/待确认/未知卡片自身（完整卡片与折叠条）不注入 `[data-chat-node-key]` 隐藏 CSS，继续渲染状态提示、极简/原记录+卡片/原位展开按钮及官方原生记录。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| 红轮（实现前）：`node --test test/client.test.js` | 1 | 4 fail / 0 pass：缺父卡完整节点仍隐藏子卡；pending 父卡注入 `[data-chat-node-key="native-20"]` 隐藏样式；多父关系中未提交父卡导致子卡被隐藏；未提交多层根卡仍隐藏已提交中间父卡 |
+| `node --check index.js && node --check client.js && node --check test/client.test.js && node --check test/staging.test.js` | 0 | 入口与测试语法检查通过 |
+| 绿轮：`node --test test/client.test.js` | 0 | 4 项通过、0 失败。客户端测试通过 VM 加载真实 `client.js` 注册与卡片节点定义，使用最小 hooks 渲染真实 CardView，覆盖：已确认/旧卡（无 `status` 属性）父卡且有完整节点时折叠子卡；父卡缺完整节点时不折叠；pending/unsubmitted/unknown 父卡与单卡、折叠条均不注入隐藏 CSS 且保留状态提示与三个视图按钮；多个父关系（两个 committed 父卡、未提交+无节点 committed、unknown+committed、unsubmitted+legacy 等）；已提交多层路径、中间父卡缺完整节点与未提交根卡场景 |
+| `npm test` | 0 | 148 项通过、0 失败、0 跳过（原 144 项全部保留 + 新增客户端 4 项） |
+| `node test/acceptance.js --merge-cards` | 0 | 工件 `.acceptance-HFLQyl/on`，13 次脚本化请求，父卡/重开/逐级回读断言通过，evidenceDigest `343dba32…` |
+| `node test/acceptance.js --multi-range` | 0 | 工件 `.acceptance-bpF4Ay`，关闭/开启组各 6 次脚本化请求，messageBytes 55,313 → 44,315，既有跨区间断言通过 |
+
+缺口与边界：按本轮要求未重跑真实推理或浏览器交互；客户端行为由上述自动化 CardView 测试覆盖，未产生新的浏览器截图。Git 索引仍为合并未暂存状态。

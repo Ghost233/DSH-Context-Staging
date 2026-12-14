@@ -1,7 +1,7 @@
 window.__ModuleLoader__.load({
   id: 'dsh-context-staging',
   factory(require) {
-    const { createElement: h, useCallback, useEffect, useId, useRef, useState } = require('react')
+    const { Fragment, createElement: h, useCallback, useEffect, useId, useRef, useState } = require('react')
     const slot = 'settings.general.group.data.item'
     const locale = 'context-staging.storage'
     const endpoint = '/api/context-staging/storage'
@@ -97,6 +97,408 @@ window.__ModuleLoader__.load({
       .context-staging-storage .quota-notices { margin: 6px 0; padding-inline-start: 18px; font-size: 12px; color: var(--dsw-alias-label-secondary); }
     `
 
+    const cardsLocale = 'context-staging.cards'
+    const cardsEndpoint = '/api/context-staging/cards'
+    const cardNodeKind = 'context-staging-card'
+    const cardDictionaries = {
+      en: {
+        'kind.output': 'Tool output', 'kind.phase': 'PTC phase', 'kind.parent': 'Merged card', titleFallback: 'Context summary',
+        minimal: 'Minimal', standard: 'Full', showOriginals: 'Original + card', foldOriginals: 'Fold originals',
+        expand: 'Expand in place', collapse: 'Hide originals', jump: 'Jump to full card',
+        foldedBar: 'Folded process', jumpMissing: 'The full card is outside the loaded history.',
+        net: 'This compression', benefit: '≈ {before} → {after} Token · saved {saved} ({ratio})', noBenefit: 'Benefit not recorded',
+        savedShort: 'Saved ≈ {saved} Token', risks: 'Risks & unresolved', none: 'None recorded',
+        children: 'Subcards {count}', events: 'Original events {count}', riskCount: 'Risks {count}',
+        noConclusion: 'No conclusion text recorded.',
+        loadError: 'Context staging cards are unavailable. The original transcript remains available.', retry: 'Retry',
+        missingCard: 'This saved card summary is unavailable or was cleaned up. The original transcript remains available.',
+        statusUnsubmitted: 'The card replacement was not submitted. Saved evidence remains available.',
+        statusUnknown: 'The card replacement outcome is unknown. The original transcript remains available.',
+        statusPending: 'The card replacement is not confirmed yet. The original transcript remains available.',
+        childList: 'Child cards: ', shortSaved: 'Saved {saved} Token',
+      },
+      zh: {
+        'kind.output': '工具输出', 'kind.phase': 'PTC 阶段', 'kind.parent': '合并卡片', titleFallback: '上下文摘要',
+        minimal: '极简', standard: '完整', showOriginals: '原记录 + 卡片', foldOriginals: '折叠原记录',
+        expand: '原位展开', collapse: '收起原文', jump: '跳到完整卡片',
+        foldedBar: '已折叠过程', jumpMissing: '完整卡片尚未加载在当前历史中。',
+        net: '当次净收益', benefit: '预计 {before} → {after} Token · 节省 {saved}（{ratio}）', noBenefit: '未记录净收益',
+        savedShort: '节省约 {saved} Token', risks: '风险与未决', none: '无记录',
+        children: '子项 {count}', events: '原始事件 {count} 条', riskCount: '风险 {count}',
+        noConclusion: '未记录结论正文。',
+        loadError: '上下文暂存卡片暂时不可用，原始会话记录仍可使用。', retry: '重试',
+        missingCard: '这张卡片的摘要已清理或暂不可用，原始会话记录仍可使用。',
+        statusUnsubmitted: '这次替换未提交，已保存的资料仍可回看。',
+        statusUnknown: '这次替换结果未知，原始会话记录仍可使用。',
+        statusPending: '这次替换尚未确认，原始会话记录仍可使用。',
+        childList: '子卡片：', shortSaved: '节省 {saved} Token',
+      },
+    }
+    const cardStyles = `
+      .dsh-cs-wrap { margin: 8px 0; color: var(--dsw-alias-label-primary, #1f2430); font-size: 13px; }
+      .dsh-cs-card { border: 1px solid var(--dsw-alias-border-l2, #d7dce5); border-radius: 12px; background: var(--dsw-alias-bg-layer-1, #ffffff); box-shadow: 3px 3px 0 var(--dsw-alias-border-l2, #d7dce5); padding: 12px 14px; }
+      .dsh-cs-card:focus-visible, .dsh-cs-card:focus { outline: 2px solid var(--dsw-alias-state-business-primary, #3b6ef5); outline-offset: 2px; }
+      .dsh-cs-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px; }
+      .dsh-cs-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; min-width: 0; }
+      .dsh-cs-kind { border: 1px solid var(--dsw-alias-state-business-primary, #3b6ef5); color: var(--dsw-alias-state-business-primary, #2f5bd3); background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b6ef5) 12%, transparent); border-radius: 999px; padding: 1px 8px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+      .dsh-cs-title { font-weight: 650; font-size: 14px; }
+      .dsh-cs-id { font-size: 11px; opacity: .68; overflow-wrap: anywhere; }
+      .dsh-cs-controls { display: flex; flex-wrap: wrap; gap: 6px; }
+      .dsh-cs-btn { font: inherit; font-size: 12px; color: var(--dsw-alias-label-primary, #1f2430); background: var(--dsw-alias-bg-layer-2, #f5f7fb); cursor: pointer; border: 1px solid var(--dsw-alias-border-l2, #cfd6e3); border-radius: 8px; padding: 3px 9px; line-height: 1.5; }
+      .dsh-cs-btn:hover { border-color: var(--dsw-alias-state-business-primary, #3b6ef5); }
+      .dsh-cs-btn:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary, #3b6ef5); outline-offset: 1px; }
+      .dsh-cs-btn-primary { background: var(--dsw-alias-button-primary-fill, #3b6ef5); border-color: var(--dsw-alias-button-primary-fill, #3b6ef5); color: var(--dsw-alias-label-primary-inverted, #ffffff); }
+      .dsh-cs-btn-primary:hover { background: var(--dsw-alias-button-primary-hover, #2f5bd3); border-color: var(--dsw-alias-button-primary-hover, #2f5bd3); }
+      .dsh-cs-conclusion { margin: 10px 0 6px; white-space: pre-wrap; line-height: 1.55; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+      .dsh-cs-risks { margin: 8px 0; padding: 8px 10px; border-left: 3px solid var(--dsw-alias-state-warn-primary, #d98b16); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d98b16) 9%, transparent); border-radius: 6px; }
+      .dsh-cs-risks ul { margin: 4px 0 0; padding-inline-start: 18px; }
+      .dsh-cs-label { font-size: 11px; font-weight: 600; opacity: .8; }
+      .dsh-cs-muted { font-size: 12px; opacity: .65; }
+      .dsh-cs-stats { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 8px; font-size: 12px; font-variant-numeric: tabular-nums; }
+      .dsh-cs-benefit { font-weight: 600; }
+      .dsh-cs-childlist { margin-top: 6px; font-size: 11px; opacity: .75; overflow-wrap: anywhere; }
+      .dsh-cs-minimal { padding: 7px 10px; box-shadow: 2px 2px 0 var(--dsw-alias-border-l2, #d7dce5); }
+      .dsh-cs-minimal-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-top: 5px; font-size: 12px; }
+      .dsh-cs-short { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .dsh-cs-mini-metric { color: var(--dsw-alias-label-secondary, #596273); white-space: nowrap; }
+      .dsh-cs-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 7px 10px; border: 1px dashed var(--dsw-alias-border-l2, #cfd6e3); border-radius: 10px; background: var(--dsw-alias-bg-layer-2, #f7f9fc); font-size: 12px; }
+      .dsh-cs-badge { font-size: 11px; font-weight: 600; color: var(--dsw-alias-label-secondary, #596273); }
+      .dsh-cs-bar-title { font-weight: 600; }
+      .dsh-cs-bar-conclusion { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .78; }
+      .dsh-cs-notice { font-size: 11px; color: var(--dsw-alias-state-warn-label, #a86508); }
+      .dsh-cs-error { border-color: var(--dsw-alias-state-warn-primary, #d98b16); }
+      .dsh-cs-error-text { margin-bottom: 8px; }
+    `
+
+    const cardSessions = new Map()
+    function cardSession(sessionId) {
+      let state = cardSessions.get(sessionId)
+      if (!state) {
+        state = { status: 'idle', cards: [], error: null, revision: 0, listeners: new Set(), generation: 0, minimal: false, mode: 'fold', expanded: new Set() }
+        cardSessions.set(sessionId, state)
+      }
+      return state
+    }
+    function emitCard(state) {
+      state.revision++
+      for (const listener of [...state.listeners]) listener()
+    }
+    function subscribeCardSession(sessionId, listener) {
+      const state = cardSession(sessionId)
+      state.listeners.add(listener)
+      return () => { state.listeners.delete(listener) }
+    }
+    async function refreshCards(sessionId, force = false) {
+      if (!sessionId) return
+      const state = cardSession(sessionId)
+      if (state.status === 'loading' && !force) return
+      const generation = ++state.generation
+      state.status = 'loading'
+      state.error = null
+      emitCard(state)
+      try {
+        const response = await fetch(`${cardsEndpoint}?${new URLSearchParams({ sessionId })}`, { cache: 'no-store' })
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        const body = await response.json()
+        if (!Array.isArray(body?.cards)) throw new Error('Invalid card response')
+        if (state.generation !== generation) return
+        state.cards = body.cards
+        state.status = 'ready'
+      } catch (error) {
+        if (state.generation !== generation) return
+        state.status = 'error'
+        state.error = error?.message || 'request failed'
+      }
+      emitCard(state)
+    }
+    function toggleMinimal(sessionId) { const state = cardSession(sessionId); state.minimal = !state.minimal; emitCard(state) }
+    function switchMode(sessionId) { const state = cardSession(sessionId); state.mode = state.mode === 'fold' ? 'originals' : 'fold'; emitCard(state) }
+    function toggleExpanded(sessionId, id) {
+      const state = cardSession(sessionId)
+      if (state.expanded.has(id)) state.expanded.delete(id)
+      else state.expanded.add(id)
+      emitCard(state)
+    }
+    function isConfirmedCard(card) {
+      return Boolean(card) && (card.status === undefined || card.status === null || card.status === 'committed')
+    }
+    function hasFullCardNode(cardId, order, nodeStore) {
+      if (!cardId || !Array.isArray(order) || !nodeStore) return false
+      for (const key of order) {
+        const node = typeof nodeStore.get === 'function' ? nodeStore.get(key) : nodeStore[key]
+        if (node?.kind === cardNodeKind && node.data?.full === true && node.data?.cardId === cardId) return true
+      }
+      return false
+    }
+    function parentOfCard(state, id, order, nodeStore) {
+      return state.cards.find(card =>
+        card && card.id !== id && Array.isArray(card.children) && card.children.includes(id) &&
+        isConfirmedCard(card) && hasFullCardNode(card.id, order, nodeStore)) || null
+    }
+    function extractCardId(text) {
+      const match = /^(?:Context staging card |PTC evidence archived with )(cs-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(String(text || ''))
+      return match ? match[1] : null
+    }
+    function parseReplacement(event) {
+      const op = event?.surfaceOp
+      if (!op || typeof op !== 'object' || op.op !== 'replace') return null
+      let text = ''
+      if (event.type === 'user/message') {
+        if (event.data?.source?.kind !== 'context-staging') return null
+        const content = event.data?.content
+        if (Array.isArray(content) && content[0]?.type === 'text') text = content[0].text
+      } else if (event.type === 'tool/result') {
+        const content = event.data?.message?.content
+        if (Array.isArray(content) && content[0]?.type === 'text') text = content[0].text
+        if (!text) return null
+      } else return null
+      const cardId = extractCardId(text)
+      if (!cardId) return null
+      const full = text.startsWith(`Context staging card ${cardId}`)
+      const parent = full && text.includes('\nChild cards: ')
+      return {
+        cardId, full, parent, replacement: event.seq,
+        targetSeq: Number.isSafeInteger(op.startSeq) ? op.startSeq : event.seq,
+        messageType: event.type,
+      }
+    }
+    const cardNodeDefinition = {
+      kind: 'context-staging-card-copy',
+      target: 'chat',
+      match(event) {
+        const parsed = parseReplacement(event)
+        return parsed ? { id: String(event.seq), role: 'start', exclusive: true } : null
+      },
+      start(_context, match) { return parseReplacement(match.event) },
+      update(context) { return context.state },
+      buildViewNode(context) {
+        const data = context.state
+        if (!data) return null
+        return {
+          key: context.key, id: context.id, kind: cardNodeKind, target: 'chat',
+          anchorSeq: data.parent ? data.replacement : data.targetSeq,
+          location: { kind: 'session' }, visibility: 'visible', data,
+        }
+      },
+    }
+    function entriesInRange(entries, range) {
+      const set = new Set()
+      if (!range) return set
+      for (const entry of entries || []) if (entry.seq >= range.startSeq && entry.seq <= range.endSeq) set.add(entry.seq)
+      return set
+    }
+    function entrySetForNode(card, data) {
+      if (card.kind === 'parent' || data.parent) return new Set((card.entries || []).map(entry => entry.seq))
+      const ranges = Array.isArray(card.ranges) && card.ranges.length ? card.ranges : [{ startSeq: card.entries?.[0]?.seq ?? 0, endSeq: card.entries?.[card.entries.length - 1]?.seq ?? 0 }]
+      let range
+      if (data.full) range = ranges.find(item => item.startSeq === data.targetSeq) || ranges[ranges.length - 1]
+      else range = ranges.find(item => item.startSeq === data.targetSeq) || null
+      return entriesInRange(card.entries, range)
+    }
+    function coversEntries(node, entrySet) {
+      if (!node || node.kind === cardNodeKind) return false
+      if (Number.isFinite(node.anchorSeq) && entrySet.has(node.anchorSeq)) return true
+      if (node.kind === 'assistant-step') {
+        const finalSeq = node.data?.finalNode?.seq
+        if (Number.isSafeInteger(finalSeq) && entrySet.has(finalSeq)) return true
+      }
+      if (node.kind === 'tool-call') {
+        const root = node.data?.root
+        if (root && Number.isSafeInteger(root.seq) && entrySet.has(root.seq)) return true
+        if (Array.isArray(root?.subCalls) && root.subCalls.some(item => Number.isSafeInteger(item?.seq) && entrySet.has(item.seq))) return true
+      }
+      const dataSeq = node.data?.seq
+      return Number.isSafeInteger(dataSeq) && entrySet.has(dataSeq)
+    }
+    function hiddenKeysFor(order, nodeStore, entrySet) {
+      const hidden = new Set()
+      if (!entrySet || entrySet.size === 0 || !order || !nodeStore) return hidden
+      for (const key of order) {
+        const candidate = nodeStore.get(key)
+        if (!candidate || candidate.kind === cardNodeKind) continue
+        if (coversEntries(candidate, entrySet)) hidden.add(key)
+      }
+      for (const key of order) {
+        const candidate = nodeStore.get(key)
+        if (candidate?.kind !== 'turn-process') continue
+        const location = candidate.location
+        if (!location || (location.kind !== 'turn' && location.kind !== 'step')) continue
+        const turn = location.turn.turn
+        let remaining = false
+        for (const otherKey of order) {
+          const other = nodeStore.get(otherKey)
+          if (!other || other.kind === 'turn-process' || other.kind === 'turn-tail') continue
+          const otherLocation = other.location
+          if (!otherLocation || (otherLocation.kind !== 'turn' && otherLocation.kind !== 'step') || otherLocation.turn.turn !== turn) continue
+          if (!hidden.has(otherKey)) { remaining = true; break }
+        }
+        if (!remaining) hidden.add(key)
+      }
+      return hidden
+    }
+    function cssAttr(value) { return String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"') }
+    function hiddenCss(sessionId, keys) {
+      if (!keys || !keys.size) return ''
+      const scope = `[data-conversation-session="${cssAttr(sessionId)}"]`
+      return [...keys].filter(key => !key.includes(':context-staging-card-copy:')).map(key => `${scope} [data-chat-node-key="${cssAttr(key)}"]{display:none !important;}`).join('')
+    }
+    function formatNumber(value) {
+      return new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 }).format(value)
+    }
+    function formatRatio(value) {
+      return new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(value * 100) + '%'
+    }
+    function shortConclusion(text) {
+      const lines = String(text || '').split('\n').map(line => line.trim()).filter(Boolean)
+      if (!lines.length) return ''
+      return lines.slice(0, 3).join('\n') + (lines.length > 3 ? '…' : '')
+    }
+    function cardDomId(sessionId, id) {
+      return `dsh-context-staging-card-${encodeURIComponent(sessionId)}-${encodeURIComponent(id)}`
+    }
+    function prefersReducedMotion() {
+      return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    }
+    function CardView(props) {
+      const { node, sessionId, useChat, t } = props
+      const data = node?.data || {}
+      const cardId = data.cardId || ''
+      const sid = sessionId || ''
+      const [, setRevision] = useState(0)
+      const [notice, setNotice] = useState(null)
+      const requestRef = useRef(null)
+      useEffect(() => subscribeCardSession(sid, () => setRevision(value => value + 1)), [sid])
+      const state = cardSession(sid)
+      useEffect(() => {
+        if (!sid || !cardId) return
+        if (state.status === 'idle') void refreshCards(sid)
+        else if (state.status === 'ready' && !state.cards.some(card => card.id === cardId) && requestRef.current !== cardId) {
+          requestRef.current = cardId
+          void refreshCards(sid, true)
+        }
+      }, [sid, cardId, state.status, state.cards])
+      const order = typeof useChat === 'function' ? useChat(snapshot => snapshot.order) : undefined
+      const nodeStore = typeof useChat === 'function' ? useChat(snapshot => snapshot.nodes) : undefined
+      const lastFullReplacement = () => {
+        if (!order || !nodeStore) return null
+        const fulls = order.map(key => nodeStore.get(key)).filter(item => item?.kind === cardNodeKind && item.data?.full)
+        return fulls.at(-1)?.data?.replacement ?? null
+      }
+      if (!cardId) return null
+      if (state.status === 'error') {
+        if (!data.full) return null
+        const last = lastFullReplacement()
+        if (last !== null && last !== data.replacement) return null
+        return h('div', { className: 'dsh-cs-wrap', 'data-context-staging-node': 'error' },
+          h('style', null, cardStyles),
+          h('section', { className: 'dsh-cs-card dsh-cs-error', role: 'status' },
+            h('div', { className: 'dsh-cs-error-text' }, t('loadError')),
+            h('button', { type: 'button', className: 'dsh-cs-btn', onClick: () => void refreshCards(sid, true) }, t('retry'))))
+      }
+      if (state.status !== 'ready') return null
+      const card = state.cards.find(item => item.id === cardId)
+      if (!card) {
+        if (!data.full) return null
+        if (state.cards.length === 0) {
+          const last = lastFullReplacement()
+          if (last !== null && last !== data.replacement) return null
+        }
+        return h('div', { className: 'dsh-cs-wrap', 'data-context-staging-node': 'missing' },
+          h('style', null, cardStyles),
+          h('section', { className: 'dsh-cs-card dsh-cs-error', role: 'status', 'data-context-staging-card': cardId },
+            h('div', { className: 'dsh-cs-error-text' }, t('missingCard'))))
+      }
+      if (parentOfCard(state, cardId, order, nodeStore)) return null
+      const isParent = card.kind === 'parent' || data.parent
+      if (!data.full && (state.mode !== 'fold' || isParent)) return null
+      const confirmed = isConfirmedCard(card)
+      const expanded = state.expanded.has(card.id)
+      const canFold = confirmed && state.mode === 'fold' && !expanded
+      const entrySet = canFold ? entrySetForNode(card, data) : new Set()
+      const hidden = canFold ? hiddenKeysFor(order, nodeStore, entrySet) : new Set()
+      const style = cardStyles + hiddenCss(sid, hidden)
+      const title = card.title || t('titleFallback')
+      const conclusion = shortConclusion(card.conclusion) || t('noConclusion')
+      const benefitText = card.benefit
+        ? t('benefit', { before: formatNumber(card.benefit.before), after: formatNumber(card.benefit.after), saved: formatNumber(card.benefit.saved), ratio: card.benefit.ratio === null ? '—' : formatRatio(card.benefit.ratio) })
+        : t('noBenefit')
+      const statusNotice = card.status && card.status !== 'committed'
+        ? t(card.status === 'unknown' ? 'statusUnknown' : card.status === 'pending' ? 'statusPending' : 'statusUnsubmitted')
+        : null
+      function revealOriginal() {
+        const keys = [...hidden]
+        const willExpand = !expanded
+        toggleExpanded(sid, card.id)
+        if (!willExpand || !keys.length) return
+        const findFirst = () => {
+          const root = document.querySelector(`[data-conversation-session="${cssAttr(sid)}"]`)
+          if (!root) return null
+          for (const key of keys) {
+            const element = root.querySelector(`[data-chat-node-key="${cssAttr(key)}"]`)
+            if (element) return element
+          }
+          return null
+        }
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          const element = findFirst()
+          if (element) element.scrollIntoView({ block: 'center', behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
+        }))
+      }
+      if (!data.full) {
+        const jump = () => {
+          const target = document.getElementById(cardDomId(sid, card.id))
+          if (!target) { setNotice(t('jumpMissing')); return }
+          target.focus({ preventScroll: true })
+          target.scrollIntoView({ block: 'center', behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
+          setNotice(null)
+        }
+        return h('div', { className: 'dsh-cs-wrap', 'data-context-staging-node': 'bar' },
+          h('style', null, style),
+          h('div', { className: 'dsh-cs-bar', role: 'group', 'aria-label': `${t('foldedBar')}: ${title}`, 'data-context-staging-card': card.id, 'data-context-staging-bar': card.id },
+            h('span', { className: 'dsh-cs-badge' }, t('foldedBar')),
+            h('span', { className: 'dsh-cs-bar-title' }, title),
+            h('code', { className: 'dsh-cs-id' }, card.id),
+            h('span', { className: 'dsh-cs-bar-conclusion', title: card.conclusion }, conclusion),
+            h('button', { type: 'button', className: 'dsh-cs-btn dsh-cs-btn-primary', onClick: jump }, t('jump')),
+            h('button', { type: 'button', className: 'dsh-cs-btn', 'aria-expanded': expanded, onClick: revealOriginal }, expanded ? t('collapse') : t('expand')),
+            statusNotice ? h('span', { className: 'dsh-cs-notice', role: 'status' }, statusNotice) : null,
+            notice ? h('span', { className: 'dsh-cs-notice', role: 'status' }, notice) : null))
+      }
+      const controls = h('div', { className: 'dsh-cs-controls' },
+        h('button', { type: 'button', className: 'dsh-cs-btn', 'aria-pressed': state.minimal, onClick: () => toggleMinimal(sid) }, state.minimal ? t('standard') : t('minimal')),
+        h('button', { type: 'button', className: 'dsh-cs-btn', onClick: () => switchMode(sid) }, state.mode === 'fold' ? t('showOriginals') : t('foldOriginals')),
+        h('button', { type: 'button', className: 'dsh-cs-btn dsh-cs-btn-primary', 'aria-expanded': expanded, onClick: revealOriginal }, expanded ? t('collapse') : t('expand')))
+      const body = state.minimal
+        ? h('div', { className: 'dsh-cs-minimal-row' },
+            h('span', { className: 'dsh-cs-short', title: card.conclusion }, conclusion),
+            h('span', { className: 'dsh-cs-mini-metric' }, t('savedShort', { saved: card.benefit ? formatNumber(card.benefit.saved) : '—' })),
+            h('span', { className: 'dsh-cs-mini-metric' }, t('children', { count: card.childCount })),
+            h('span', { className: 'dsh-cs-mini-metric' }, t('riskCount', { count: card.carry.length })),
+            statusNotice ? h('span', { className: 'dsh-cs-notice', role: 'status' }, statusNotice) : null)
+        : h(Fragment, null,
+            statusNotice ? h('p', { className: 'dsh-cs-notice', role: 'status' }, statusNotice) : null,
+            h('p', { className: 'dsh-cs-conclusion', title: card.conclusion }, conclusion),
+            h('div', { className: 'dsh-cs-risks' },
+              h('span', { className: 'dsh-cs-label' }, t('risks')),
+              card.carry.length
+                ? h('ul', null, ...card.carry.map((fact, index) => h('li', { key: index }, fact)))
+                : h('span', { className: 'dsh-cs-muted' }, ' · ' + t('none'))),
+            h('div', { className: 'dsh-cs-stats' },
+              h('span', { className: 'dsh-cs-benefit' }, h('span', { className: 'dsh-cs-label' }, t('net') + ' '), benefitText),
+              h('span', { className: 'dsh-cs-children' }, t('children', { count: card.childCount })),
+              h('span', { className: 'dsh-cs-events' }, t('events', { count: (card.entries || []).length }))),
+            card.children?.length ? h('div', { className: 'dsh-cs-childlist' }, t('childList') + card.children.join(', ')) : null)
+      return h('div', { className: 'dsh-cs-wrap', 'data-context-staging-node': 'full' },
+        h('style', null, style),
+        h('section', { id: cardDomId(sid, card.id), tabIndex: -1, className: `dsh-cs-card${state.minimal ? ' dsh-cs-minimal' : ''}`, role: 'group', 'aria-label': title, 'data-context-staging-card': card.id, 'data-card-kind': card.kind },
+          h('header', { className: 'dsh-cs-head' },
+            h('div', { className: 'dsh-cs-heading' },
+              h('span', { className: 'dsh-cs-kind' }, t(`kind.${card.kind}`)),
+              h('span', { className: 'dsh-cs-title' }, title),
+              h('code', { className: 'dsh-cs-id' }, card.id)),
+            controls),
+          body))
+    }
     function policyDraft(policy) {
       return {
         quotaMiB: String(policy.quotaBytes / (1024 * 1024)),
@@ -344,7 +746,12 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'locale'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(locale, dictionaries))
+        ctx.effect(() => ctx.locale.register(cardsLocale, cardDictionaries))
         ctx.slots.inject(slot, () => ctx.slots.register({ name: slot, id: 'context-staging-storage', order: 95, locale }, StorageRow))
+        ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({ name: 'conversation.chat.node', key: cardNodeKind, locale: cardsLocale }, CardView))
+        ctx.inject(['uiConversation'], scope => {
+          scope.effect(() => scope.uiConversation.events.register(cardNodeDefinition))
+        })
       },
     }
   },

@@ -141,6 +141,16 @@ function fixture(t, config = {}) {
     await route.handler({ method, url: path + query, headers }, res)
     return { status: res.status, body }
   }
+  async function cards(query = '') {
+    const path = '/api/context-staging/cards'
+    const route = routes.get(path)
+    assert.ok(route, 'The Chat cards route is registered')
+    assert.equal(route.auth, 'required')
+    let body
+    const res = { writeHead(status) { this.status = status }, end(text) { body = text && JSON.parse(text) } }
+    await route.handler({ method: 'GET', url: path + query, headers: {} }, res)
+    return { status: res.status, body }
+  }
   async function quota(method = 'GET', payload) {
     const path = '/api/context-staging/storage/quota'
     const route = routes.get(path)
@@ -186,12 +196,105 @@ function fixture(t, config = {}) {
     }
     return controller
   }
-  return { session, agent, stage, read, readCard, review, search, backfill, seen, observe, event, reopen, phase, merge, preStep, services, storage, quota, addSession, listeners, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath,
+  return { session, agent, stage, read, readCard, review, search, backfill, seen, observe, event, reopen, phase, merge, preStep, services, storage, quota, cards, addSession, listeners, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath,
     disposeSession: () => listeners.get('session/disposed')(session),
     openSession: () => listeners.get('session/created')?.(session),
     turnStopping: (turn, signal) => listeners.get('agent/turn-stopping')({ agent: { session }, turn, signal }),
   }
 }
+
+
+test('Chat card metadata reports summary fields and this card benefit without original evidence', async t => {
+  const { session, call, result, stage, cards, log } = phaseFixture(t)
+  const first = call('chat-card')
+  const sourceSeq = result(first, 'chat-card')
+  call('stage-chat-card')
+  const staged = await stage({
+    sourceSeq, title: '温度检查', task: 'temperature', carry: ['Unverified: production calibration.'],
+    conclusion: 'Stable readings.\nNo outlier found.',
+  })
+  const report = await cards('?sessionId=' + encodeURIComponent(session.id))
+  assert.equal(report.status, 200)
+  const [card] = report.body.cards
+  assert.equal(card.id, staged.id)
+  assert.equal(card.kind, 'output')
+  assert.equal(card.title, '温度检查')
+  assert.equal(card.conclusion, 'Stable readings.\nNo outlier found.')
+  assert.equal(card.task, 'temperature')
+  assert.deepEqual(card.carry, ['Unverified: production calibration.'])
+  assert.deepEqual(card.children, [])
+  assert.equal(card.childCount, 0)
+  assert.deepEqual(card.ranges, [{ startSeq: sourceSeq, endSeq: sourceSeq }])
+  assert.deepEqual(card.entries, [{ seq: sourceSeq, type: 'tool/result' }])
+  assert.ok(card.benefit.before > card.benefit.after && card.benefit.after > 0)
+  assert.equal(card.benefit.saved, card.benefit.before - card.benefit.after)
+  assert.equal(card.benefit.ratio, card.benefit.saved / card.benefit.before)
+  assert.doesNotMatch(JSON.stringify(report.body), /original output|unique-visible-marker/)
+  assert.equal((await cards('?sessionId=missing-session')).body.cards.length, 0)
+  assert.equal((await cards('')).status, 400)
+  assert.equal((await cards('?sessionId=' + encodeURIComponent('other-session'))).body.cards.length, 0)
+  assert.ok(log.length > 0)
+})
+
+test('merged cards report child counts, aggregated ranges, and their own non-cumulative benefit', async t => {
+  const { session, call, result, phase, merge, cards } = phaseFixture(t)
+  const make = async name => {
+    const startSeq = call(name)
+    const endSeq = result(startSeq, name)
+    call('submit-' + name)
+    const receipt = await phase({
+      action: 'submit', startSeq, endSeq, retainSeqs: [], task: 'shared', carry: ['Constraint: keep units.'],
+      conclusion: name + ' settled. '.repeat(10),
+    })
+    assert.equal(receipt.status, 'committed')
+    return { id: receipt.committed[0].id, startSeq, endSeq }
+  }
+  const a = await make('a')
+  const b = await make('b')
+  const parent = await merge({ action: 'submit', childIds: [a.id, b.id], title: '合并结论', conclusion: 'Parent settled. '.repeat(10) })
+  const report = await cards('?sessionId=' + encodeURIComponent(session.id))
+  const cardA = report.body.cards.find(card => card.id === a.id)
+  const cardB = report.body.cards.find(card => card.id === b.id)
+  const cardP = report.body.cards.find(card => card.id === parent.id)
+  assert.equal(cardA.kind, 'phase')
+  assert.deepEqual(cardA.ranges, [{ startSeq: a.startSeq, endSeq: a.endSeq }])
+  assert.ok(cardA.benefit.saved > 0)
+  assert.ok(cardB.benefit.saved > 0)
+  assert.equal(cardP.kind, 'parent')
+  assert.equal(cardP.title, '合并结论')
+  assert.deepEqual(cardP.children, [a.id, b.id])
+  assert.equal(cardP.childCount, 2)
+  assert.ok(cardP.benefit.saved > 0)
+  assert.ok(cardP.benefit.before !== cardA.benefit.before + cardB.benefit.before || cardP.benefit.after !== cardA.benefit.after + cardB.benefit.after)
+  assert.deepEqual(cardP.ranges, [...cardA.ranges, ...cardB.ranges])
+  assert.deepEqual(cardP.entries, [...cardA.entries, ...cardB.entries])
+  assert.equal(cardP.carry.includes('Constraint: keep units.'), true)
+})
+
+test('card summaries survive a failed search index and disappear after cleanup', async t => {
+  const { session, call, result, stage, cards, storage, snapshotPath } = phaseFixture(t)
+  const first = call('first')
+  const firstSeq = result(first, 'first')
+  call('stage-first')
+  const firstCard = await stage({ sourceSeq: firstSeq, title: 'First', conclusion: 'First card conclusion. '.repeat(20) })
+  const database = new DatabaseSync(snapshotPath)
+  try { database.exec('DROP TABLE card_index') } finally { database.close() }
+  const second = call('second')
+  const secondSeq = result(second, 'second')
+  call('stage-second')
+  const secondCard = await stage({ sourceSeq: secondSeq, title: 'Second', conclusion: 'Second card conclusion. '.repeat(20) })
+  const report = await cards('?sessionId=' + encodeURIComponent(session.id))
+  assert.equal(report.status, 200)
+  assert.deepEqual(report.body.cards.map(card => card.id), [firstCard.id, secondCard.id])
+  assert.deepEqual(report.body.cards.map(card => card.status), ['committed', 'committed'])
+  const removed = await storage('DELETE', `?sessionId=${encodeURIComponent(session.id)}&scope=card&cardId=${encodeURIComponent(firstCard.id)}`, { 'x-context-staging-confirm': 'delete-card' })
+  assert.equal(removed.status, 200)
+  const remaining = await cards('?sessionId=' + encodeURIComponent(session.id))
+  assert.deepEqual(remaining.body.cards.map(card => card.id), [secondCard.id])
+  const cleared = await storage('DELETE', `?sessionId=${encodeURIComponent(session.id)}`, { 'x-context-staging-confirm': 'delete-session' })
+  assert.equal(cleared.status, 200)
+  assert.deepEqual((await cards('?sessionId=' + encodeURIComponent(session.id))).body.cards, [])
+})
 
 async function startToggleEmbeddingServer(t, vectorFor) {
   const requests = []
@@ -538,7 +641,7 @@ function phaseFixture(t, config = { batchMinTokens: 1, batchMaxTokens: 1 }, cont
 
 test('reopen distinguishes a saved but untouched output from a durable replacement and an unknown outcome', async t => {
   for (const outcome of ['unsubmitted', 'committed', 'unknown']) {
-    const { session, stage, read, readCard, call, result, append, log, reopen, openSession, observe, preStep, services } = phaseFixture(t)
+    const { session, stage, read, readCard, cards, call, result, append, log, reopen, openSession, observe, preStep, services } = phaseFixture(t)
     const source = result(call('crash-source'), 'crash-source')
     const displayed = [{ type: 'text', text: 'Visible preview with an expired opaque Spill locator. '.repeat(40) }]
     const derive = session.deriveEventMessage
@@ -582,6 +685,11 @@ test('reopen distinguishes a saved but untouched output from a durable replaceme
     assert.deepEqual(await read(id), outcome === 'unknown' ? displayed : original)
     assert.deepEqual(reads.at(-1), outcome === 'unknown' ? [first + 1, first + 2] : [source, source + 1])
     assert.equal(session.surface.nodes.includes(source), outcome === 'unsubmitted')
+    const summaries = await cards('?sessionId=' + encodeURIComponent(session.id))
+    assert.equal(summaries.status, 200)
+    assert.equal(summaries.body.cards.length, 1)
+    assert.equal(summaries.body.cards[0].id, id)
+    assert.equal(summaries.body.cards[0].status, outcome === 'committed' ? 'committed' : outcome)
   }
 })
 
@@ -1111,6 +1219,17 @@ test('disabling workspace compression drops queued savings and reopening skips d
   assert.equal(receipt.pending[0].endSeq, next.endSeq)
   assert.equal(receipt.skipped.length, 2)
   assert.deepEqual(await read(id), expected)
+})
+
+test('auto recall does not enable compression tools while compression is disabled', async t => {
+  const harness = phaseFixture(t, { enabled: false, autoRecall: true, batchMinTokens: 1, batchMaxTokens: 1 })
+  const { session, preStep } = harness
+  await preStep()
+  const pending = batchPhase(harness, 'disabled-recall', 2000)
+  const receipt = await pending.submit()
+  assert.equal(receipt.status, 'skipped')
+  assert.match(receipt.reason, /No enabled session history/i)
+  assert(session.surface.nodes.includes(pending.endSeq))
 })
 
 test('a staging write in flight cannot commit after the plugin is disabled', async t => {
