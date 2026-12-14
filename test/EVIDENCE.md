@@ -270,3 +270,125 @@
 | `node --test test/cost-benchmark.test.js` | 0 | 1 项通过 |
 
 本地 GMD 模型目录返回 HTTP 200，确认 `summarymodel` 由 `ghostmodeldeck` 提供。最小本地推理探测在 15 秒预算内超时，退出 1。本轮停在该探测，隔离宿主的行为证据来自脚本化响应。未回退到在线服务，未调用嵌入服务。
+
+## #10 同源独立卡片与会话内原文去重
+
+基准 `ceb06ef`，隔离 DSH `0.3.0-rc.1`，外层 `workspace-write`。脚本化宿主验收使用环回应答和合成数据。批量与压力回归仅在各自的临时测试仓库中初始化 Git。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="independent cards share" test/staging.test.js` 红轮 | 1 | 第二张卡重复写入相同正文，SQLite 文件增加 155,648 B |
+| `node --test --test-name-pattern="independent cards share" test/staging.test.js` 绿轮及 `npm test` | 0 | 35 项通过。155,765 B 的自有展示快照被单卡和阶段卡引用，第二张卡增加 0 B。仅正文变化及不同会话的相同正文均分别增加 155,648 B。重开后验证独立 ID、不同结论、源事件号和逐字回读。原 Session 事件缺失时报错，即使已有相同的自有副本 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-I3qesa`，隔离宿主共 13 次请求。两条 7,340 B 的相同可靠原事件分别替换并保留调用归属，第二卡文件增量 0 B。重开后回读两份正文及两条结论，同工作区的新会话通过两张卡 ID 回读均被拒绝 |
+| `node test/acceptance.js --native --session-reference` | 0 | `.acceptance-LkIKY5`，官方裁剪、插件替换、重开定点回读和保存失败保留原文通过 |
+| `node test/spill-acceptance.js` | 0 | `.acceptance-3fbAJL`，六组成功退出。官方临时文件过期后，原事件和旧 SQLite 预览对照在同一会话重开后均可回读 |
+| `node test/acceptance.js --batch` | 0 | `.acceptance-SX6swF`，两组各 6 次请求，两个任务分别回读 |
+| `node test/acceptance.js --merge-cards` | 0 | `.acceptance-PfyLMY`，共 13 次请求，父卡和子卡重开后可追溯 |
+| `node test/acceptance.js --pressure-check` | 0 | `.acceptance-1VxvMc`，两组各 6 次请求，持续越线期间只在首次越线时提交 |
+| `node test/acceptance.js --real --native` | 1 | `.acceptance-XfTIxU/off`，本地 `gmd/summarymodel` 清单预检通过。关闭组第一条请求返回 HTTP 200，第二条发生 `UND_ERR_SOCKET`，隔离宿主退出 1。启用组尚未启动，未获真实推理对照 |
+
+空间增量为 SQLite 文件大小差，受页分配影响。安装态宿主覆盖可靠 Session 引用路径。需要复制的文本投影由单元夹具模拟，使用真实 SQLite 文件和公开工具入口进行读写。本轮推理只访问本地环回 GMD，脚本化响应器不执行模型推理。
+
+## #15 设置存储占用、归档与删除
+
+前置 `a2397f4`，宿主 `0.3.0-rc.2`，隔离 headless 与 Web profile 均位于工作树内。外层权限为普通 `workspace-write`。
+
+| 命令或操作 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="Settings reports" test/staging.test.js` 红轮 | 1 | 设置路由尚未注册 |
+| `node --test --test-name-pattern="independent cards share" test/staging.test.js` 红轮 | 1 | 设置路由拒绝所有删除，尚未区分缺少确认和已确认请求 |
+| `node --test --test-name-pattern="backfills|in-flight staging" test/staging.test.js` 红轮 | 1 | 旧内联原文误计入卡片字节；在途关闭和归档测试通过 |
+| `npm test` | 0 | 38 项通过。必要快照 155,765 B，同会话第二张卡只增加卡片计量。删除的计量差等于目标贡献，其他会话照常回读。重复删除保持计量；旧内联快照重开和迁移后仍逐字回读 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-FRiy85`，安装、首次进程和重开退出 0。13 次脚本请求，两次回读和两次跨会话拒绝 |
+| `node test/spill-acceptance.js` | 0 | `.acceptance-ORTJgG`，六组和 Spill 重开均成功。外置全文过期后，从官方原事件与自有内联快照分别恢复合成展示预览 |
+| `node test/acceptance.js --native --real` | 0 | `.acceptance-LroKah`，开关各 4 次请求，均由环回 `gmd/summarymodel` 返回 HTTP 200；比较请求输入 Token 为 10,187 → 7,961。路由清单预检确认 `owned_by=ghostmodeldeck` |
+| 隔离 Web 认证路由探针 | 0 | 认证前 HTTP 401，认证后 HTTP 200。公开归档返回成功且计量一致。删除缺少确认返回 HTTP 400，确认后释放 248 B，重复删除释放 0 B |
+| 隔离有窗口 Web 设置操作 | 0 | 「通用设置 → 数据管理」显示纯引用 524 B，其中快照 0 B；展示快照样本显示 2,398 B，其中卡片与引用 391 B、快照 2,007 B。两组归档和取消保持计量，确认后均显示 0 B。最终客户端验证确认警告关联、打开时焦点在取消、取消后返回本行、删除后聚焦刷新 |
+| `node --check index.js`、`node --check client.js`、`node --check test/staging.test.js`、`npm pack --dry-run --ignore-scripts` | 0 | 语法检查和发布清单通过，包含 Client 入口 |
+
+Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过隔离启动链接换取一次测试浏览器登录。报告省略启动令牌、会话 ID 及请求原文。首次探针因绝对路径夹具被识别为同一 Client 包而退出 1，改用独立夹具 package 后通过。初次 Web CLI 帮助探测在准备日常 profile 时被 `workspace-write` 拒绝，后续启动均使用隔离 profile。
+
+存储报告使用自有 SQLite 行的 UTF-8 内容负载，释放后的数据库页可复用。当前插件无全文索引和向量资产，两列为 0。宿主没有公开的永久会话删除事件，设置中的确认动作负责删除插件资料。本轮没有调用嵌入服务。
+
+## Issue #16 手动清理与历史缺失
+
+验收使用普通 `workspace-write`。隔离 headless profile 通过现有 overlay 离线安装 bundle。手动清理轮用环回脚本响应器驱动工具序列，额外加载宿主原生 HTTP 服务。真实推理回归预检模型归属后，仅向本地 `gmd/summarymodel` 发请求。两轮均未调用嵌入服务。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="Settings protects" test/staging.test.js` 红轮 | 1 | 占用接口缺少运行中状态，新增保护断言失败 |
+| `node --test --test-name-pattern="releasing display evidence\|backfills the usage" test/staging.test.js` 红轮 | 1 | 原接口拒绝释放展示原文请求，HTTP 400 |
+| `node --test --test-name-pattern="deleting one historical card" test/staging.test.js` 红轮 | 1 | 原接口无法识别按卡片清理请求，HTTP 400 |
+| 五个变更的 JavaScript 入口执行 `node --check`，随后 `npm test` | 0 | 41 项全部通过。覆盖三种运行保护、旧内联证据、同哈希重新写入、父卡与共享快照，以及逐段回读 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-WSJoeT/on`。31 次脚本请求。未认证 HTTP 401，运行中删除 HTTP 409。释放 67 B 自有快照，保留 567 B 卡片资料。重开同一宿主会话，原文缺失、卡片缺失和宿主历史保留均已核对 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-nzyOYx/on`。安装和重开退出 0，13 次脚本请求，两次逐字回读与两次跨会话拒绝 |
+| `node test/spill-acceptance.js` | 0 | `.acceptance-ph7VrX`，六组隔离宿主和 Spill 重开成功。验证外置全文过期后原事件引用及自有内联快照仍可按原展示恢复 |
+| `node test/acceptance.js --native --real` | 0 | `.acceptance-oh7pGB`。开关各四次请求，八次均由 GMD 环回返回 HTTP 200。比较请求输入 Token 为 10,093 → 7,816 |
+
+手动清理回读夹具在隔离插件库中播种旧格式内联快照。现代去重快照的最后引用回收与父卡不变由公开 Settings 路由和回读工具的定向测试覆盖。清理轮和 Spill 共存轮分别运行。设置页已完成源码 UX 审查、焦点修正与语法检查。
+
+使用测试 Chrome 的 `agent-browser` 有窗口会话，在 `.acceptance-dEiieo/on` 的隔离 Web profile 实际点击设置。证据经过脱敏。
+
+| 可见设置页操作 | 实际结果 |
+| --- | --- |
+| 打开展示快照确认、取消、刷新 | 初始焦点为「取消」，取消后回到「释放展示快照」，刷新完成后焦点回到「刷新」。合成占用保持 177 B |
+| 确认释放展示快照 | 快照从 127 B 降至 0 B，保留 84 B 卡片与引用。反馈与刷新焦点均得到验证 |
+| 输入不存在的卡片 ID，再改成有效 ID | 显示找不到卡片且保留占用。删除一张后剩余卡片占用由 84 B 降至 42 B |
+| 确认删除该会话全部插件数据 | 显示清理成功，报告为 0 B |
+| 直接删除旧内联快照卡 | 首轮显示操作失败，定向 `node --test --test-name-pattern="backfills the usage" test/staging.test.js` 退出 1 并复现 HTTP 500。修正数组类型识别，重启隔离 Web 后复验，卡片及其 58 B 快照均释放，焦点回到「刷新」 |
+
+浏览器最终错误检查无输出。测试标签已关闭，隔离 Web 两次进程均以 SIGTERM 停止，端口核查无监听，测试 Chrome 仍在原端口响应。
+
+## Issue #17 跨水位预警与按序自动释放
+
+验收使用普通 `workspace-write`。单元测试使用合成展示投影，让插件保存自有展示快照以验证原文释放与卡片删除的区别。隔离 DSH 验收安装工作树插件到独立 headless profile，使用脚本化环回响应器和合成探针；真实推理轮只转发到本地 GMD 环回端口，预检确认 `summarymodel` 归属 `ghostmodeldeck`，未调用嵌入服务。设置页新增额度、水位、类别开关与排序、恢复默认和回收报告，已通过 `node --check client.js`；本轮未运行有窗口浏览器交互检查。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="quota defaults\|crossing warnings\|automatic reclaim\|reclaim stages" test/staging.test.js` 红轮 | 1 | 旧插件缺少 Settings 额度路由，新增额度默认与三组回收用例失败 |
+| `npm test` | 0 | 46 项通过。新增覆盖默认 2 GiB 与可调比例、跨线与重启后不重复通知、写入先保存再按实占回收、归档原文→归档剩余资料→非归档 LRU 原文顺序、运行中归档与非归档会话保护、禁用/重排类别及恢复默认 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-5zyNyG`。三段隔离 DSH 各启动退出 0，分别 12/12/4 次脚本请求。默认上限 2147483648，80%/90% 通知各一次且重复检查与重开不追加；运行中会话触发回收时 0 字节释放且卡片回读保留。重开后旧归档会话仅释放一份 255 B 卡片资料并达到目标，运行中的新会话资料保留；自定义顺序与开关持久化，恢复默认生效；宿主重开原会话报告卡片缺失。合成官方会话与 Spill 哨兵文件的内容摘要和 mtime 全程不变 |
+| `node test/quota-acceptance.js --real` | 0 | `.quota-acceptance-ht1rse`。本地 `gmd/summarymodel` 六次请求均为 HTTP 200。模型实际调用暂存和额度探针工具，记录 default 2 GiB 策略，`warning-low`、`warning-high`、`reclaim` 各一次，运行中会话受保护未释放资料 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-xaxE6g/on`。既有手动清理回归通过：未认证 401、运行中删除 409、释放 67 B 自有快照并保留 567 B 卡片资料、重开提示缺失原文/缺失卡片且宿主历史保留 |
+| `node test/acceptance.js --native --real` | 0 | `.acceptance-Zp8abl`。既有真实推理回归开关各 4 次请求均为本地 GMD HTTP 200，比较请求输入 Token 10,328 → 7,861 |
+| `node --check index.js`、`node --check client.js`、`node --check test/staging.test.js`、`node --check test/quota-probe.js`、`node --check test/quota-acceptance.js` | 0 | 入口、设置页与测试脚本语法检查通过 |
+
+**范围与简化。** 自动释放与水位检查只读写插件自有 SQLite 中的 `snapshots`、`snapshot_bodies`、`storage_usage`、`storage_policy`、`storage_state`、`storage_notices` 和 `session_meta`。归档顺序优先读取公开 `workspaceRegistry.archivedSessionIds`，不可用时回退到插件观察到的归档通知顺序；最近使用时间来自插件观察到的会话事件和自有资料写入。运行状态通过公开 `agents` 服务只读查询。隔离脚本构造的官方会话/Spill 哨兵文件未被扫描、删除或续期。真实隔离轮中普通工具结果与展示投影一致，因此记录的是引用资料（卡片字节）；自有展示快照的原文释放由单元测试的投影差异夹具覆盖。简化复核移除了回收函数中未使用的策略参数，复用了既有存储清理、触发器和发布路由。所有验收子进程均已等待退出，后台 HTTP 服务器在脚本 finally 中关闭，无新增后台任务或常驻进程。
+
+## Issue #18 无法降至上限时暂停并自动恢复
+
+验收使用普通 `workspace-write`。单元测试使用合成的多会话夹具构造单次写入超额、全部释放类别关闭和运行中会话受保护三种情况，并覆盖扩额与释放两条恢复路径。隔离 DSH 验收安装工作树插件到独立 headless profile，使用脚本化环回响应器和合成探针，并开启官方 Spill 策略与本地外置后端；真实推理轮预检确认本地 `gmd/summarymodel` 归属 `ghostmodeldeck`，只转发到 GMD 环回端口，未调用嵌入服务。设置页新增暂停提示与暂停/恢复存储通知，已通过 `node --check client.js`；本轮未运行有窗口浏览器交互检查。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="an over-quota write\|protected running data\|storage pause skips" test/staging.test.js` 红轮 | 1 | 旧插件缺少暂停状态与重恢复判定，3 项新增用例失败 |
+| `npm test` | 0 | 50 项通过。新增覆盖单次超额写入保留且后续 `context_staging_stage` 拒绝并保存源事件不变；全类别关闭时暂停提示一次、重复检查与重开不重复；运行中受保护资料阻止释放时暂停，结束后经公开删除路由释放资料自动恢复；阶段 `submit`/`record`、合并提交在暂停时跳过且不移除源材料，扩额后重试同批材料提交成功；压力触发的批量提交在暂停期间保持原位；设置页额度状态初始 `paused=false` |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-prRc0X`。隔离 DSH `expand` 轮 17 次脚本请求、`release` 两轮 5+10 次请求均退出 0。先写卡片再关闭全部释放类别并设置 0.6 比例额度，第二次写入后占用量 522 B 超过 435 B 额度并暂停；超额卡片可读回且源材料保持，官方 Spill 预览含定位符；暂停期间 `context_staging_stage` 返回暂停错误且未保存新卡，原生 `read` 用官方定位符取回被省略标记和截断提示；存储状态查询可用；扩额至 2 GiB 后同进程内继续成功保存第 3 张卡片。释放轮中归档旧会话资料占用释放 258 B 后同进程内恢复并成功保存新卡。两轮合成的官方会话与 Spill 哨兵文件摘要和 mtime 全程不变 |
+| `node test/quota-pause-acceptance.js --real` | 0 | `.quota-pause-acceptance-nlDlNA`。隔离 DSH 经预检的本地 `gmd/summarymodel` 共 13 次请求，全部 HTTP 200；模型实际调用暂存、额度探针与宿主工具，观察到 `paused=true`，超额后拒绝新压缩并保留官方 Spill 预览，扩容后收到 `resumed` 通知并继续保存卡片，共 3 张卡片；官方会话/Spill 哨兵不变 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-nVYCSo`。既有 #17 三段隔离 DSH 回归通过，通知序列与运行中保护行为保持不变，自定义策略持久化、默认恢复与哨兵检查通过 |
+| `node test/quota-acceptance.js --real` | 0 | `.quota-acceptance-5sFvlL`。既有 #17 真实推理回归经本地 `gmd/summarymodel` 6 次请求均为 HTTP 200，通知为 `warning-low`、`warning-high`、`reclaim`，运行中会话资料保留 |
+| `node test/spill-acceptance.js` | 0 | `.acceptance-hEoviG`。既有官方 Spill 六组共存回归通过，首次展示、外置、显式原生读取和过期后插件回读行为不变 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-LkN0Jx/on`。既有手动清理回归通过：未认证 401、运行中删除 409、释放 67 B 自有快照并保留 567 B 卡片资料、重开提示缺失原文/缺失卡片且宿主历史保留 |
+| `node --check index.js`、`node --check client.js`、`node --check test/staging.test.js`、`node --check test/quota-probe.js`、`node --check test/quota-pause-acceptance.js` | 0 | 入口、设置页与测试脚本语法检查通过 |
+
+**范围与简化。** 复用插件既有 SQLite `storage_state` 键值与 `storage_notices` 表，没有新增表、路由或迁移；`checkStorage` 在既有回收后按最终占用超过 `quotaBytes` 进入暂停，占用回到额度内即恢复，状态变化各记录一次 `paused`/`resumed` 通知并在 `GET /api/context-staging/storage/quota` 返回 `paused`。新增压缩拦截集中在 `context_staging_stage`、`context_staging_phase` 的 `submit`/`record`、`context_staging_merge` 的 `submit` 以及压力批量提交入口，均在保存前检查；保存失败仍走原有错误与跳过路径，不改动上下文替换顺序。`context_staging_read`、设置与存储查询、宿主原生展示、外置和读取没有新限制。测试探针只通过插件公开的认证存储删除路由释放隔离会话数据；README 已补充暂停、恢复、状态字段与新验收命令。所有验收子进程均已等待退出，HTTP 服务器在脚本 finally 中关闭，无新增后台任务或常驻进程。
+
+## PR #38 整合 origin/main 复验（issue #11 与 #10/#15–#18）
+
+在现有 PR #38 工作树内解决 `index.js`、`test/acceptance.js`、`test/staging.test.js` 与 `test/EVIDENCE.md` 的合并冲突：保留纠正表与复核工具，同时保留去重快照正文、占用计量、手动清理、跨水位回收与额度暂停。纠正卡写入受额度暂停约束，并在提交后执行额度检查；删除卡片、删除会话与归档卡片回收同时移除对应的纠正关系，释放展示原文保留旧卡与更新提示。
+
+红轮使用仅解决冲突、未加入暂停与关系清理的插件副本 `test/.probe/reconcile-red` 运行新增兼容测试，退出 1：暂停期间纠正写入未被拒绝；删除卡片与会话后 `corrections` 关系未清理，仍剩余 1 行。绿轮为最终合并版本。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="confirmed correction\|manual cleanup removes correction" test/.probe/reconcile-red/staging.test.js` 红轮 | 1 | 3 项中 1 项通过、2 项失败：暂停期间纠正未拒绝；会话清理后纠正关系仍为 1 |
+| `npm test` | 0 | 56 项通过。新增 3 项覆盖：纠正卡复用同会话相同展示正文，`snapshotBytes` 不变而 `cardBytes` 增加；重复确认幂等；旧卡正文与父卡逐字不变并附纠正提示；暂停拒绝新纠正且不写数据，只读复核仍可用，扩额后新纠正成功；释放展示原文后旧卡保留提示、回读与复核明确 `unverified`；删除共享正文的见证卡仍保留纠正证据，删除纠正卡后关系解除、提示消失并回收正文；删除会话后 `corrections` 为 0 |
+| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-EOb0MB/on`。安装与宿主退出 0，13 次脚本请求；观测 `unchanged`、`changed`、`corrected`，确认前回读逐字一致，确认后旧卡附纠正提示，纠正卡可读 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-FWjGDN/on`。重开退出 0，13 次请求；两条 7,340 B 同源原事件分别回读，第二卡文件增量 0 B，两次跨会话拒绝 |
+| `node test/spill-acceptance.js --ranged` | 0 | `.acceptance-4Bwaul`。六组安装与宿主均退出 0；官方临时全文过期后，原事件引用与自有内联快照对照重开均可逐字回读，Spill 探针 `rangedAfterExpiry=true` |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-dPcvhQ`。`expand` 17 次、`release` 5+10 次脚本请求均退出 0；超额暂停、只读回读、同进程扩额恢复与释放资料恢复、通知序列保持 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-DjDF7N`。三段隔离 DSH 各退出 0；默认 2 GiB、跨线通知、归档回收 255 B、恢复默认及哨兵检查保持 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-j5yhac/on`。31 次请求；未认证 401、运行中删除 409、释放 67 B 自有快照、保留 567 B 卡片资料；重开提示缺失原文、缺失卡片且宿主历史保留 |
+| `node --check index.js`、`node --check test/acceptance.js`、`node --check test/staging.test.js`、`node --check client.js` | 0 | 语法检查通过 |
+
+本轮隔离验收全部使用脚本化环回响应器与合成夹具，未调用真实推理或嵌入服务，未修改日常环境。合并冲突由工作树文件解决，未操作 Git 元数据。
