@@ -321,3 +321,19 @@ Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过
 | 直接删除旧内联快照卡 | 首轮显示操作失败，定向 `node --test --test-name-pattern="backfills the usage" test/staging.test.js` 退出 1 并复现 HTTP 500。修正数组类型识别，重启隔离 Web 后复验，卡片及其 58 B 快照均释放，焦点回到「刷新」 |
 
 浏览器最终错误检查无输出。测试标签已关闭，隔离 Web 两次进程均以 SIGTERM 停止，端口核查无监听，测试 Chrome 仍在原端口响应。
+
+## Issue #17 跨水位预警与按序自动释放
+
+验收使用普通 `workspace-write`。单元测试使用合成展示投影，让插件保存自有展示快照以验证原文释放与卡片删除的区别。隔离 DSH 验收安装工作树插件到独立 headless profile，使用脚本化环回响应器和合成探针；真实推理轮只转发到本地 GMD 环回端口，预检确认 `summarymodel` 归属 `ghostmodeldeck`，未调用嵌入服务。设置页新增额度、水位、类别开关与排序、恢复默认和回收报告，已通过 `node --check client.js`；本轮未运行有窗口浏览器交互检查。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="quota defaults\|crossing warnings\|automatic reclaim\|reclaim stages" test/staging.test.js` 红轮 | 1 | 旧插件缺少 Settings 额度路由，新增额度默认与三组回收用例失败 |
+| `npm test` | 0 | 46 项通过。新增覆盖默认 2 GiB 与可调比例、跨线与重启后不重复通知、写入先保存再按实占回收、归档原文→归档剩余资料→非归档 LRU 原文顺序、运行中归档与非归档会话保护、禁用/重排类别及恢复默认 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-5zyNyG`。三段隔离 DSH 各启动退出 0，分别 12/12/4 次脚本请求。默认上限 2147483648，80%/90% 通知各一次且重复检查与重开不追加；运行中会话触发回收时 0 字节释放且卡片回读保留。重开后旧归档会话仅释放一份 255 B 卡片资料并达到目标，运行中的新会话资料保留；自定义顺序与开关持久化，恢复默认生效；宿主重开原会话报告卡片缺失。合成官方会话与 Spill 哨兵文件的内容摘要和 mtime 全程不变 |
+| `node test/quota-acceptance.js --real` | 0 | `.quota-acceptance-ht1rse`。本地 `gmd/summarymodel` 六次请求均为 HTTP 200。模型实际调用暂存和额度探针工具，记录 default 2 GiB 策略，`warning-low`、`warning-high`、`reclaim` 各一次，运行中会话受保护未释放资料 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-xaxE6g/on`。既有手动清理回归通过：未认证 401、运行中删除 409、释放 67 B 自有快照并保留 567 B 卡片资料、重开提示缺失原文/缺失卡片且宿主历史保留 |
+| `node test/acceptance.js --native --real` | 0 | `.acceptance-Zp8abl`。既有真实推理回归开关各 4 次请求均为本地 GMD HTTP 200，比较请求输入 Token 10,328 → 7,861 |
+| `node --check index.js`、`node --check client.js`、`node --check test/staging.test.js`、`node --check test/quota-probe.js`、`node --check test/quota-acceptance.js` | 0 | 入口、设置页与测试脚本语法检查通过 |
+
+**范围与简化。** 自动释放与水位检查只读写插件自有 SQLite 中的 `snapshots`、`snapshot_bodies`、`storage_usage`、`storage_policy`、`storage_state`、`storage_notices` 和 `session_meta`。归档顺序优先读取公开 `workspaceRegistry.archivedSessionIds`，不可用时回退到插件观察到的归档通知顺序；最近使用时间来自插件观察到的会话事件和自有资料写入。运行状态通过公开 `agents` 服务只读查询。隔离脚本构造的官方会话/Spill 哨兵文件未被扫描、删除或续期。真实隔离轮中普通工具结果与展示投影一致，因此记录的是引用资料（卡片字节）；自有展示快照的原文释放由单元测试的投影差异夹具覆盖。简化复核移除了回收函数中未使用的策略参数，复用了既有存储清理、触发器和发布路由。所有验收子进程均已等待退出，后台 HTTP 服务器在脚本 finally 中关闭，无新增后台任务或常驻进程。

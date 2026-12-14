@@ -33,6 +33,37 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 清理保留宿主会话、当前文件及官方 Spill 资料。展示快照缺失时，回读以缺失提示结束。释放的 SQLite 页可供插件复用。
 
+### 空间额度、跨水位提醒与自动释放
+
+插件资料共用一个可调整的全局软上限，默认 2 GB（2 GiB，2,147,483,648 字节）。计量继续使用自有卡片、展示快照、索引和向量的实际字节数；DSH 会话历史、Spill 文件及其他官方资料不计入、不扫描，也不会被删除或续期。首次写入先保存资料，再按实占检查，因此允许一次临时超额。
+
+默认在占用跨过 80% 和 90% 时分别记录一次提醒，达到 95% 时按顺序自动释放，直到占用不高于 80%。每次越线只生成一条状态通知，重复检查或重启不会再次提示；占用回落到对应水位以下后再次越线才会重新提醒。设置变更（包括调小额度和恢复默认）同样触发检查。可通过插件配置或「通用设置 → 数据管理」调整以下参数：
+
+```js
+{
+  quotaBytes: 2 * 1024 ** 3, // 全局软上限
+  warningLowRatio: 0.8,      // 80% 提醒
+  warningHighRatio: 0.9,     // 90% 提醒
+  reclaimRatio: 0.95,        // 达到后自动释放
+  reclaimTargetRatio: 0.8,   // 回收到不高于该水位
+  reclaimStages: [           // 类别开关与顺序可调整
+    { kind: 'archived-evidence', enabled: true },
+    { kind: 'archived-cards', enabled: true },
+    { kind: 'inactive-evidence', enabled: true },
+  ],
+}
+```
+
+配置也可写在 `storagePolicy` 对象中。默认释放顺序：
+
+1. `archived-evidence`：按最早归档顺序释放归档会话的展示原文；当前没有全文索引或向量，因此同时清理这些无用资料。
+2. `archived-cards`：仍不足目标时，按最早归档顺序删除归档会话剩余的插件资料（卡片、引用和残留快照）。
+3. `inactive-evidence`：仍不足目标时，按最久未使用顺序释放非归档、非运行会话的展示原文。
+
+每一类都可单独禁用，也可调整三类之间的先后顺序。所有运行中的会话在所有类别中始终受保护；归档会话顺序优先采用公开工作区服务的归档顺序，不可用时使用插件自己观察到的归档通知顺序。非归档会话的最近使用顺序由插件观察到的会话事件时间与自有资料写入维护，不扫描官方历史。释放展示原文后卡片仍可回读，但读取原文会提示展示快照缺失；删除全部插件资料后卡片回读提示卡片缺失，宿主会话保持可用。
+
+「通用设置 → 数据管理」显示当前占用与软上限、最近告警和自动释放结果，可修改额度、提醒水位、自动回收水位与目标、开关或排序释放类别以及恢复默认。设置页的 `/api/context-staging/storage/quota` 路由使用与存储占用相同的认证要求：GET 读取策略、水位、通知与最近回收报告，PUT 更新策略或传 `{ reset: true }` 恢复默认。
+
 ### PTC 阶段
 
 用 `context_staging_phase({ action: "mark" })` 提前登记起点，或提交时通过 `startSeq` 和可选的 `endSeq` 指定包含端点的 Session 事件区间。默认末尾在最近一次已提交助手消息之前。首次提交未给起点时，从当前插件实例在本会话观察到的第一个事件起算。后续默认接在上一次收起的末尾。登记只在当前插件实例内有效。
@@ -105,6 +136,8 @@ node test/acceptance.js --native --native-handoff --real
 node test/acceptance.js --native --session-reference
 node test/acceptance.js --native --dedup-snapshots
 node test/acceptance.js --native --manual-cleanup
+node test/quota-acceptance.js
+node test/quota-acceptance.js --real
 node test/acceptance.js --native --session-reference --history=10000
 node test/spill-acceptance.js
 node test/acceptance.js
