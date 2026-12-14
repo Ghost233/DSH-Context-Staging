@@ -72,8 +72,8 @@ function fixture(t, config = {}) {
     { conclusion: 'The fixture confirms the expected shape.', ...args },
     { agent: { session: owner }, signal: new AbortController().signal },
   )
-  const read = (id, owner = session) => tools.get('context_staging_read').execute(
-    { id }, { agent: { session: owner } },
+  const read = (id, owner = session, selection) => tools.get('context_staging_read').execute(
+    { id, selection }, { agent: { session: owner } },
   )
   function seen() {
     observe(event)
@@ -422,4 +422,73 @@ test('stale and split groups stay in place while an independent range commits', 
   assert.match(receipt.skipped[3].reason, /outside observed/i)
   assert.deepEqual(session.surface.nodes.slice(0, -2), [stale, modified, neighbour, neighbourResult, split, splitFirst, splitSecond])
   assert.equal(session.surface.nodes.at(-1), active)
+})
+
+test('stage retains exact displayed block lines alongside the conclusion and reads them after reopening', async t => {
+  const { session, append, call, phase, read, log, reopen } = phaseFixture(t)
+  const first = call('transformed')
+  const output = append('tool/result', { turn: 1, step: first, message: {
+    role: 'tool', source: { callId: 'transformed' }, content: original,
+  } })
+  const notice = 'Program completed. Output was truncated; read current state for missing information without repeating completed actions.'
+  const displayed = [
+    { type: 'text', text: `first block\n${'remove this padding '.repeat(90)}` },
+    { type: 'text', text: 'earlier\r\n  范围 α  \r\n\r\nremove this trailing line' },
+    { type: 'text', text: notice },
+  ]
+  session.deriveEventMessage = event => event.seq === output
+    ? { ...event.data.message, content: displayed } : event.data.message
+  call('submit')
+  const selection = { sourceSeq: output, block: 2, startLine: 2, endLine: 3 }
+  const receipt = await phase({ action: 'submit', startSeq: first, conclusion: 'Ready to edit.', retainSeqs: [], retain: [selection, selection] })
+  assert.equal(receipt.status, 'committed')
+  const card = log[session.surface.nodes[0]].data.content[0].text
+  assert.match(card, /Ready to edit\./)
+  assert.match(card, /Session event 1, displayed block 2, lines 2–3 of 4; SHA-256 [a-f0-9]{64}/)
+  assert.equal(card.split('  范围 α  \r\n\r\n').length, 2)
+  assert.equal(card.split(notice).length, 2)
+  assert.doesNotMatch(card, /remove this|unique-visible-marker/)
+  reopen()
+  session.readEvents = async () => { throw new Error('Projected tool text uses the saved display snapshot') }
+  const ranged = await read(receipt.committed[0].id, session, selection)
+  assert.match(ranged[0].text, /Partial readback/)
+  assert.equal(ranged[2].text, '  范围 α  \r\n\r\n')
+  assert.equal(ranged.at(-1).text, notice)
+})
+
+test('an invalid display coordinate preserves the entire call group without injecting excerpts', async t => {
+  const { session, append, call, result, phase, read, log } = phaseFixture(t)
+  const first = call('protected', 'sibling')
+  const protectedResult = result(first, 'protected')
+  const siblingResult = result(first, 'sibling')
+  const unknown = call('unknown-source')
+  const logOnly = append('request/context', {}, {})
+  const unknownResult = result(unknown, 'unknown-source')
+  const safe = call('safe')
+  const safeResult = result(safe, 'safe')
+  const submit = call('submit')
+  const receipt = await phase({
+    action: 'submit', conclusion: 'Independent investigation complete.', retainSeqs: [],
+    ranges: [
+      { startSeq: first, endSeq: siblingResult },
+      { startSeq: unknown, endSeq: unknownResult },
+      { startSeq: safe, endSeq: safeResult },
+    ],
+    retain: [
+      { sourceSeq: protectedResult, block: 1 },
+      { sourceSeq: siblingResult, block: 1, startLine: 1, endLine: 99 },
+      { sourceSeq: logOnly, block: 1 },
+    ],
+  })
+  assert.equal(receipt.status, 'committed')
+  assert.equal(receipt.committed[0].startSeq, safe)
+  assert.match(receipt.skipped[0].reason, /cannot verify displayed retention/i)
+  assert.match(receipt.skipped[1].reason, /cannot locate a displayed source/i)
+  const [a, b, c, d, e, card, f] = session.surface.nodes
+  assert.deepEqual([a, b, c, d, e, f], [first, protectedResult, siblingResult, unknown, unknownResult, submit])
+  assert.doesNotMatch(log[card].data.content[0].text, /Retained excerpts|unique-visible-marker/)
+  const { id } = receipt.committed[0]
+  assert.equal((await read(id, session, { sourceSeq: safeResult, block: 2 }))[2].text, original[1].text)
+  await assert.rejects(read(id, session, { sourceSeq: protectedResult, block: 1 }), /not an archived tool result/i)
+  await assert.rejects(read(id, session, { sourceSeq: safeResult, block: 99 }), /out of bounds/i)
 })

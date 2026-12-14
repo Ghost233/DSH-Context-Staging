@@ -108,3 +108,26 @@
 | `node test/acceptance.js --real` | 0 | `.acceptance-XR67cu`，既有单输出路径。两组各四次本地 HTTP 200，第三次请求 12,128 → 9,601 输入 tokens，逐字回读通过 |
 
 隔离脚本在发出请求前仅验证本地 GMD 清单中由 `ghostmodeldeck` 提供的 `summarymodel`，转发固定环回地址并拒绝重定向。上述数字各来自单次对照，作为本轮请求与功能证据。测试工具注入的用户指令是合成 Session 事件。
+
+## Issue #4 展示原文保留验收
+
+基准 `6a3804c`，分支 `issue/4-retain-lines`，隔离宿主 `DSH 0.3.0-rc.1`。沿用 #3 的隔离 headless overlay 和外层 `workspace-write`。所有测试材料均为合成数据。真实推理仅使用 `127.0.0.1:54841/v1` 的 `gmd/summarymodel`，启动前核对本地模型清单。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `npm test` 红轮 | 1 | 15 项通过，新增用例失败。原卡片只有结论，缺少转换后事件的展示坐标、片段和截断提示 |
+| `npm test` 最终绿轮 | 0 | 17 项通过，含安装态注册。覆盖转换后的多文本块、重叠选择合并、CRLF、空行、尾部空格、重开后范围读取、块号或行范围无效、来源不明和整组保留 |
+| `node test/acceptance.js --retain-lines` | 0 | `.acceptance-7LPVQN`。两组各 7 次请求且隔离安装、宿主均退出 0。第 5 次请求为 55,608 → 39,232 消息字节 |
+| `node test/acceptance.js --retain-lines --real` | 0 | `.acceptance-EgyUxW`。两组各 7 次本地 HTTP 200。第 5 次请求为 15,473 → 10,544 输入 tokens，56,803 → 39,684 消息字节 |
+| `node test/acceptance.js --retain-lines --real` 复测 | 1 | `.acceptance-l3drlH`。开启组的模型跳过调查 B，夹具无法返回完整阶段区间，验收在缺少提交回执处失败 |
+| `node test/acceptance.js --retain-lines --real` 最终复跑 | 0 | `.acceptance-vX4Aq0`。关闭组 7 次、开启组 8 次本地 HTTP 200。第 5 次请求为 15,373 → 10,608 输入 tokens，56,480 → 39,987 消息字节。开启组额外发起一次 Git 查询，整轮输入为 96,837 → 101,032 tokens |
+| `node test/acceptance.js --retain-lines --real --verify test/.acceptance-vX4Aq0` | 0 | 对最终捕获复验出站消息、来源指纹、CRLF、尾空格、阶段结论、原位配对及读取结果 |
+| `node test/spill-acceptance.js --ranged` | 0 | `.acceptance-912Eji`。六组安装及宿主均退出 0。成功外置组删除隔离 Spill 文件后重开原会话，仍能逐字取回预览或按展示坐标回读 |
+| `node test/spill-acceptance.js --ranged --verify test/.acceptance-912Eji` | 0 | 复验过期后范围读取、原 `[...]` 中段省略标记、上游截断提示和官方 Spill 通知 |
+| `node test/acceptance.js --multi-range --multi-range-prune` | 0 | `.acceptance-EEyi1I`。官方替换过的 A 跳过，其余 B 仍提交，穿插的 Git 调用及插入指令保持顺序 |
+| `node test/acceptance.js --native --session-reference` | 0 | `.acceptance-IZy6aK`。重开后官方裁剪和插件替换两种场景均从原 Session 事件恢复相同内容，保存失败组继续显示原文 |
+| `git diff --check` 及 `node --check` 各改动 JS 文件 | 0 | 格式与语法检查通过 |
+
+真实请求逐字核对调查 B 展示块 1 的第 3–4 行，包括 CRLF 和第 3 行的两个尾空格。这段文本及原截断通知与阶段结论和卡片 ID 一起出现在一条消息中，原调查调用及结果移出请求，穿插的 Git 调用和用户指令位置保持。完整回读先触发 DSH 的 PTC 输出预算，范围回读返回同一事件和展示 SHA-256 下的目标文本，读取未重新执行调查 B。旧 Spill 预览的中段从未展示，回读继续保留原省略标记。
+
+设计简化复核沿用现有 `context_staging_phase`、`context_staging_read`、Session 事件序号、展示副本和事件摘要，压缩与回读共用逐字切片逻辑。现有 SQLite 记录支持按原入口读取。新增入参只表达原入口无法指定的展示块和行范围。验收使用宿主已有的 PTC 输出预算及官方 Spill。
