@@ -1,0 +1,6 @@
+- insert:
+    - id: context-staging
+      name: dsh-context-staging
+      config:
+        enabled: true
+        snapshotPath: !!js dshHomePath('storages') + '/context-staging/snapshots.sqlite'
