@@ -26,9 +26,10 @@ window.__ModuleLoader__.load({
         quotaLimit: 'Soft limit (MiB)', warningLow: 'Lower warning (%)', warningHigh: 'Upper warning (%)', reclaimAt: 'Auto reclaim at (%)', reclaimTarget: 'Reclaim target (%)',
         saveSettings: 'Save limits', settingsSaved: 'Space limits saved.', settingsError: 'Could not save space settings. Check the values and try again.', restoreDefaults: 'Restore defaults', defaultsRestored: 'Default space settings restored.',
         usageSummary: 'Plugin storage', percentOfLimit: '% of soft limit', warningLowText: 'Plugin storage crossed the lower warning line. Increase the limit or release old session data below.', warningHighText: 'Plugin storage crossed the upper warning line. Increase the limit or release old session data below.',
+        pausedText: 'Plugin storage exceeds the soft limit and eligible plugin data is exhausted. New compression is paused; existing cards remain readable and DSH continues normally. Increase the limit or release plugin data to resume.',
         reclaimTitle: 'Automatic release result', reachedTarget: 'Reached the target.', belowTarget: 'Eligible plugin data is exhausted; the target was not reached.', freed: 'Freed', remaining: 'Remaining', target: 'Target', actions: 'Actions',
         reclaimHistory: 'Recent storage notices', noNotices: 'No storage warnings or automatic releases yet.',
-        noticeLow: 'Lower warning', noticeHigh: 'Upper warning', noticeReclaim: 'Automatic release',
+        noticeLow: 'Lower warning', noticeHigh: 'Upper warning', noticeReclaim: 'Automatic release', noticePaused: 'Compression paused', noticeResumed: 'Compression resumed',
         stageTitle: 'Release order and categories', archivedEvidence: 'Archived sessions: release display snapshots', archivedCards: 'Archived sessions: delete remaining plugin data', inactiveEvidence: 'Inactive sessions (least recently used): release display snapshots',
         stageHint: 'Running sessions are always protected. Use the arrows to change category order.', enabled: 'Enabled', moveUp: 'Move up', moveDown: 'Move down', orderSaved: 'Release order saved.',
         saving: 'Saving space settings…', quotaLoadError: 'Could not load space settings.',
@@ -51,9 +52,10 @@ window.__ModuleLoader__.load({
         quotaLimit: '容量上限（MiB）', warningLow: '下限提醒（%）', warningHigh: '上限提醒（%）', reclaimAt: '自动回收水位（%）', reclaimTarget: '回收目标（%）',
         saveSettings: '保存额度设置', settingsSaved: '已保存空间设置。', settingsError: '无法保存空间设置，请检查数值后重试。', restoreDefaults: '恢复默认', defaultsRestored: '已恢复默认空间设置。',
         usageSummary: '插件存储占用', percentOfLimit: '% 软上限', warningLowText: '插件存储已跨过下限提醒水位。可以增大额度，或在下方手动释放旧会话的插件数据。', warningHighText: '插件存储已跨过上限提醒水位。可以增大额度，或在下方手动释放旧会话的插件数据。',
+        pausedText: '插件存储已超过软上限且没有更多可释放资料，已暂停新增压缩。已有卡片仍可回读，DSH 继续正常工作。增大额度或释放插件数据后会自动恢复。',
         reclaimTitle: '自动释放结果', reachedTarget: '已回收到目标水位。', belowTarget: '可回收的插件资料不足，未达到目标水位。', freed: '已释放', remaining: '当前占用', target: '目标占用', actions: '清理项',
         reclaimHistory: '最近存储提示', noNotices: '尚无存储预警或自动释放记录。',
-        noticeLow: '下限提醒', noticeHigh: '上限提醒', noticeReclaim: '自动释放',
+        noticeLow: '下限提醒', noticeHigh: '上限提醒', noticeReclaim: '自动释放', noticePaused: '已暂停新增压缩', noticeResumed: '已恢复新增压缩',
         stageTitle: '释放顺序与类别', archivedEvidence: '最早归档：释放展示原文', archivedCards: '最早归档：清除剩余插件资料', inactiveEvidence: '最久未用且非归档：释放展示原文',
         stageHint: '运行中的会话始终受保护。可用上下按钮调整类别顺序。', enabled: '启用', moveUp: '上移', moveDown: '下移', orderSaved: '已保存释放顺序。',
         saving: '正在保存空间设置…', quotaLoadError: '无法读取空间设置。',
@@ -246,10 +248,10 @@ window.__ModuleLoader__.load({
           h('td', null, actions))
       })
       const usageInfo = quotaReport && (() => {
-        const { usage, level, policy, notices = [], lastReclaim } = quotaReport
+        const { usage, level, policy, notices = [], lastReclaim, paused } = quotaReport
         const percent = Math.round(usage.ratio * 1000) / 10
         const barClass = `quota-bar${level === 2 ? ' danger' : level === 1 ? ' warning' : ''}`
-        const noticeLabel = kind => t(kind === 'warning-low' ? 'noticeLow' : kind === 'warning-high' ? 'noticeHigh' : 'noticeReclaim')
+        const noticeLabel = kind => t({ 'warning-low': 'noticeLow', 'warning-high': 'noticeHigh', reclaim: 'noticeReclaim', paused: 'noticePaused', resumed: 'noticeResumed' }[kind] ?? 'noticeReclaim')
         const stageKey = { 'archived-evidence': 'archivedEvidence', 'archived-cards': 'archivedCards', 'inactive-evidence': 'inactiveEvidence' }
         const stageLabel = kind => t(stageKey[kind])
         const submit = event => {
@@ -290,7 +292,8 @@ window.__ModuleLoader__.load({
           h('p', null, `${t('usageSummary')} · ${format.format(usage.totalBytes)} / ${format.format(policy.quotaBytes)} · ${percent}${t('percentOfLimit')}`),
           h('div', { className: barClass, role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': Math.min(100, Math.round(usage.ratio * 100)), 'aria-label': t('usageSummary') },
             h('span', { style: { width: `${Math.min(100, Math.max(0, usage.ratio * 100))}%` } })),
-          level > 0 && h('p', { className: `quota-alert${level === 2 ? ' danger' : ''}`, role: 'status' }, t(level === 2 ? 'warningHighText' : 'warningLowText')),
+          paused ? h('p', { className: 'quota-alert danger', role: 'status' }, t('pausedText')) :
+            level > 0 && h('p', { className: `quota-alert${level === 2 ? ' danger' : ''}`, role: 'status' }, t(level === 2 ? 'warningHighText' : 'warningLowText')),
           draft && h('form', { onSubmit: submit },
             h('div', { className: 'quota-grid' },
               [['quotaMiB', 'quotaLimit'], ['warningLow', 'warningLow'], ['warningHigh', 'warningHigh'], ['reclaimAt', 'reclaimAt'], ['reclaimTarget', 'reclaimTarget']].map(([key, label]) =>

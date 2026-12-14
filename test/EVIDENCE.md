@@ -337,3 +337,21 @@ Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过
 | `node --check index.js`、`node --check client.js`、`node --check test/staging.test.js`、`node --check test/quota-probe.js`、`node --check test/quota-acceptance.js` | 0 | 入口、设置页与测试脚本语法检查通过 |
 
 **范围与简化。** 自动释放与水位检查只读写插件自有 SQLite 中的 `snapshots`、`snapshot_bodies`、`storage_usage`、`storage_policy`、`storage_state`、`storage_notices` 和 `session_meta`。归档顺序优先读取公开 `workspaceRegistry.archivedSessionIds`，不可用时回退到插件观察到的归档通知顺序；最近使用时间来自插件观察到的会话事件和自有资料写入。运行状态通过公开 `agents` 服务只读查询。隔离脚本构造的官方会话/Spill 哨兵文件未被扫描、删除或续期。真实隔离轮中普通工具结果与展示投影一致，因此记录的是引用资料（卡片字节）；自有展示快照的原文释放由单元测试的投影差异夹具覆盖。简化复核移除了回收函数中未使用的策略参数，复用了既有存储清理、触发器和发布路由。所有验收子进程均已等待退出，后台 HTTP 服务器在脚本 finally 中关闭，无新增后台任务或常驻进程。
+
+## Issue #18 无法降至上限时暂停并自动恢复
+
+验收使用普通 `workspace-write`。单元测试使用合成的多会话夹具构造单次写入超额、全部释放类别关闭和运行中会话受保护三种情况，并覆盖扩额与释放两条恢复路径。隔离 DSH 验收安装工作树插件到独立 headless profile，使用脚本化环回响应器和合成探针，并开启官方 Spill 策略与本地外置后端；真实推理轮预检确认本地 `gmd/summarymodel` 归属 `ghostmodeldeck`，只转发到 GMD 环回端口，未调用嵌入服务。设置页新增暂停提示与暂停/恢复存储通知，已通过 `node --check client.js`；本轮未运行有窗口浏览器交互检查。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="an over-quota write\|protected running data\|storage pause skips" test/staging.test.js` 红轮 | 1 | 旧插件缺少暂停状态与重恢复判定，3 项新增用例失败 |
+| `npm test` | 0 | 50 项通过。新增覆盖单次超额写入保留且后续 `context_staging_stage` 拒绝并保存源事件不变；全类别关闭时暂停提示一次、重复检查与重开不重复；运行中受保护资料阻止释放时暂停，结束后经公开删除路由释放资料自动恢复；阶段 `submit`/`record`、合并提交在暂停时跳过且不移除源材料，扩额后重试同批材料提交成功；压力触发的批量提交在暂停期间保持原位；设置页额度状态初始 `paused=false` |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-prRc0X`。隔离 DSH `expand` 轮 17 次脚本请求、`release` 两轮 5+10 次请求均退出 0。先写卡片再关闭全部释放类别并设置 0.6 比例额度，第二次写入后占用量 522 B 超过 435 B 额度并暂停；超额卡片可读回且源材料保持，官方 Spill 预览含定位符；暂停期间 `context_staging_stage` 返回暂停错误且未保存新卡，原生 `read` 用官方定位符取回被省略标记和截断提示；存储状态查询可用；扩额至 2 GiB 后同进程内继续成功保存第 3 张卡片。释放轮中归档旧会话资料占用释放 258 B 后同进程内恢复并成功保存新卡。两轮合成的官方会话与 Spill 哨兵文件摘要和 mtime 全程不变 |
+| `node test/quota-pause-acceptance.js --real` | 0 | `.quota-pause-acceptance-nlDlNA`。隔离 DSH 经预检的本地 `gmd/summarymodel` 共 13 次请求，全部 HTTP 200；模型实际调用暂存、额度探针与宿主工具，观察到 `paused=true`，超额后拒绝新压缩并保留官方 Spill 预览，扩容后收到 `resumed` 通知并继续保存卡片，共 3 张卡片；官方会话/Spill 哨兵不变 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-nVYCSo`。既有 #17 三段隔离 DSH 回归通过，通知序列与运行中保护行为保持不变，自定义策略持久化、默认恢复与哨兵检查通过 |
+| `node test/quota-acceptance.js --real` | 0 | `.quota-acceptance-5sFvlL`。既有 #17 真实推理回归经本地 `gmd/summarymodel` 6 次请求均为 HTTP 200，通知为 `warning-low`、`warning-high`、`reclaim`，运行中会话资料保留 |
+| `node test/spill-acceptance.js` | 0 | `.acceptance-hEoviG`。既有官方 Spill 六组共存回归通过，首次展示、外置、显式原生读取和过期后插件回读行为不变 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-LkN0Jx/on`。既有手动清理回归通过：未认证 401、运行中删除 409、释放 67 B 自有快照并保留 567 B 卡片资料、重开提示缺失原文/缺失卡片且宿主历史保留 |
+| `node --check index.js`、`node --check client.js`、`node --check test/staging.test.js`、`node --check test/quota-probe.js`、`node --check test/quota-pause-acceptance.js` | 0 | 入口、设置页与测试脚本语法检查通过 |
+
+**范围与简化。** 复用插件既有 SQLite `storage_state` 键值与 `storage_notices` 表，没有新增表、路由或迁移；`checkStorage` 在既有回收后按最终占用超过 `quotaBytes` 进入暂停，占用回到额度内即恢复，状态变化各记录一次 `paused`/`resumed` 通知并在 `GET /api/context-staging/storage/quota` 返回 `paused`。新增压缩拦截集中在 `context_staging_stage`、`context_staging_phase` 的 `submit`/`record`、`context_staging_merge` 的 `submit` 以及压力批量提交入口，均在保存前检查；保存失败仍走原有错误与跳过路径，不改动上下文替换顺序。`context_staging_read`、设置与存储查询、宿主原生展示、外置和读取没有新限制。测试探针只通过插件公开的认证存储删除路由释放隔离会话数据；README 已补充暂停、恢复、状态字段与新验收命令。所有验收子进程均已等待退出，HTTP 服务器在脚本 finally 中关闭，无新增后台任务或常驻进程。

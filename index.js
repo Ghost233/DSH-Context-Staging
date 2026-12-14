@@ -550,7 +550,7 @@ export function apply(ctx, options = {}) {
       return {
         policy: defaults, defaults,
         usage: { totalBytes: 0, quotaBytes: defaults.quotaBytes, ratio: 0 },
-        level: 0, warning: null, overQuota: false, reclaimDue: false,
+        level: 0, warning: null, overQuota: false, reclaimDue: false, paused: false,
         notices: [], lastReclaim: null,
       }
     }
@@ -570,6 +570,7 @@ export function apply(ctx, options = {}) {
       warning: level === 2 ? 'warning-high' : level === 1 ? 'warning-low' : null,
       overQuota: totalBytes > policy.quotaBytes,
       reclaimDue: totalBytes >= policy.quotaBytes * policy.reclaimRatio,
+      paused: readState(connection, 'paused') === '1',
       notices: readStorageNotices(connection),
       lastReclaim,
     }
@@ -693,6 +694,18 @@ export function apply(ctx, options = {}) {
         } else {
           writeState(connection, 'reclaimActive', '0')
         }
+        const wasPaused = readState(connection, 'paused') === '1'
+        const paused = total > policy.quotaBytes
+        if (paused && !wasPaused) {
+          addStorageNotice(connection, now, 'paused', {
+            totalBytes: total, quotaBytes: policy.quotaBytes, ratio: total / policy.quotaBytes,
+          })
+        } else if (!paused && wasPaused) {
+          addStorageNotice(connection, now, 'resumed', {
+            totalBytes: total, quotaBytes: policy.quotaBytes, ratio: total / policy.quotaBytes,
+          })
+        }
+        writeState(connection, 'paused', paused ? '1' : '0')
         const finalLevel = thresholdLevel(total, policy)
         writeState(connection, 'alertLevel', String(finalLevel))
         connection.exec('COMMIT')
@@ -711,6 +724,29 @@ export function apply(ctx, options = {}) {
       return checkStorage()
     } catch (error) {
       ctx.logger?.warn('Context staging quota check failed', error)
+    }
+  }
+
+  const PAUSED_REASON = 'Context staging is paused: plugin storage exceeds its soft limit and no more eligible plugin data can be released. Existing cards remain readable and the host continues normally. Increase the storage limit or release plugin data to resume.'
+
+  function isCompressionPaused() {
+    if (!database && (!snapshotPath || !existsSync(snapshotPath))) return false
+    try {
+      let connection = db()
+      const stored = readState(connection, 'paused') === '1'
+      const total = usageTotal(connection)
+      const policy = effectiveStoragePolicy(connection)
+      const overQuota = total > policy.quotaBytes
+      if (stored === overQuota) return stored
+      // Reconcile a crash between the write and its check, or a changed default quota.
+      runStorageCheck()
+      connection = db()
+      return readState(connection, 'paused') === '1' ||
+        usageTotal(connection) > effectiveStoragePolicy(connection).quotaBytes
+    } catch (error) {
+      // Let the normal write path report storage failures.
+      ctx.logger?.warn('Context staging pause check failed', error)
+      return false
     }
   }
 
@@ -954,6 +990,7 @@ export function apply(ctx, options = {}) {
     state.pendingPhases.clear()
     state.pendingSources.clear()
     state.pendingTokens = 0
+    if (isCompressionPaused()) return { status: 'skipped', reason: PAUSED_REASON, skipped }
     try {
       const connection = db()
       connection.exec('BEGIN')
@@ -1130,6 +1167,7 @@ export function apply(ctx, options = {}) {
     },
     async execute({ conclusion, sourceSeq, task, carry = [] }, exec) {
       if (!enabled) throw new Error('Context staging is disabled')
+      if (isCompressionPaused()) throw new Error(PAUSED_REASON)
       if (typeof conclusion !== 'string' || !conclusion.trim()) throw new Error('A conclusion is required')
       const session = exec.agent?.session
       const state = session && sessions.get(session)
@@ -1156,6 +1194,7 @@ export function apply(ctx, options = {}) {
       if (ctx.tokenMeter.estimateMessage(replacement) >= shadowedTokenCount) {
         throw new Error('The card must use less context than the original output')
       }
+      if (isCompressionPaused()) throw new Error(PAUSED_REASON)
       try {
         const recovered = recoveryContent(event, original.content)
         const saved = Array.isArray(recovered) ? { output: recovered } : recovered
@@ -1189,6 +1228,7 @@ export function apply(ctx, options = {}) {
       state.mark = session.seq
       return { status: 'registered', startSeq: state.mark }
     }
+    if (isCompressionPaused()) return { status: 'skipped', reason: PAUSED_REASON, skipped: [] }
     const recording = action === 'record'
     if (recording && (!state.turn || state.turn.ended ||
       (!explicit && (retainSeqs === undefined || startSeq === undefined || endSeq === undefined)))) {
@@ -1420,6 +1460,7 @@ export function apply(ctx, options = {}) {
         return { candidates }
       }
       if (sessions.get(session)?.nativeCompaction) throw new Error('Native compaction is in progress')
+      if (isCompressionPaused()) throw new Error(PAUSED_REASON)
       if (!conclusion?.trim() || !Array.isArray(childIds) || childIds.length < 2 || new Set(childIds).size !== childIds.length) {
         throw new Error('Provide a conclusion and confirm at least two distinct card IDs')
       }
@@ -1476,6 +1517,7 @@ export function apply(ctx, options = {}) {
         return [event.type, data, replaceAt(event.seq)]
       })
       if (estimatedSaved <= 0) throw new Error('The parent must use less context than the selected cards')
+      if (isCompressionPaused()) throw new Error(PAUSED_REASON)
       try {
         save(session, id, nodes[0].event.seq, {
           positions: replacements.map((_replacement, index) => session.seq + index), task: owner, carry: inherited, children,

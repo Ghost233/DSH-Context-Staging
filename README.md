@@ -62,7 +62,9 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 每一类都可单独禁用，也可调整三类之间的先后顺序。所有运行中的会话在所有类别中始终受保护；归档会话顺序优先采用公开工作区服务的归档顺序，不可用时使用插件自己观察到的归档通知顺序。非归档会话的最近使用顺序由插件观察到的会话事件时间与自有资料写入维护，不扫描官方历史。释放展示原文后卡片仍可回读，但读取原文会提示展示快照缺失；删除全部插件资料后卡片回读提示卡片缺失，宿主会话保持可用。
 
-「通用设置 → 数据管理」显示当前占用与软上限、最近告警和自动释放结果，可修改额度、提醒水位、自动回收水位与目标、开关或排序释放类别以及恢复默认。设置页的 `/api/context-staging/storage/quota` 路由使用与存储占用相同的认证要求：GET 读取策略、水位、通知与最近回收报告，PUT 更新策略或传 `{ reset: true }` 恢复默认。
+首次写入允许单次临时超额并保留已写入的卡片、快照和上下文替换。若自动释放后占用仍超过软上限（例如全部释放类别已关闭，或剩余资料都属于运行中的受保护会话），插件暂停后续新增压缩，并在插件存储提示中记录一次「已暂停新增压缩」。暂停期间 `context_staging_stage`、阶段提交/记录与合并提交会返回明确原因，压力触发的批量提交也保持原位；不会移除未成功写入的源材料。`context_staging_read`、已有卡片查询、设置页读取与 DSH 原生展示、外置和读取继续工作。增大额度或释放插件资料使占用回到软上限以内后自动恢复，无需重启，并记录一次「已恢复新增压缩」；暂停状态保存在插件自己的 SQLite 中，跨重启保持。
+
+「通用设置 → 数据管理」显示当前占用与软上限、最近告警和自动释放结果，可修改额度、提醒水位、自动回收水位与目标、开关或排序释放类别以及恢复默认。设置页的 `/api/context-staging/storage/quota` 路由使用与存储占用相同的认证要求：GET 读取策略、水位、暂停状态（`paused`）、通知与最近回收报告，PUT 更新策略或传 `{ reset: true }` 恢复默认。
 
 ### PTC 阶段
 
@@ -138,6 +140,8 @@ node test/acceptance.js --native --dedup-snapshots
 node test/acceptance.js --native --manual-cleanup
 node test/quota-acceptance.js
 node test/quota-acceptance.js --real
+node test/quota-pause-acceptance.js
+node test/quota-pause-acceptance.js --real
 node test/acceptance.js --native --session-reference --history=10000
 node test/spill-acceptance.js
 node test/acceptance.js
