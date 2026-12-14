@@ -15,6 +15,65 @@ const sequence = { type: 'integer' }
 const sequenceRange = { startSeq: sequence, endSeq: sequence }
 const isSequence = seq => Number.isSafeInteger(seq) && seq >= 0
 const isText = block => block.type === 'text'
+const selectionProperties = {
+  sourceSeq: { ...sequence, description: 'Original Session tool result event sequence.' },
+  block: { ...sequence, description: 'One-based displayed text block number. Line numbers restart in each block.' },
+  startLine: { ...sequence, description: 'One-based inclusive displayed line. Supply both line bounds or omit both to select the whole block.' },
+  endLine: { ...sequence, description: 'One-based inclusive displayed line.' },
+}
+const selectionSchema = {
+  type: 'object', required: ['sourceSeq', 'block'], additionalProperties: false, properties: selectionProperties,
+}
+
+function extractDisplay(sourceSeq, content, selections) {
+  const blocks = new Map()
+  function blockAt(index) {
+    if (!blocks.has(index)) {
+      const lines = content[index].text.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g) ?? ['']
+      blocks.set(index, { lines, ranges: [] })
+    }
+    return blocks.get(index)
+  }
+  for (const { block, startLine, endLine } of selections) {
+    if (!isSequence(block) || !isText(content[block - 1] ?? {})) return
+    const { lines, ranges } = blockAt(block - 1)
+    if (startLine === undefined && endLine === undefined) ranges.push([1, lines.length])
+    else if (isSequence(startLine) && startLine >= 1 && isSequence(endLine) && endLine >= startLine && endLine <= lines.length) {
+      ranges.push([startLine, endLine])
+    } else return
+  }
+
+  // Preserve notices as displayed text. A locator in a notice is never read.
+  for (const [index, block] of content.entries()) {
+    if (!isText(block) || !/Output was truncated|Full formatted result stored at:|tool result middle pruned/.test(block.text)) continue
+    const { lines, ranges } = blockAt(index)
+    const spillNotice = lines.findLastIndex(line =>
+      /^\((?:(?:Omitted \d+ bytes\.|More bytes were omitted\.).*)? Full formatted result stored at: /.test(line))
+    if (spillNotice >= 0) ranges.push([spillNotice + 1, lines.length])
+    for (const [offset, line] of lines.entries()) {
+      if (/^(?:Program completed\. )?Output was truncated\b|^\[\.\.\. tool result middle pruned \.\.\.\]/.test(line) ||
+        (offset < spillNotice && /^\[\.\.\.\][\r\n]*$/.test(line))) {
+        ranges.push([offset + 1, offset + 1])
+      }
+    }
+  }
+
+  const version = digest(JSON.stringify(content))
+  const excerpts = []
+  for (const [index, { lines, ranges }] of [...blocks].sort(([a], [b]) => a - b)) {
+    const merged = []
+    for (const range of ranges.sort(([a], [b]) => a - b)) {
+      const previous = merged.at(-1)
+      if (previous && range[0] <= previous[1] + 1) previous[1] = Math.max(previous[1], range[1])
+      else merged.push(range)
+    }
+    for (const [start, end] of merged) {
+      excerpts.push({ type: 'text', text: `Session event ${sourceSeq}, displayed block ${index + 1}, lines ${start}–${end} of ${lines.length}; SHA-256 ${version}` })
+      excerpts.push({ type: 'text', text: lines.slice(start - 1, end).join('') })
+    }
+  }
+  return excerpts
+}
 
 function recoveryContent(event, content) {
   const displayed = JSON.stringify(content)
@@ -31,7 +90,7 @@ async function restoreContent(session, seq, type, saved) {
   throw new Error('The original Session output is unavailable for this saved ID')
 }
 
-function selectPhase(session, events, readSeq, retainSeqs) {
+function selectPhase(session, events, readSeq, retainSeqs, retainBySeq) {
   const surface = session.surface.nodes
   const skipped = []
   const runs = []
@@ -57,8 +116,21 @@ function selectPhase(session, events, readSeq, retainSeqs) {
     if (ineligible) skip(first, last, ineligible)
     else if (!current) skip(first, last, 'PTC group changed on the current request surface')
     else {
+      const excerpts = []
+      for (const { event, message } of entries) {
+        const requested = retainBySeq.get(event.seq)
+        if (!requested) continue
+        const selected = event.type === 'tool/result' && extractDisplay(event.seq, message.content, requested)
+        if (!selected) {
+          skip(first, last, `Cannot verify displayed retention at Session event ${event.seq}`)
+          group = undefined
+          return
+        }
+        excerpts.push(...selected)
+      }
       if (!run) runs.push(run = { position, entries: [] })
       for (const entry of entries) run.entries.push(entry)
+      if (excerpts.length) (run.excerpts ??= []).push(...excerpts)
     }
     group = undefined
   }
@@ -221,6 +293,7 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
         },
         conclusion: { type: 'string', description: 'Required for submit. Use a settled conclusion.' },
         retainSeqs: { type: 'array', items: sequence, description: 'Required for submit. Preserve the entire group containing each listed event. Use [] to confirm no additional groups need to remain.' },
+        retain: { type: 'array', items: selectionSchema, description: 'Keep exact excerpts from selected tool results in the phase card.' },
       },
     },
     output: {
@@ -237,7 +310,7 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
       },
       render: (_args, receipt) => [{ type: 'text', text: JSON.stringify(receipt) }],
     },
-    async execute({ action, conclusion, retainSeqs, startSeq, endSeq, ranges }, exec) {
+    async execute({ action, conclusion, retainSeqs, retain = [], startSeq, endSeq, ranges }, exec) {
       const session = exec.agent?.session
       const state = session && sessions.get(session)
       if (!enabled || !state) return { status: 'skipped', reason: 'No enabled session history' }
@@ -268,9 +341,17 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
       }
       const nextSeq = session.seq
       const observed = range => range.startSeq >= state.firstSeq && range.endSeq < nextSeq
-      if ((!explicit && !observed(ordered[0])) || retainSeqs.some(seq => !isSequence(seq) ||
-        !ordered.some(range => seq >= range.startSeq && seq <= range.endSeq))) {
+      const inside = (seq, range) => seq >= range.startSeq && seq <= range.endSeq
+      const validSource = seq => isSequence(seq) && ordered.some(range => inside(seq, range))
+      if ((!explicit && !observed(ordered[0])) || retainSeqs.some(seq => !validSource(seq)) ||
+        !Array.isArray(retain) || retain.some(selection => !validSource(selection?.sourceSeq))) {
         return { status: 'skipped', reason: 'Select a valid observed range and keep retention inside it' }
+      }
+      const retainBySeq = new Map()
+      for (const selection of retain) {
+        const { sourceSeq } = selection
+        if (!retainBySeq.has(sourceSeq)) retainBySeq.set(sourceSeq, [])
+        retainBySeq.get(sourceSeq).push(selection)
       }
       const selections = []
       for (const range of ordered) {
@@ -288,6 +369,13 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
           skipped.push({ ...range, reason: 'Range is outside observed session history' })
           continue
         }
+        if (retainBySeq.size) {
+          const appendedSeqs = new Set(events.filter(event => event.surfaceOp === 'append').map(event => event.seq))
+          if ([...retainBySeq.keys()].some(seq => inside(seq, range) && !appendedSeqs.has(seq))) {
+            skipped.push({ ...range, reason: 'Cannot locate a displayed source for requested retention' })
+            continue
+          }
+        }
         if (explicit) {
           const appended = events.filter(event => event.surfaceOp === 'append')
           const position = surface.indexOf(appended[0]?.seq)
@@ -296,13 +384,17 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
             continue
           }
         }
-        const selection = selectPhase(session, events, readSeq, retained)
+        const selection = selectPhase(session, events, readSeq, retained, retainBySeq)
         runs.push(...selection.runs)
         skipped.push(...selection.skipped)
       }
       if (!runs.length) return { status: 'skipped', reason: 'No complete eligible PTC groups', skipped }
       const id = `cs-${randomUUID()}`
-      const card = [`Context staging card ${id}`, conclusion, 'Read original with context_staging_read.'].join('\n')
+      const excerpts = runs.flatMap(run => run.excerpts ?? [])
+      const card = [
+        `Context staging card ${id}`, conclusion, 'Read original with context_staging_read.',
+        ...(excerpts.length ? ['Retained excerpts (displayed coordinates, other text may be omitted):', ...excerpts.map(block => block.text)] : []),
+      ].join('\n')
       const saved = []
       const committed = []
       let estimatedSaved = 0
@@ -345,15 +437,32 @@ export function apply(ctx, { enabled = true, snapshotPath } = {}) {
     name: 'context_staging_read',
     description: 'Read an archived output or phase from this session. Text blocks retain their displayed content and phase records include their original Session event sequences.',
     parameters: {
-      type: 'object', required: ['id'], additionalProperties: false, properties: { id: { type: 'string' } },
+      type: 'object', required: ['id'], additionalProperties: false,
+      properties: {
+        id: { type: 'string' },
+        selection: {
+          ...selectionSchema, required: ['block'],
+          description: 'Read a displayed block or line range after truncation. Include sourceSeq for phase cards.',
+        },
+      },
     },
     output: { schema: { type: 'array', items: textBlock }, render: (_args, content) => content },
-    async execute({ id }, exec) {
+    async execute({ id, selection }, exec) {
       const session = exec.agent?.session
       if (!session) throw new Error('A session is required')
       const row = db().prepare('SELECT source_seq, content FROM snapshots WHERE session_id = ? AND id = ?').get(session.id, id)
       if (!row) throw new Error('Saved output ID not found in this session')
       const saved = JSON.parse(row.content)
+      if (selection !== undefined) {
+        const source = Array.isArray(saved.entries)
+          ? saved.entries.find(entry => entry.seq === selection?.sourceSeq && entry.type === 'tool/result')
+          : (selection?.sourceSeq ?? row.source_seq) === row.source_seq && { seq: row.source_seq, type: 'tool/result', content: saved }
+        if (!source) throw new Error('The requested source is not an archived tool result in this card')
+        const displayed = await restoreContent(session, source.seq, source.type, source.content)
+        const excerpts = extractDisplay(source.seq, displayed, [selection])
+        if (!excerpts) throw new Error('The displayed block or line range is out of bounds')
+        return [{ type: 'text', text: 'Partial readback. Other displayed blocks or lines may be omitted.' }, ...excerpts]
+      }
       if (Array.isArray(saved.entries)) {
         const blocks = []
         for (const { seq, type, content } of saved.entries) {
