@@ -125,3 +125,26 @@
 | `node --check index.js`、`node --check test/acceptance.js`、`git diff --check` | 0 | 语法及补丁空白检查通过 |
 
 脚本化环回组用于核对真实宿主的请求投影和后续回读，未调用推理服务。真实组只转发到固定环回 GMD 地址并拒绝重定向。传输失败后结束该轮，未回退在线推理。未调用嵌入服务。
+
+## Issue #9 原生压力与压缩后接续
+
+基准 `641ad08`，分支 `issue/9-native-handoff`，安装版 DSH `0.3.0-rc.1`。验收使用普通 `workspace-write`、隔离 headless profile 与合成工具结果。真实模式仅转发到本地 `gmd/summarymodel`，未调用嵌入服务。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern "pressure checks" test/staging.test.js` 红轮 | 1 | 旧插件在有效原生阈值的 80% 处没有提交已登记阶段。有效阈值由 1,000 窗口、200 生成预留、100 余量和 95% 比例计算为 700，提前检查点为 560 |
+| `node --test --test-name-pattern "a marked phase" test/staging.test.js` 红轮 | 1 | 阶段替换前缺少宿主约定的相邻影子价格，原生计量不能按该协议扣减 |
+| `npm test` | 0 | 24 项通过，包含默认与自定义提前比例、回落重触发、宿主压缩锁及引用未覆盖时保留候选 |
+| `node test/acceptance.js --pressure-check` | 0 | `.acceptance-4ZUaSy`。关开组各六条实际出站请求，安装和宿主均退出 0。启用组低于 8,000 批量门槛的第一阶段跨压力线后出现一张卡片，第二阶段在持续高占用时保持原位 |
+| `node test/acceptance.js --native --native-handoff` | 0 | `.acceptance-cTNrp0`。关组六次、开组九次环回请求，安装、宿主及重开均退出 0。捕获官方裁剪与成功的原生摘要事务。摘要后的请求含一条历史查询提示，无卡片正文。启用组按 ID 在压缩及重开后均读到与原始出站一致的 7,340 字节 |
+| `node test/acceptance.js --multi-range --multi-range-prune` | 0 | `.acceptance-s1kzJl`。官方裁剪的 A 保留调用配对，插件只替换独立的 B。第 5 条请求消息从 41,835 降至 39,404 字节 |
+| `node test/acceptance.js --native --session-reference` | 0 | `.acceptance-6W08xB`。官方裁剪与插件替换两条路径的原事件、展示投影和重开读取摘要一致。保存失败组保留原文 |
+| `node test/acceptance.js --batch` | 0 | `.acceptance-VxNsX6`。默认批量行为回归通过，两组各六次出站。第 5 条请求消息从 54,664 降至 38,030 字节 |
+| `node test/acceptance.js --native --native-handoff --real` | 1 | `.acceptance-iYWWSL`。本地 GMD 清单校验通过，关闭组六次 HTTP 200，含一次原生摘要，安装及宿主退出 0。启用组首次宿主运行通过退出检查并取得归档 ID，重开宿主发生 `UND_ERR_SOCKET` 并退出 1。该轮未形成真实推理完整通过证据，无在线回退。失败发生时脚本尚未保存启用组的首次出站捕获，现已修正失败采集顺序 |
+| `node --check index.js`、`node --check test/acceptance.js`、`node --check test/fixture.js`、`git diff --check` | 0 | 源文件语法与补丁空白检查通过 |
+
+成功摘要样本的原始出站展示 SHA-256 为 `6d9645221045211467b10c3ca7ab8b44ce2cf454f90c4eb42541cd9c70dfdfb8`。SQLite 仅保存会话内序号及内容校验值，实际回读从原始 Session 事件取回文本。既有投影差异用例逐块核实必要展示副本，官方 Spill 过期回读沿用 #1 对照。完整摘要样本未模拟投影差异或会话迁移。
+
+已完成简化核查。两种阶段触发共用原有候选复核、SQLite 写入、Session 批量提交和按 ID 查询。按位置替换各自携带一条宿主计量事件。新增的运行态只跟踪压力跨线和宿主摘要事务。有效阈值使用公开配置及路由元数据，安装版的原生阈值求值函数未公开导出。公共计量会生成当前表面测量，提前检查仅在有待处理阶段时调用。
+
+全部脚本化子进程的退出码均已收集。唯一后台任务已结束。系统级 `ps` 被外层沙箱拒绝，额外进程表核验不可用。

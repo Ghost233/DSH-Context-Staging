@@ -44,11 +44,19 @@ context_staging_phase({
 
 阶段提交以同一助手消息发起的全部 `run_code` 调用和对应外层结果为一组。配对不完整、结果失败、原文要求保留、宿主已经改变原位置，或调用消息含有普通助手正文时，保留整组。用户消息、有效约束和附加上下文仍由宿主处理。阶段提交只使用 Session 事件引用或必要展示副本及公开的批量 `Session.append()`。回读保留文本块与空白，并用事件序号标注调用及结果。PTC 执行环境、嵌套工具返回值、分发记录和原生压缩流程继续由 DSH 管理。
 
+### 原生压力与历史接续
+
+有已登记阶段时，插件在宿主处理本步的压力后，按有效原生触发点的 `nativePressureRatio` 检查，默认为 `0.8`。有效触发点包括路由专属覆盖、生成 Token 预留和宿主余量。达到这个比例且低于原生触发点时，复核并提交合格阶段。持续高占用只触发一次候选复核，观测到回落或宿主完成摘要后可再次触发。缺少有效路由或预算时，原生流程继续处理。
+
+宿主替换覆盖的候选会退出待处理集合。原生摘要完成后，如果会话有已保存的卡片，下一步追加一条简短查询提示。用历史卡片 ID 调用 `context_staging_read` 可继续回读。
+
 ## 验收
 
 ```sh
 npm test
 node test/acceptance.js --native
+node test/acceptance.js --native --native-handoff
+node test/acceptance.js --native --native-handoff --real
 node test/acceptance.js --native --session-reference
 node test/acceptance.js --native --session-reference --history=10000
 node test/spill-acceptance.js
@@ -61,6 +69,7 @@ node test/acceptance.js --multi-range --multi-range-prune
 node test/acceptance.js --multi-range --real
 node test/acceptance.js --multi-range --multi-range-prune --real
 node test/acceptance.js --batch
+node test/acceptance.js --pressure-check
 node test/acceptance.js --batch --real
 node test/acceptance.js --real --verify test/.acceptance-<capture>
 ```
@@ -70,5 +79,7 @@ node test/acceptance.js --real --verify test/.acceptance-<capture>
 PTC 验收在临时 headless overlay 中关闭内层文件沙箱，以兼容运行验收的外层 `workspace-write`。`--multi-range-prune` 在提交前调用官方裁剪器，让其中一段失效，再核对其余独立区间的提交和下一次请求。
 
 `--session-reference` 在宿主实际替换及官方工具结果裁剪后重开同一会话，核对原事件、显示投影和请求。`--history=10000` 增加合成的仅日志历史，并分开记录宿主重开和定点读取。Spill 测试覆盖实际预览、无预算、无后端、官方保存失败、插件保存失败以及外置文件消失后的回读。记录见 [验收证据](test/EVIDENCE.md)。
+
+`--pressure-check` 验证低于批量门槛的已登记阶段在提前跨线时收起，持续高占用时后续阶段保持原位。`--native-handoff` 使用宿主的官方裁剪和压力摘要，核对下一条实际请求的查询提示及摘要后和重开后的逐字回读。
 
 真实主验收检查下一条完整出站，包括历史推理和工具参数，再按原工具调用 ID 核对替换与回读。如果模型自行在推理或其他消息中复述了原文，该文本会随其原消息保留。预计的单卡收益由插件估算，实测输入以 GMD 返回的 usage 为准。

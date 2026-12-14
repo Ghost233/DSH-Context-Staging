@@ -1,6 +1,9 @@
 export const inject = ['tools']
 
-export function apply(ctx, { splitBlocks = false, phase = false, multiRange = false, nativePrune = false } = {}) {
+export function apply(ctx, { splitBlocks = false, phase = false, multiRange = false, nativePrune = false, nativeHandoff = false, pressureCheck = false } = {}) {
+  if (nativeHandoff || pressureCheck) {
+    ctx.inject(['tokenMeter', 'toolResultPruner'], scope => registerPressureFixture(scope, nativeHandoff))
+  }
   if (nativePrune) ctx.inject(['toolResultPruner'], scope => registerRangeFixture(scope, true))
   else if (multiRange) registerRangeFixture(ctx, false)
   if (phase) ctx.tools.register({
@@ -27,6 +30,46 @@ export function apply(ctx, { splitBlocks = false, phase = false, multiRange = fa
     async execute() {
       const lines = Array.from({ length: 1100 }, (_, index) => `record ${index} temperature stable checksum ${index * 127}\n`)
       return { visible: `fixture-display-7c643ea1\n${lines.join('')}`, hidden: 'fixture-uninspected-dc90af03'.repeat(1000) }
+    },
+  })
+}
+
+function registerPressureFixture(ctx, nativeHandoff) {
+  const raised = new WeakSet()
+  ctx.on('session/event', (session, event) => {
+    if (event.type.startsWith('compaction/')) {
+      process.stderr.write(JSON.stringify({ event: event.type, failed: Boolean(event.data.error) }) + '\n')
+    }
+    if (event.type !== 'tool/result' || event.surfaceOp !== 'append' || !raised.delete(session)) return
+    queueMicrotask(() => {
+      const before = ctx.tokenMeter.measure(session).totalTokens
+      const target = nativeHandoff ? 30_100 : 26_500
+      const message = { id: 'staging-pressure-ballast', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '' }] }
+      let low = 0
+      let high = target
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2)
+        message.content[0].text = ' fixture'.repeat(mid)
+        if (before + ctx.tokenMeter.estimateMessage(message) < target) low = mid + 1
+        else high = mid
+      }
+      message.content[0].text = ' fixture'.repeat(low)
+      session.append('user/message', message, { surfaceOp: 'append' })
+      if (nativeHandoff) {
+        const tail = { ...message, id: 'staging-pressure-tail', content: [{ type: 'text', text: ' fixture tail'.repeat(100) }] }
+        session.append('user/message', tail, { surfaceOp: 'append' })
+      }
+    })
+  })
+  ctx.tools.register({
+    name: 'staging_pressure_fixture',
+    description: 'Raise pressure with synthetic text to trigger native compaction.',
+    parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },
+    async execute(_args, { agent: { session } }) {
+      if (nativeHandoff) ctx.toolResultPruner.pruneSession(session)
+      raised.add(session)
+      return 'Synthetic pressure scheduled'
     },
   })
 }

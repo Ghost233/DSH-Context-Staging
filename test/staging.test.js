@@ -41,10 +41,12 @@ function fixture(t, config = {}) {
   const root = mkdtempSync(join(import.meta.dirname, '.staging-'))
   const ctx = {
     tools: { register(tool) { tools.set(tool.name, tool); return () => tools.delete(tool.name) } },
+    get: name => services[name],
     on(event, fn) { listeners.set(event, fn) },
     effect(fn) { disposers.push(fn()) },
     tokenMeter: { estimateMessage: message => JSON.stringify(message.content).length },
   }
+  const services = {}
   t.after(async () => {
     for (const dispose of disposers.reverse()) await dispose?.()
     await (await import('node:fs/promises')).rm(root, { recursive: true, force: true })
@@ -57,6 +59,7 @@ function fixture(t, config = {}) {
   }
   const session = {
     id: 'session-one',
+    seq: 22,
     surface: { nodes: [event.seq] },
     async readEvents() { return [event] },
     deriveEventMessage: value => value.data.message,
@@ -88,7 +91,11 @@ function fixture(t, config = {}) {
   const phase = args => tools.get('context_staging_phase').execute(args, {
     agent: { session }, signal: new AbortController().signal,
   })
-  return { session, stage, read, seen, observe, event, reopen, phase }
+  const preStep = (next = async () => ({ kind: 'enter', messages: [] })) =>
+    (listeners.get('agent/pre-step') ?? ((_payload, proceed) => proceed()))({
+      agent: { session }, signal: new AbortController().signal, modelSelection: { provider: 'local', model: 'fixture' },
+    }, next)
+  return { session, stage, read, seen, observe, event, reopen, phase, preStep, services, meter: ctx.tokenMeter }
 }
 
 test('a read result is replaced in position and its exact text can be read by ID', async t => {
@@ -187,7 +194,7 @@ function phaseFixture(t, config = { batchMinTokens: 1, batchMaxTokens: 1 }, cont
     observe(event)
     return event.seq
   }
-  session.append = inputs => inputs.map(args => append(...args))
+  session.append = inputs => inputs.map(([type, data, meta]) => append(type, data, meta ?? {}))
   function call(...ids) {
     return append('assistant/message', { turn: 1, step: session.seq, message: {
       role: 'assistant', content: ids.map(id => ({ type: 'tool-call', id, name: 'run_code', arguments: `CODE-${id}` })),
@@ -236,6 +243,11 @@ test('a marked phase stages complete PTC groups as one recoverable card', async 
   assert.equal(unchangedActive, active)
   assert.deepEqual(log[card].sourceEventSeqs, [1, 2, 3, 4, 5])
   const cardEvent = log[card]
+  const shadowPrice = log[card - 1]
+  assert.equal(shadowPrice.type, 'compaction/prune')
+  assert.deepEqual(shadowPrice.data.shadowedSeqs, cardEvent.sourceEventSeqs)
+  assert.equal(shadowPrice.data.shadowedTokenCount, cardEvent.sourceEventSeqs.reduce((tokens, seq) =>
+    tokens + JSON.stringify(log[seq].data.message.content).length, 0))
   if (resolveHost) {
     const outgoing = await projectHostMessages(session, log)
     assert.equal(outgoing.filter(message => message.source?.kind === 'context-staging').length, 1)
@@ -562,4 +574,87 @@ test('a later explicit retention protects an earlier queued phase source', async
   })
   assert.equal(receipt.status, 'registered')
   assert(session.surface.nodes.includes(first.endSeq))
+})
+
+function pressureFixture(t, config = {}) {
+  const harness = phaseFixture(t, config)
+  const { session, services, meter } = harness
+  const header = { config: { provider: 'local', model: 'fixture', maxTokens: 200 } }
+  session.requestHeader = () => header
+  services.compaction = { config: { auto: true, thresholdRatio: 0.95, headroomTokens: 100, retainRatio: 0.25, modelPolicies: [] } }
+  services.llm = { async resolveModelInfo() { return { context: { contextWindow: 1000 }, defaultMaxTokens: 50 } } }
+  let totalTokens = 559
+  meter.measure = () => ({ totalTokens, logRevision: session.seq })
+  return { ...harness, pressure: value => { totalTokens = value } }
+}
+
+test('pressure checks the batch once when it crosses 80% of the effective native limit', async t => {
+  const harness = pressureFixture(t)
+  const { preStep, pressure, read, log, session } = harness
+  const first = batchPhase(harness, 'alpha', 1000)
+  assert.equal((await first.submit()).status, 'registered')
+  await preStep()
+  assert(session.surface.nodes.includes(first.endSeq))
+  pressure(560)
+  await preStep()
+  const [card] = log.filter(event => event.data.source?.kind === 'context-staging')
+  assert(card, 'crossing 560 tokens should stage the confirmed phase')
+  assert(!session.surface.nodes.includes(first.endSeq))
+  assert.match(JSON.stringify(await read(card.data.id.match(/^cs-[a-f0-9-]{36}/)[0])), /CODE-alpha/)
+
+  const second = batchPhase(harness, 'bravo', 1000)
+  assert.equal((await second.submit()).status, 'registered')
+  pressure(650)
+  await preStep()
+  assert(session.surface.nodes.includes(second.endSeq))
+  pressure(559)
+  await preStep()
+  pressure(560)
+  await preStep()
+  assert(!session.surface.nodes.includes(second.endSeq))
+})
+
+test('native compaction takes priority and continues with a single history hint', async t => {
+  const harness = pressureFixture(t, { nativePressureRatio: 0.5 })
+  const { append, call, log, phase, preStep, pressure, read, reopen, result, session, stage } = harness
+  const archived = call('archived')
+  const archivedResult = result(archived, 'archived')
+  call('read-archived')
+  const { id } = await stage({ sourceSeq: archivedResult })
+  const expected = await read(id)
+  const archivedCard = session.surface.nodes[1]
+  const covered = batchPhase(harness, 'covered', 1000)
+  const retained = batchPhase(harness, 'retained', 500)
+  assert.equal((await covered.submit()).status, 'registered')
+  assert.equal((await retained.submit()).estimatedSaved, 1500)
+  pressure(351)
+  const lifecycle = { compactionId: 'fixture-native', turn: 1 }
+  const start = append('compaction/start', lifecycle, {})
+  assert.match((await retained.submit()).reason, /compaction/i)
+  await assert.rejects(stage({ sourceSeq: retained.endSeq }), /compaction/i)
+  assert.equal((await preStep()).messages.length, 0)
+  assert(session.surface.nodes.includes(covered.startSeq))
+  assert(session.surface.nodes.includes(retained.startSeq))
+  const shadowedSeqs = session.surface.nodes.slice(0, session.surface.nodes.indexOf(covered.endSeq) + 1)
+  const summary = append('compaction/summary', { ...lifecycle, shadowedSeqs }, {})
+  const checkpoint = append('user/message', {
+    role: 'user', source: { kind: 'compact-checkpoint', compactionId: lifecycle.compactionId },
+    content: [{ type: 'text', text: 'Native summary' }],
+  }, { surfaceOp: { op: 'replace', startSeq: archived, endSeq: covered.endSeq },
+    sourceEventSeqs: [start, summary, ...shadowedSeqs, retained.endSeq] })
+  append('compaction/end', lifecycle, {})
+  const decision = await preStep()
+  assert.match(JSON.stringify(decision.messages), /context_staging_read/)
+  assert.doesNotMatch(JSON.stringify(decision.messages), /fixture confirms the expected shape/)
+  assert.equal(decision.messages.length, 1)
+  assert(session.surface.nodes.includes(checkpoint))
+  assert(!session.surface.nodes.includes(archivedCard))
+  assert(!session.surface.nodes.includes(covered.endSeq))
+  assert(session.surface.nodes.includes(retained.endSeq))
+  assert.deepEqual(await read(id), expected)
+  assert.equal((await preStep()).messages.length, 0)
+  assert(!session.surface.nodes.includes(retained.endSeq))
+  assert.equal(log.filter(event => event.surfaceOp?.op === 'replace' && event.data.source?.kind === 'context-staging').length, 1)
+  reopen()
+  assert.deepEqual(await read(id), expected)
 })

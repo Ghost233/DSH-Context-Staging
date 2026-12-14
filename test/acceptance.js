@@ -8,8 +8,11 @@ import { delimiter, dirname, join, resolve } from 'node:path'
 
 const real = process.argv.includes('--real')
 const native = process.argv.includes('--native')
+const nativeHandoff = process.argv.includes('--native-handoff')
+assert(!nativeHandoff || native, 'Use --native with --native-handoff')
 const references = process.argv.includes('--session-reference')
-const batch = process.argv.includes('--batch')
+const pressureCheck = process.argv.includes('--pressure-check')
+const batch = pressureCheck || process.argv.includes('--batch')
 const multiRange = batch || process.argv.includes('--multi-range')
 const nativePrune = process.argv.includes('--multi-range-prune')
 assert(!nativePrune || (multiRange && !batch), 'Use --multi-range-prune with --multi-range')
@@ -44,7 +47,7 @@ const phasePrograms = batch ? [
   "inspect('staging-segment:A'); inspect((await tools.staging_fixture({})).visible);",
   "inspect('staging-segment:B'); inspect((await tools.staging_fixture({})).visible);",
   ...batchConclusions.map((conclusion, index) =>
-    `const ranges = await tools.staging_range_fixture({}); const receipt = await tools.context_staging_phase({ ...${JSON.stringify({ ...submit, conclusion })}, ranges: [ranges[${index}]] }); ${index ? 'var batchIds = receipt.committed?.map(item => item.id); ' : ''}inspect(JSON.stringify(receipt));`),
+    `const ranges = await tools.staging_range_fixture({}); const receipt = await tools.context_staging_phase({ ...${JSON.stringify({ ...submit, conclusion })}, ranges: [ranges[${index}]] }); ${index ? 'var batchIds = receipt.committed?.map(item => item.id); ' : pressureCheck ? 'await tools.staging_pressure_fixture({}); ' : ''}inspect(JSON.stringify(receipt));`),
   'if (batchIds) { const recovered = []; for (const id of batchIds) { const blocks = await tools.context_staging_read({ id }); recovered.push(["A", "B"].filter(segment => blocks.some(block => block.text.includes("staging-segment:" + segment)))); } inspect(JSON.stringify(recovered)); }',
 ] : multiRange ? [
   "var phaseValue = 42; inspect('staging-segment:A'); inspect((await tools.staging_fixture({})).visible);",
@@ -60,7 +63,11 @@ const phasePrograms = batch ? [
   'inspect({ phaseValue }); if (phaseId) { const blocks = await tools.context_staging_read({ id: phaseId }); inspect(blocks.some(block => block.text.includes("fixture-display-7c643ea1"))); }',
 ]
 const phaseSibling = 'inspect("fixture-paired-sibling");'
-const prompt = (phase ? [
+const prompt = (nativeHandoff ? [
+  'Run the following tools in order, one call per step. Call staging_fixture, then context_staging_stage with conclusion "The fixture confirms temperature records.".',
+  'Call staging_fixture again, then staging_pressure_fixture. After the native checkpoint, call context_staging_read with the saved ID if available.',
+  'Do not quote any result text or repeat tools. Finish with DONE.',
+] : phase ? [
   `Use ${phasePrograms.length} separate run_code steps exactly as shown below. Never repeat inspected output in your reasoning or final response. Continue the sequence if a step reports skipped.`,
   ...phasePrograms.map((program, index) => `${index + 1}. ${program}`),
   'Then respond only DONE.',
@@ -81,7 +88,7 @@ if (real && !verifyDir) {
   assert(data.some(item => item.id === model && item.owned_by === 'ghostmodeldeck'), 'The local GMD route is unavailable')
 }
 
-function fakeResponse(response, step, requests, probe) {
+function fakeResponse(response, step, requests, probe, summary) {
   const code = [inspectProgram, stageProgram, readProgram][step]
   const id = JSON.stringify(requests.at(-1).messages).match(/Saved output (cs-[a-f0-9-]+)/)?.[1] ?? 'baseline'
   let name = native ? ['staging_fixture', 'context_staging_stage', 'context_staging_read'][step] : code && 'run_code'
@@ -95,13 +102,18 @@ function fakeResponse(response, step, requests, probe) {
     name = ['staging_fixture', 'staging_reference_probe', 'context_staging_stage', 'context_staging_read', 'staging_reference_probe', undefined, 'staging_reference_probe', 'context_staging_read'][step]
     args = probes[step] ?? (step === 2 ? { sourceSeq: before?.ref.seq, conclusion: 'The fixture contains temperature records.' } : step === 3 || step === 7 ? { id } : {})
   }
+  if (nativeHandoff) {
+    const savedId = JSON.stringify(requests).match(/Saved output (cs-[a-f0-9-]+)/)?.[1]
+    name = summary ? undefined : ['staging_fixture', 'context_staging_stage', 'staging_fixture', 'staging_pressure_fixture', savedId && 'context_staging_read', undefined, 'context_staging_read'][step]
+    args = step === 1 ? { conclusion: 'The fixture confirms temperature records.' } : step === 4 || step === 6 ? { id: savedId } : {}
+  }
   let calls = name ? [[name, args]] : []
   if (phase) calls = step < phasePrograms.length
     ? [['run_code', { code: phasePrograms[step], description: 'Run phase acceptance step' }]] : []
   if (phase && !multiRange && step === 1) calls.push(['run_code', { code: phaseSibling, description: 'Run sibling in same assistant message' }])
   const delta = calls.length ? { role: 'assistant', tool_calls: calls.map(([name, args], index) => ({
     index, id: `fixture-call-${step}-${index}`, type: 'function', function: { name, arguments: JSON.stringify(args) },
-  })) } : { role: 'assistant', content: 'DONE' }
+  })) } : { role: 'assistant', content: summary ? 'Native checkpoint for synthetic records.' : 'DONE' }
   const chunk = choices => JSON.stringify({ object: 'chat.completion.chunk', id: `fixture-${step}`, created: 0, model, choices })
   response.writeHead(200, { 'Content-Type': 'text/event-stream' })
   response.write(`data: ${chunk([{ index: 0, delta, finish_reason: null }])}\n\n`)
@@ -118,6 +130,7 @@ async function run(group, enabled, failSave = false) {
   const responses = []
   let resumeStarted
   let resumeToFirstRequestMs
+  let conversationSteps = 0
   const server = createServer(async (request, response) => {
     try {
       if (resumeStarted !== undefined) resumeToFirstRequestMs ??= performance.now() - resumeStarted
@@ -129,7 +142,8 @@ async function run(group, enabled, failSave = false) {
       const data = JSON.parse(bytes)
       assert.equal(data.model, model)
       requests.push(data)
-      if (!real) return fakeResponse(response, requests.length - 1, requests, references && !failSave)
+      const summary = nativeHandoff && JSON.stringify(data.messages.at(-1)?.content).includes('Output only the checkpoint text')
+      if (!real) return fakeResponse(response, summary ? -1 : conversationSteps++, requests, references && !failSave, summary)
       const upstream = await fetch(`${gateway}/chat/completions`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: bytes,
         redirect: 'error', signal: AbortSignal.timeout(120000),
@@ -181,15 +195,20 @@ async function run(group, enabled, failSave = false) {
       { id: 'ptc-runtime', config: { maxOutputBytes: 8192 } },
       { id: 'agent-default-model', config: { provider: 'gmd', model } },
       { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions', baseURL, headers: { Authorization: 'Bearer loopback-fixture' }, models: [{ id: model, contextWindow: 65536, maxTokens: 2048 }] } } } },
-      { insert: [{ id: 'staging-fixture', name: fixturePath, config: { splitBlocks: references && !failSave, phase, multiRange, nativePrune } }] },
+      { insert: [{ id: 'staging-fixture', name: fixturePath, config: { splitBlocks: references && !failSave, phase, multiRange, nativePrune, nativeHandoff, pressureCheck } }] },
+      ...(nativeHandoff || pressureCheck ? [
+        { id: 'compaction-basic', disabled: false, config: { auto: true, thresholdRatio: 0.45, retainTokens: 200, headroomTokens: 4096, maxTokens: 1024, summarizationProvider: 'gmd', summarizationModel: model } },
+        { id: 'tool-result-pruner', config: { thresholdChars: 3200, headChars: 800, tailChars: 800 } },
+      ] : []),
       ...(nativePrune ? [{ id: 'tool-result-pruner', config: { thresholdChars: 3200, headChars: 800, tailChars: 800 } }] : []),
       ...(references ? [
         { insert: [{ id: 'staging-reference-probe', name: resolve(import.meta.dirname, 'reference-probe.js'), config: { history } }] },
         { id: 'tool-result-pruner', config: { thresholdChars: 900, headChars: 400, tailChars: 400 } },
       ] : []),
-      ...(!enabled || failSave || (phase && !batch) ? [{ id: 'context-staging', config: {
+      ...(!enabled || failSave || pressureCheck || (phase && !batch) ? [{ id: 'context-staging', config: {
         enabled, snapshotPath: failSave ? home : join(home, 'storages', 'context-staging', 'snapshots.sqlite'),
         ...(phase && !batch ? { batchMinTokens: 1, batchMaxTokens: 1 } : {}),
+        ...(pressureCheck ? { batchMinTokens: 8000, batchMaxTokens: 8000 } : {}),
       } }] : []),
     ], null, 2))
     const started = performance.now()
@@ -200,21 +219,27 @@ async function run(group, enabled, failSave = false) {
     child.stderr.setEncoding('utf8').on('data', text => { stderr += text })
     const [code, signal] = await once(child, 'close')
     const elapsedMs = Math.round(performance.now() - started)
-    if (references && !failSave) {
+    let resumeCode
+    let resumeError
+    if ((references && !failSave) || (nativeHandoff && enabled)) {
       assert.equal(code, 0, stderr || stdout)
       const { sessionId } = JSON.parse(stdout.split('\n').find(line => line.startsWith('{"type":"session"')) ?? '{}')
       assert(sessionId, 'First run did not publish a Session ID')
       resumeStarted = performance.now()
-      const resumed = spawn(node, [cli, '--profile', 'headless', '--patch', patch, '--json', '--session-id', sessionId, 'Probe the original reference.'], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000 })
+      const savedId = nativeHandoff && JSON.stringify(requests).match(/Saved output (cs-[a-f0-9-]+)/)?.[1]
+      assert(!nativeHandoff || savedId, 'The original result was never saved')
+      const resumePrompt = savedId ? `Call context_staging_read with id ${savedId}, then reply only DONE. Do not quote the recovered text.` : 'Probe the original reference.'
+      const resumed = spawn(node, [cli, '--profile', 'headless', '--patch', patch, '--json', '--session-id', sessionId, resumePrompt], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000 })
       let resumedOut = ''
       let resumedError = ''
       resumed.stdout.setEncoding('utf8').on('data', text => { resumedOut += text })
       resumed.stderr.setEncoding('utf8').on('data', text => { resumedError += text })
-      const [resumeCode] = await once(resumed, 'close')
+      const [reopenedCode] = await once(resumed, 'close')
+      resumeCode = reopenedCode
+      resumeError = resumedError || resumedOut
       await writeFile(join(root, group, 'reopened.jsonl'), resumedOut)
       await writeFile(join(root, group, 'reopened-stderr.txt'), resumedError)
       console.log(JSON.stringify({ group, resumeCode, history, resumeToFirstRequestMs }))
-      assert.equal(resumeCode, 0, resumedError || resumedOut)
     }
     await writeFile(join(root, group, 'stdout.jsonl'), stdout)
     await writeFile(join(root, group, 'stderr.txt'), stderr)
@@ -223,6 +248,7 @@ async function run(group, enabled, failSave = false) {
     await writeFile(join(root, group, 'timing.json'), JSON.stringify({ elapsedMs }))
     console.log(JSON.stringify({ group, installCode, code, signal, requests: requests.length, responses, artifacts: join(root, group) }))
     assert.equal(code, 0, stderr)
+    if (resumeCode !== undefined) assert.equal(resumeCode, 0, resumeError)
     if (phase) assert(!stdout.includes('sandbox-unavailable'), 'Built-in PTC could not start its nested sandbox')
     if (enabled && !failSave) await access(join(home, 'storages', 'context-staging', 'snapshots.sqlite'))
     return { requests, responses, elapsedMs }
@@ -234,16 +260,54 @@ async function run(group, enabled, failSave = false) {
 
 const off = await run('off', false)
 const on = await run('on', true)
-const failed = !real && !multiRange && (native || phase) ? await run('save-failure', true, true) : undefined
+const failed = !nativeHandoff && !real && !multiRange && (native || phase) ? await run('save-failure', true, true) : undefined
 const body = (group, index) => JSON.stringify(group.requests[index].messages)
 const toolMessages = request => request.messages.filter(message => message.role === 'tool')
 const toolCalls = request => request.messages.flatMap(message => message.tool_calls ?? [])
 const results = request => toolMessages(request).map(message => message.content)
+if (nativeHandoff) {
+  const checkpoint = 'automatically generated checkpoint condensing an earlier span'
+  const hint = 'Context Staging history remains available.'
+  const requestWith = (group, text) => group.requests.find(request => JSON.stringify(request.messages).includes(text))
+  assert(requestWith(off, checkpoint), 'The disabled control did not run native compaction')
+  assert(!requestWith(off, hint), 'The disabled control unexpectedly presented a history hint')
+  const after = requestWith(on, hint)
+  assert(after, 'No history hint reached the model')
+  assert.match(JSON.stringify(after.messages), new RegExp(checkpoint))
+  assert.equal(JSON.stringify(after.messages).split(hint).length - 1, 1)
+  assert(!after.messages.some(message => message.role === 'user' && JSON.stringify(message.content).includes(card)))
+  assert(requestWith(on, 'tool result middle pruned'), 'Official result pruning did not reach a request')
+  const before = on.requests.flatMap(toolMessages).find(message => message.content.includes(visible))
+  assert(before, 'The original result did not reach the model')
+  const recovered = on.requests.map(request => resultFor(request, 'context_staging_read')).filter(Boolean)
+  assert(recovered.length >= 2, 'Expected an original read and a read after reopening')
+  assert(recovered.every(result => result.content === before.content), 'Archived result changed after native compaction')
+  console.log(JSON.stringify({ nativeHandoff, mode: real ? 'gmd/summarymodel' : 'scripted loopback responder', compared: [off.requests.length, on.requests.length], readback: true }))
+  process.exit(0)
+}
 if (phase) {
-  if (batch) verifyBatch()
+  if (pressureCheck) verifyPressureCheck()
+  else if (batch) verifyBatch()
   else if (multiRange) verifyMultiRange()
   else verifyPhase()
   process.exit(0)
+}
+
+function verifyPressureCheck() {
+  const registered = on.requests.filter(request => results(request).some(text => text.includes('"status":"registered"')))
+  assert(registered.length >= 2, 'Expected both phases to register below the batch threshold')
+  const cardCount = request => request.messages.filter(message =>
+    message.role === 'user' && JSON.stringify(message.content).includes(card)).length
+  for (const request of registered) {
+    assert.equal(cardCount(request), 1, 'The sustained crossing should stage only the first phase')
+    assert(request.messages.some(message => message.role === 'user' && JSON.stringify(message.content).includes(batchConclusions[0])))
+    assert(!results(request).some(text => text.includes('staging-segment:A')))
+    assert(results(request).some(text => text.includes('staging-segment:B')))
+    assert(!JSON.stringify(request.messages).includes('automatically generated checkpoint'))
+  }
+  assert(off.requests.some(request => results(request).some(text => text.includes('staging-segment:A')) &&
+    results(request).some(text => text.includes('staging-segment:B'))))
+  console.log(JSON.stringify({ pressureCheck, registeredRequests: registered.length, off: off.requests.length, on: on.requests.length }))
 }
 
 function verifyBatch() {
