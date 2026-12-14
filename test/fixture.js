@@ -1,6 +1,11 @@
+import { existsSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
+
 export const inject = ['tools']
 
-export function apply(ctx, { splitBlocks = false, phase = false, multiRange = false, nativePrune = false, nativeHandoff = false, pressureCheck = false, autoStage = false } = {}) {
+export function apply(ctx, { splitBlocks = false, phase = false, multiRange = false, nativePrune = false, nativeHandoff = false, pressureCheck = false, autoStage = false, cancel } = {}) {
+  if (cancel?.prune) ctx.inject(['toolResultPruner'], scope => registerCancellationFixture(scope, cancel))
+  else if (cancel) registerCancellationFixture(ctx, cancel)
   if (nativeHandoff || pressureCheck) {
     ctx.inject(['tokenMeter', 'toolResultPruner'], scope => registerPressureFixture(scope, nativeHandoff))
   }
@@ -31,6 +36,65 @@ export function apply(ctx, { splitBlocks = false, phase = false, multiRange = fa
       const lines = Array.from({ length: 1100 }, (_, index) => `record ${index} temperature stable checksum ${index * 127}\n`)
       return { visible: `fixture-display-7c643ea1\n${lines.join('')}`, hidden: 'fixture-uninspected-dc90af03'.repeat(1000) }
     },
+  })
+}
+
+function registerCancellationFixture(ctx, { snapshotPath, stop, prune }) {
+  let attempt = 0
+  let replacements = 0
+  let fixtureRuns = 0
+  ctx.on('session/event', (_session, event) => {
+    if (event.type === 'tool/result' && event.surfaceOp?.op === 'replace') replacements++
+    if (event.type === 'turn/end' && event.data.reason.kind === 'aborted') {
+      process.stderr.write(`STAGING-STOP ${event.data.reason.reason.kind}\n`)
+    }
+  })
+  function observeAndSteer(agent, boundary) {
+    let snapshots = 0
+    if (existsSync(snapshotPath)) {
+      const connection = new DatabaseSync(snapshotPath, { readOnly: true })
+      try {
+        snapshots = connection.prepare('SELECT count(*) AS count FROM snapshots WHERE session_id = ?').get(agent.session.id).count
+      } finally {
+        connection.close()
+      }
+    }
+    process.stderr.write(`STAGING-CANCEL ${JSON.stringify({ boundary, snapshots, replacements, fixtureRuns })}\n`)
+    if (prune && boundary === 'after-snapshot') {
+      const { pruned } = ctx.toolResultPruner.pruneSession(agent.session)
+      process.stderr.write(`STAGING-PRUNE ${pruned.length}\n`)
+      return
+    }
+    const message = { id: `fixture-${boundary}`, role: 'user', source: { kind: 'user' },
+      content: [{ type: 'text', text: `Fixture message ${boundary}. Continue the test sequence.` }] }
+    if (stop && boundary === 'after-snapshot') {
+      agent.cancel({ kind: 'user' })
+      agent.followup(message)
+    } else agent.steer(message)
+  }
+  ctx.on('tools/execute', async ({ name, agent }, next) => {
+    if (name === 'staging_fixture') fixtureRuns++
+    if (name !== 'context_staging_stage') return next()
+    const boundary = ['before-snapshot', 'after-snapshot', 'after-commit'][attempt++]
+    if (boundary === 'before-snapshot') observeAndSteer(agent, boundary)
+    if (boundary === 'after-snapshot') {
+      const observed = new Promise((resolve, reject) => {
+        const deadline = performance.now() + 1000
+        function checkSnapshot() {
+          if (!existsSync(snapshotPath) && performance.now() < deadline) {
+            setImmediate(checkSnapshot)
+            return
+          }
+          try { resolve(observeAndSteer(agent, boundary)) } catch (error) { reject(error) }
+        }
+        setImmediate(checkSnapshot)
+      })
+      const [result] = await Promise.all([next(), observed])
+      return result
+    }
+    const result = await next()
+    if (boundary === 'after-commit') observeAndSteer(agent, boundary)
+    return result
   })
 }
 

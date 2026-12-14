@@ -4,7 +4,7 @@
 
 ## 使用
 
-在 DSH 0.3.0-rc.1 的插件管理器中添加这个包目录，或在目标 profile 中离线安装本地目录。
+在 DSH 0.3.0-rc.1 或 0.3.0-rc.2 的插件管理器中添加这个包目录，或在目标 profile 中离线安装本地目录。
 
 ```sh
 dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
@@ -18,6 +18,12 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 插件先把卡片和恢复依据写入 SQLite，再通过公开的 `Session.append()` 原位替换单个 `tool/result`。原事件与展示投影逐块一致时，保存该会话的原事件序号和内容校验值。投影与原事件不同时，保存实际被替换的文本块。原有 SQLite 快照仍可直接读取。回读使用当前会话内的记录，定点核对原事件和内容校验值。官方 Spill 预览按展示内容恢复，外置全文仍由宿主管理。
 
 替换沿用原调用 ID、结果元数据和 DSH 的 `compaction/prune` 计量。保存失败时请求继续包含原结果。回读会作为新的工具输出进入模型上下文。SQLite 记录先于替换提交，若宿主拒绝提交，已写入记录仍可留在数据库中。
+
+### 中断和重试
+
+新用户消息进入收件箱、Agent 停止、会话停用或插件配置重载时，未提交的替换会取消。替换提交前会复核 Session 原位置和当前展示内容。期间遇到原生裁剪、压缩或无法确认的表面变化时，保留宿主当前结果。已经提交的替换继续有效。
+
+取消前已保存的卡片可以按 ID 回读。阶段回执在 `savedIds` 中列出这些 ID，单项和父卡片在取消提示中给出 ID。普通消息保留待处理阶段，后续提交重新核对候选及展示内容。重试相同提交沿用已保存的 ID。停用会话或重载配置会丢弃内存中的待处理阶段，持久化卡片依然可查。
 
 ### PTC 阶段
 
@@ -86,6 +92,10 @@ const { id, children, skipped } = await tools.context_staging_merge({
 ```sh
 npm test
 node test/acceptance.js --native
+node test/acceptance.js --safe-cancel
+node test/acceptance.js --safe-cancel-stop
+node test/acceptance.js --safe-cancel-prune
+node test/acceptance.js --safe-cancel --real
 node test/acceptance.js --native --native-handoff
 node test/acceptance.js --native --native-handoff --real
 node test/acceptance.js --native --session-reference
@@ -115,6 +125,8 @@ node test/acceptance.js --real --verify test/.acceptance-<capture>
 运行验收需设置 `DSH_INSTALL_DIR` 为本机 DSH CLI 包目录，以及 `DSH_NODE_EXECUTABLE` 为本机 DSH 使用的 Node。脚本安装 bundle 到工作树下独立的 headless profile，校验默认数据库路径，并保留合成数据的请求和 usage。非 `--real` 模式用同进程的脚本化环回响应器。`--real` 只转发到 `http://127.0.0.1:54841/v1` 的 GMD `summarymodel`，若路由未验证或不可用即失败。`--verify` 读取已有捕获文件并执行同一套断言。
 
 PTC 验收在临时 headless overlay 中关闭内层文件沙箱，以兼容运行验收的外层 `workspace-write`。`--multi-range-prune` 在提交前调用官方裁剪器，让其中一段失效，再核对其余独立区间的提交和下一次请求。
+
+`--safe-cancel` 在快照前、快照保存后和提交后注入用户消息，检查后续出站请求、卡片 ID 和逐字回读。`--safe-cancel-stop` 在快照保存后发送公开停止操作并继续会话。`--safe-cancel-prune` 在同一位置调用官方结果裁剪，核对裁剪结果留在请求中，同时仍可按原 ID 读取归档。三个用例都核对合成源工具只执行一次。
 
 `--session-reference` 在宿主实际替换及官方工具结果裁剪后重开同一会话，核对原事件、显示投影和请求。`--history=10000` 增加合成的仅日志历史，并分开记录宿主重开和定点读取。Spill 测试覆盖实际预览、无预算、无后端、官方保存失败、插件保存失败以及外置文件消失后的回读。记录见 [验收证据](test/EVIDENCE.md)。
 

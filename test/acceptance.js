@@ -7,7 +7,10 @@ import { once } from 'node:events'
 import { delimiter, dirname, join, resolve } from 'node:path'
 
 const real = process.argv.includes('--real')
-const native = process.argv.includes('--native')
+const stopAfterSnapshot = process.argv.includes('--safe-cancel-stop')
+const pruneAfterSnapshot = process.argv.includes('--safe-cancel-prune')
+const safeCancel = stopAfterSnapshot || pruneAfterSnapshot || process.argv.includes('--safe-cancel')
+const native = safeCancel || process.argv.includes('--native')
 const nativeHandoff = process.argv.includes('--native-handoff')
 assert(!nativeHandoff || native, 'Use --native with --native-handoff')
 const references = process.argv.includes('--session-reference')
@@ -94,7 +97,13 @@ const phasePrograms = batch ? [
   'inspect({ phaseValue }); if (phaseId) { const blocks = await tools.context_staging_read({ id: phaseId }); inspect(blocks.some(block => block.text.includes("fixture-display-7c643ea1"))); }',
 ]
 const phaseSibling = 'inspect("fixture-paired-sibling");'
-const prompt = (autoStage ? [
+const cancelConclusion = 'The fixture contains temperature records.'
+const prompt = (safeCancel ? [
+  `Call staging_fixture exactly once. Then call context_staging_stage ${pruneAfterSnapshot ? 2 : 3} times in separate steps.`,
+  `Each staging call must use exactly ${JSON.stringify({ conclusion: cancelConclusion })}. Omit sourceSeq.`,
+  'The first two calls may be interrupted. Continue the sequence when you see a fixture message.',
+  'Then use context_staging_read with the saved ID shown in a staging result. Respond only DONE and do not quote results.',
+] : autoStage ? [
   'Use three separate run_code steps exactly as shown. Never repeat the inspected text in reasoning or final response. If a tool reports skipped, continue.',
   ...autoPrograms.map((program, index) => `${index + 1}. ${program}`),
   'Then respond only DONE.',
@@ -129,6 +138,11 @@ function fakeResponse(response, step, requests, probe, summary, programs) {
   const id = JSON.stringify(requests.at(-1).messages).match(/Saved output (cs-[a-f0-9-]+)/)?.[1] ?? 'baseline'
   let name = native ? ['staging_fixture', 'context_staging_stage', 'context_staging_read'][step] : code && 'run_code'
   let args = native ? [{}, { conclusion: 'The fixture contains temperature records.' }, { id }][step] : { code, description: 'Run context staging acceptance step' }
+  if (safeCancel) {
+    const readStep = pruneAfterSnapshot ? 3 : 4
+    name = ['staging_fixture', ...Array(readStep - 1).fill('context_staging_stage'), 'context_staging_read'][step]
+    args = step === 0 ? {} : step === readStep ? { id } : { conclusion: cancelConclusion }
+  }
   if (probe) {
     const reports = requests[step].messages.filter(message => message.role === 'tool' && message.content.startsWith(reportPrefix))
       .map(message => JSON.parse(message.content.slice(reportPrefix.length)))
@@ -238,12 +252,15 @@ async function run(group, enabled, failSave = false) {
       { id: 'ptc-runtime', config: { maxOutputBytes: 8192 } },
       { id: 'agent-default-model', config: { provider: 'gmd', model } },
       { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions', baseURL, headers: { Authorization: 'Bearer loopback-fixture' }, models: [{ id: model, contextWindow: 65536, maxTokens: 2048 }] } } } },
-      { insert: [{ id: 'staging-fixture', name: fixturePath, config: { splitBlocks: references && !failSave, phase, multiRange, nativePrune, nativeHandoff, pressureCheck, autoStage } }] },
+      { insert: [{ id: 'staging-fixture', name: fixturePath, config: {
+        splitBlocks: references && !failSave, phase, multiRange, nativePrune, nativeHandoff, pressureCheck, autoStage,
+        ...(safeCancel ? { cancel: { snapshotPath: join(home, 'storages', 'context-staging', 'snapshots.sqlite'), stop: stopAfterSnapshot, prune: pruneAfterSnapshot } } : {}),
+      } }] },
       ...(nativeHandoff || pressureCheck ? [
         { id: 'compaction-basic', disabled: false, config: { auto: true, thresholdRatio: 0.45, retainTokens: 200, headroomTokens: 4096, maxTokens: 1024, summarizationProvider: 'gmd', summarizationModel: model } },
         { id: 'tool-result-pruner', config: { thresholdChars: 3200, headChars: 800, tailChars: 800 } },
       ] : []),
-      ...(nativePrune ? [{ id: 'tool-result-pruner', config: { thresholdChars: 3200, headChars: 800, tailChars: 800 } }] : []),
+      ...(nativePrune || pruneAfterSnapshot ? [{ id: 'tool-result-pruner', config: { thresholdChars: 3200, headChars: 800, tailChars: 800 } }] : []),
       ...(references ? [
         { insert: [{ id: 'staging-reference-probe', name: resolve(import.meta.dirname, 'reference-probe.js'), config: { history } }] },
         { id: 'tool-result-pruner', config: { thresholdChars: 900, headChars: 400, tailChars: 400 } },
@@ -317,13 +334,46 @@ async function run(group, enabled, failSave = false) {
   }
 }
 
-const off = mergeCards ? undefined : await run('off', false)
+const off = mergeCards || safeCancel ? undefined : await run('off', false)
 const on = await run('on', true)
-const failed = !nativeHandoff && !real && !multiRange && !mergeCards && !autoStage && (native || phase) ? await run('save-failure', true, true) : undefined
+const failed = !safeCancel && !nativeHandoff && !real && !multiRange && !mergeCards && !autoStage && (native || phase) ? await run('save-failure', true, true) : undefined
 const body = (group, index) => JSON.stringify(group.requests[index].messages)
 const toolMessages = request => request.messages.filter(message => message.role === 'tool')
 const toolCalls = request => request.messages.flatMap(message => message.tool_calls ?? [])
 const results = request => toolMessages(request).map(message => message.content)
+if (safeCancel) {
+  const stderr = await readFile(join(root, 'on', 'stderr.txt'), 'utf8')
+  const observations = stderr.split('\n').filter(line => line.startsWith('STAGING-CANCEL '))
+    .map(line => JSON.parse(line.slice('STAGING-CANCEL '.length)))
+  assert.deepEqual(observations, [
+    { boundary: 'before-snapshot', snapshots: 0, replacements: 0, fixtureRuns: 1 },
+    { boundary: 'after-snapshot', snapshots: 1, replacements: 0, fixtureRuns: 1 },
+    ...(!pruneAfterSnapshot ? [{ boundary: 'after-commit', snapshots: 1, replacements: 1, fixtureRuns: 1 }] : []),
+  ])
+  const requestAt = boundary => on.requests.find(request => request.messages.some(message =>
+    message.role === 'user' && JSON.stringify(message.content).includes(`Fixture message ${boundary}.`)))
+  const before = requestAt('before-snapshot')
+  const after = pruneAfterSnapshot ? on.requests.find(request => results(request).some(text =>
+    text.includes('surface changed before submission. Saved output'))) : requestAt('after-snapshot')
+  const committed = requestAt('after-commit')
+  const original = resultFor(before, 'staging_fixture')
+  assert(original?.content.includes(visible))
+  const savedId = results(after).join('\n').match(/Saved output (cs-[a-f0-9-]+)/)?.[1]
+  if (pruneAfterSnapshot) {
+    assert.match(stderr, /^STAGING-PRUNE 1$/m)
+    assert.match(resultFor(after, 'staging_fixture')?.content, /tool result middle pruned/)
+    assert(savedId && !on.requests.some(request => resultFor(request, 'staging_fixture')?.content.startsWith(card)))
+  } else {
+    assert.equal(resultFor(after, 'staging_fixture')?.content, original.content)
+    assert.match(resultFor(committed, 'staging_fixture').content, /^Context staging card cs-/)
+    if (stopAfterSnapshot) assert.match(stderr, /^STAGING-STOP user$/m)
+    else assert(savedId && resultFor(committed, 'staging_fixture').content.includes(savedId))
+  }
+  assert.equal(resultFor(on.requests.at(-1), 'context_staging_read')?.content, original.content)
+  console.log(JSON.stringify({ mode: real ? 'gmd/summarymodel' : 'scripted loopback responder', stopAfterSnapshot, pruneAfterSnapshot, observations,
+    requests: on.requests.length, recoveredBytes: Buffer.byteLength(original.content), recoveredSha256: digest(original.content) }))
+  process.exit(0)
+}
 if (nativeHandoff) {
   const checkpoint = 'automatically generated checkpoint condensing an earlier span'
   const hint = 'Context Staging history remains available.'
