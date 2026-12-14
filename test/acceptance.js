@@ -14,6 +14,8 @@ const search = process.argv.includes('--search')
 assert(!search || (native && !real), 'Use --native with --search for scripted isolated validation')
 const hybrid = process.argv.includes('--hybrid')
 assert(!hybrid || (native && !real), 'Use --native with --hybrid for scripted isolated validation')
+const backfill = process.argv.includes('--backfill')
+assert(!backfill || (native && !real), 'Use --native with --backfill for scripted isolated validation')
 const nativeHandoff = process.argv.includes('--native-handoff')
 assert(!nativeHandoff || native, 'Use --native with --native-handoff')
 const references = process.argv.includes('--session-reference')
@@ -48,6 +50,16 @@ const hybridTaskA = '传感器温度排查'
 const hybridTaskB = '发布构建记录'
 const hybridCarryA = ['Unverified: long-term drift.']
 const hybridSynonymQuery = '设备发热怎么办'
+const backfillCards = [
+  { conclusion: hybridConclusionA, task: hybridTaskA, carry: hybridCarryA },
+  { conclusion: hybridConclusionB, task: hybridTaskB },
+  { conclusion: '网络路由配置确认链路稳定。', task: '网络链路排查' },
+  { conclusion: '数据库备份完成并校验通过。', task: '备份校验记录' },
+  { conclusion: '温度记录确认传感器读数稳定可靠。', task: '传感器发热温控复核' },
+  { conclusion: '日志轮转策略已经启用。', task: '日志策略检查' },
+]
+const backfillCardText = card => [card.task, card.conclusion, ...(card.carry ?? [])].join('\n')
+const backfillKeywordQuery = '温度'
 const visible = native ? '02e98a7dd4b06f2c' : 'fixture-display-7c643ea1'
 const hidden = 'fixture-uninspected-dc90af03'
 const card = 'Context staging card cs-'
@@ -108,7 +120,7 @@ const phasePrograms = batch ? [
   'inspect({ phaseValue }); if (phaseId) { const blocks = await tools.context_staging_read({ id: phaseId }); inspect(blocks.some(block => block.text.includes("fixture-display-7c643ea1"))); }',
 ]
 const phaseSibling = 'inspect("fixture-paired-sibling");'
-const prompt = (snapshotReview || search || hybrid ? ['Run the scripted source review test.'] : autoStage ? [
+const prompt = (snapshotReview || search || hybrid || backfill ? ['Run the scripted source review test.'] : autoStage ? [
   'Use three separate run_code steps exactly as shown. Never repeat the inspected text in reasoning or final response. If a tool reports skipped, continue.',
   ...autoPrograms.map((program, index) => `${index + 1}. ${program}`),
   'Then respond only DONE.',
@@ -137,7 +149,7 @@ if (real && !verifyDir) {
   const { data } = await response.json()
   assert(data.some(item => item.id === model && item.owned_by === 'ghostmodeldeck'), 'The local GMD route is unavailable')
 }
-if (hybrid && !verifyDir) {
+if ((hybrid || backfill) && !verifyDir) {
   const response = await fetch(`${gateway}/models`, { redirect: 'error', signal: AbortSignal.timeout(5000) })
   assert(response.ok, `GMD model listing returned ${response.status}`)
   const { data } = await response.json()
@@ -153,7 +165,17 @@ if (hybrid && !verifyDir) {
   assert(Array.isArray(vector) && vector.length === 768 && vector.every(Number.isFinite), 'The local GMD embedding route returned no usable vector')
 }
 
-function fakeResponse(response, step, requests, probe, summary, programs) {
+let activeBackfillState
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+async function waitForBackfill(predicate, label, timeoutMs = 60000) {
+  const started = performance.now()
+  while (!predicate()) {
+    if (performance.now() - started > timeoutMs) throw new Error(`Timed out waiting for ${label}`)
+    await sleep(20)
+  }
+}
+
+async function fakeResponse(response, step, requests, probe, summary, programs) {
   const code = [inspectProgram, stageProgram, readProgram][step]
   const id = JSON.stringify(requests.at(-1).messages).match(/Saved output (cs-[a-f0-9-]+)/)?.[1] ?? 'baseline'
   let name = native ? ['staging_fixture', 'context_staging_stage', 'context_staging_read'][step] : code && 'run_code'
@@ -228,6 +250,46 @@ function fakeResponse(response, step, requests, probe, summary, programs) {
       { query: '部署流水线' },
     ][step]
   }
+  if (backfill) {
+    const state = activeBackfillState
+    if (step < 12) {
+      name = step % 2 === 0 ? 'staging_fixture' : 'context_staging_stage'
+      args = step % 2 === 0 ? {} : backfillCards[(step - 1) / 2]
+    } else if (step === 12) {
+      name = 'context_staging_search'
+      args = { query: backfillKeywordQuery }
+    } else if (step === 13) {
+      state.online = true
+      name = 'context_staging_search'
+      args = { query: hybridSynonymQuery, pageSize: 10, maxTokens: 5000 }
+    } else if (step === 14) {
+      await waitForBackfill(() => state.onlineCardRequests.length >= 2 && state.activeCards === 0, 'first natural backfill batch')
+      await sleep(300)
+      state.checkpoints.push(state.onlineCardRequests.length)
+      name = 'context_staging_search'
+      args = { query: hybridSynonymQuery, pageSize: 10, maxTokens: 5000 }
+    } else if (step === 15) {
+      await waitForBackfill(() => state.onlineCardRequests.length >= 4 && state.activeCards === 0, 'semantic query backfill batch')
+      await sleep(300)
+      state.checkpoints.push(state.onlineCardRequests.length)
+      name = 'context_staging_backfill'
+      args = {}
+    } else if (step === 16) {
+      state.checkpoints.push(state.onlineCardRequests.length)
+      name = 'context_staging_search'
+      args = { query: hybridSynonymQuery, pageSize: 10, maxTokens: 5000 }
+    } else if (step === 17) {
+      const beforeWait = state.onlineRequests
+      await sleep(1000)
+      state.noPollingAdded = state.onlineRequests - beforeWait
+      state.checkpoints.push(state.onlineCardRequests.length)
+      name = undefined
+      args = {}
+    } else {
+      name = undefined
+      args = {}
+    }
+  }
   let calls = name ? [[name, args]] : []
   if (phase) {
     const program = (programs ?? (autoStage ? autoPrograms : phasePrograms))[step]
@@ -241,6 +303,7 @@ function fakeResponse(response, step, requests, probe, summary, programs) {
   response.writeHead(200, { 'Content-Type': 'text/event-stream' })
   response.write(`data: ${chunk([{ index: 0, delta, finish_reason: null }])}\n\n`)
   response.end(`data: ${chunk([{ index: 0, delta: {}, finish_reason: calls.length ? 'tool_calls' : 'stop' }])}\n\ndata: [DONE]\n\n`)
+  if (activeBackfillState) activeBackfillState.responseEnds[step] = performance.now()
 }
 
 async function run(group, enabled, failSave = false, options = {}) {
@@ -250,11 +313,21 @@ async function run(group, enabled, failSave = false, options = {}) {
     return {
       requests: await load('requests.json'), responses: await load('usage.json'), elapsedMs: timing?.elapsedMs,
       embeddingRequests: await load('embedding-requests.json').catch(() => []),
+      backfillMetrics: backfill ? await load('backfill-metrics.json').catch(() => undefined) : undefined,
     }
   }
   const requests = []
   const responses = []
   const embeddingRequests = []
+  let backfillState
+  if (backfill) {
+    backfillState = {
+      online: false, arrivals: [], responseEnds: [], activeCards: 0, maxActiveCards: 0,
+      onlineCardRequests: [], cardTexts: new Set(backfillCards.map(backfillCardText)),
+      allBodies: [], offlineAttempts: 0, onlineRequests: 0, checkpoints: [], noPollingAdded: null,
+    }
+    activeBackfillState = backfillState
+  }
   let embeddingServer
   let resumePrograms
   let resumeRequestIndex
@@ -271,11 +344,12 @@ async function run(group, enabled, failSave = false, options = {}) {
       const bytes = Buffer.concat(parts)
       const data = JSON.parse(bytes)
       assert.equal(data.model, model)
+      if (backfillState) backfillState.arrivals[requests.length] = performance.now()
       requests.push(data)
       const summary = nativeHandoff && JSON.stringify(data.messages.at(-1)?.content).includes('Output only the checkpoint text')
       if (!real) {
         const step = summary ? -1 : resumePrograms ? requests.length - 1 - resumeRequestIndex : conversationSteps++
-        return fakeResponse(response, step, requests, references && !failSave, summary, resumePrograms)
+        return await fakeResponse(response, step, requests, references && !failSave, summary, resumePrograms)
       }
       const upstream = await fetch(`${gateway}/chat/completions`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: bytes,
@@ -303,7 +377,7 @@ async function run(group, enabled, failSave = false, options = {}) {
     await mkdir(cwd, { recursive: true })
     if (phase) await writeFile(join(cwd, 'phase.txt'), 'fixture-nested-read\n')
     let embeddingConfig = {}
-    if (hybrid && enabled && !failSave) {
+    if ((hybrid || backfill) && enabled && !failSave) {
       const embeddingMode = options.embedding ?? 'local'
       if (embeddingMode === 'offline') {
         const closed = createServer()
@@ -314,12 +388,31 @@ async function run(group, enabled, failSave = false, options = {}) {
         embeddingConfig = { embeddingBaseUrl: `http://127.0.0.1:${closedPort}/v1`, embeddingModel, embeddingTimeoutMs: 500 }
       } else if (embeddingMode !== 'missing') {
         embeddingServer = createServer(async (request, response) => {
+          let cardInput = null
           try {
             if (request.method !== 'POST' || request.url !== '/v1/embeddings') { response.writeHead(404).end(); return }
             const parts = []
             for await (const part of request) parts.push(part)
             const raw = Buffer.concat(parts)
-            embeddingRequests.push(JSON.parse(raw.toString('utf8')))
+            const body = JSON.parse(raw.toString('utf8'))
+            embeddingRequests.push(body)
+            if (backfillState) {
+              backfillState.allBodies.push(body)
+              const inputs = Array.isArray(body.input) ? body.input : [body.input]
+              if (!backfillState.online) {
+                backfillState.offlineAttempts++
+                response.writeHead(503).end('offline')
+                return
+              }
+              backfillState.onlineRequests++
+              if (inputs.length === 1 && backfillState.cardTexts.has(inputs[0])) {
+                cardInput = inputs[0]
+                backfillState.activeCards++
+                backfillState.maxActiveCards = Math.max(backfillState.maxActiveCards, backfillState.activeCards)
+                backfillState.onlineCardRequests.push(cardInput)
+              }
+            }
+            if (cardInput) await sleep(120)
             const upstream = await fetch(`${gateway}/embeddings`, {
               method: 'POST', headers: { 'Content-Type': 'application/json' }, body: raw,
               redirect: 'error', signal: AbortSignal.timeout(30000),
@@ -327,7 +420,9 @@ async function run(group, enabled, failSave = false, options = {}) {
             const bytes = Buffer.from(await upstream.arrayBuffer())
             response.writeHead(upstream.status, { 'Content-Type': upstream.headers.get('content-type') ?? 'application/json' })
             response.end(bytes)
+            if (cardInput) backfillState.activeCards--
           } catch (error) {
+            if (cardInput) backfillState.activeCards--
             if (response.headersSent) response.destroy()
             else response.writeHead(502).end(error.message)
           }
@@ -376,11 +471,12 @@ async function run(group, enabled, failSave = false, options = {}) {
         { insert: [{ id: 'staging-reference-probe', name: resolve(import.meta.dirname, 'reference-probe.js'), config: { history } }] },
         { id: 'tool-result-pruner', config: { thresholdChars: 900, headChars: 400, tailChars: 400 } },
       ] : []),
-      ...(!enabled || failSave || pressureCheck || (phase && !batch) || hybrid ? [{ id: 'context-staging', config: {
+      ...(!enabled || failSave || pressureCheck || (phase && !batch) || hybrid || backfill ? [{ id: 'context-staging', config: {
         enabled: autoStage || enabled, autoStage: !autoStage || enabled,
         snapshotPath: failSave ? home : join(home, 'storages', 'context-staging', 'snapshots.sqlite'),
         ...(phase && !batch ? { batchMinTokens: 1, batchMaxTokens: 1 } : {}),
         ...(pressureCheck ? { batchMinTokens: 8000, batchMaxTokens: 8000 } : {}),
+        ...(backfill ? { backfillBatchSize: 2, backfillConcurrency: 1 } : {}),
         ...embeddingConfig,
       } }] : []),
     ], null, 2))
@@ -440,7 +536,20 @@ async function run(group, enabled, failSave = false, options = {}) {
     if (phase) assert(!stdout.includes('sandbox-unavailable'), 'Built-in PTC could not start its nested sandbox')
     if (enabled && !failSave) await access(join(home, 'storages', 'context-staging', 'snapshots.sqlite'))
     if (hybrid) await writeFile(join(root, group, 'embedding-requests.json'), JSON.stringify(embeddingRequests, null, 2))
-    return { requests, responses, elapsedMs, embeddingRequests }
+    let backfillMetrics
+    if (backfillState) {
+      backfillMetrics = {
+        arrivals: backfillState.arrivals, responseEnds: backfillState.responseEnds,
+        maxActiveCards: backfillState.maxActiveCards, onlineCardRequests: backfillState.onlineCardRequests,
+        allInputs: backfillState.allBodies.flatMap(body => Array.isArray(body.input) ? body.input : [body.input]),
+        models: [...new Set(backfillState.allBodies.map(body => body.model))],
+        offlineAttempts: backfillState.offlineAttempts, onlineRequests: backfillState.onlineRequests,
+        checkpoints: backfillState.checkpoints, noPollingAdded: backfillState.noPollingAdded,
+      }
+      await writeFile(join(root, group, 'backfill-metrics.json'), JSON.stringify(backfillMetrics, null, 2))
+      await writeFile(join(root, group, 'embedding-requests.json'), JSON.stringify(embeddingRequests, null, 2))
+    }
+    return { requests, responses, elapsedMs, embeddingRequests, backfillMetrics }
   } finally {
     if (embeddingServer) {
       embeddingServer.closeAllConnections?.()
@@ -448,17 +557,18 @@ async function run(group, enabled, failSave = false, options = {}) {
     }
     server.closeAllConnections()
     await new Promise(resolve => server.close(resolve))
+    if (backfill) activeBackfillState = undefined
   }
 }
 
-const off = mergeCards || snapshotReview || search || hybrid ? undefined : await run('off', false)
+const off = mergeCards || snapshotReview || search || hybrid || backfill ? undefined : await run('off', false)
 const on = await run('on', true, false, hybrid ? { embedding: 'local' } : {})
 const hybridOffline = hybrid ? await run('hybrid-offline', true, false, { embedding: 'offline' }) : undefined
 const hybridMissing = hybrid ? await run('hybrid-missing-config', true, false, { embedding: 'missing' }) : undefined
 const hybridExtensionFailure = hybrid ? await run('hybrid-extension-failure', true, false, {
   embedding: 'local', sqliteVecPath: join(root, 'missing-sqlite-vec.dylib'),
 }) : undefined
-const failed = !snapshotReview && !search && !hybrid && !nativeHandoff && !real && !multiRange && !mergeCards && !autoStage && (native || phase) ? await run('save-failure', true, true) : undefined
+const failed = !snapshotReview && !search && !hybrid && !backfill && !nativeHandoff && !real && !multiRange && !mergeCards && !autoStage && (native || phase) ? await run('save-failure', true, true) : undefined
 const body = (group, index) => JSON.stringify(group.requests[index].messages)
 function toolMessages(request) { return request.messages.filter(message => message.role === 'tool') }
 function toolCalls(request) { return request.messages.flatMap(message => message.tool_calls ?? []) }
@@ -598,6 +708,68 @@ if (search) {
     cards: [firstId, secondId], keywordMode: keyword.searchMode, synonymMode: synonym.searchMode,
     synonymTop: synonym.results[0].id === firstId, embeddingInputs: inputs.length, rawOutputNotEmbedded: true,
     fallbacks,
+  }))
+  process.exit(0)
+}
+
+if (backfill) {
+  const groupSeen = (step, tool) => resultFor(on.requests[step], tool, call => call.id === `fixture-call-${step - 1}-0`)?.content
+  assert.equal(on.requests.length, 18, 'Expected 18 scripted host requests')
+  const cardIds = [2, 4, 6, 8, 10, 12].map(step => groupSeen(step, 'context_staging_stage')?.match(/Saved output (cs-[a-f0-9-]+)/)?.[1])
+  assert(cardIds.every(Boolean), 'Every synthetic card must be saved before recovery')
+  const keywordOffline = JSON.parse(groupSeen(13, 'context_staging_search'))
+  assert.equal(keywordOffline.searchMode, 'fts')
+  assert.equal(keywordOffline.vector.status, 'unavailable')
+  assert.match(keywordOffline.vector.reason, /embedding service/i)
+  assert(keywordOffline.results.some(item => item.id === cardIds[0]))
+  const triggerSearch = JSON.parse(groupSeen(14, 'context_staging_search'))
+  assert(!JSON.stringify(triggerSearch).includes(visible))
+  const secondSearch = JSON.parse(groupSeen(15, 'context_staging_search'))
+  assert.equal(secondSearch.searchMode, 'hybrid')
+  assert.equal(secondSearch.vector.status, 'used')
+  assert.equal(secondSearch.vector.backend, 'sqlite-vec')
+  assert.equal(secondSearch.vector.model, embeddingModel)
+  assert.equal(secondSearch.vector.dimensions, 768)
+  assert.equal(secondSearch.results[0].id, cardIds[0])
+  assert(secondSearch.results.some(item => item.id === cardIds[1]))
+  const manual = JSON.parse(groupSeen(16, 'context_staging_backfill'))
+  assert.equal(manual.status, 'completed')
+  assert.equal(manual.model, embeddingModel)
+  assert.equal(manual.requested, 2)
+  assert.equal(manual.embedded, 2)
+  assert.equal(manual.failed, 0)
+  assert.equal(manual.remaining, 0)
+  const finalSearch = JSON.parse(groupSeen(17, 'context_staging_search'))
+  assert.equal(finalSearch.searchMode, 'hybrid')
+  assert.equal(finalSearch.vector.status, 'used')
+  assert(finalSearch.results.some(item => item.id === cardIds[4]), 'Manual backfill must make the remaining card semantically searchable')
+
+  const metrics = on.backfillMetrics
+  assert(metrics, 'Missing backfill metrics')
+  assert.equal(metrics.maxActiveCards, 1, 'Backfill concurrency must be bounded by configuration')
+  assert.deepEqual(metrics.checkpoints, [2, 4, 6, 6], 'Natural events must respect the batch limit, manual backfill must finish remaining cards, and idle time must not add work')
+  assert.equal(metrics.noPollingAdded, 0, 'Embedding requests must not repeat or poll while idle')
+  assert.equal(metrics.onlineCardRequests.length, 6)
+  for (const card of backfillCards) {
+    const text = backfillCardText(card)
+    assert.equal(metrics.onlineCardRequests.filter(input => input === text).length, 1, `Card text embedded more than once: ${card.task}`)
+  }
+  assert.equal(metrics.onlineRequests, 9, 'Expected six card embeddings and three online query embeddings')
+  assert(metrics.offlineAttempts > 0, 'Offline period should record unavailable local attempts')
+  assert(metrics.models.every(item => item === embeddingModel))
+  assert(!metrics.allInputs.some(input => input.includes(visible) || input.includes(hidden) || input.includes('record 0 temperature') || input.includes('unique-visible-marker')), 'Raw fixture output reached the embedding service')
+  const offlineStages = [1, 3, 5, 7, 9, 11].map(step => metrics.arrivals[step + 1] - metrics.responseEnds[step])
+  assert(offlineStages.every(ms => Number.isFinite(ms) && ms >= 0 && ms < 1500), `Offline card creation waited: ${offlineStages.join(', ')}`)
+  const offlineSearchMs = metrics.arrivals[13] - metrics.responseEnds[12]
+  assert(Number.isFinite(offlineSearchMs) && offlineSearchMs >= 0 && offlineSearchMs < 1500, `Offline full-text search waited ${offlineSearchMs}ms`)
+  console.log(JSON.stringify({
+    backfill: true, mode: 'scripted loopback responder + local GMD embedding proxy', embeddingModel, embeddingDimensions: 768,
+    cards: cardIds.length, checkpoints: metrics.checkpoints, maxActiveCards: metrics.maxActiveCards,
+    onlineCardEmbeddings: metrics.onlineCardRequests.length, onlineQueryEmbeddings: metrics.onlineRequests - metrics.onlineCardRequests.length,
+    offlineAttempts: metrics.offlineAttempts, offlineStageMs: offlineStages.map(ms => Math.round(ms)),
+    offlineSearchMs: Math.round(offlineSearchMs), firstSemanticMode: secondSearch.searchMode,
+    manual: { status: manual.status, requested: manual.requested, embedded: manual.embedded, remaining: manual.remaining },
+    finalSemanticMode: finalSearch.searchMode, noPollingAdded: metrics.noPollingAdded, rawOutputNotEmbedded: true,
   }))
   process.exit(0)
 }

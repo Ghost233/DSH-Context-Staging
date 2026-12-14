@@ -29,7 +29,7 @@ test('the installed DSH registry accepts every staging tool definition', { skip:
     } },
     effect() {},
   }, { enabled: false })
-  assert.deepEqual(registered, ['context_staging_stage', 'context_staging_phase', 'context_staging_merge', 'context_staging_review', 'context_staging_search', 'context_staging_read'])
+  assert.deepEqual(registered, ['context_staging_stage', 'context_staging_phase', 'context_staging_merge', 'context_staging_review', 'context_staging_search', 'context_staging_backfill', 'context_staging_read'])
 })
 
 const original = [
@@ -109,7 +109,10 @@ function fixture(t, config = {}) {
   const search = (args = {}, owner = session) => tools.get('context_staging_search').execute(args, {
     agent: { session: owner }, signal: new AbortController().signal,
   })
-  return { session, stage, read, readCard, review, search, seen, observe, event, reopen, phase, merge, preStep, services, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath }
+  const backfill = (args = {}, owner = session) => tools.get('context_staging_backfill').execute(args, {
+    agent: { session: owner }, signal: new AbortController().signal,
+  })
+  return { session, stage, read, readCard, review, search, backfill, seen, observe, event, reopen, phase, merge, preStep, services, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath }
 }
 
 async function startEmbeddingServer(t, vectorFor) {
@@ -133,6 +136,76 @@ async function startEmbeddingServer(t, vectorFor) {
   await once(server, 'listening')
   t.after(() => { server.closeAllConnections?.(); server.close() })
   return { url: `http://127.0.0.1:${server.address().port}/v1`, requests, server }
+}
+
+async function startToggleEmbeddingServer(t, vectorFor) {
+  const requests = []
+  const onlineRequests = []
+  let online = false
+  let delayMs = 0
+  let active = 0
+  let maxActive = 0
+  const lifecycle = []
+  const server = createServer(async (request, response) => {
+    try {
+      if (request.method !== 'POST' || request.url !== '/v1/embeddings') { response.writeHead(404).end(); return }
+      const parts = []
+      for await (const part of request) parts.push(part)
+      const body = JSON.parse(Buffer.concat(parts).toString())
+      requests.push(body)
+      if (!online) { response.writeHead(503).end('offline'); return }
+      onlineRequests.push(body)
+      active++
+      maxActive = Math.max(maxActive, active)
+      const trackedInputs = Array.isArray(body.input) ? body.input : [body.input]
+      lifecycle.push({ type: 'start', inputs: trackedInputs })
+      try {
+        if (delayMs) await new Promise(resolve => setTimeout(resolve, delayMs))
+        const inputs = trackedInputs
+        const data = inputs.map((text, index) => ({ object: 'embedding', index, embedding: vectorFor(text) }))
+        response.writeHead(200, { 'Content-Type': 'application/json' })
+        response.end(JSON.stringify({ object: 'list', model: body.model, data, usage: { prompt_tokens: 1, total_tokens: 1 } }))
+      } finally {
+        active--
+        lifecycle.push({ type: 'end', inputs: trackedInputs })
+      }
+    } catch (error) {
+      if (!response.headersSent) response.writeHead(500).end(String(error))
+    }
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => { server.closeAllConnections?.(); server.close() })
+  const inputs = source => source.flatMap(request => Array.isArray(request.input) ? request.input : [request.input])
+  return {
+    url: `http://127.0.0.1:${server.address().port}/v1`, requests, onlineRequests, inputs,
+    setOnline(value) { online = value }, setDelay(value) { delayMs = value },
+    stats() { return { active, maxActive } },
+    maxConcurrent(predicate = () => true) {
+      let current = 0
+      let maximum = 0
+      for (const event of lifecycle) {
+        if (!event.inputs.every(predicate)) continue
+        if (event.type === 'start') { current++; maximum = Math.max(maximum, current) } else current--
+      }
+      return maximum
+    },
+  }
+}
+
+async function waitFor(predicate, timeoutMs = 3000) {
+  const started = Date.now()
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error('Timed out waiting for the expected condition')
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+}
+
+const embeddingMapCount = (snapshotPath, sessionId) => {
+  const raw = new DatabaseSync(snapshotPath)
+  try {
+    return Number(raw.prepare('SELECT COUNT(*) AS count FROM card_embedding_map WHERE session_id = ?').get(sessionId).count)
+  } finally { raw.close() }
 }
 
 async function unusedLocalUrl(t) {
@@ -1444,41 +1517,200 @@ test('slow embedding never blocks staging and times out search to full-text', as
   assert.equal(receipt.results[0].id, id)
 })
 
-test('only new reduced card text is embedded and old cards are not backfilled', async t => {
-  const vectorFor = text => text.includes('冷却') || text === '冷却' ? [1, 0, 0] : [0, 1, 0]
-  const embedding = await startEmbeddingServer(t, vectorFor)
-  const { stage, call, result, search, reopen, snapshotPath } = phaseFixture(t, { batchMinTokens: 1, batchMaxTokens: 1, searchTokenBudget: 10000 })
-  const oldSeq = result(call('old-source'), 'old-source')
-  call('old-stage')
-  const old = await stage({ sourceSeq: oldSeq, conclusion: '旧快照中的稳定读数。', task: '旧任务', carry: ['旧约束保留。'] })
-  reopen(true, { embeddingBaseUrl: embedding.url, embeddingModel: 'test-embed', embeddingTimeoutMs: 1000 })
-  const oldSearch = await search({ query: '旧快照' })
-  assert.equal(oldSearch.searchMode, 'fts')
-  assert.equal(oldSearch.results[0].id, old.id)
-  const oldInputs = embedding.requests.flatMap(request => Array.isArray(request.input) ? request.input : [request.input])
-  assert(oldInputs.every(text => text === '旧快照'))
-  assert(!oldInputs.some(text => text.includes('旧快照中的稳定读数') || text.includes('旧约束保留')))
+test('local embedding recovery backfills missing cards in bounded natural batches without idle polling', async t => {
+  const vectorFor = text => {
+    if (text === '发热' || text.includes('目标旧卡')) return [1, 0, 0]
+    return [0, 1, 0]
+  }
+  const embedding = await startToggleEmbeddingServer(t, vectorFor)
+  const { stage, call, result, search, reopen, snapshotPath, session } = phaseFixture(t, {
+    batchMinTokens: 1, batchMaxTokens: 1, searchTokenBudget: 10000,
+    backfillBatchSize: 2, backfillConcurrency: 1,
+    embeddingBaseUrl: embedding.url, embeddingModel: 'test-embed', embeddingTimeoutMs: 1000,
+  })
+  async function makeCard(name, conclusion) {
+    const sourceSeq = result(call(name + '-source'), name + '-source')
+    call(name + '-stage')
+    const started = performance.now()
+    const card = await stage({ sourceSeq, conclusion, task: '任务-' + name })
+    return { id: card.id, sourceSeq, elapsed: performance.now() - started }
+  }
+  const names = ['一', '二', '三', '四', '五']
+  const cards = []
+  for (const [index, name] of names.entries()) {
+    const created = await makeCard(name, index === 3 ? '目标旧卡温度稳定。' : `离线卡片${name}温度记录。`)
+    assert(created.elapsed < 200, `offline card ${name} waited ${created.elapsed}ms`)
+    cards.push(created.id)
+  }
+  const offlineStarted = performance.now()
+  const offlineSearch = await search({ query: '离线卡片' })
+  assert(performance.now() - offlineStarted < 300, 'offline keyword search waited for the local embedding service')
+  assert.equal(offlineSearch.searchMode, 'fts')
+  assert.equal(offlineSearch.vector.status, 'unavailable')
+  assert.equal(embeddingMapCount(snapshotPath, 'session-one'), 0)
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(embeddingMapCount(snapshotPath, 'session-one'), 0)
 
-  const rawContent = [{ type: 'text', text: 'unique-visible-marker secret raw output ' + 'raw payload '.repeat(80) }]
-  const freshSeq = result(call('fresh-source'), 'fresh-source', false, rawContent)
-  call('fresh-stage')
-  const fresh = await stage({ sourceSeq: freshSeq, conclusion: '冷却液循环稳定。', task: '热管理排查', carry: ['Unverified: pump pressure.'] })
-  const hybrid = await search({ query: '冷却' })
-  assert.equal(hybrid.searchMode, 'hybrid')
-  assert.equal(hybrid.results[0].id, fresh.id)
-  const inputs = embedding.requests.flatMap(request => Array.isArray(request.input) ? request.input : [request.input])
-  const cardInput = inputs.find(text => text.includes('冷却液循环稳定'))
-  assert(cardInput, 'the newly added card was not embedded')
-  assert(cardInput.includes('热管理排查'))
-  assert(cardInput.includes('Unverified: pump pressure.'))
-  assert(!cardInput.includes('unique-visible-marker'))
-  assert(!cardInput.includes('secret raw output'))
-  assert(!cardInput.includes('旧快照中的稳定读数'))
+  // Backfill must read only plugin card metadata, never raw sessions or snapshot text.
   const raw = new DatabaseSync(snapshotPath)
-  assert.equal(raw.prepare('SELECT COUNT(*) AS count FROM card_embedding_map').get().count, 1)
+  raw.exec("UPDATE snapshots SET content = '{broken', card = 'should-not-embed'")
   raw.close()
-  const afterNew = await search({ query: '旧快照' })
-  assert(afterNew.results.some(item => item.id === old.id))
+
+  embedding.setOnline(true)
+  embedding.setDelay(25)
+  const acceptedBefore = embedding.onlineRequests.length
+  reopen(true, { embeddingBaseUrl: embedding.url, embeddingModel: 'test-embed', embeddingTimeoutMs: 1000 })
+  await new Promise(resolve => setTimeout(resolve, 120))
+  assert.equal(embedding.onlineRequests.length, acceptedBefore, 'opening the plugin started embedding work without a natural event')
+  assert.equal(embeddingMapCount(snapshotPath, 'session-one'), 0)
+
+  const cardTexts = new Set([
+    ...names.map((name, index) => `任务-${name}\n${index === 3 ? '目标旧卡温度稳定。' : `离线卡片${name}温度记录。`}`),
+    '任务-六\n恢复后的冷却记录。',
+  ])
+  const rawReads = []
+  const originalReadEvents = session.readEvents
+  session.readEvents = async (first, end) => {
+    rawReads.push([first, end])
+    return originalReadEvents(first, end)
+  }
+  const fresh = await makeCard('六', '恢复后的冷却记录。')
+  assert.deepEqual(rawReads, [[fresh.sourceSeq, fresh.sourceSeq + 1]], 'backfill must not scan raw session events')
+  session.readEvents = async () => { throw new Error('raw session must not be read during backfill') }
+  await waitFor(() => embeddingMapCount(snapshotPath, 'session-one') === 3)
+  assert.equal(embedding.stats().maxActive, 1)
+  const afterCreation = embedding.inputs(embedding.onlineRequests).filter(text => cardTexts.has(text))
+  assert.equal(afterCreation.length, 3, 'new card creation should embed only the new card plus one limited backfill batch')
+  assert.equal(new Set(afterCreation).size, 3)
+
+  await search({ query: '发热' })
+  await waitFor(() => embeddingMapCount(snapshotPath, 'session-one') === 5)
+  await search({ query: '发热' })
+  await waitFor(() => embeddingMapCount(snapshotPath, 'session-one') === 6)
+  assert.equal(embedding.maxConcurrent(text => text !== '发热'), 1)
+  const acceptedCardTexts = embedding.inputs(embedding.onlineRequests).filter(text => cardTexts.has(text))
+  assert.equal(acceptedCardTexts.length, 6)
+  for (const text of cardTexts) assert.equal(acceptedCardTexts.filter(item => item === text).length, 1, `card text embedded more than once: ${text}`)
+  assert(!acceptedCardTexts.some(text => text.includes('should-not-embed') || text.includes('unique-visible-marker') || text.includes('secret raw output')))
+
+  const semantic = await search({ query: '发热' })
+  assert.equal(semantic.searchMode, 'hybrid')
+  assert.equal(semantic.vector.status, 'used')
+  assert.equal(semantic.results[0].id, cards[3])
+  assert(embedding.requests.every(request => request.model === 'test-embed'))
+  await new Promise(resolve => setTimeout(resolve, 120))
+  const settled = embedding.requests.length
+  await new Promise(resolve => setTimeout(resolve, 120))
+  assert.equal(embedding.requests.length, settled, 'embedding requests continued without a natural event')
+  assert.equal(embedding.stats().active, 0)
+})
+
+test('manual backfill fills every missing card in the current session with bounded concurrency', async t => {
+  const vectorFor = text => text.includes('温度') || text === '发热' ? [1, 0, 0] : [0, 1, 0]
+  const embedding = await startToggleEmbeddingServer(t, vectorFor)
+  const { stage, call, result, backfill, search, snapshotPath, session } = phaseFixture(t, {
+    batchMinTokens: 1, batchMaxTokens: 1, searchTokenBudget: 10000,
+    backfillBatchSize: 1, backfillConcurrency: 3,
+    embeddingBaseUrl: embedding.url, embeddingModel: 'test-embed', embeddingTimeoutMs: 1000,
+  })
+  async function makeCard(name, conclusion, carry) {
+    const sourceSeq = result(call(name + '-source'), name + '-source')
+    call(name + '-stage')
+    return (await stage({ sourceSeq, conclusion, task: '任务-' + name, ...(carry ? { carry } : {}) })).id
+  }
+  const firstIds = []
+  for (let index = 0; index < 5; index++) firstIds.push(await makeCard('一-' + index, `会话一温度记录${index}。`, ['会话一约束' + index]))
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(embeddingMapCount(snapshotPath, 'session-one'), 0)
+  // Another session has a plugin-owned card in the same database. Backfill must stay session-scoped.
+  const raw = new DatabaseSync(snapshotPath)
+  raw.prepare(`INSERT INTO card_index (session_id, id, created_at, kind, source, source_seq, task, title, conclusion, carry, search_text, refs, corrects)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    'session-two', 'cs-other-session', Date.now(), 'stage', 'tool', 999, '会话二任务', '会话二压力记录。',
+    '会话二压力记录。', '[]', '会话二任务 会话二压力记录。', '[]', null,
+  )
+  raw.close()
+  const second = { id: 'session-two' }
+  embedding.setOnline(true)
+  embedding.setDelay(40)
+  const before = embedding.onlineRequests.length
+  const receipt = await backfill({}, session)
+  assert.equal(receipt.status, 'completed')
+  assert.equal(receipt.model, 'test-embed')
+  assert.equal(receipt.requested, 5)
+  assert.equal(receipt.embedded, 5)
+  assert.equal(receipt.failed, 0)
+  assert.equal(receipt.remaining, 0)
+  assert.equal(embedding.stats().maxActive, 3)
+  const accepted = embedding.inputs(embedding.onlineRequests.slice(before))
+  assert.equal(accepted.length, 5)
+  assert(accepted.some(text => text.includes('会话一温度记录0') && text.includes('会话一约束0')))
+  assert(!accepted.some(text => text.includes('会话二') || text.includes('unique-visible-marker')))
+  assert.equal(embeddingMapCount(snapshotPath, 'session-one'), 5)
+  assert.equal(embeddingMapCount(snapshotPath, 'session-two'), 0)
+
+  const repeated = await backfill({}, session)
+  assert.deepEqual(
+    [repeated.status, repeated.requested, repeated.embedded, repeated.failed, repeated.remaining],
+    ['completed', 0, 0, 0, 0],
+  )
+  assert.equal(embedding.onlineRequests.length - before, 5, 'manual backfill repeated already embedded cards')
+
+  const other = await backfill({}, second)
+  assert.equal(other.status, 'completed')
+  assert.equal(other.requested, 1)
+  assert.equal(other.embedded, 1)
+  assert.equal(other.failed, 0)
+  assert.equal(other.remaining, 0)
+  assert.equal(embeddingMapCount(snapshotPath, 'session-two'), 1)
+  assert.equal(embedding.inputs(embedding.onlineRequests.slice(before)).length, 6)
+
+  const queryStart = embedding.onlineRequests.length
+  const semantic = await search({ query: '发热' }, session)
+  assert.equal(semantic.searchMode, 'hybrid')
+  assert.equal(semantic.results.length, 5)
+  assert(semantic.results.every(item => firstIds.includes(item.id)))
+  const queryInputs = embedding.onlineRequests.slice(queryStart)
+  assert.equal(embedding.inputs(queryInputs).length, 1)
+  assert.equal(embedding.inputs(queryInputs)[0], '发热')
+})
+
+test('manual backfill reports disabled configuration and unavailable sqlite-vec without requests', async t => {
+  const plain = phaseFixture(t, { batchMinTokens: 1, batchMaxTokens: 1 })
+  const plainSeq = plain.result(plain.call('plain-source'), 'plain-source')
+  plain.call('plain-stage')
+  await plain.stage({ sourceSeq: plainSeq, conclusion: '缺少配置时的温度记录。', task: '温度排查' })
+  const disabled = await plain.backfill()
+  assert.equal(disabled.status, 'disabled')
+  assert.match(disabled.reason, /not configured/i)
+  assert.equal(disabled.embedded, 0)
+  assert.equal(disabled.remaining, 1)
+  assert(!('model' in disabled))
+
+  const embedding = await startToggleEmbeddingServer(t, () => [1, 0, 0])
+  embedding.setOnline(true)
+  const broken = phaseFixture(t, {
+    batchMinTokens: 1, batchMaxTokens: 1,
+    embeddingBaseUrl: embedding.url, embeddingModel: 'test-embed', embeddingTimeoutMs: 1000,
+    sqliteVecPath: join(import.meta.dirname, 'missing-sqlite-vec-extension.dylib'),
+  })
+  const brokenSeq = broken.result(broken.call('broken-source'), 'broken-source')
+  broken.call('broken-stage')
+  await broken.stage({ sourceSeq: brokenSeq, conclusion: '扩展失败时的压力记录。', task: '压力排查' })
+  const unavailable = await broken.backfill()
+  assert.equal(unavailable.status, 'unavailable')
+  assert.match(unavailable.reason, /sqlite-vec|extension/i)
+  assert.equal(unavailable.embedded, 0)
+  assert.equal(unavailable.remaining, 1)
+  assert.equal(unavailable.model, 'test-embed')
+  assert.equal(embedding.requests.length, 0)
+})
+
+test('backfill batch size and concurrency options are validated', t => {
+  assert.throws(() => fixture(t, { backfillBatchSize: 0 }), /backfill/i)
+  assert.throws(() => fixture(t, { backfillBatchSize: 1.5 }), /backfill/i)
+  assert.throws(() => fixture(t, { backfillConcurrency: 0 }), /backfill/i)
+  assert.throws(() => fixture(t, { backfillConcurrency: 2.5 }), /backfill/i)
 })
 
 

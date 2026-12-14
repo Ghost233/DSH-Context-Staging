@@ -308,3 +308,20 @@
 | `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-httHv9`。13 次请求观测 `unchanged`、`changed`、`corrected`，历史回读与纠正提示回归通过 |
 
 混合检索只接受回环嵌入地址，拒绝重定向，不自动启动模型或读取外部记忆库。仅新增卡片的任务、结论和继承事实组成精简文本送本地嵌入；不发送原始工具输出、历史快照或外置引用，也不解析引用加载文件。全文与本地向量按 RRF（常数 60）融合，沿用归属路径深浅进行跨层去重；缺配置标注 `vector.status=disabled`，扩展/服务失败标注 `unavailable` 与原因并保持全文查询。sqlite-vec 声明为可选依赖 0.1.9，扩展不可用时插件仍可安装与运行。验收结束后无残留测试服务进程；本地 GMD 的既有服务未启动、停止或修改。
+
+## Issue #21 本地模型恢复后按需补齐
+
+分支 `issue/21-backfill-vectors`，合并 #20 的 `40bbfa6`。全部验证在普通 `workspace-write` 下运行；隔离 headless profile、独立 home、工作区与 SQLite 存储均为合成夹具，未改动日常 Station。推理请求使用本地脚本化环回响应器（无模型推理，模型名 `summarymodel`），嵌入请求仅经本地记录代理转发到已先核对的本地 GMD `embeddinggemma-2-f16`（768 维），未回退在线服务。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `npm test` 新增用例红轮 | 1 | 新增补齐测试先于实现失败：缺少 `context_staging_backfill` 工具、旧卡补齐行为与参数校验未实现，其余既有测试通过 |
+| `npm test` 最终绿轮 | 0 | 52 项通过、0 跳过。覆盖离线期间卡片生成和关键词查询不等待、服务恢复后仅由新卡片和语义查询触发限量补齐、批量边界与可调并发（`backfillBatchSize`、`backfillConcurrency`）、无空闲轮询、成功卡片不重复嵌入、原始会话与快照正文不参与补齐、手动补齐全部与跨会话隔离、缺配置/扩展不可用状态、非法参数校验；既有混合检索、慢服务回退与会话内检索回归全通过 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --backfill` | 0 | 最终工件 `.acceptance-K1UjeE/on`。隔离 DSH 安装与宿主均退出 0，18 次脚本化宿主请求。代理离线期间 6 次卡片压缩耗时 31–58 ms，关键词全文查询 29 ms，未等待 5,000 ms 嵌入超时；离线消息收到 18 次本地 503 尝试且未转发上游。恢复后各检查点在线卡片嵌入数为 `[2,4,6,6]`：新卡片/语义查询自然触发每批最多 2 张，随后手动 `context_staging_backfill` 补齐剩余 2 张并返回 `status=completed, requested=2, embedded=2, failed=0, remaining=0`。卡片嵌入并发上限 1（配置 `backfillConcurrency=1`），共 6 次卡片嵌入（每张精简文本恰好一次）与 3 次在线查询嵌入；补齐后与手动补齐后的语义查询均为 `hybrid`、`vector.status=used`、`backend=sqlite-vec`、768 维，同义改写分别命中首批恢复卡与手动补齐卡；额外等待 1,000 ms 无新增请求（空闲轮询增量为 0）。所有嵌入输入均来自卡片精简文本或查询，不含原始夹具输出/隐藏内容 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --hybrid` | 0 | `.acceptance-8ajmOT`。既有 4 组各 8 次脚本化请求回归通过；在线组 5 个嵌入输入（2 张新卡精简文本、3 个查询）未多算旧卡，离线/缺配置/扩展失败组均回退全文且后两组未发嵌入请求 |
+| `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --search` | 0 | `.acceptance-4rI5ik`。既有 18 次脚本化请求检索回归通过，中文关键词、精确 ID、筛选、去重、路径与预算行为不变 |
+| `node --check index.js && node --check test/acceptance.js && node --check test/staging.test.js` | 0 | 语法检查通过 |
+
+**设计简化复核（simplify-design）。** 沿用现有 `apply` 配置、`save`→`indexRecord` 卡片写入、`card_index` 与 `card_embedding_map`、`search` 的 `semanticLookup` 与向量表结构，不新增数据表或迁移；新增内容仅用于规格要求的可调批量/并发队列（`backfillBatchSize` 默认 8、`backfillConcurrency` 默认 2）和手动补齐入口 `context_staging_backfill`。自然事件只从当前会话 `card_index` 用 `NOT EXISTS` 查询缺失卡片并限量入队，不读取原始会话日志、快照正文或临时目录；任务按会话与卡片 ID 去重，成功后写入映射避免重复计算。手动补齐按批使用 `max(backfillBatchSize, backfillConcurrency)` 的波次以充分利用配置并发，失败时停止后续批次并保留已成功向量。未改变既有禁用、扩展缺失、离线全文回退和超时行为；验收结束后无残留测试服务或子进程，本地 GMD 既有服务未启动、停止或修改。
+
+本地 GMD `GET http://127.0.0.1:54841/v1/models` 当时可用并列出 `embeddinggemma-2-f16`（以及 `summarymodel`）；本轮仅探测并实际调用了本地嵌入路由，未调用真实模型推理，未回退在线服务。

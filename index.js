@@ -378,7 +378,7 @@ function nativeThreshold(config, header, info) {
     Number.isSafeInteger(retained) && retained >= 0 && retained < threshold) return threshold
 }
 
-export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, batchRatio = 0.05, batchMinTokens = 2000, batchMaxTokens = 8000, nativePressureRatio = 0.8, searchPageSize = 5, searchTokenBudget = 1000, embeddingBaseUrl, embeddingModel, embeddingTimeoutMs = 2000, sqliteVecPath } = {}) {
+export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, batchRatio = 0.05, batchMinTokens = 2000, batchMaxTokens = 8000, nativePressureRatio = 0.8, searchPageSize = 5, searchTokenBudget = 1000, embeddingBaseUrl, embeddingModel, embeddingTimeoutMs = 2000, sqliteVecPath, backfillBatchSize = 8, backfillConcurrency = 2 } = {}) {
   if (!Number.isFinite(batchRatio) || batchRatio <= 0 || batchRatio > 1 ||
     !Number.isSafeInteger(batchMinTokens) || batchMinTokens < 1 ||
     !Number.isSafeInteger(batchMaxTokens) || batchMaxTokens < batchMinTokens) {
@@ -391,14 +391,22 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
     !Number.isSafeInteger(searchTokenBudget) || searchTokenBudget < 1) {
     throw new Error('Invalid context staging search defaults')
   }
+  if (!Number.isSafeInteger(backfillBatchSize) || backfillBatchSize < 1 || backfillBatchSize > 1000) {
+    throw new Error('Invalid context staging backfill batch size')
+  }
+  if (!Number.isSafeInteger(backfillConcurrency) || backfillConcurrency < 1 || backfillConcurrency > 32) {
+    throw new Error('Invalid context staging backfill concurrency')
+  }
   const embedding = resolveEmbeddingConfig({ embeddingBaseUrl, embeddingModel, embeddingTimeoutMs, sqliteVecPath })
   const sessions = new WeakMap()
   let database
   let disposed = false
   let vectorReady = false
   let vectorLoadError
-  const pendingEmbeddings = new Map()
   const activeEmbeddingRequests = new Set()
+  const cardEmbeddingJobs = new Map()
+  const cardEmbeddingQueue = []
+  let activeCardEmbeddingRequests = 0
   function ensureSearchSchema(connection) {
     connection.exec(`
       CREATE TABLE IF NOT EXISTS card_index (
@@ -453,7 +461,9 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
   ctx.effect(() => () => {
     disposed = true
     for (const controller of activeEmbeddingRequests) controller.abort()
-    pendingEmbeddings.clear()
+    cardEmbeddingQueue.length = 0
+    for (const job of cardEmbeddingJobs.values()) job.resolve({ ok: false, reason: 'context staging is closed' })
+    cardEmbeddingJobs.clear()
     database?.close()
   })
 
@@ -462,13 +472,20 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
     connection.prepare('INSERT INTO snapshots (session_id, id, source_seq, content, card) VALUES (?, ?, ?, ?, ?)')
       .run(session.id, id, seq, JSON.stringify(saved), card)
     try {
-      indexRecord(connection, session.id, id, seq, saved, card, Date.now(), { embed: true })
+      const indexed = indexRecord(connection, session.id, id, seq, saved, card, Date.now())
+      if (embedding.enabled && indexed) {
+        const text = indexed.record.segments.join('\n')
+        scheduleCardEmbedding(connection, {
+          rowid: indexed.rowid, sessionId: session.id, cardId: id, text, digest: digest(text),
+        }, { priority: true, foreground: true })
+        triggerBackfill(connection, session.id)
+      }
     } catch (error) {
       ctx.logger?.warn('Context staging search index update failed', error)
     }
   }
 
-  function indexRecord(connection, sessionId, id, seq, saved, card, createdAt = Date.now(), { embed = false } = {}) {
+  function indexRecord(connection, sessionId, id, seq, saved, card, createdAt = Date.now()) {
     const record = searchRecord(id, saved, card)
     const values = [createdAt, record.kind, record.source, seq, record.task, record.title, record.conclusion,
       JSON.stringify(record.carry), record.searchText, JSON.stringify(record.refs), record.corrects]
@@ -493,7 +510,7 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
     } catch (error) {
       ctx.logger?.warn('Context staging full-text index update failed', error)
     }
-    if (embed) queueEmbedding(connection, sessionId, rowid, id, record)
+    return { rowid, record }
   }
 
   function ensureVector(connection) {
@@ -578,30 +595,125 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
     }
   }
 
-  function queueEmbedding(connection, sessionId, rowid, cardId, record) {
-    if (!embedding.enabled || disposed) return
-    const text = record.segments.join('\n')
-    if (!text.trim() || !ensureVector(connection)) return
-    const key = `${sessionId}\0${cardId}`
-    const entry = { rowid, sessionId, cardId, digest: digest(text) }
-    const task = (async () => {
-      try {
-        const vector = await fetchEmbedding(text, embedding.timeoutMs)
-        if (disposed || !database) return
-        try { storeCardEmbedding(database, entry, vector) } catch (error) {
-          ctx.logger?.warn('Context staging card vector store failed', error)
+  function cardEmbeddingText(row) {
+    let carry = []
+    try { carry = JSON.parse(row.carry) } catch { carry = [] }
+    return [row.task, row.conclusion, ...(Array.isArray(carry) ? carry : [])]
+      .filter(segment => typeof segment === 'string' && segment.trim())
+      .join('\n')
+  }
+
+  function pumpCardEmbeddings() {
+    while (!disposed && activeCardEmbeddingRequests < backfillConcurrency && cardEmbeddingQueue.length) {
+      const job = cardEmbeddingQueue.shift()
+      if (!job) continue
+      activeCardEmbeddingRequests++
+      ;(async () => {
+        let outcome
+        try {
+          const vector = await fetchEmbedding(job.text, embedding.timeoutMs)
+          if (disposed || !database) outcome = { ok: false, reason: 'context staging is closed' }
+          else {
+            try {
+              storeCardEmbedding(database, job, vector)
+              outcome = { ok: true }
+            } catch (error) {
+              ctx.logger?.warn('Context staging card vector store failed', error)
+              outcome = { ok: false, reason: 'card vector store failed' }
+            }
+          }
+        } catch (error) {
+          outcome = { ok: false, reason: error?.embeddingReason ?? 'embedding service unavailable' }
+        } finally {
+          activeCardEmbeddingRequests--
+          if (cardEmbeddingJobs.get(job.key) === job) cardEmbeddingJobs.delete(job.key)
+          job.resolve(outcome)
+          pumpCardEmbeddings()
         }
-      } catch { /* Card and full-text index remain available when embedding fails. */ }
-    })()
-    pendingEmbeddings.set(key, { sessionId, promise: task })
-    task.finally(() => { if (pendingEmbeddings.get(key)?.promise === task) pendingEmbeddings.delete(key) })
+      })()
+    }
+  }
+
+  function scheduleCardEmbedding(connection, entry, { priority = false, foreground = false } = {}) {
+    if (!embedding.enabled || disposed) return null
+    if (!entry.text.trim() || !ensureVector(connection)) return null
+    const key = `${entry.sessionId}\0${entry.cardId}`
+    const existing = cardEmbeddingJobs.get(key)
+    if (existing) {
+      if (foreground) existing.foreground = true
+      return existing.promise
+    }
+    let resolve
+    const promise = new Promise(result => { resolve = result })
+    const job = {
+      key, rowid: entry.rowid, sessionId: entry.sessionId, cardId: entry.cardId,
+      digest: entry.digest, text: entry.text, foreground, promise, resolve,
+    }
+    cardEmbeddingJobs.set(key, job)
+    if (priority) cardEmbeddingQueue.unshift(job)
+    else cardEmbeddingQueue.push(job)
+    pumpCardEmbeddings()
+    return promise
+  }
+
+  function missingCardRows(connection, sessionId, limit) {
+    const rows = connection.prepare(`
+      SELECT c.rowid AS rowid, c.id AS id, c.task AS task, c.conclusion AS conclusion, c.carry AS carry
+      FROM card_index c
+      WHERE c.session_id = ?
+        AND NOT EXISTS (
+          SELECT 1 FROM card_embedding_map m
+          WHERE m.card_rowid = c.rowid AND m.model = ?
+        )
+      ORDER BY c.rowid ASC
+      ${limit === undefined ? '' : 'LIMIT ?'}
+    `)
+    const parameters = limit === undefined ? [sessionId, embedding.model] : [sessionId, embedding.model, limit]
+    return rows.all(...parameters).map(row => ({
+      rowid: Number(row.rowid), id: row.id,
+      text: cardEmbeddingText({ task: row.task, conclusion: row.conclusion, carry: row.carry }),
+    })).filter(row => row.text.trim())
+  }
+
+  function countMissingCards(connection, sessionId) {
+    return Number(connection.prepare(`
+      SELECT COUNT(*) AS count FROM card_index c
+      WHERE c.session_id = ?
+        AND NOT EXISTS (
+          SELECT 1 FROM card_embedding_map m
+          WHERE m.card_rowid = c.rowid AND m.model = ?
+        )
+    `).get(sessionId, embedding.model ?? '')?.count ?? 0)
+  }
+
+  function triggerBackfill(connection, sessionId, { limit = backfillBatchSize } = {}) {
+    if (!embedding.enabled || disposed) return { status: 'disabled', scheduled: 0 }
+    if (!ensureVector(connection)) return { status: 'unavailable', reason: vectorLoadError, scheduled: 0 }
+    let rows
+    try {
+      rows = missingCardRows(connection, sessionId, limit)
+    } catch (error) {
+      ctx.logger?.warn('Context staging backfill card query failed', error)
+      return { status: 'idle', scheduled: 0 }
+    }
+    let scheduled = 0
+    for (const row of rows) {
+      const key = `${sessionId}\0${row.id}`
+      if (cardEmbeddingJobs.has(key)) continue
+      const promise = scheduleCardEmbedding(connection, {
+        rowid: row.rowid, sessionId, cardId: row.id, text: row.text, digest: digest(row.text),
+      })
+      if (promise) scheduled++
+    }
+    return { status: scheduled ? 'scheduled' : 'idle', scheduled }
   }
 
   async function semanticLookup(connection, sessionId, query) {
     if (!embedding.enabled) return { status: 'disabled', reason: embedding.reason }
     if (!ensureVector(connection)) return { status: 'unavailable', reason: vectorLoadError }
     const deadline = Date.now() + embedding.timeoutMs
-    const pending = [...pendingEmbeddings.values()].filter(item => item.sessionId === sessionId).map(item => item.promise)
+    const pending = [...cardEmbeddingJobs.values()]
+      .filter(job => job.sessionId === sessionId && job.foreground).map(job => job.promise)
     if (pending.length) {
       let timer
       try {
@@ -1449,6 +1561,7 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
           keywordMode = 'scan'
         }
         keywordRows = keywordRows.filter(rowFilter)
+        if (!exactQueryId) triggerBackfill(connection, session.id)
         const semantic = await semanticLookup(connection, session.id, trimmedQuery)
         exec.signal?.throwIfAborted()
         if (semantic.status === 'used') {
@@ -1654,6 +1767,68 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
       const receipt = buildReceipt(results, truncatedByTokens, hasMore)
       if (receipt.usedTokens > maxTokens) throw new Error('Search token budget is too small for the response envelope')
       return receipt
+    },
+  })
+
+  ctx.tools.register({
+    name: 'context_staging_backfill',
+    description: 'Fill missing local embeddings for saved cards in this session from the configured local embedding service. Processes all missing cards with the configured concurrency, and never reads raw sessions or snapshot content.',
+    parameters: { type: 'object', additionalProperties: false, properties: {} },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          status: { type: 'string' }, model: { type: 'string' }, reason: { type: 'string' },
+          requested: { type: 'integer' }, embedded: { type: 'integer' },
+          failed: { type: 'integer' }, remaining: { type: 'integer' },
+        },
+      },
+      render: (_args, receipt) => [{ type: 'text', text: JSON.stringify(receipt) }],
+    },
+    async execute(_args, exec) {
+      const session = exec.agent?.session
+      if (!session) throw new Error('A session is required')
+      exec.signal?.throwIfAborted()
+      const connection = db()
+      if (!embedding.enabled) {
+        return {
+          status: 'disabled', reason: embedding.reason, requested: 0, embedded: 0, failed: 0,
+          remaining: countMissingCards(connection, session.id),
+        }
+      }
+      const model = embedding.model
+      if (!ensureVector(connection)) {
+        return {
+          status: 'unavailable', model, reason: vectorLoadError, requested: 0, embedded: 0, failed: 0,
+          remaining: countMissingCards(connection, session.id),
+        }
+      }
+      const rows = missingCardRows(connection, session.id)
+      const waveSize = Math.max(backfillBatchSize, backfillConcurrency)
+      let embedded = 0
+      let failed = 0
+      let failureReason
+      for (let start = 0; start < rows.length; start += waveSize) {
+        if (exec.signal?.aborted) { failureReason = 'backfill cancelled'; break }
+        const wave = rows.slice(start, start + waveSize)
+        const outcomes = await Promise.all(wave.map(row => scheduleCardEmbedding(connection, {
+          rowid: row.rowid, sessionId: session.id, cardId: row.id, text: row.text, digest: digest(row.text),
+        }, { priority: true, foreground: false }) ?? Promise.resolve({ ok: false, reason: 'embedding service unavailable' })))
+        for (const outcome of outcomes) {
+          if (outcome?.ok) embedded++
+          else { failed++; failureReason ||= outcome?.reason ?? 'embedding service unavailable' }
+        }
+        if (failed > 0) break
+      }
+      const remaining = countMissingCards(connection, session.id)
+      if (failed === 0 && remaining === 0) {
+        return { status: 'completed', model, requested: rows.length, embedded, failed, remaining }
+      }
+      return {
+        status: failed > 0 ? (embedded > 0 ? 'partial' : 'unavailable') : 'partial',
+        model, reason: failureReason ?? 'some cards remain without vectors',
+        requested: rows.length, embedded, failed, remaining,
+      }
     },
   })
 
