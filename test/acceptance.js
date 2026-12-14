@@ -18,7 +18,8 @@ const multiRange = batch || retainLines || process.argv.includes('--multi-range'
 const nativePrune = process.argv.includes('--multi-range-prune')
 assert(!nativePrune || (multiRange && !batch && !retainLines), 'Use --multi-range-prune with --multi-range')
 const mergeCards = process.argv.includes('--merge-cards')
-const phase = mergeCards || multiRange || process.argv.includes('--phase')
+const autoStage = process.argv.includes('--auto-stage')
+const phase = mergeCards || multiRange || autoStage || process.argv.includes('--phase')
 assert(!phase || !native, 'Phase acceptance requires the built-in PTC runtime')
 const history = Number(process.argv.find(value => value.startsWith('--history='))?.split('=')[1] ?? 0)
 assert(!references || (native && !real), 'Session probes require the scripted native-tool harness')
@@ -44,6 +45,12 @@ const inspectProgram = 'const item = await tools.staging_fixture({}); inspect(it
 const stageProgram = "var stagingId = null; try { const result = await tools.context_staging_stage({ conclusion: 'The fixture contains temperature records.' }); stagingId = result.id; inspect(result); } catch (e) { inspect(e.message); }"
 const readProgram = 'if (stagingId) inspect(await tools.context_staging_read({ id: stagingId })); else inspect("baseline");'
 const submit = { action: 'submit', conclusion: 'The phase verified the fixture records.', retainSeqs: [] }
+const autoConclusion = 'The fixture inspection confirmed stable temperature readings.'
+const autoPrograms = [
+  "inspect('staging-segment:A'); inspect((await tools.staging_fixture({})).visible);",
+  "inspect('staging-segment:B'); inspect('Official fixture omission notice: output middle omitted; investigation unresolved.');",
+  `const [settled] = await tools.staging_range_fixture({}); inspect(await tools.context_staging_phase({ action: 'record', ranges: [settled], conclusion: ${JSON.stringify(autoConclusion)} }));`,
+]
 const batchConclusions = ['Investigation A confirmed its fixture records.', 'Investigation B confirmed its fixture records.']
 
 const mergeTask = 'fixture-temperature'
@@ -87,7 +94,11 @@ const phasePrograms = batch ? [
   'inspect({ phaseValue }); if (phaseId) { const blocks = await tools.context_staging_read({ id: phaseId }); inspect(blocks.some(block => block.text.includes("fixture-display-7c643ea1"))); }',
 ]
 const phaseSibling = 'inspect("fixture-paired-sibling");'
-const prompt = (nativeHandoff ? [
+const prompt = (autoStage ? [
+  'Use three separate run_code steps exactly as shown. Never repeat the inspected text in reasoning or final response. If a tool reports skipped, continue.',
+  ...autoPrograms.map((program, index) => `${index + 1}. ${program}`),
+  'Then respond only DONE.',
+] : nativeHandoff ? [
   'Run the following tools in order, one call per step. Call staging_fixture, then context_staging_stage with conclusion "The fixture confirms temperature records.".',
   'Call staging_fixture again, then staging_pressure_fixture. After the native checkpoint, call context_staging_read with the saved ID if available.',
   'Do not quote any result text or repeat tools. Finish with DONE.',
@@ -134,10 +145,10 @@ function fakeResponse(response, step, requests, probe, summary, programs) {
   }
   let calls = name ? [[name, args]] : []
   if (phase) {
-    const program = programs ? programs[step] : phasePrograms[step]
+    const program = (programs ?? (autoStage ? autoPrograms : phasePrograms))[step]
     calls = program ? [['run_code', { code: program, description: 'Run phase acceptance step' }]] : []
   }
-  if (phase && !multiRange && !mergeCards && step === 1) calls.push(['run_code', { code: phaseSibling, description: 'Run sibling in same assistant message' }])
+  if (phase && !multiRange && !mergeCards && !autoStage && step === 1) calls.push(['run_code', { code: phaseSibling, description: 'Run sibling in same assistant message' }])
   const delta = calls.length ? { role: 'assistant', tool_calls: calls.map(([name, args], index) => ({
     index, id: `fixture-call-${requests.length - 1}-${index}`, type: 'function', function: { name, arguments: JSON.stringify(args) },
   })) } : { role: 'assistant', content: summary ? 'Native checkpoint for synthetic records.' : 'DONE' }
@@ -227,7 +238,7 @@ async function run(group, enabled, failSave = false) {
       { id: 'ptc-runtime', config: { maxOutputBytes: 8192 } },
       { id: 'agent-default-model', config: { provider: 'gmd', model } },
       { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions', baseURL, headers: { Authorization: 'Bearer loopback-fixture' }, models: [{ id: model, contextWindow: 65536, maxTokens: 2048 }] } } } },
-      { insert: [{ id: 'staging-fixture', name: fixturePath, config: { splitBlocks: references && !failSave, phase, multiRange, nativePrune, nativeHandoff, pressureCheck } }] },
+      { insert: [{ id: 'staging-fixture', name: fixturePath, config: { splitBlocks: references && !failSave, phase, multiRange, nativePrune, nativeHandoff, pressureCheck, autoStage } }] },
       ...(nativeHandoff || pressureCheck ? [
         { id: 'compaction-basic', disabled: false, config: { auto: true, thresholdRatio: 0.45, retainTokens: 200, headroomTokens: 4096, maxTokens: 1024, summarizationProvider: 'gmd', summarizationModel: model } },
         { id: 'tool-result-pruner', config: { thresholdChars: 3200, headChars: 800, tailChars: 800 } },
@@ -238,7 +249,8 @@ async function run(group, enabled, failSave = false) {
         { id: 'tool-result-pruner', config: { thresholdChars: 900, headChars: 400, tailChars: 400 } },
       ] : []),
       ...(!enabled || failSave || pressureCheck || (phase && !batch) ? [{ id: 'context-staging', config: {
-        enabled, snapshotPath: failSave ? home : join(home, 'storages', 'context-staging', 'snapshots.sqlite'),
+        enabled: autoStage || enabled, autoStage: !autoStage || enabled,
+        snapshotPath: failSave ? home : join(home, 'storages', 'context-staging', 'snapshots.sqlite'),
         ...(phase && !batch ? { batchMinTokens: 1, batchMaxTokens: 1 } : {}),
         ...(pressureCheck ? { batchMinTokens: 8000, batchMaxTokens: 8000 } : {}),
       } }] : []),
@@ -253,11 +265,11 @@ async function run(group, enabled, failSave = false) {
     const elapsedMs = Math.round(performance.now() - started)
     let resumeCode
     let resumeError
-    if ((references && !failSave) || ((nativeHandoff || mergeCards) && enabled)) {
+    if ((references && !failSave) || ((nativeHandoff || mergeCards) && enabled) || autoStage) {
       assert.equal(code, 0, stderr || stdout)
       const { sessionId } = JSON.parse(stdout.split('\n').find(line => line.startsWith('{"type":"session"')) ?? '{}')
       assert(sessionId, 'First run did not publish a Session ID')
-      let resumePrompt = 'Probe the original reference.'
+      let resumePrompt = autoStage ? 'Respond only DONE. Do not execute tools.' : 'Probe the original reference.'
       if (mergeCards) {
         const receipt = mergeReceipt(requests.at(-1))
         assert(receipt?.id, 'The first run must publish a committed parent card')
@@ -307,7 +319,7 @@ async function run(group, enabled, failSave = false) {
 
 const off = mergeCards ? undefined : await run('off', false)
 const on = await run('on', true)
-const failed = !nativeHandoff && !real && !multiRange && !mergeCards && (native || phase) ? await run('save-failure', true, true) : undefined
+const failed = !nativeHandoff && !real && !multiRange && !mergeCards && !autoStage && (native || phase) ? await run('save-failure', true, true) : undefined
 const body = (group, index) => JSON.stringify(group.requests[index].messages)
 const toolMessages = request => request.messages.filter(message => message.role === 'tool')
 const toolCalls = request => request.messages.flatMap(message => message.tool_calls ?? [])
@@ -333,7 +345,8 @@ if (nativeHandoff) {
   process.exit(0)
 }
 if (phase) {
-  if (pressureCheck) verifyPressureCheck()
+  if (autoStage) verifyAutoStage()
+  else if (pressureCheck) verifyPressureCheck()
   else if (batch) verifyBatch()
   else if (mergeCards) verifyMerge()
   else if (multiRange) verifyMultiRange()
@@ -356,6 +369,26 @@ function verifyPressureCheck() {
   assert(off.requests.some(request => results(request).some(text => text.includes('staging-segment:A')) &&
     results(request).some(text => text.includes('staging-segment:B'))))
   console.log(JSON.stringify({ pressureCheck, registeredRequests: registered.length, off: off.requests.length, on: on.requests.length }))
+}
+
+function verifyAutoStage() {
+  for (const [group, enabled] of [[off, false], [on, true]]) {
+    const receipt = group.requests.findIndex(request => resultFor(request, 'context_staging_phase'))
+    assert(receipt >= 3, 'Expected the model to record after reading both fixture outputs')
+    assert.match(resultFor(group.requests[receipt], 'context_staging_phase').content,
+      enabled ? /registered/ : /skipped/)
+    assert(body(group, receipt).includes(visible))
+    assert(group.requests.slice(0, -1).every((_, index) => !body(group, index).includes(card)))
+    const next = group.requests.at(-1)
+    const original = resultFor(next, 'staging_fixture')
+    assert.equal(Boolean(original), !enabled)
+    assert(results(next).some(text => text.includes('investigation unresolved')))
+    assert.equal(body(group, group.requests.length - 1).split(card).length - 1, enabled ? 1 : 0)
+    if (enabled) assert(next.messages.some(message => message.role === 'user' && JSON.stringify(message).includes(autoConclusion)))
+    assert.equal(body(group, group.requests.length - 1).includes(visible), !enabled)
+    if (real) assert.equal(group.responses.at(-1)?.status, 200)
+    console.log(JSON.stringify({ autoStage: enabled, mode: real ? 'gmd/summarymodel' : 'scripted loopback responder', ...totals(group, group.requests.length - 1) }))
+  }
 }
 
 function verifyBatch() {
@@ -668,4 +701,3 @@ function totals(group, index) {
     totalCompletionTokens: real ? sum('completion_tokens') : null,
   }
 }
-console.log(JSON.stringify({ mode: real ? 'gmd/summarymodel' : 'scripted loopback responder', off: totals(off, control), on: totals(on, staged), originalAndReadbackEqual: true, saveFailureRetainedOriginal: failed ? true : undefined }))

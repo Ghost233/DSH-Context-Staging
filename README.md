@@ -56,6 +56,12 @@ context_staging_phase({
 
 宿主替换覆盖的候选会退出待处理集合。原生摘要完成后，如果会话有已保存的卡片，下一步追加一条简短查询提示。用历史卡片 ID 调用 `context_staging_read` 可继续回读。
 
+### 自然结束时复用结论
+
+用 `context_staging_phase({ action: "record", ranges, conclusion })` 登记已有明确结论。`ranges` 只能列出已读、归属明确且允许收起的区间。未填写 `retainSeqs` 时，只检查这些区间。显式传 `retainSeqs` 时，也可用 `startSeq` 和 `endSeq` 指定闭区间。`[]` 表示无需额外保留组，用户消息和失败结果依旧保留。仍有效的约束、重要操作事实及必要证据须继续留在原上下文，或逐项记入结论。
+
+登记返回 `registered`。插件在该轮正常结束后确认区间仍在请求中，然后复用阶段提交及其净收益门槛。`retain`、`task` 和 `carry` 按主动提交的规则处理。中断、失败或收到新用户消息会放弃该轮未提交的记录。独立的未决材料仍可继续调查。自动检查不推断助手正文或宿主省略通知的含义，也无需额外模型请求。`autoStage: false` 可单独关闭这个行为，主动提交与回读仍可用。
+
 ### 合并卡片
 
 为同一任务提交单份输出卡片或阶段卡片时，可以传 `task`。用 `carry` 逐条写入仍有效的约束、失败事实、适用条件、未完成工作和验证缺口。父卡片逐字继承这些条目，重复条目只保留一次。合并旧结论前，用 `view: "card"` 查阅子卡；若旧结论正文含有尚未登记的保留事实，在合并时一并传入 `carry`。
@@ -89,6 +95,8 @@ node test/acceptance.js
 node test/acceptance.js --real
 node test/acceptance.js --phase
 node test/acceptance.js --phase --real
+node test/acceptance.js --auto-stage
+node test/acceptance.js --auto-stage --real
 node test/acceptance.js --multi-range
 node test/acceptance.js --multi-range --multi-range-prune
 node test/acceptance.js --multi-range --real

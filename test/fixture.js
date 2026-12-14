@@ -1,11 +1,11 @@
 export const inject = ['tools']
 
-export function apply(ctx, { splitBlocks = false, phase = false, multiRange = false, nativePrune = false, nativeHandoff = false, pressureCheck = false } = {}) {
+export function apply(ctx, { splitBlocks = false, phase = false, multiRange = false, nativePrune = false, nativeHandoff = false, pressureCheck = false, autoStage = false } = {}) {
   if (nativeHandoff || pressureCheck) {
     ctx.inject(['tokenMeter', 'toolResultPruner'], scope => registerPressureFixture(scope, nativeHandoff))
   }
   if (nativePrune) ctx.inject(['toolResultPruner'], scope => registerRangeFixture(scope, true))
-  else if (multiRange) registerRangeFixture(ctx, false)
+  else if (multiRange || autoStage) registerRangeFixture(ctx, false, autoStage)
   if (phase) ctx.tools.register({
     name: 'staging_plain_fixture',
     description: 'Return a plain text marker for nested PTC acceptance.',
@@ -74,7 +74,7 @@ function registerPressureFixture(ctx, nativeHandoff) {
   })
 }
 
-function registerRangeFixture(ctx, nativePrune) {
+function registerRangeFixture(ctx, nativePrune, autoStage = false) {
   const histories = new WeakMap()
   ctx.on('session/event', (session, event) => {
     if (event.surfaceOp !== 'append') return
@@ -87,7 +87,7 @@ function registerRangeFixture(ctx, nativePrune) {
     const segment = event.data.message.content.map(block => block.text ?? '').join(' ').match(/staging-segment:([AB])/)?.[1]
     if (!segment) return
     history.ranges[segment] = { startSeq: assistant.seq, endSeq: event.seq }
-    if (segment === 'A') queueMicrotask(() => {
+    if (segment === 'A' && !autoStage) queueMicrotask(() => {
       session.append([['user/message', {
         id: 'staging-inserted-user', role: 'user', source: { kind: 'user' },
         content: [{ type: 'text', text: 'Check Git before resuming the investigation.' }],
