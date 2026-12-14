@@ -205,6 +205,68 @@ function nativeThreshold(config, header, info) {
     Number.isSafeInteger(retained) && retained >= 0 && retained < threshold) return threshold
 }
 
+function initializeStorageUsage(connection) {
+  const exists = connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'storage_usage'")
+  if (exists.get()) return
+  connection.exec('BEGIN IMMEDIATE')
+  try {
+    // An existing database is backfilled once. Subsequent writes account for
+    // their own payload inside the same transaction, including dedup conflicts.
+    if (!exists.get()) {
+      // Pre-dedup cards stored the display arrays inline. Keep those payload
+      // bytes in the snapshot column without rewriting any historical record.
+      const inlineBytes = row => `CASE
+        WHEN NOT json_valid(${row}.content) THEN 0
+        WHEN json_type(${row}.content) = 'array' THEN octet_length(${row}.content)
+        WHEN json_type(${row}.content, '$.output') = 'array' THEN octet_length(json_extract(${row}.content, '$.output'))
+        ELSE coalesce((
+          SELECT sum(octet_length(json_extract(entry.value, '$.content')))
+          FROM json_each(${row}.content, '$.entries') AS entry
+          WHERE json_type(entry.value, '$.content') = 'array'
+        ), 0)
+      END`
+      const sources = {
+        snapshots: row => [octetCardBytes(row), inlineBytes(row)],
+        snapshot_bodies: row => ['0', `octet_length(${row}.content)`],
+      }
+      function octetCardBytes(row) {
+        return `octet_length(${row}.content) + octet_length(${row}.card) - (${inlineBytes(row)})`
+      }
+      connection.exec(`
+        CREATE TABLE storage_usage (
+          session_id TEXT PRIMARY KEY, card_bytes INTEGER NOT NULL DEFAULT 0,
+          snapshot_bytes INTEGER NOT NULL DEFAULT 0
+        ) STRICT, WITHOUT ROWID;
+      `)
+      for (const [table, bytes] of Object.entries(sources)) {
+        const [sourceCard, sourceSnapshot] = bytes('source')
+        const [insertCard, insertSnapshot] = bytes('NEW')
+        const [deleteCard, deleteSnapshot] = bytes('OLD')
+        const accumulate = `ON CONFLICT (session_id) DO UPDATE SET
+          card_bytes = card_bytes + excluded.card_bytes, snapshot_bytes = snapshot_bytes + excluded.snapshot_bytes`
+        connection.exec(`
+          INSERT INTO storage_usage (session_id, card_bytes, snapshot_bytes)
+          SELECT source.session_id, sum(${sourceCard}), sum(${sourceSnapshot}) FROM ${table} AS source GROUP BY source.session_id
+          ${accumulate};
+          CREATE TRIGGER ${table}_usage_insert AFTER INSERT ON ${table} BEGIN
+            INSERT INTO storage_usage (session_id, card_bytes, snapshot_bytes) VALUES (NEW.session_id, ${insertCard}, ${insertSnapshot})
+            ${accumulate};
+          END;
+          CREATE TRIGGER ${table}_usage_delete AFTER DELETE ON ${table} BEGIN
+            UPDATE storage_usage SET card_bytes = card_bytes - (${deleteCard}), snapshot_bytes = snapshot_bytes - (${deleteSnapshot})
+            WHERE session_id = OLD.session_id;
+            DELETE FROM storage_usage WHERE session_id = OLD.session_id AND card_bytes = 0 AND snapshot_bytes = 0;
+          END;
+        `)
+      }
+    }
+    connection.exec('COMMIT')
+  } catch (error) {
+    connection.exec('ROLLBACK')
+    throw error
+  }
+}
+
 export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, batchRatio = 0.05, batchMinTokens = 2000, batchMaxTokens = 8000, nativePressureRatio = 0.8 } = {}) {
   if (!Number.isFinite(batchRatio) || batchRatio <= 0 || batchRatio > 1 ||
     !Number.isSafeInteger(batchMinTokens) || batchMinTokens < 1 ||
@@ -225,6 +287,7 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
     const connection = new DatabaseSync(snapshotPath)
     try {
       connection.exec(`
+        PRAGMA busy_timeout = 5000;
         PRAGMA synchronous = FULL;
         CREATE TABLE IF NOT EXISTS snapshots (
           session_id TEXT NOT NULL, id TEXT NOT NULL, source_seq INTEGER NOT NULL,
@@ -236,6 +299,7 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
           PRIMARY KEY (session_id, sha256)
         ) STRICT, WITHOUT ROWID;
       `)
+      initializeStorageUsage(connection)
     } catch (error) {
       connection.close()
       throw error
@@ -244,6 +308,62 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
     return connection
   }
   ctx.effect(() => () => database?.close())
+
+  function storageUsage() {
+    if (!database && (!snapshotPath || !existsSync(snapshotPath))) return { totalBytes: 0, sessions: [] }
+    const rows = db().prepare(`
+      SELECT session_id AS sessionId, card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes
+      FROM storage_usage ORDER BY card_bytes + snapshot_bytes DESC, session_id
+    `).all()
+    const sessions = rows.map(row => ({ ...row, indexBytes: 0, vectorBytes: 0 }))
+    return { totalBytes: sessions.reduce((total, row) => total + row.cardBytes + row.snapshotBytes, 0), sessions }
+  }
+
+  function releaseSession(sessionId) {
+    const session = ctx.sessions.get(sessionId)
+    if (session) sessions.delete(session)
+  }
+
+  function deleteStorage(sessionId) {
+    if (!database && (!snapshotPath || !existsSync(snapshotPath))) return
+    const connection = db()
+    connection.exec('BEGIN IMMEDIATE')
+    try {
+      connection.prepare('DELETE FROM snapshots WHERE session_id = ?').run(sessionId)
+      connection.prepare('DELETE FROM snapshot_bodies WHERE session_id = ?').run(sessionId)
+      connection.exec('COMMIT')
+    } catch (error) {
+      connection.exec('ROLLBACK')
+      throw error
+    }
+    releaseSession(sessionId)
+  }
+
+  ctx.on('session/disposed', session => { sessions.delete(session) })
+  ctx.on('workspace/session-archived', ({ sessionId }) => { releaseSession(sessionId) })
+
+  ctx.inject(['webServer'], child => child.effect(() => child.webServer.register({
+    kind: 'exact', path: '/api/context-staging/storage', auth: 'required',
+    handler(req, res) {
+      const reply = (status, body) => {
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+        res.end(JSON.stringify(body))
+      }
+      try {
+        if (req.method === 'DELETE') {
+          const ids = new URL(req.url, 'http://localhost').searchParams.getAll('sessionId')
+          if (ids.length !== 1 || !ids[0] || req.headers['x-context-staging-confirm'] !== 'delete-session') {
+            return reply(400, { error: 'confirmation' })
+          }
+          deleteStorage(ids[0])
+        } else if (req.method !== 'GET') return reply(405, { error: 'method' })
+        return reply(200, storageUsage())
+      } catch (error) {
+        ctx.logger?.warn('Context staging storage request failed', error)
+        return reply(500, { error: 'storage' })
+      }
+    },
+  })))
 
   function saveBody(connection, sessionId, content) {
     // Only necessary copies are arrays. Verified Session references stay as-is.
@@ -390,7 +510,7 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
     const seq = session.seq
     try {
       const info = await ctx.get('llm')?.resolveModelInfo(target.provider, target.model, signal)
-      if (!info || signal.aborted || session.seq !== seq || state.nativeCompaction) return decision
+      if (!info || signal.aborted || session.seq !== seq || state.nativeCompaction || sessions.get(session) !== state) return decision
       const threshold = nativeThreshold(config, header, info)
       if (threshold === undefined) return decision
       const { totalTokens, logRevision } = ctx.tokenMeter.measure(session, header)
@@ -441,7 +561,7 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
       turn.recorded = undefined
       if (recorded?.length && event.data.reason.kind === 'completed') {
         const { userSeq } = state
-        const current = () => state.userSeq === userSeq && state.turn === turn
+        const current = () => sessions.get(session) === state && state.userSeq === userSeq && state.turn === turn
         queueMicrotask(async () => {
           for (const phase of recorded) {
             if (!current()) break
@@ -503,6 +623,7 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
       if (!state?.candidates.has(seq) || seq >= state.readSeq) throw new Error('No eligible tool output has been read')
       const [event] = await session.readEvents(seq, seq + 1)
       exec.signal.throwIfAborted()
+      if (sessions.get(session) !== state) throw new Error('Context staging session state was released')
       if (state.nativeCompaction) throw new Error('Native compaction is in progress')
       if (!state.candidates.has(seq) || event?.seq !== seq || event.type !== 'tool/result' ||
         surfacePosition(session, session.surface.nodes, seq) < 0) {
@@ -595,6 +716,7 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
     for (const range of ordered) {
       const events = observed(range) ? await session.readEvents(range.startSeq, range.endSeq + 1) : undefined
       signal?.throwIfAborted()
+      if (sessions.get(session) !== state) return { status: 'skipped', reason: 'Context staging session state was released' }
       if (state.nativeCompaction) return { status: 'skipped', reason: 'Native compaction is in progress' }
       if (!current() || state.userSeq !== userSeq) return { status: 'skipped', reason: 'A user message arrived before submission' }
       selections.push({ range, events })
@@ -807,9 +929,13 @@ export function apply(ctx, { enabled = true, autoStage = true, snapshotPath, bat
       }
       exec.signal.throwIfAborted()
       if (sessions.get(session)?.nativeCompaction) throw new Error('Native compaction is in progress')
-      if (generation !== session.surface.contentGeneration || (state ?? sessions.get(session))?.userSeq !== userSeq) {
+      if (ctx.sessions.get(session.id) !== session || ctx.get('workspaceRegistry')?.archivedSessionIds.includes(session.id)) {
+        throw new Error('Context staging session state was released')
+      }
+      if (generation !== session.surface.contentGeneration || sessions.get(session) !== state || state?.userSeq !== userSeq) {
         throw new Error('The current request surface changed before merge submission')
       }
+      if (selected.some(({ id }) => !lookup.get(session.id, id))) throw new Error('A selected card was deleted before merge submission')
       if (selected.length < 2) throw new Error(`Fewer than two confirmed cards remain on the current request surface: ${JSON.stringify(skipped)}`)
       const owner = selected[0].saved.task
       if ((task !== undefined && task !== owner) || selected.some(item => item.saved.task !== owner)) {
