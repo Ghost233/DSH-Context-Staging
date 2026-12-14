@@ -13,9 +13,27 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 1. 正常使用工具。当后续模型步骤已收到这份结果并形成结论时，调用 `context_staging_stage`，传入 `conclusion`。省略 `sourceSeq` 会选当前插件实例观察到的最后一份成功纯文本工具结果。指定 `sourceSeq` 可精确选择某条会话结果事件。
 2. 用返回的 `id` 调用 `context_staging_read`。PTC 中直接 `inspect(await tools.context_staging_read({ id }))` 可沿用宿主原有输出渲染和截断规则。
 
-默认开启，SQLite 写在 `DSH_HOME/storages/context-staging/snapshots.sqlite`。把插件行的 `enabled` 设为 `false` 可停止新替换，保留按 ID 回读。配置覆盖整行 `config` 时，请同时保留 `snapshotPath`。插件从本次启用开始观察新结果，回读按当前会话隔离。已保存内容来自最终工具结果的纯文本块，保留块边界和空白。
+默认开启。SQLite 写在 `DSH_HOME/storages/context-staging/snapshots.sqlite`。压缩用 `enabled` 控制，自动召回用独立的 `autoRecall` 控制。自动召回的执行由后续工单接入。两项都关闭时仍能通过 `context_staging_read` 按 ID 回读当前会话已保存的卡片。已保存内容来自最终工具结果的纯文本块，保留块边界和空白。
+
+通过 DSH profile 的插件配置覆盖设置。`workspaceOverrides` 以工作区的规范绝对路径为键，与会话创建时 DSH 记录的目录精确匹配。未提供的项分别继承全局值。工作区也可覆盖 `autoStage`、`batchRatio`、`batchMinTokens`、`batchMaxTokens` 和 `nativePressureRatio`。
+
+```yaml
+- id: context-staging
+  config:
+    snapshotPath: !!js dshHomePath('storages') + '/context-staging/snapshots.sqlite'
+    enabled: true
+    autoRecall: true
+    workspaceOverrides:
+      /path/to/workspace:
+        enabled: false
+        batchMaxTokens: 4000
+```
+
+DSH 重载插件行后，插件丢弃内存中的待处理阶段、累计收益和起点标记。停用不提交最后一批，重新开启只观察此后新增的内容。插件配置仅控制本插件的行为。
 
 插件先把卡片和恢复依据写入 SQLite，再通过公开的 `Session.append()` 原位替换单个 `tool/result`。原事件与展示投影逐块一致时，保存该会话的原事件序号和内容校验值。投影与原事件不同时，保存实际被替换的文本块。原有 SQLite 快照仍可直接读取。回读使用当前会话内的记录，定点核对原事件和内容校验值。官方 Spill 预览按展示内容恢复，外置全文仍由宿主管理。
+
+同一会话中新写入的必要展示副本按完整内容复用。各卡片继续持有自己的 ID、来源事件和结论。内容或会话不同会使用不同副本。Spill 定位符作为展示内容的一部分保留，读回权限来自当前会话及卡片 ID。
 
 替换沿用原调用 ID、结果元数据和 DSH 的 `compaction/prune` 计量。保存失败时请求继续包含原结果。回读会作为新的工具输出进入模型上下文。SQLite 记录先于替换提交，若宿主拒绝提交，已写入记录仍可留在数据库中。
 
@@ -24,6 +42,51 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 新用户消息进入收件箱、Agent 停止、会话停用或插件配置重载时，未提交的替换会取消。替换提交前会复核 Session 原位置和当前展示内容。期间遇到原生裁剪、压缩或无法确认的表面变化时，保留宿主当前结果。已经提交的替换继续有效。
 
 取消前已保存的卡片可以按 ID 回读。阶段回执在 `savedIds` 中列出这些 ID，单项和父卡片在取消提示中给出 ID。普通消息保留待处理阶段，后续提交重新核对候选及展示内容。重试相同提交沿用已保存的 ID。停用会话或重载配置会丢弃内存中的待处理阶段，持久化卡片依然可查。
+
+### 存储占用
+
+在 Web 的「通用设置 → 数据管理」中查看上下文暂存总占用及各会话的贡献。计量包括自有卡片、引用元数据和展示快照的 UTF-8 内容字节。同会话复用的展示快照只计一次。当前版本的搜索索引与向量为零。SQLite 文件页、空闲页、官方会话历史与 Spill 文件均不计入。
+
+关闭或归档会话会释放插件的会话内运行状态，保留已保存的资料。「通用设置 → 数据管理」按会话提供三种清理操作。运行中的会话禁止清理，操作前会再次核对宿主状态。
+
+- 「释放展示快照」只释放该会话内由插件保存的展示原文。卡片和已校验的宿主原事件引用仍可回读。回读已释放的快照时会提示展示原文缺失。
+- 「删除单张卡片」需要从历史卡片或父卡片复制该卡的 ID。删除会释放它独占的快照。父卡片仍保留原正文和子卡片 ID，回读已删除的 ID 时会提示卡片缺失。
+- 「删除插件数据」释放所选会话的卡片、引用和快照。
+
+清理保留宿主会话、当前文件及官方 Spill 资料。展示快照缺失时，回读以缺失提示结束。释放的 SQLite 页可供插件复用。
+
+### 空间额度、跨水位提醒与自动释放
+
+插件资料共用一个可调整的全局软上限，默认 2 GB（2 GiB，2,147,483,648 字节）。计量继续使用自有卡片、展示快照、索引和向量的实际字节数；DSH 会话历史、Spill 文件及其他官方资料不计入、不扫描，也不会被删除或续期。首次写入先保存资料，再按实占检查，因此允许一次临时超额。
+
+默认在占用跨过 80% 和 90% 时分别记录一次提醒，达到 95% 时按顺序自动释放，直到占用不高于 80%。每次越线只生成一条状态通知，重复检查或重启不会再次提示；占用回落到对应水位以下后再次越线才会重新提醒。设置变更（包括调小额度和恢复默认）同样触发检查。可通过插件配置或「通用设置 → 数据管理」调整以下参数：
+
+```js
+{
+  quotaBytes: 2 * 1024 ** 3, // 全局软上限
+  warningLowRatio: 0.8,      // 80% 提醒
+  warningHighRatio: 0.9,     // 90% 提醒
+  reclaimRatio: 0.95,        // 达到后自动释放
+  reclaimTargetRatio: 0.8,   // 回收到不高于该水位
+  reclaimStages: [           // 类别开关与顺序可调整
+    { kind: 'archived-evidence', enabled: true },
+    { kind: 'archived-cards', enabled: true },
+    { kind: 'inactive-evidence', enabled: true },
+  ],
+}
+```
+
+配置也可写在 `storagePolicy` 对象中。默认释放顺序：
+
+1. `archived-evidence`：按最早归档顺序释放归档会话的展示原文；当前没有全文索引或向量，因此同时清理这些无用资料。
+2. `archived-cards`：仍不足目标时，按最早归档顺序删除归档会话剩余的插件资料（卡片、引用和残留快照）。
+3. `inactive-evidence`：仍不足目标时，按最久未使用顺序释放非归档、非运行会话的展示原文。
+
+每一类都可单独禁用，也可调整三类之间的先后顺序。所有运行中的会话在所有类别中始终受保护；归档会话顺序优先采用公开工作区服务的归档顺序，不可用时使用插件自己观察到的归档通知顺序。非归档会话的最近使用顺序由插件观察到的会话事件时间与自有资料写入维护，不扫描官方历史。释放展示原文后卡片仍可回读，但读取原文会提示展示快照缺失；删除全部插件资料后卡片回读提示卡片缺失，宿主会话保持可用。
+
+首次写入允许单次临时超额并保留已写入的卡片、快照和上下文替换。若自动释放后占用仍超过软上限（例如全部释放类别已关闭，或剩余资料都属于运行中的受保护会话），插件暂停后续新增压缩，并在插件存储提示中记录一次「已暂停新增压缩」。暂停期间 `context_staging_stage`、阶段提交/记录与合并提交会返回明确原因，压力触发的批量提交也保持原位；不会移除未成功写入的源材料。`context_staging_read`、已有卡片查询、设置页读取与 DSH 原生展示、外置和读取继续工作。增大额度或释放插件资料使占用回到软上限以内后自动恢复，无需重启，并记录一次「已恢复新增压缩」；暂停状态保存在插件自己的 SQLite 中，跨重启保持。
+
+「通用设置 → 数据管理」显示当前占用与软上限、最近告警和自动释放结果，可修改额度、提醒水位、自动回收水位与目标、开关或排序释放类别以及恢复默认。设置页的 `/api/context-staging/storage/quota` 路由使用与存储占用相同的认证要求：GET 读取策略、水位、暂停状态（`paused`）、通知与最近回收报告，PUT 更新策略或传 `{ reset: true }` 恢复默认。
 
 ### PTC 阶段
 
@@ -87,6 +150,16 @@ const { id, children, skipped } = await tools.context_staging_merge({
 
 使用 `context_staging_read({ id, view: "card" })` 查看父卡片及其直接子卡片 ID，按需要逐个查看下层。对有原始证据的卡片使用 `view: "evidence"` 或省略 `view`。回读只读取指定卡片或其证据，恢复后得到的工具结果也可在新阶段收起。
 
+### 复查旧快照
+
+使用原生工具重新读取来源。确认同源并读完结果后，传旧卡 ID 和当前结果的 Session 事件号给 `context_staging_review({ id, currentSeq })`。阶段卡还需传旧结果事件号 `sourceSeq`。合并卡请选取有对应证据的子卡。来源身份不确定、原生读取失败或临时资料过期时，省略 `currentSeq`，复核会明确返回 `unverified`。
+
+`unchanged` 表示已展示的证据一致，可继续使用原卡。`changed` 指出第一处展示差异，旧结论保持原样。复核只比较当时的展示快照和本次已经读到的展示结果。官方预览中的临时定位符可轮换，省略内容和临时全文的状态仍未核实。
+
+复核确认需要纠正旧结论时，用相同的事件号再次调用，加入 `correction: { conclusion, change }`，写下更新后的结论和修改依据。返回的 `correctionId` 可单独回读。旧卡的正文和证据原样返回，并附一条指向最新明确纠正的提示。普通引用和父卡阅读按各自的卡片内容显示。
+
+停用压缩后仍可显式复查和按 ID 回读。确认纠正会写入新卡片，与其他压缩写入一样受用户开关和额度暂停约束，并返回对应的明确原因；手动清理释放展示原文后，复查会返回 `unverified`，不会写入纠正。
+
 ## 验收
 
 ```sh
@@ -96,9 +169,18 @@ node test/acceptance.js --safe-cancel
 node test/acceptance.js --safe-cancel-stop
 node test/acceptance.js --safe-cancel-prune
 node test/acceptance.js --safe-cancel --real
+node test/acceptance.js --native --workspace-lifecycle
+node test/acceptance.js --native --workspace-lifecycle --real
+node test/acceptance.js --native --snapshot-review
 node test/acceptance.js --native --native-handoff
 node test/acceptance.js --native --native-handoff --real
 node test/acceptance.js --native --session-reference
+node test/acceptance.js --native --dedup-snapshots
+node test/acceptance.js --native --manual-cleanup
+node test/quota-acceptance.js
+node test/quota-acceptance.js --real
+node test/quota-pause-acceptance.js
+node test/quota-pause-acceptance.js --real
 node test/acceptance.js --native --session-reference --history=10000
 node test/spill-acceptance.js
 node test/acceptance.js
@@ -129,6 +211,8 @@ PTC 验收在临时 headless overlay 中关闭内层文件沙箱，以兼容运�
 `--safe-cancel` 在快照前、快照保存后和提交后注入用户消息，检查后续出站请求、卡片 ID 和逐字回读。`--safe-cancel-stop` 在快照保存后发送公开停止操作并继续会话。`--safe-cancel-prune` 在同一位置调用官方结果裁剪，核对裁剪结果留在请求中，同时仍可按原 ID 读取归档。三个用例都核对合成源工具只执行一次。
 
 `--session-reference` 在宿主实际替换及官方工具结果裁剪后重开同一会话，核对原事件、显示投影和请求。`--history=10000` 增加合成的仅日志历史，并分开记录宿主重开和定点读取。Spill 测试覆盖实际预览、无预算、无后端、官方保存失败、插件保存失败以及外置文件消失后的回读。记录见 [验收证据](test/EVIDENCE.md)。
+
+`--manual-cleanup` 使用隔离宿主的环回 HTTP 路由尝试清理运行会话，再从其他会话清理已结束会话的插件资产。重开原会话分别核对快照缺失、卡片缺失及宿主历史。
 
 `--pressure-check` 验证低于批量门槛的已登记阶段在提前跨线时收起，持续高占用时后续阶段保持原位。`--native-handoff` 使用宿主的官方裁剪和压力摘要，核对下一条实际请求的查询提示及摘要后和重开后的逐字回读。
 
