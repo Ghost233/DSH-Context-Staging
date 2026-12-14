@@ -26,7 +26,7 @@ test('the installed DSH registry accepts every staging tool definition', { skip:
     } },
     effect() {},
   }, { enabled: false })
-  assert.deepEqual(registered, ['context_staging_stage', 'context_staging_phase', 'context_staging_read'])
+  assert.deepEqual(registered, ['context_staging_stage', 'context_staging_phase', 'context_staging_merge', 'context_staging_read'])
 })
 
 const original = [
@@ -57,6 +57,7 @@ function fixture(t, config = {}) {
   }
   const session = {
     id: 'session-one',
+    seq: 20,
     surface: { nodes: [event.seq] },
     async readEvents() { return [event] },
     deriveEventMessage: value => value.data.message,
@@ -79,16 +80,19 @@ function fixture(t, config = {}) {
     observe(event)
     observe({ seq: 18, type: 'assistant/message', data: { turn: 2, step: 1 } })
   }
-  function reopen() {
+  function reopen(enabled = false) {
     for (const dispose of disposers.splice(0).reverse()) dispose?.()
     tools.clear()
     listeners.clear()
-    apply(ctx, { ...options, enabled: false })
+    apply(ctx, { ...options, enabled })
   }
   const phase = args => tools.get('context_staging_phase').execute(args, {
     agent: { session }, signal: new AbortController().signal,
   })
-  return { session, stage, read, seen, observe, event, reopen, phase }
+  const merge = args => tools.get('context_staging_merge').execute(args, {
+    agent: { session }, signal: new AbortController().signal,
+  })
+  return { session, stage, read, seen, observe, event, reopen, phase, merge }
 }
 
 test('a read result is replaced in position and its exact text can be read by ID', async t => {
@@ -172,6 +176,7 @@ function phaseFixture(t, config) {
   session.seq = 0
   session.surface.nodes = []
   session.readEvents = async (first, end) => log.slice(first, end)
+  session.deriveEventMessage = event => event.data.message ?? event.data
   function append(type, data, meta = { surfaceOp: 'append' }) {
     const event = { seq: session.seq++, time: Date.now(), type, data, ...meta }
     log.push(event)
@@ -186,7 +191,7 @@ function phaseFixture(t, config) {
     observe(event)
     return event.seq
   }
-  session.append = inputs => inputs.map(args => append(...args))
+  session.append = inputs => inputs.map(([type, data, meta]) => append(type, data, meta ?? {}))
   function call(...ids) {
     return append('assistant/message', { turn: 1, step: session.seq, message: {
       role: 'assistant', content: ids.map(id => ({ type: 'tool-call', id, name: 'run_code', arguments: `CODE-${id}` })),
@@ -422,4 +427,97 @@ test('stale and split groups stay in place while an independent range commits', 
   assert.match(receipt.skipped[3].reason, /outside observed/i)
   assert.deepEqual(session.surface.nodes.slice(0, -2), [stale, modified, neighbour, neighbourResult, split, splitFirst, splitSecond])
   assert.equal(session.surface.nodes.at(-1), active)
+})
+test('confirmed children leave the request and can be traced after reopening', async t => {
+  const { session, append, call, result, phase, read, log, reopen, merge } = phaseFixture(t)
+  async function make(name, task, carry = []) {
+    const startSeq = call(name)
+    const endSeq = result(startSeq, name)
+    call(`confirm-${name}`)
+    const conclusion = `${name} child body. `.repeat(8)
+    const receipt = await phase({ action: 'submit', startSeq, endSeq, conclusion, retainSeqs: [], task, carry })
+    assert.equal(receipt.status, 'committed')
+    return receipt.committed[0].id
+  }
+  const a = await make('A', 'investigate', ['Constraint: preserve the public API.'])
+  const evidence = await read(a)
+  const keep = append('user/message', { role: 'user', content: [{ type: 'text', text: 'Keep this user instruction.' }] })
+  const separate = await make('Separate', 'another-task')
+  const b = await make('B', 'investigate', ['Failure: initial check failed.', 'Unverified: restart behavior.'])
+  const c = await make('C', 'investigate')
+  const before = [...session.surface.nodes]
+  const recommendation = await merge({ action: 'recommend', task: 'investigate' })
+  assert.deepEqual(recommendation.candidates.map(item => item.id), [c, b, a])
+  assert.deepEqual(session.surface.nodes, before)
+  await assert.rejects(merge({ action: 'submit', childIds: [a, separate], conclusion: 'Mixed tasks.' }), /task/i)
+  const { id: parent } = await merge({ action: 'submit', childIds: [a, b], conclusion: 'Verified local change.' })
+  const fromSurface = () => resolveHost ? projectHostMessages(session, log) : session.surface.nodes.map(seq => log[seq].data)
+  const first = JSON.stringify(await fromSurface())
+  assert.doesNotMatch(first, /A child body|B child body/)
+  assert.match(first, /C child body|Separate child body/)
+  assert.equal((first.match(/Verified local change/g) ?? []).length, 1)
+  for (const fact of ['preserve the public API', 'initial check failed', 'restart behavior']) assert(first.includes(fact))
+  assert(session.surface.nodes.includes(keep))
+  reopen(true)
+  assert.deepEqual(await read(a), evidence)
+  const recoveredParent = JSON.stringify(await read(parent))
+  assert(recoveredParent.includes(a) && recoveredParent.includes(b))
+  assert.doesNotMatch(recoveredParent, /unique-visible-marker|A child body|B child body/)
+  await assert.rejects(merge({ action: 'submit', childIds: [a, c], conclusion: 'Stale selection.' }), /current/i)
+  const { id: root } = await merge({ action: 'submit', childIds: [parent, c], conclusion: 'Final conclusion.' })
+  const final = JSON.stringify(await fromSurface())
+  assert.match(final, /Final conclusion/)
+  assert.doesNotMatch(final, /Verified local change|C child body/)
+  assert.match(final, /Separate child body/)
+  assert.match(final, /preserve the public API/)
+  assert(JSON.stringify(await read(root)).includes(parent))
+  await assert.rejects(read(root, { ...session, id: 'different-session' }), /not found/i)
+})
+
+test('merge skips a host-covered child and recovered evidence can be staged again', async t => {
+  const { session, append, call, result, phase, read, merge } = phaseFixture(t)
+  const ids = []
+  for (const label of ['covered', 'left', 'right']) {
+    const startSeq = call(label)
+    const endSeq = result(startSeq, label)
+    call('submit')
+    const receipt = await phase({ action: 'submit', startSeq, endSeq, retainSeqs: [], conclusion: `Recorded ${label}. `.repeat(14) })
+    ids.push(receipt.committed[0].id)
+  }
+  const covered = session.surface.nodes[0]
+  const native = append('user/message', { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Host replacement.' }] }, {
+    surfaceOp: { op: 'replace', startSeq: covered, endSeq: covered }, sourceEventSeqs: [covered],
+  })
+  const receipt = await merge({ action: 'submit', childIds: ids, conclusion: 'The two remaining stages are settled.' })
+  assert.deepEqual(receipt.children, ids.slice(1))
+  assert.deepEqual(receipt.skipped.map(item => item.id), [ids[0]])
+  assert(session.surface.nodes.includes(native))
+
+  const seq = call('recovered-evidence')
+  const endSeq = append('tool/result', { turn: 1, step: seq, message: {
+    role: 'tool', source: { callId: 'recovered-evidence' }, content: await read(ids[1]),
+  } })
+  call('submit-readback')
+  const staged = await phase({ action: 'submit', startSeq: seq, endSeq, retainSeqs: [], conclusion: 'The earlier evidence was rechecked.' })
+  assert.equal(staged.status, 'committed')
+  assert((await read(staged.committed[0].id)).some(block => block.text === original[0].text))
+})
+
+test('merging individual tool-result cards keeps their initiating calls paired', async t => {
+  const { session, call, result, stage, merge, log } = phaseFixture(t)
+  const cards = []
+  for (const label of ['left-result', 'right-result']) {
+    const start = call(label)
+    const sourceSeq = result(start, label)
+    call('stage-result')
+    cards.push(await stage({ sourceSeq, conclusion: `Finding for ${label}. `.repeat(9) }))
+  }
+  const receipt = await merge({ action: 'submit', childIds: cards.map(card => card.id), conclusion: 'Both results agree.' })
+  assert(receipt.id)
+  if (resolveHost) {
+    const outgoing = await projectHostMessages(session, log)
+    assert.deepEqual(outgoing.filter(message => message.role === 'tool').map(message => message.source.callId), ['left-result', 'right-result'])
+    assert.doesNotMatch(JSON.stringify(outgoing), /Finding for left-result|Finding for right-result/)
+    assert.equal((JSON.stringify(outgoing).match(/Both results agree/g) ?? []).length, 1)
+  }
 })

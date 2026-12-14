@@ -108,3 +108,22 @@
 | `node test/acceptance.js --real` | 0 | `.acceptance-XR67cu`，既有单输出路径。两组各四次本地 HTTP 200，第三次请求 12,128 → 9,601 输入 tokens，逐字回读通过 |
 
 隔离脚本在发出请求前仅验证本地 GMD 清单中由 `ghostmodeldeck` 提供的 `summarymodel`，转发固定环回地址并拒绝重定向。上述数字各来自单次对照，作为本轮请求与功能证据。测试工具注入的用户指令是合成 Session 事件。
+
+## Issue #5 父卡片与重开追溯
+
+基准 `6a3804c`，分支 `issue/5-merge-cards`，隔离 DSH `0.3.0-rc.1`。使用工作树内的独立 headless profile、既有 PTC overlay 与合成夹具，所有运行均在外层 `workspace-write` 下执行。真实路由只允许预检确认的本地 GMD `summarymodel`，没有调用嵌入服务。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `npm test` 初轮 | 1 | 原有 15 项通过，新增公开入口回归因合并工具缺失而失败 |
+| `npm test` 最终轮 | 0 | 18 项全通过。真实宿主注册、V4 事件持久化编码和请求投影，覆盖跨任务拒绝、选中与未选项、宿主已覆盖子卡、递归合并、单结果工具配对和回读后再次收束 |
+| `node test/acceptance.js --merge-cards` | 0 | `.acceptance-kU5vNp`，离线安装、首进程与重开均退出 0。13 次出站请求，第 8→9 次完整请求消息 41,553→41,104 字节。两个选中子正文消失，父正文一次，保留事实和子 ID 都出现。第 10 次为同一会话重开的首次请求，随后按父→A→A 原始展示定点回读。证据文本比较 SHA-256 为 `343dba326911b2e000ba0be08dcd944fdcecec0106f83cf553a434bf059e677c` |
+| `node test/acceptance.js --native --session-reference` | 0 | `.acceptance-G1whBM`，#1 的官方裁剪与插件替换重开、逐字读取及保存失败对照通过 |
+| `node test/acceptance.js --multi-range --multi-range-prune` | 0 | `.acceptance-dKD8Ll`，#3 的官方裁剪、有效区间提交和穿插工具配对通过 |
+| `node test/spill-acceptance.js` | 0 | `.acceptance-v1CeDx`，六组安装与宿主均退出 0，过期 Spill 预览通过当前引用和旧快照两条路径回读。初轮 `.acceptance-WyJ30M` 退出 1，定位到单输出引用字段层级变化，复验前恢复原 `sha256` 位置 |
+| `node test/acceptance.js --merge-cards --real` 首轮 | 1 | `.acceptance-YIkSKy`，安装、首进程、重开都退出 0，15 次请求全为 GMD 环回 HTTP 200。初版比较遗漏回读打印添加的一处末尾换行 |
+| `node test/acceptance.js --merge-cards --real --verify test/.acceptance-YIkSKy` | 0 | 同一真实捕获，按 PTC 的单个打印分隔符逐字验证。第 10→11 次请求 50,902→50,717 消息字节，13,438→13,566 总输入 tokens。两段子正文消失、父正文一次，第 12 次重开后按父→A→证据逐级回读 |
+| `node test/acceptance.js --merge-cards --real` 最终复跑 | 1 | `.acceptance-DZvXDO`，首宿主收到 `UND_ERR_SOCKET` 并以 1 退出，未到达重开。对应实测结束，无在线回退 |
+| `git diff --check`、`node --check index.js`、`node --check test/acceptance.js`、`node --check test/staging.test.js` | 0 | 补齐最终格式及脚本语法检查 |
+
+恢复沿用 #1 已验证的 Session 原事件定点读取及展示投影快照。父卡片只返回直接子 ID。验收重开后仅读取指定的 A，并把回读内容与首次出站的 A 精确比对，未展示夹具数据在全部请求中均缺席。较早版本写入的卡片仍支持按 ID 回读。合并需要卡片位置元数据，旧版记录缺少该字段。

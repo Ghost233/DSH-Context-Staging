@@ -40,6 +40,25 @@ context_staging_phase({
 
 阶段提交以同一助手消息发起的全部 `run_code` 调用和对应外层结果为一组。配对不完整、结果失败、原文要求保留、宿主已经改变原位置，或调用消息含有普通助手正文时，保留整组。用户消息、有效约束和附加上下文仍由宿主处理。阶段提交只使用 Session 事件引用或必要展示副本及公开的批量 `Session.append()`。回读保留文本块与空白，并用事件序号标注调用及结果。PTC 执行环境、嵌套工具返回值、分发记录和原生压缩流程继续由 DSH 管理。
 
+### 合并卡片
+
+为同一任务提交单份输出卡片或阶段卡片时，可以传 `task`。用 `carry` 逐条写入仍有效的约束、失败事实、适用条件、未完成工作和验证缺口。父卡片逐字继承这些条目，重复条目只保留一次。合并旧结论前，用 `view: "card"` 查阅子卡；若旧结论正文含有尚未登记的保留事实，在合并时一并传入 `carry`。
+
+```js
+const { candidates } = await tools.context_staging_merge({ action: "recommend", task: "调查 A" })
+// 查阅候选后明确选择；也可以跳过推荐，直接提供同一任务的 ID。
+const { id, children, skipped } = await tools.context_staging_merge({
+  action: "submit",
+  childIds: [selectedA, selectedB],
+  conclusion: "已定位并验证修复。",
+  carry: ["尚未在生产环境验证。"],
+})
+```
+
+推荐只返回当前会话中该任务仍可合并的 ID。提交会逐张复核当前请求中的位置，跳过宿主已经替换的卡片并返回原因。至少两张合格子卡且父卡片能节省上下文时才提交。父正文出现在最后一张选中卡片的位置，较早的选中位置留下父卡片引用，未选消息保留原位置。可以直接确认没有 `task` 的卡片，提交方须先确认它们属于同一任务。已有任务名不同的卡片不能合并。引入位置元数据前保存的卡片仍可按原 ID 回读。
+
+使用 `context_staging_read({ id, view: "card" })` 查看父卡片及其直接子卡片 ID，按需要逐个查看下层。对有原始证据的卡片使用 `view: "evidence"` 或省略 `view`。回读只读取指定卡片或其证据，恢复后得到的工具结果也可在新阶段收起。
+
 ## 验收
 
 ```sh
@@ -56,6 +75,8 @@ node test/acceptance.js --multi-range
 node test/acceptance.js --multi-range --multi-range-prune
 node test/acceptance.js --multi-range --real
 node test/acceptance.js --multi-range --multi-range-prune --real
+node test/acceptance.js --merge-cards
+node test/acceptance.js --merge-cards --real
 node test/acceptance.js --real --verify test/.acceptance-<capture>
 ```
 
