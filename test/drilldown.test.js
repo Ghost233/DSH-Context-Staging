@@ -236,6 +236,11 @@ function buildChat(cards) {
     order.push(key)
     nodes.set(key, { key, kind: 'tool-call', anchorSeq: entry.seq, data: { seq: entry.seq }, location: { kind: 'session' } })
   }
+  for (const entry of entries) {
+    if (entry.kind !== 'card') continue
+    order.push(entry.key)
+    nodes.set(entry.key, { key: entry.key, kind: 'context-staging-card', data: entry.data })
+  }
   return { entries, snapshot: { order, nodes } }
 }
 
