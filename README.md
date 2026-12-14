@@ -13,9 +13,9 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 1. 正常使用工具。当后续模型步骤已收到这份结果并形成结论时，调用 `context_staging_stage`，传入 `conclusion`。省略 `sourceSeq` 会选当前插件实例观察到的最后一份成功纯文本工具结果。指定 `sourceSeq` 可精确选择某条会话结果事件。
 2. 用返回的 `id` 调用 `context_staging_read`。PTC 中直接 `inspect(await tools.context_staging_read({ id }))` 可沿用宿主原有输出渲染和截断规则。
 
-默认开启。SQLite 写在 `DSH_HOME/storages/context-staging/snapshots.sqlite`。压缩用 `enabled` 控制，自动召回用独立的 `autoRecall` 控制。自动召回的执行由后续工单接入。两项都关闭时仍能通过 `context_staging_read` 按 ID 回读当前会话已保存的卡片。已保存内容来自最终工具结果的纯文本块，保留块边界和空白。
+默认开启。SQLite 写在 `DSH_HOME/storages/context-staging/snapshots.sqlite`。压缩用 `enabled` 控制，自动召回用独立的 `autoRecall` 控制；把 `enabled` 设为 `false` 可停止新替换，保留按 ID 回读，`autoRecall` 仍可单独工作。配置覆盖整行 `config` 时，请同时保留 `snapshotPath`。插件从本次启用开始观察新结果，回读按当前会话隔离。已保存内容来自最终工具结果的纯文本块，保留块边界和空白。
 
-通过 DSH profile 的插件配置覆盖设置。`workspaceOverrides` 以工作区的规范绝对路径为键，与会话创建时 DSH 记录的目录精确匹配。未提供的项分别继承全局值。工作区也可覆盖 `autoStage`、`batchRatio`、`batchMinTokens`、`batchMaxTokens` 和 `nativePressureRatio`。
+通过 DSH profile 的插件配置覆盖设置。`workspaceOverrides` 以工作区的规范绝对路径为键，与会话创建时 DSH 记录的目录精确匹配。未提供的项分别继承全局值。工作区也可覆盖 `autoStage`、`batchRatio`、`batchMinTokens`、`batchMaxTokens`、`nativePressureRatio` 以及召回项。
 
 ```yaml
 - id: context-staging
@@ -186,6 +186,34 @@ const { id, children, skipped } = await tools.context_staging_merge({
 
 插件只维护一套有效向量空间，以当前 `embeddingModel` 与响应维度标识，真实服务地址不参与标识。重启、只切换主对话模型或仅更换兼容的本地地址（同模型、同维度）时保留已有向量，不重建。更换为不兼容的嵌入模型（即使维度相同）或同一模型返回维度变化时，先清除插件自有的 `card_vectors`、`card_embedding_map` 及空间元数据，再复用自然事件或 `context_staging_backfill` 按批重建；清理不触碰卡片正文、FTS 全文索引和快照，不读取原始会话事件或重新获取原文，重建仅覆盖当前会话已有的 `card_index` 卡片。重建期间旧向量不再参与查询，关键词或按 ID 回读保持可用，其余会话的旧向量被清除但不会由当前会话事件重建。向量空间清理后，旧空间或旧维度的在途任务或查询迟到返回时，按空间版本及库内模型/维度核对后丢弃，不会写回新空间、污染维度元数据或触发重建，迟到的旧查询只降级为全文结果。健康库通过空间元数据快速识别当前模型，不逐次扫描向量映射；旧版仅含维度的元数据在首次采用前核对一次。重建向量继续通过映射触发器计入 `vectorBytes`，清理或删除会话时同步释放。
 
+### 限时自动召回与折叠提示
+
+插件的 `autoRecall` 默认开启，是独立于压缩的开关。每条有检索意义的新用户消息到达时，插件只在当前会话卡片中查找相关线索；单独的短确认（如“继续”“好的”“ok”）以及工具续步、PTC 步骤和插件注入消息都不触发。同一轮内已注入的卡片和同一条消息不会重复召回；新的一轮可以再次召回同一张卡片。
+
+线索只包含卡片 ID、类型、标题和简要结论，不展开证据、不读取或打开官方定位符、不自动调用任何工具。模型需要时再用 `context_staging_read` 按 ID 回读。关键词候选只读查询主线 `card_index`/`card_fts` FTS5 索引，并限定候选数（默认 24 条，随 `recallMaxResults` 调节，范围 24–96），不逐轮扫描全部卡片或读取快照正文；再按用户消息关键词与卡片任务、结论和继承事实的重合度判断，默认至少达到 0.3 且多词消息至少命中两个词。自动召回不调用全量索引同步、修复或重建；索引缺失或查询失败按关键词来源故障冷却。当前会话还没有已保存卡片时直接跳过召回，不发起嵌入请求。默认最多 3 条，整条提示（含提示头）估算合计不超过 200 Token；预算不足时少给线索，连一条也放不下则不注入。
+
+提示默认折叠语义由消息来源携带：`source` 为 `{ kind: 'context-staging', recall: { collapsed: true, silent, count, usedTokens, clues } }`，正文首行显示线索数量和占用 Token。客户端可据此折叠展示；`recallSilent: true` 时 `silent` 为 `true`，模型仍收到精简线索，与关闭 `autoRecall` 不同。
+
+关键词查询与可选的本地语义查询并行启动，共用同一单调时钟截止时间，预算为可调的 `recallTimeoutMs`（默认 300 ms）。每个来源在启动前和返回时都检查截止时间：同步 SQL 或评分阻塞事件循环、越过截止时间才返回的结果作废并按超时处理，截止前已经完成的部分结果保留；全部没有结果时跳过，迟到的结果不会在之后注入。300 ms 是来源等待预算，不是端到端进程时长上限，提示组装、健康记录和同步阻塞耗时另计。每个会话按查询来源记录连续失败：连续 2 次失败后该来源冷却 `recallCooldownMs`（默认 30,000 ms），冷却只跳过该来源，嵌入离线或向量空间故障时关键词召回继续工作；冷却状态保存在插件 SQLite 中，重开同一会话仍生效。`recallFailureThreshold` 可调连续失败次数。
+
+语义查询直接复用上文的 `embeddingBaseUrl`、`embeddingModel`、`embeddingTimeoutMs` 与 `sqliteVecPath` 配置及主线向量空间：只接受本机回环地址，只向本地服务的 `/embeddings` 发请求，非回环地址会被忽略，不会回退到在线服务；自动召回只读查询已有 `card_vectors`，使用主线的本会话/模型预筛、空间版本校验和受限的 k 候选上限（默认 16，随 `recallMaxResults` 调节，范围 16–64），按余弦距离不超过 0.4 的结果补充线索。自动召回不调用手动检索在超过 k 上限时的全量分段补齐，不重置向量空间，也不在召回内触发后台补齐或重建；这些修复仍由手动 `context_staging_search` 与 `context_staging_backfill` 保留。未配置、没有本会话模型向量映射时跳过语义查询且不发起嵌入请求；sqlite-vec 不可用、本地服务不可用、向量查询失败或空间/维度不匹配按语义来源故障进入冷却，不阻止关键词线索注入。召回提示不写入快照、索引或向量，不改变存储占用。
+
+压缩与召回开关都支持全局默认值和 `workspaceOverrides` 按工作区规范绝对路径逐项覆盖；未提供的项继承全局值。可调项包括 `autoRecall`、`recallTimeoutMs`、`recallMaxResults`、`recallTokenBudget`、`recallMinScore`、`recallCooldownMs`、`recallFailureThreshold`、`recallSilent`。
+
+```yaml
+- id: context-staging
+  config:
+    enabled: true
+    autoRecall: true
+    recallTimeoutMs: 300
+    recallMaxResults: 3
+    recallTokenBudget: 200
+    recallSilent: false
+    workspaceOverrides:
+      /path/to/workspace:
+        autoRecall: false
+```
+
 ## 验收
 
 ```sh
@@ -195,7 +223,7 @@ node test/acceptance.js --native --search
 node test/acceptance.js --native --hybrid
 node test/acceptance.js --native --backfill
 node test/rebuild-acceptance.js
-node test/acceptance.js --safe-cancel
+node test/recall-acceptance.js
 node test/acceptance.js --safe-cancel
 node test/acceptance.js --safe-cancel-stop
 node test/acceptance.js --safe-cancel-prune
@@ -256,6 +284,8 @@ PTC 验收在临时 headless overlay 中关闭内层文件沙箱，以兼容运�
 `--native --backfill` 在隔离 headless DSH 中先让本地嵌入代理离线，验证离线期间卡片压缩与全文查询不等待；恢复代理后，通过新卡片和语义查询自然事件触发限量补齐（`backfillBatchSize=2`、`backfillConcurrency=1`），验证批量边界、受控并发、无空闲轮询、原始输出不进入嵌入请求且补齐后语义可查，最后调用 `context_staging_backfill` 补齐剩余卡片并验证其语义命中。嵌入请求只经本地代理转发到已验证的本地 GMD 嵌入路由。
 
 `node test/rebuild-acceptance.js` 在隔离 headless DSH 中复用同一独立 home、工作区与会话，依次验证重启、兼容地址变化不重建，以及切换到不同模型别名（经本地代理对已验证的本地 GMD 768 维嵌入做固定正交分量反转，模拟同维不兼容编码）时旧向量退出、重建期间全文查询与卡片/证据回读可用、逐批重建后新空间混合检索可用；同时验证其他会话旧向量被清除但不重建、仅嵌入当前会话卡片精简文本、宿主会话历史只追加和日常环境不受影响。
+
+`test/recall-acceptance.js` 在隔离 headless DSH 中通过真实插件接口验证自动召回的外部行为：有意义消息才触发、短确认与工具续步跳过、默认双预算（最多 3 条、200 Token）、全局和工作区组合、关闭与静默、共用 300 ms 超时预算、部分结果、全跳过、迟到不注入以及冷却；并验证复用主线 FTS、本地嵌入配置与向量空间后的召回实现。脚本记录的部分/全超时等待是端到端观测值（含宿主进程内调用与提示组装开销），来源预算由单元测试确认。默认使用本地环回脚本化 LLM 和嵌入服务，不访问在线模型。加 `--real` 时只把查询转发到本机 `http://127.0.0.1:54841/v1` 的 `gmd/summarymodel`，并用本地 `embeddinggemma-2-f16` 探测嵌入服务：脚本已存储的 4 维卡片空间遇到真实 768 维查询向量时，自动召回只记录语义来源故障而不重置或重建已有向量空间，关键词线索仍返回。`test/rebuild-acceptance.js` 的向量计数夹具关闭自动召回，避免把召回查询嵌入计入检索与重建的输入计数；召回行为由前述召回用例单独验证。
 
 `--pressure-check` 验证低于批量门槛的已登记阶段在提前跨线时收起，持续高占用时后续阶段保持原位。`--native-handoff` 使用宿主的官方裁剪和压力摘要，核对下一条实际请求的查询提示及摘要后和重开后的逐字回读。
 

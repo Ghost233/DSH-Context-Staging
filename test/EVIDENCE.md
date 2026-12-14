@@ -574,6 +574,36 @@ Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过
 
 本地 GMD 清单 `GET http://127.0.0.1:54841/v1/models` 返回 HTTP 200，仅列出 `embeddinggemma-2-f16`，没有 `gmd/summarymodel`。因此本轮不运行任何真实模型推理实测（包括 `--real` 对照），未回退在线模型，未调用嵌入服务；以上外部行为证据均来自隔离 DSH 的脚本化环回响应器。
 
+## Issue #23 限时召回与折叠提示（合并前分支记录）
+
+分支 `issue/23-auto-recall`，工作树已合并 `#19` 检索（`issue/19-fts-search` 的 `4cc12e1`，含 `#11`）。全部验证在普通 `workspace-write` 下使用工作树内隔离 headless DSH、独立 home/工作区和合成夹具，未改动日常 Station，未申请额外权限。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `npm test` 首红（加入召回用例后、实现前） | 1 | `index.js` 尚无 `resolveSettings` 导出，新增召回用例无法加载 |
+| `npm test` 最终绿轮 | 0 | 49 项通过（既有 42 项 + 召回 7 项）。召回覆盖短确认/PTC 注入跳过、高相关门槛、同轮去重与跨轮重召回、默认双预算及极小预算跳过、静默标记、全局/工作区开关与压缩独立、并行共用预算、部分超时用关键词结果、无结果跳过、迟到结果不写入、失败冷却与恢复、外部嵌入地址不访问、abort 不注入 |
+| `node test/recall-acceptance.js` | 0 | `.recall-eiKDsZ`。6 个隔离场景：核心触发 1 条线索 45 Token，短确认与无关消息新增召回均为 0；5 张卡片查询返回 3 条 88/200 Token；工作区全局关→工作区开、全局开→工作区关、压缩关且召回开均通过；全局关闭召回 0；静默模式 `silent=true` 且 `collapsed=true`；默认 300 ms 预算下部分超时在 392 ms 返回关键词线索，无结果场景 387 ms 跳过，900 ms 迟到的嵌入响应未再注入，语义冷却期间嵌入请求为 0 且关键词仍命中 |
+| `node test/recall-acceptance.js --real` | 0 | `.recall-2PgEEf`。6 个脚本化场景加 2 个真实本地探测：GMD `summarymodel` 网关 HTTP 200，usage prompt 8719 / completion 77 / total 8796，出站带回 1 条线索 45 Token；`embeddinggemma-2-f16` 只向 `http://127.0.0.1:54841/v1/embeddings` 发请求，把 `recallTimeoutMs` 调到 1500 ms 时返回有效向量，`recall_health` 记录 `failures=0, cooldown_until=0`。默认 300 ms 下本机嵌入约 0.32 s 的响应会超时并降级到关键词结果，未回退在线服务 |
+| `node test/acceptance.js --native` | 0 | `.acceptance-8Dn3F3`，关闭/开启/保存失败各 4 次请求 |
+| `node test/acceptance.js --native --search` | 0 | `.acceptance-zlX06Q`，18 次请求，关键词/精确 ID/筛选/分页/双预算通过 |
+| `node test/acceptance.js --phase` | 0 | `.acceptance-faaxYf`，三组各 6 次请求 |
+| `node test/acceptance.js --auto-stage` | 0 | `.acceptance-ARmFBv`，两组各 5 次请求，重开通过 |
+| `node test/acceptance.js --batch` | 0 | `.acceptance-whXF7Z`，两组各 6 次请求 |
+| `node test/acceptance.js --merge-cards` | 0 | `.acceptance-IKtjU7`，13 次请求含重开 |
+| `node test/acceptance.js --retain-lines` | 0 | `.acceptance-ZAjDAk`，两组各 7 次请求 |
+| `node test/acceptance.js --pressure-check` | 0 | `.acceptance-00f98r`，两组各 6 次请求 |
+| `node test/acceptance.js --native --native-handoff` | 0 | `.acceptance-wwTigS`，请求 6/9 与重开回读通过 |
+| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-g6ekVk`，unchanged/changed/corrected 通过 |
+| `node test/acceptance.js --native --session-reference` | 0 | `.acceptance-jUXZJV`，官方裁剪、插件替换与重开回读通过 |
+| `node test/acceptance.js --multi-range --multi-range-prune` | 0 | `.acceptance-x9mZLe`，两组各 6 次请求 |
+| `node test/acceptance.js` | 0 | `.acceptance-fdqURc`，默认 PTC 关闭/开启各 4 次请求 |
+
+自动召回仅在 `agent/pre-step` 中处理新声明的直接用户消息（`source.kind === 'user'`），不处理工具续步、PTC 步骤、插件注入或短确认；线索仅取当前会话 `card_index` 的卡片类型、ID、标题与结论/继承事实摘要，不调用 `readEvents`、不打开官方定位符、不自动调用回读工具。提示正文由整条消息的 `tokenMeter.estimateMessage` 收敛测量，默认 3 条且不超过 200 Token；`source.recall` 携带 `collapsed`、`silent`、`count`、`usedTokens` 与线索摘要供折叠显示。`recallSilent` 只标记静默展示，模型仍收到精简线索；`autoRecall: false` 才关闭召回。
+
+关键词查询与可选的本地嵌入查询共用同一个截止计时器和 abort 控制器；超时后已完成结果照常使用，未完成结果丢弃且迟到回调不写入状态。每个会话按来源持久化连续失败与冷却到插件 SQLite `recall_health` 表，连续 2 次失败冷却 `recallCooldownMs`（默认 30,000 ms），仅跳过故障来源。嵌入地址只接受回环主机；非回环配置直接忽略，不发请求、不回退在线服务。
+
+集成说明：#23 的直接前置 #12（工作区继承）与 #20（本地向量混合）未合入本分支；本分支包含与 #12 兼容的 `autoRecall`/`workspaceOverrides` 开关解析，以及兼容 #20 `card_vectors`/`card_embedding_map` 表结构的查询路径（未安装 `sqlite-vec` 或尚无向量时降级为关键词）。后续合并 #12/#20 时需要协调 `resolveSettings` 与嵌入探测/索引实现。
+真实嵌入探测备注：本机 `embeddinggemma-2-f16` 一次请求约 0.32 s；默认 300 ms 预算下本次探针表现为语义来源超时，但关键词线索照常注入且不迟到；将 `recallTimeoutMs` 调至 1500 ms 后本地嵌入成功并清除该来源失败计数。未安装 `sqlite-vec`，本轮没有执行真实向量相似度召回（属于 #20）；也未修改日常 Station 或 profile。
 ## 整合 origin/main 后的检索复核（当前工作树）
 
 工作树 `DSH-Context-Staging/19-fts-search`，分支 `issue/19-fts-search`。仅在工作树内解析 `README.md`、`index.js`、`test/acceptance.js`、`test/staging.test.js`、`test/EVIDENCE.md` 的合并冲突并补回归；未执行 `git add/commit/push` 或修改 Git 元数据。已自动合并的 `package.json`（保留 `engines.dsh: 0.3.0-rc.1 || 0.3.0-rc.2`）、`cordis.patch.yml`、`client.js`、`test/fixture.js`、清理/额度/Spill 辅助文件与 `origin/main` 一致。隔离 headless profile、夹具和临时 home 均在 `test/` 忽略目录内；未改动日常 Station profile。
@@ -754,3 +784,56 @@ Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过
 | `DSH_INSTALL_DIR=... DSH_NODE_EXECUTABLE=... node test/acceptance.js --native --backfill` | 0 | 复测工件 `.acceptance-ivDQ25/on`。18 次请求；检查点 `[2,4,6,6]`、`maxActiveCards=1`、在线卡片嵌入 6 次、查询嵌入 3 次、离线尝试 18 次；离线卡片压缩 `[44,23,25,23,24,21]` ms、全文查询 23 ms；手动补齐 `completed, requested=2, embedded=2, remaining=0`、最终 `hybrid`、空闲新增请求 0、原始输出未嵌入。 |
 
 本轮推理仍只用本地脚本化环回响应器（仅使用模型名 `summarymodel`，未发起真实推理），嵌入仅经本地代理调用本地 GMD `embeddinggemma-2-f16`，未在线回退、未改日常环境；探针已清理。
+
+## PR #50 整合复核：#23 限时召回接入统一主线（当前工作树）
+
+工作树 `DSH-Context-Staging/23-auto-recall`，分支 `issue/23-auto-recall`。仅在现有 PR #50 工作树解析 `origin/main` 合并冲突并整合功能；未执行 `git add/commit/push` 或修改 Git 元数据，未改动日常 Station/profile。已自动合并的 `cordis.patch.yml`（含 `autoRecall: true`）、`package.json`（含 `sqlite-vec` 可选依赖与 `engines.dsh`）、`client.js`、`test/fixture.js` 与清理/额度/Spill/检索验收脚本保留。`sqlite-vec@0.1.9` 由同级缓存工作树只读复制到本工作树忽略目录 `node_modules/`，仅用于隔离测试。
+
+实现整合：
+- 复用主线 `resolveSettings` 与 `validateSettings`：新增召回默认值/校验（`autoRecall`、`recallTimeoutMs` 300、`recallMaxResults` 3、`recallTokenBudget` 200、`recallMinScore` 0.3、`recallCooldownMs` 30000、`recallFailureThreshold` 2、`recallSilent`），支持全局与 `workspaceOverrides` 逐项覆盖；删除 #23 分支独立的 `resolveRecallEmbedding`、重复 `encodeVector` 与向量表/映射探测。
+- 复用主线 `resolveEmbeddingConfig`（仅本机回环、可选 `sqliteVecPath`）、`fetchEmbedding`、`semanticLookup`、`card_vectors` 本会话/模型预筛、4096 分段 KNN 与空间版本/元数据保护。`fetchEmbedding` 与 `semanticLookup` 增加可选外部 abort 信号与剩余预算，召回错误标记 `failure` 供冷却计数；健康或未配置/维度重建等非服务故障不累计服务失败。
+- 关键词召回复用主线 `card_index`/`card_fts` FTS5 按需同步（`searchIndexSynced`）与索引查询，再按召回词覆盖度评分，不再逐轮扫描全部卡片；当前会话没有已保存快照时直接跳过召回，不发起嵌入请求。
+- 召回状态与失败冷却持久化到插件 SQLite `recall_health`；会话清理同步删除该表行。仅在 `agent/pre-step` 处理新的直接用户消息（`source.kind === 'user'`），跳过短确认、重复消息、工具续步、PTC 步骤与插件注入；同轮去重、跨轮可重召、双预算（最多 3 条、整条提示 ≤200 Token）、[`collapsed: true, silent, count, usedTokens, clues`] 折叠来源；只给卡片线索，不读取/打开官方定位符、不调用回读工具。
+- 关键词与语义来源并行共用 `recallTimeoutMs` 默认 300 ms 计时器与 abort 控制器：部分超时用已完成结果，全部超时或失败跳过，迟到结果不写入；插件卸载或会话状态释放后中止请求且不注入/不写健康行。提示本身不写快照、索引或向量，不改变存储计量。
+- 测试夹具 `preStep` 兼容主线模型选择参数与召回 payload；新增真实 sqlite-vec 语义召回+组合开关回归（全局关不请求嵌入、全局关工作区开且静默、全局开工作区关、压缩关但召回开）与召回中卸载无迟到注入回归。`test/rebuild-acceptance.js` 的向量计数夹具设置 `autoRecall: false`，只统计搜索/补齐/重建嵌入；召回行为由召回验收单独覆盖。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --check index.js && node --check test/staging.test.js && node --check test/rebuild-acceptance.js && node --check test/recall-acceptance.js` | 0 | 语法检查通过；工作树源码/文档冲突标记检查为 0。 |
+| 红轮探针（`test/.probe/recall-red` 副本：禁用语义召回任务；探针已清理）`node --test --test-name-pattern='real sqlite-vec semantic clues' test/.probe/recall-red/test/staging.test.js` | 1 | 新增真实 sqlite-vec 语义用例失败（1 fail / 0 pass）：应注入 1 条语义线索时仅返回原消息（`1 !== 2`）。 |
+| 红轮探针（同一副本：召回受 `settings.enabled` 门控；探针已清理）`node --test --test-name-pattern='follows combined switches' test/.probe/recall-red/test/staging.test.js` | 1 | 组合开关用例失败（1 fail / 0 pass）：压缩关闭但召回开启时未注入语义线索（`1 !== 2`）。 |
+| `npm test` | 0 | 135 项全部通过，0 失败、0 跳过（主线 126 项 + #23 原有召回 7 项 + 新增真实 sqlite-vec 语义/组合开关与卸载无注入 2 项）。覆盖原有 FTS/混合检索/补齐/重建/存储与召回触发、双预算、静默、工作区开关、300 ms 共用预算、部分超时、迟到忽略、冷却及真实 sqlite-vec 语义命中。 |
+| `node test/recall-acceptance.js` | 0 | 工件 `.recall-ZU75ca`。6 个隔离场景：核心 1 条线索 45 Token，短确认与无关消息新增 0；5 卡返回 3 条 88/200 Token；工作区全局关→工作区开、全局开→工作区关、压缩关且召回开通过；全局关闭 0；静默 `silent=true, collapsed=true`；默认 300 ms 下部分超时 440 ms 用关键词线索、无结果 398 ms 跳过、900 ms 迟到未再注入、冷却期间嵌入请求 0 且关键词仍命中。 |
+| `node test/recall-acceptance.js --real`（预检 `GET http://127.0.0.1:54841/v1/models` 列出 `summarymodel` 与 `embeddinggemma-2-f16`，`owned_by=ghostmodeldeck`） | 0 | 工件 `.recall-IuwyFc`。6 个脚本化场景 + 2 个真实本地探测：本地 GMD `summarymodel` HTTP 200，usage prompt 8814 / completion 177 / total 8991，出站带回 1 条线索 45 Token；本地 `embeddinggemma-2-f16` 请求 `http://127.0.0.1:54841/v1/embeddings`，`recall_health` 记录 provider `semantic:embeddinggemma-2-f16:http://127.0.0.1:54841/v1/embeddings`、`failures=0`、`cooldown_until=0`；全程无在线回退。 |
+| `node test/acceptance.js --native --workspace-lifecycle` | 0 | 根工件 `.acceptance-jkdgaQ`。安装与宿主均退出 0；关闭对照 4 请求，工作区开启组 10 请求（停用重开 4、重新开启 2）；`sameSession=true`、`displayDigest=6d9645221045211467b10c3ca7ab8b44ce2cf454f90c4eb42541cd9c70dfdfb8`、停用回读一致、重开不追溯历史输出。 |
+| `node test/acceptance.js --native --hybrid` | 0 | 根工件 `.acceptance-VQQTWO`。四组各 8 次请求、安装/宿主退出 0；在线组 `embeddingInputs=5`、关键词与同义改写均 `hybrid`、`synonymTop=true`、原始输出未嵌入；离线/缺配置/扩展失败分别 `fts` + `unavailable`/`disabled`/`unavailable`。 |
+| `node test/acceptance.js --native --search` | 0 | 工件 `.acceptance-ULCj94/on`。18 次请求；中文关键词、精确 ID、纠正筛选、跨层去重、路径、分页 `[2,1]`、预算 `[415,1000]` 通过。 |
+| `node test/acceptance.js --native --backfill` | 0 | 工件 `.acceptance-oBaEyg/on`。18 次请求；检查点 `[2,4,6,6]`、`maxActiveCards=1`、在线卡片嵌入 6 次、查询嵌入 3 次、离线尝试 18 次、最终 `hybrid`、空闲新增请求 0、原始输出未嵌入。 |
+| `node test/rebuild-acceptance.js` | 0 | 工件 `.acceptance-TqVRLM`。旧空间两会话共 5 条 768 维向量；重启与兼容地址变化仅查询嵌入 `['温度']`、向量/卡片索引/快照不变；切换同维别名重建期间两次 `fts/unavailable` 均返回 4 张卡且证据/卡片可读，最终 `backfill completed, failed=0, remaining=0`、`hybrid/sqlite-vec` 新模型 768 维，旧模型/孤立向量 0、主会话 4、第二会话 0，卡片各嵌入 1 次共 4 次、查询嵌入 3 次、并发上限 1、原始输出未嵌入、宿主配置/历史/工作区未变。 |
+
+缺口与边界：本轮未复跑其他与嵌入计数无关的验收脚本（如 `--phase`、`--auto-stage`、`--merge-cards`、quota/cleanup/spill）；这些路径在本次整合中未改动，且 `npm test` 覆盖对应单元回归。真实推理只通过 `recall-acceptance.js --real` 访问预检后的本地 `127.0.0.1:54841/v1` `gmd/summarymodel`（脚本化响应器仅转发该回环路由），没有在线回退；其他验收均为脚本化环回/本地记录代理嵌入。工作树中合并状态文件仅编辑在工作区，未暂存或提交。
+
+## PR #50 整合复核续：单调截止时间与只读有界自动召回
+
+同一工作树 `DSH-Context-Staging/23-auto-recall`，仅编辑工作区文件，未执行 Git 元数据操作或提交，未改动日常环境。复核修正如下：
+
+- **单调截止时间**：引入 `node:perf_hooks` 的 `performance.now()`，`planRecall` 为关键词和语义来源计算同一个单调截止时间并传入；`collectRecall` 在启动每个来源前检查截止，在来源同步或异步返回时再次检查。同步 SQL/评分阻塞事件循环时，即使 Promise 微任务先于 `setTimeout` 执行，越过截止时间返回的结果也会被标记为超时并立即结束，等待中的来源被 abort；截止前已结算的来源结果保留。`semanticLookup` 的截止时间也改为单调时钟并接受共享 deadline；手动检索的 `embeddingTimeoutMs` 路径保持行为兼容。
+- **自动路径有界候选**：`keywordRecallProvider` 只读查询已有 `card_fts`/`card_index`/`snapshots`，只取评分所需列，`ORDER BY bm25` 并加 `LIMIT ?`；默认 FTS 候选上限 24（随 `recallMaxResults` 在 24–96 间调节）。`semanticLookup` 新增仅自动召回使用的只读路径：复用本会话/模型预筛、空间版本与元数据校验，但 KNN `k` 固定为有界候选上限（默认 16，随 `recallMaxResults` 在 16–64 间调节），不走手动检索超过 4096 时的全量分段补齐，也不使用 `.all` 全量命中后再分段。手动 `context_staging_search` 的深页/分段/模型会话预筛与 `context_staging_backfill` 保持原实现。
+- **不在自动召回内修复或重建**：自动关键词路径不再调用 `syncSearchIndex` 或修复索引，FTS 表缺失/查询错误按关键词来源失败记录并冷却；自动语义路径在空间元数据未就绪、维度不匹配、扩展/查询故障时只记录语义来源失败并冷却，不调用 `syncEmbeddingSpace` 重置、`resetVectorSpace` 或 `triggerBackfill`。无本会话模型向量映射时只读跳过语义查询，不发嵌入请求。`recall-acceptance.js --real` 改用已存储 4 维脚本空间的工作区作为真实探测目标，验证真实 768 维向量只触发语义来源失败（`failures=1, cooldown_until=0`）且空间仍为 4 维、卡片映射未重建（同步更新既有验收断言；原离线/超时/冷却单测先写入本地向量再模拟服务失败）。
+- **测试与文档**：新增 5 项单元回归（同步越界丢弃、截止前部分结果保留、FTS/向量候选上限且无修复重建、关键词源故障冷却不修索引、语义空间不匹配不重置重建），并保留全部原有测试；README 区分 300 ms 来源等待预算与端到端进程时长，并说明自动召回只读有界语义。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --check index.js && node --check test/staging.test.js && node --check test/recall-acceptance.js && node --check test/rebuild-acceptance.js` | 0 | 语法检查通过，冲突标记检查为 0。 |
+| 红轮探针（`test/.probe/recall-deadline-red` 副本移除 `collectRecall` 启动/结算的单调截止检查；已清理）：`node --test --test-name-pattern='discards a synchronous provider return\|keeps a pre-deadline result' test/.probe/recall-deadline-red/test/staging.test.js` | 1 | 2 fail / 0 pass：同步返回越过 25 ms 截止仍被当作成功注入（消息数 2 而非 1）；截止前关键词结果存在时越界的语义线索未被丢弃（`post-deadline semantic clue is discarded` 断言失败）。 |
+| 红轮探针（`test/.probe/recall-bounds-red` 副本让关键词错误静默返回、移除 FTS LIMIT、恢复自动语义维度不匹配时重置与补齐；已清理）：`node --test --test-name-pattern='bounds keyword and vector\|cools down a failing keyword\|semantic space mismatch' test/.probe/recall-bounds-red/test/staging.test.js` | 1 | 3 fail / 0 pass：自动 FTS 查询缺少候选 LIMIT；FTS 表缺失时关键词失败计数为 0（期望 1）；维度不匹配触发卡片重建请求（嵌入请求数 3 而非 2）。 |
+| `npm test` | 0 | 140 项通过，0 失败、0 跳过（主线 126 + 原召回 7 + 上一轮新增 2 + 本轮新增 5）。新增用例覆盖同步阻塞越过单调截止（预算 25 ms/35 ms，同步阻塞 70 ms/85 ms，端到端耗时包含阻塞）、部分结果保留、FTS `LIMIT ?` 参数 24 且行数受限、向量 `k = ?` 参数 16 且行数受限、自动路径无 `DROP/CREATE VIRTUAL/DELETE FROM card_vectors/NOT EXISTS` 修复重建 SQL、关键词故障逐次累计与冷却后跳过、语义空间不匹配不重置 `vector_meta`/`card_embedding_map`。 |
+| `node test/recall-acceptance.js` | 0 | 工件 `.recall-MqklXI`。6 个隔离场景：核心 1 条线索 45 Token，短确认/无关新增 0；5 卡返回 3 条 88/200 Token；全局/工作区开关与压缩关召回开通过；全局关闭 0；静默 `silent=true, collapsed=true`；超时场景外部观测部分等待 376 ms、无结果 382 ms、迟到响应 901 ms、冷却期间嵌入请求 0（这些是宿主端到端观测，不等于 300 ms 来源预算；内部预算与同步越界由单元测试断言）。 |
+| `node test/recall-acceptance.js --real`（预检 `GET http://127.0.0.1:54841/v1/models` 列出 `summarymodel` 与 `embeddinggemma-2-f16`） | 0 | 工件 `.recall-BS6c9x`。6 个脚本化场景 + 2 个真实本地探测：本地 GMD `summarymodel` HTTP 200，usage prompt 8886 / completion 15 / total 8901，recall 1 条 45 Token；本地 `embeddinggemma-2-f16` 请求 `http://127.0.0.1:54841/v1/embeddings` 返回真实 768 维向量，自动召回只读校验发现与脚本 4 维空间不匹配，`recall_health` 记录 `failures=1, cooldown_until=0`，`vector_meta.dims=4` 与卡片映射维度 4 保持不变、`rebuilt=false`；关键词线索正常注入，无在线回退。 |
+| `node test/acceptance.js --native --hybrid` | 0 | 根工件 `.acceptance-8dKic9`。四组各 8 次请求、安装/宿主退出 0；在线组 `embeddingInputs=5`、关键词与同义改写均 `hybrid`、`synonymTop=true`、原始输出未嵌入；离线/缺配置/扩展失败分别 `fts` + `unavailable`/`disabled`/`unavailable`；手动检索深页与预筛回归保持。 |
+| `node test/acceptance.js --native --workspace-lifecycle` | 0 | 根工件 `.acceptance-wka5X0`。关闭对照 4 请求、工作区开启组 10 请求（停用重开 4、重新开启 2）；`sameSession=true`、展示摘要 `6d9645221045211467b10c3ca7ab8b44ce2cf454f90c4eb42541cd9c70dfdfb8`、停用回读一致、重开不追溯历史输出。 |
+| `node test/acceptance.js --native --search` | 0 | 工件 `.acceptance-m3cv40/on`。18 次请求；中文关键词、精确 ID、纠正筛选、跨层去重、路径、分页 `[2,1]`、预算 `[415,1000]` 通过。 |
+| `node test/acceptance.js --native --backfill` | 0 | 工件 `.acceptance-CT3DOl/on`。18 次请求；检查点 `[2,4,6,6]`、`maxActiveCards=1`、在线卡片嵌入 6 次、查询嵌入 3 次、离线尝试 18 次、离线卡片压缩 `[41,27,25,26,24,23]` ms、全文查询 21 ms、最终 `hybrid`、空闲新增请求 0、原始输出未嵌入。 |
+| `node test/rebuild-acceptance.js` | 0 | 工件 `.acceptance-e10NP6`。旧空间两会话共 5 条 768 维向量；重启与兼容地址变化仅查询嵌入 `['温度']`、向量/卡片索引/快照不变；切换同维别名重建期间两次 `fts/unavailable` 均返回 4 张卡且证据/卡片可读，最终 `backfill completed, failed=0, remaining=0`、`hybrid/sqlite-vec` 新模型 768 维，旧模型/孤立向量 0、主会话 4、第二会话 0，卡片各嵌入 1 次共 4 次、查询嵌入 3 次、并发上限 1、原始输出未嵌入、宿主配置/历史/工作区未变。 |
+
+缺口与边界：本轮仍只使用隔离工作树、合成夹具与本地回环路由；真实推理只经 `recall-acceptance.js --real` 转发到预检后的本地 `gmd/summarymodel`，无在线回退。未改动手动检索的全量分段、分页或补齐重建实现，未复跑其余未受影响的验收脚本（quota/cleanup/spill/--phase 等）；Git 合并索引仍未暂存提交。
