@@ -4,7 +4,7 @@ import { createRequire } from 'node:module'
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import test from 'node:test'
-import { apply } from '../index.js'
+import { apply, resolveSettings } from '../index.js'
 
 const installedDsh = process.env.DSH_INSTALL_DIR
 const resolveHost = installedDsh && createRequire(join(installedDsh, 'package.json')).resolve
@@ -83,7 +83,7 @@ function fixture(t, config = {}) {
   }
   sessionMap.set(session.id, session)
   agentMap.set(session.id, agent)
-  const observe = value => listeners.get('session/event')(session, value)
+  const observe = value => listeners.get('session/event')?.(session, value)
   const stage = (args = {}, owner = session) => tools.get('context_staging_stage').execute(
     { conclusion: 'The fixture confirms the expected shape.', ...args },
     { agent: { session: owner }, signal: new AbortController().signal },
@@ -95,11 +95,11 @@ function fixture(t, config = {}) {
     observe(event)
     observe({ seq: 18, type: 'assistant/message', data: { turn: 2, step: 1 } })
   }
-  function reopen(enabled = false) {
+  function reopen(enabled = false, overrides = {}) {
     for (const dispose of disposers.splice(0).reverse()) dispose?.()
     tools.clear()
     listeners.clear()
-    apply(ctx, { ...options, enabled })
+    apply(ctx, { ...options, enabled, ...overrides })
   }
   const phase = args => tools.get('context_staging_phase').execute(args, {
     agent: { session }, signal: new AbortController().signal,
@@ -574,7 +574,14 @@ test('a confirmed correction respects storage pause and missing evidence stays u
   assert.ok(retained[1].text.includes(revised.correctionId))
   await assert.rejects(read(a.id), /original display snapshot is missing/i)
   const bytes = (await storage()).body
-  const missing = await review({ id: a.id, currentSeq, correction })
+  assert.equal((await review({ id: a.id, currentSeq })).status, 'unverified')
+  await assert.rejects(review({ id: a.id, currentSeq, correction }), /Context staging is disabled/i)
+  assert.deepEqual((await storage()).body, bytes)
+  reopen(true)
+  const freshSeq = result(call('fresh'), 'fresh', false, [{ type: 'text', text: 'raw fresh' }])
+  projections.set(freshSeq, changedDisplay)
+  call('fresh-ready')
+  const missing = await review({ id: a.id, currentSeq: freshSeq, correction })
   assert.equal(missing.status, 'unverified')
   assert.match(missing.message, /historical conclusion is unchanged/i)
   assert.deepEqual((await storage()).body, bytes)
@@ -738,6 +745,148 @@ async function projectHostMessages(session, log) {
   hostSession.append(log.map(({ type, data, surfaceOp, sourceEventSeqs }) => [type, data, { surfaceOp, sourceEventSeqs }]))
   return projectToolUpdates(hostSession.deriveMessages()).messages
 }
+
+test('compression and recall independently inherit the workspace settings', () => {
+  const settingsFor = resolveSettings({ enabled: true, autoRecall: false, workspaceOverrides: {
+    '/compression-off': { enabled: false },
+    '/recall-on': { autoRecall: true },
+    '/recall-only': { enabled: false, autoRecall: true },
+  } })
+  const switches = cwd => {
+    const { enabled, autoRecall } = settingsFor({ header: { cwd } })
+    return [enabled, autoRecall]
+  }
+  assert.deepEqual(switches(undefined), [true, false])
+  assert.deepEqual(switches('/compression-off'), [false, false])
+  assert.deepEqual(switches('/recall-on'), [true, true])
+  assert.deepEqual(switches('/recall-only'), [false, true])
+})
+
+test('workspace compression can override disabled global compression and inherits the remaining thresholds', async t => {
+  const cwd = '/workspace-selected'
+  const harness = phaseFixture(t, { enabled: false, autoRecall: false, batchMinTokens: 2, batchMaxTokens: 2000,
+    workspaceOverrides: { [cwd]: { enabled: true, batchMaxTokens: 500 } } })
+  harness.session.header = { cwd }
+  const first = batchPhase(harness, 'workspace', 400)
+  const waiting = await first.submit()
+  assert.equal(waiting.status, 'registered')
+  assert.equal(waiting.threshold, 500)
+  const second = batchPhase(harness, 'second', 100)
+  assert.equal((await second.submit()).status, 'committed')
+  const other = { ...harness.session, header: { cwd: '/workspace-selected-other' } }
+  await assert.rejects(harness.stage({}, other), /disabled/i)
+})
+
+test('disabling workspace compression drops queued savings and reopening skips disabled history while saved cards remain readable', async t => {
+  const cwd = '/workspace-selected'
+  const harness = phaseFixture(t, {})
+  const { call, result, phase, preStep, read, reopen, session, stage } = harness
+  session.header = { cwd }
+  const initial = call('archived')
+  const savedSeq = result(initial, 'archived')
+  call('read-archived')
+  const { id } = await stage({ sourceSeq: savedSeq })
+  const expected = await read(id)
+  const pending = batchPhase(harness, 'pending', 1999)
+  assert.equal((await pending.submit()).status, 'registered')
+
+  reopen(true, { autoRecall: true, workspaceOverrides: { [cwd]: { enabled: false, autoRecall: false } } })
+  const disabled = batchPhase(harness, 'disabled', 1999)
+  assert.match((await disabled.submit()).reason, /disabled|no enabled/i)
+  await preStep()
+  assert.deepEqual(await read(id), expected)
+  assert(session.surface.nodes.includes(pending.endSeq))
+  assert(session.surface.nodes.includes(disabled.endSeq))
+
+  reopen(true)
+  const next = batchPhase(harness, 'new', 1)
+  const receipt = await phase({ action: 'submit', conclusion: 'Checked new.', retainSeqs: [],
+    ranges: [pending, disabled, next].map(({ startSeq, endSeq }) => ({ startSeq, endSeq })) })
+  assert.equal(receipt.status, 'registered')
+  assert.equal(receipt.pending.length, 1)
+  assert.equal(receipt.pending[0].endSeq, next.endSeq)
+  assert.equal(receipt.skipped.length, 2)
+  assert.deepEqual(await read(id), expected)
+})
+
+test('a staging write in flight cannot commit after the plugin is disabled', async t => {
+  const harness = phaseFixture(t)
+  const { reopen, session } = harness
+  const pending = batchPhase(harness, 'in-flight', 2000)
+  const readEvents = session.readEvents
+  session.readEvents = async (...range) => {
+    reopen(false)
+    return readEvents(...range)
+  }
+  const receipt = await pending.submit()
+  assert.equal(receipt.status, 'skipped')
+  assert.match(receipt.reason, /disabled/i)
+  assert(session.surface.nodes.includes(pending.endSeq))
+})
+
+test('disabling workspace compression rejects correction writes while explicit review queries and readback remain', async t => {
+  const cwd = '/workspace-review-disabled'
+  const { session, call, result, stage, review, read, readCard, storage, reopen } = phaseFixture(t)
+  session.header = { cwd }
+  const beforeDisplay = [{ type: 'text', text: 'Historical displayed value: 98. '.repeat(40) }]
+  const changedDisplay = [{ type: 'text', text: 'Current displayed value: 103. '.repeat(40) }]
+  const historicalSeq = result(call('historical'), 'historical', false, beforeDisplay)
+  call('stage')
+  const a = await stage({ sourceSeq: historicalSeq, conclusion: 'The value was stable at 98.' })
+  const currentSeq = result(call('current'), 'current', false, changedDisplay)
+  call('ready')
+  assert.equal((await review({ id: a.id, currentSeq })).status, 'changed')
+  const baseline = (await storage()).body
+  const correction = { conclusion: 'The value increased to 103.', change: 'The current reading reports 103.' }
+
+  reopen(true, { workspaceOverrides: { [cwd]: { enabled: false } } })
+  assert.deepEqual(await read(a.id), beforeDisplay)
+  const query = await review({ id: a.id, currentSeq })
+  assert.equal(query.status, 'unverified')
+  assert.match(query.message, /historical conclusion is unchanged/i)
+  await assert.rejects(review({ id: a.id, currentSeq, correction }), /Context staging is disabled/i)
+  assert.deepEqual((await storage()).body, baseline)
+  assert.equal((await readCard(a.id)).length, 1, 'the disabled workspace must not attach a correction hint')
+
+  reopen(true)
+  const freshSeq = result(call('fresh'), 'fresh', false, changedDisplay)
+  call('fresh-ready')
+  const corrected = await review({ id: a.id, currentSeq: freshSeq, correction })
+  assert.equal(corrected.status, 'corrected')
+  assert.equal((await readCard(a.id)).length, 2)
+})
+
+test('an in-flight correction cannot be written after workspace compression is disabled', async t => {
+  const cwd = '/workspace-review-in-flight'
+  const { session, call, result, stage, review, readCard, storage, reopen } = phaseFixture(t)
+  session.header = { cwd }
+  const beforeDisplay = [{ type: 'text', text: 'Historical displayed value: 98. '.repeat(40) }]
+  const changedDisplay = [{ type: 'text', text: 'Current displayed value: 103. '.repeat(40) }]
+  const historicalSeq = result(call('historical'), 'historical', false, beforeDisplay)
+  call('stage')
+  const a = await stage({ sourceSeq: historicalSeq, conclusion: 'The value was stable at 98.' })
+  const currentSeq = result(call('current'), 'current', false, changedDisplay)
+  call('ready')
+  assert.equal((await review({ id: a.id, currentSeq })).status, 'changed')
+  const baseline = (await storage()).body
+  const correction = { conclusion: 'The value increased to 103.', change: 'The current reading reports 103.' }
+  const readEvents = session.readEvents
+  session.readEvents = async (...range) => {
+    reopen(true, { workspaceOverrides: { [cwd]: { enabled: false } } })
+    return readEvents(...range)
+  }
+  await assert.rejects(review({ id: a.id, currentSeq, correction }), /Context staging is disabled/i)
+  assert.deepEqual((await storage()).body, baseline)
+  assert.equal((await readCard(a.id)).length, 1)
+
+  session.readEvents = readEvents
+  reopen(true)
+  const freshSeq = result(call('fresh'), 'fresh', false, changedDisplay)
+  call('fresh-ready')
+  const corrected = await review({ id: a.id, currentSeq: freshSeq, correction })
+  assert.equal(corrected.status, 'corrected')
+  assert.equal((await readCard(a.id)).length, 2)
+})
 
 test('a marked phase stages complete PTC groups as one recoverable card', async t => {
   const { session, append, call, result, log, phase, read, reopen } = phaseFixture(t)

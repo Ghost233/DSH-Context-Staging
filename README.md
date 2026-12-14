@@ -13,7 +13,23 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 1. 正常使用工具。当后续模型步骤已收到这份结果并形成结论时，调用 `context_staging_stage`，传入 `conclusion`。省略 `sourceSeq` 会选当前插件实例观察到的最后一份成功纯文本工具结果。指定 `sourceSeq` 可精确选择某条会话结果事件。
 2. 用返回的 `id` 调用 `context_staging_read`。PTC 中直接 `inspect(await tools.context_staging_read({ id }))` 可沿用宿主原有输出渲染和截断规则。
 
-默认开启，SQLite 写在 `DSH_HOME/storages/context-staging/snapshots.sqlite`。把插件行的 `enabled` 设为 `false` 可停止新替换，保留按 ID 回读。配置覆盖整行 `config` 时，请同时保留 `snapshotPath`。插件从本次启用开始观察新结果，回读按当前会话隔离。已保存内容来自最终工具结果的纯文本块，保留块边界和空白。
+默认开启。SQLite 写在 `DSH_HOME/storages/context-staging/snapshots.sqlite`。压缩用 `enabled` 控制，自动召回用独立的 `autoRecall` 控制。自动召回的执行由后续工单接入。两项都关闭时仍能通过 `context_staging_read` 按 ID 回读当前会话已保存的卡片。已保存内容来自最终工具结果的纯文本块，保留块边界和空白。
+
+通过 DSH profile 的插件配置覆盖设置。`workspaceOverrides` 以工作区的规范绝对路径为键，与会话创建时 DSH 记录的目录精确匹配。未提供的项分别继承全局值。工作区也可覆盖 `autoStage`、`batchRatio`、`batchMinTokens`、`batchMaxTokens` 和 `nativePressureRatio`。
+
+```yaml
+- id: context-staging
+  config:
+    snapshotPath: !!js dshHomePath('storages') + '/context-staging/snapshots.sqlite'
+    enabled: true
+    autoRecall: true
+    workspaceOverrides:
+      /path/to/workspace:
+        enabled: false
+        batchMaxTokens: 4000
+```
+
+DSH 重载插件行后，插件丢弃内存中的待处理阶段、累计收益和起点标记。停用不提交最后一批，重新开启只观察此后新增的内容。插件配置仅控制本插件的行为。
 
 插件先把卡片和恢复依据写入 SQLite，再通过公开的 `Session.append()` 原位替换单个 `tool/result`。原事件与展示投影逐块一致时，保存该会话的原事件序号和内容校验值。投影与原事件不同时，保存实际被替换的文本块。原有 SQLite 快照仍可直接读取。回读使用当前会话内的记录，定点核对原事件和内容校验值。官方 Spill 预览按展示内容恢复，外置全文仍由宿主管理。
 
@@ -136,11 +152,15 @@ const { id, children, skipped } = await tools.context_staging_merge({
 
 复核确认需要纠正旧结论时，用相同的事件号再次调用，加入 `correction: { conclusion, change }`，写下更新后的结论和修改依据。返回的 `correctionId` 可单独回读。旧卡的正文和证据原样返回，并附一条指向最新明确纠正的提示。普通引用和父卡阅读按各自的卡片内容显示。
 
+停用压缩后仍可显式复查和按 ID 回读。确认纠正会写入新卡片，与其他压缩写入一样受用户开关和额度暂停约束，并返回对应的明确原因；手动清理释放展示原文后，复查会返回 `unverified`，不会写入纠正。
+
 ## 验收
 
 ```sh
 npm test
 node test/acceptance.js --native
+node test/acceptance.js --native --workspace-lifecycle
+node test/acceptance.js --native --workspace-lifecycle --real
 node test/acceptance.js --native --snapshot-review
 node test/acceptance.js --native --native-handoff
 node test/acceptance.js --native --native-handoff --real

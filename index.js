@@ -359,8 +359,12 @@ function initializeStorageUsage(connection) {
   }
 }
 
-export function apply(ctx, options = {}) {
-  const { enabled = true, autoStage = true, snapshotPath, batchRatio = 0.05, batchMinTokens = 2000, batchMaxTokens = 8000, nativePressureRatio = 0.8 } = options
+const defaults = { enabled: true, autoRecall: true, autoStage: true, batchRatio: 0.05, batchMinTokens: 2000, batchMaxTokens: 8000, nativePressureRatio: 0.8 }
+
+function validateSettings({ enabled, autoRecall, autoStage, batchRatio, batchMinTokens, batchMaxTokens, nativePressureRatio }) {
+  if ([enabled, autoRecall, autoStage].some(value => typeof value !== 'boolean')) {
+    throw new Error('Context staging switches must be boolean')
+  }
   if (!Number.isFinite(batchRatio) || batchRatio <= 0 || batchRatio > 1 ||
     !Number.isSafeInteger(batchMinTokens) || batchMinTokens < 1 ||
     !Number.isSafeInteger(batchMaxTokens) || batchMaxTokens < batchMinTokens) {
@@ -369,8 +373,34 @@ export function apply(ctx, options = {}) {
   if (!Number.isFinite(nativePressureRatio) || nativePressureRatio <= 0 || nativePressureRatio > 1) {
     throw new Error('Invalid context staging native pressure ratio')
   }
-  const configDefaults = configuredStoragePolicy(options)
-  const sessions = new WeakMap()
+}
+
+export function resolveSettings(config = {}) {
+  const { snapshotPath, workspaceOverrides = {}, ...global } = config
+  const inherited = { ...defaults, ...global }
+  validateSettings(inherited)
+  if (!workspaceOverrides || typeof workspaceOverrides !== 'object' || Array.isArray(workspaceOverrides)) {
+    throw new Error('Configure context staging workspaceOverrides as a map of absolute paths')
+  }
+  const workspaces = new Map()
+  for (const [path, override] of Object.entries(workspaceOverrides)) {
+    if (!isAbsolute(path) || !override || typeof override !== 'object' || Array.isArray(override) ||
+      Object.keys(override).some(key => !Object.hasOwn(defaults, key))) {
+      throw new Error('Invalid context staging workspace override')
+    }
+    const settings = { ...inherited, ...override }
+    validateSettings(settings)
+    workspaces.set(path, settings)
+  }
+  return session => workspaces.get(session?.header?.cwd) ?? inherited
+}
+
+export function apply(ctx, config = {}) {
+  const { snapshotPath } = config
+  const settingsFor = resolveSettings(config)
+  let active = true
+  let sessions = new WeakMap()
+  const configDefaults = configuredStoragePolicy(config)
   const activity = new Map()
   const observedArchives = new Map()
   let archiveTicks = 0
@@ -427,7 +457,11 @@ export function apply(ctx, options = {}) {
     database = connection
     return connection
   }
-  ctx.effect(() => () => database?.close())
+  ctx.effect(() => () => {
+    active = false
+    sessions = new WeakMap()
+    database?.close()
+  })
 
   const isRunning = (agents, sessionId) => agents?.get?.(sessionId)?.status === 'running'
 
@@ -1056,12 +1090,12 @@ export function apply(ctx, options = {}) {
     return { status: 'committed', committed: batch.flatMap(pending => pending.committed), skipped, estimatedSaved }
   }
 
-  if (enabled) ctx.on('agent/pre-step', async ({ agent, signal, modelSelection }, next) => {
+  ctx.on('agent/pre-step', async ({ agent, signal, modelSelection }, next) => {
     // Basic compaction runs its pressure/pruning logic before invoking next().
     const decision = await next()
     const { session } = agent
     const state = sessions.get(session)
-    if (decision.kind !== 'enter' || signal.aborted || !state || state.nativeCompaction) return decision
+    if (!active || decision.kind !== 'enter' || signal.aborted || !state || state.nativeCompaction) return decision
     if (state.nativeCompleted) {
       state.nativeCompleted = false
       try {
@@ -1089,12 +1123,12 @@ export function apply(ctx, options = {}) {
     const seq = session.seq
     try {
       const info = await ctx.get('llm')?.resolveModelInfo(target.provider, target.model, signal)
-      if (!info || signal.aborted || session.seq !== seq || state.nativeCompaction || sessions.get(session) !== state) return decision
+      if (!active || !info || signal.aborted || session.seq !== seq || state.nativeCompaction || sessions.get(session) !== state) return decision
       const threshold = nativeThreshold(config, header, info)
       if (threshold === undefined) return decision
       const { totalTokens, logRevision } = ctx.tokenMeter.measure(session, header)
       if (!Number.isFinite(totalTokens) || totalTokens < 0 || logRevision !== seq) return decision
-      const high = totalTokens >= threshold * nativePressureRatio
+      const high = totalTokens >= threshold * settingsFor(session).nativePressureRatio
       const crossed = high && !state.pressureHigh
       state.pressureHigh = high
       if (crossed && totalTokens < threshold && state.pendingPhases.size) {
@@ -1108,7 +1142,9 @@ export function apply(ctx, options = {}) {
     return decision
   })
 
-  if (enabled) ctx.on('session/event', (session, event) => {
+  ctx.on('session/event', (session, event) => {
+    const { enabled, autoStage } = settingsFor(session)
+    if (!active || !enabled) return
     let state = sessions.get(session)
     if (!state) {
       state = {
@@ -1143,7 +1179,7 @@ export function apply(ctx, options = {}) {
       turn.recorded = undefined
       if (recorded?.length && event.data.reason.kind === 'completed') {
         const { userSeq } = state
-        const current = () => sessions.get(session) === state && state.userSeq === userSeq && state.turn === turn
+        const current = () => active && sessions.get(session) === state && state.userSeq === userSeq && state.turn === turn
         queueMicrotask(async () => {
           for (const phase of recorded) {
             if (!current()) break
@@ -1196,16 +1232,17 @@ export function apply(ctx, options = {}) {
       render: (_args, { id }) => [{ type: 'text', text: `Saved output ${id}.` }],
     },
     async execute({ conclusion, sourceSeq, task, carry = [] }, exec) {
-      if (!enabled) throw new Error('Context staging is disabled')
+      const session = exec.agent?.session
+      if (!active || !settingsFor(session).enabled) throw new Error('Context staging is disabled')
       if (isCompressionPaused()) throw new Error(PAUSED_REASON)
       if (typeof conclusion !== 'string' || !conclusion.trim()) throw new Error('A conclusion is required')
-      const session = exec.agent?.session
       const state = session && sessions.get(session)
       if (state?.nativeCompaction) throw new Error('Native compaction is in progress')
       const seq = sourceSeq ?? state?.latest
       if (!state?.candidates.has(seq) || seq >= state.readSeq) throw new Error('No eligible tool output has been read')
       const [event] = await session.readEvents(seq, seq + 1)
       exec.signal.throwIfAborted()
+      if (!active) throw new Error('Context staging is disabled')
       if (sessions.get(session) !== state) throw new Error('Context staging session state was released')
       if (state.nativeCompaction) throw new Error('Native compaction is in progress')
       if (!state.candidates.has(seq) || event?.seq !== seq || event.type !== 'tool/result' ||
@@ -1307,6 +1344,7 @@ export function apply(ctx, options = {}) {
     for (const range of ordered) {
       const events = observed(range) ? await session.readEvents(range.startSeq, range.endSeq + 1) : undefined
       signal?.throwIfAborted()
+      if (!active) return { status: 'skipped', reason: 'Context staging is disabled' }
       if (sessions.get(session) !== state) return { status: 'skipped', reason: 'Context staging session state was released' }
       if (state.nativeCompaction) return { status: 'skipped', reason: 'Native compaction is in progress' }
       if (!current() || state.userSeq !== userSeq) return { status: 'skipped', reason: 'A user message arrived before submission' }
@@ -1381,6 +1419,7 @@ export function apply(ctx, options = {}) {
     for (const { seq } of saved) state.pendingSources.set(seq, candidate)
 
     const { contextWindow } = session.requestContext() ?? {}
+    const { batchRatio, batchMinTokens, batchMaxTokens } = settingsFor(session)
     const threshold = Number.isFinite(contextWindow) && contextWindow > 0
       ? Math.min(batchMaxTokens, Math.max(batchMinTokens, Math.ceil(contextWindow * batchRatio)))
       : undefined
@@ -1443,7 +1482,7 @@ export function apply(ctx, options = {}) {
     async execute(args, { agent, signal }) {
       const session = agent?.session
       const state = session && sessions.get(session)
-      if (!enabled || !state) return { status: 'skipped', reason: 'No enabled session history' }
+      if (!active || !state) return { status: 'skipped', reason: 'No enabled session history' }
       signal.throwIfAborted()
       return submitPhase(session, state, args, { signal })
     },
@@ -1472,7 +1511,7 @@ export function apply(ctx, options = {}) {
     },
     async execute({ action, task, childIds, conclusion, carry = [] }, exec) {
       const session = exec.agent?.session
-      if (!enabled || !session) throw new Error('No enabled staging session')
+      if (!active || !session || !settingsFor(session).enabled) throw new Error('No enabled staging session')
       exec.signal.throwIfAborted()
       const positions = new Map(session.surface.nodes.map((seq, index) => [seq, index]))
       const current = seqs => seqs?.length && seqs.every(seq => positions.has(seq))
@@ -1510,6 +1549,7 @@ export function apply(ctx, options = {}) {
         const nodes = []
         for (const [index, seq] of saved.positions.entries()) {
           const [event] = await session.readEvents(seq, seq + 1)
+          if (!active) throw new Error('Context staging is disabled')
           const message = event && session.deriveEventMessage(event)
           const expected = index === saved.positions.length - 1 ? row.card : archiveLabel(id)
           if (event?.seq !== seq || event.surfaceOp?.op !== 'replace' || message?.content.length !== 1 ||
@@ -1598,6 +1638,7 @@ export function apply(ctx, options = {}) {
     async execute({ id, sourceSeq, currentSeq, correction }, exec) {
       const session = exec.agent?.session
       if (!session) throw new Error('A session is required')
+      if (correction !== undefined && (!active || !settingsFor(session).enabled)) throw new Error('Context staging is disabled')
       const row = db().prepare('SELECT source_seq, content FROM snapshots WHERE session_id = ? AND id = ?').get(session.id, id)
       if (!row) throw new Error('Saved output ID not found in this session')
       const unverified = reason => ({ id, status: 'unverified', message: `${reason} The historical conclusion is unchanged.` })
@@ -1645,12 +1686,13 @@ export function apply(ctx, options = {}) {
       }
       const updated = `${correction.conclusion}\nCorrects ${id} (historical event ${historical.seq}, current event ${currentSeq}).\n${correction.change}\n${difference}`
       const corrected = correctionId => ({ id, status: 'corrected', correctionId, message: `Confirmed correction ${correctionId} for ${id}. ${difference}` })
+      if (!active || !settingsFor(session).enabled) throw new Error('Context staging is disabled')
+      if (isCompressionPaused()) throw new Error(PAUSED_REASON)
       const connection = db()
       const latest = latestCorrection(session, id)
       if (latest?.source_seq === currentSeq && latest.card === cardText(latest.id, updated, [])) {
         return corrected(latest.id)
       }
-      if (isCompressionPaused()) throw new Error(PAUSED_REASON)
       const correctionId = `cs-${randomUUID()}`
       connection.exec('BEGIN IMMEDIATE')
       try {

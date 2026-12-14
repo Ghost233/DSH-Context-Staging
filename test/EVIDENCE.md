@@ -254,6 +254,22 @@
 | `node test/acceptance.js --native --native-handoff` | 0 | `.acceptance-pBseqb`，关闭组 6 次及开启组 9 次请求，单条历史提示及重开回读通过 |
 | `node test/acceptance.js --auto-stage` | 0 | `.acceptance-AxxVUi`，两组各 5 次请求。重开的首个请求为 48,329 → 39,789 消息字节，已确认结论只出现一次，未决范围仍在 |
 
+# Issue #12 工作区继承与停用回读
+
+基准 `ceb06ef`，分支 `issue/12-workspace-inherit`，DSH `0.3.0-rc.1`，外层文件权限为 `workspace-write`。验收复用隔离 headless profile 和合成工具输出。
+
+| 命令 | 退出码 | 结果 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="workspace compression" test/staging.test.js`（实现前） | 1 | 工作区开启仍被全局关闭挡住，工作区停用也未生效。 |
+| `node --check index.js`、`node --check test/acceptance.js`、`npm test` | 0 | 38 项通过，覆盖逐项继承、阈值、重载清零、旧范围跳过、提交中途停用和按 ID 回读。 |
+| `node test/acceptance.js --native --workspace-lifecycle` | 0 | `.acceptance-U8xkp3`。安装与全部 DSH 进程退出 0。关闭对照 4 请求，工作区开启组共 10 请求，其中停用重开 4 请求、重新开启重开 2 请求。 |
+| `node test/acceptance.js --native --native-handoff` | 0 | `.acceptance-o9iuRH`。官方裁剪和摘要后仍可回读，关闭组 6 请求、开启组 9 请求。 |
+| `node test/acceptance.js --batch` | 0 | `.acceptance-B7WfMS`。批量阈值现有回归通过。 |
+| `node test/acceptance.js --auto-stage` | 0 | `.acceptance-4x6CNJ`。自然结束登记和接续回归通过。 |
+| `node test/spill-acceptance.js` | 0 | `.acceptance-nXspf0`。正式 Spill、插件关闭、无预算、无后端、Spill 失败与插件保存失败六组通过。 |
+| `node test/acceptance.js --native --workspace-lifecycle --real` | 1 | 启动时固定环回 `/v1/models` 未确认 `gmd/summarymodel`，在推理前退出。未转发任何模型请求。 |
+
+同一会话在工作区压缩开启时生成卡片，随后以工作区压缩及全局召回均关闭的配置读取同一 ID，展示文本逐字相同，SHA-256 为 `6d9645221045211467b10c3ca7ab8b44ce2cf454f90c4eb42541cd9c70dfdfb8`。重新启用后，在没有新增结果时，提交工具返回没有可用的已读输出。脚本化响应器只固定工具序列并记录宿主实际请求。真实模型验收仍待可验证的本地路由。所有验收作业均已收集，隔离 DSH 子进程均已报告退出。当前沙箱禁止 `/bin/ps`，因此没有独立的系统进程表复核。
 ## Issue #11 旧快照复核与明确纠正
 
 基准 `ceb06ef`，分支 `issue/11-snapshot-compare`。在普通 `workspace-write` 下使用隔离 headless DSH、独立 profile、工作区和存储。脚本化环回响应器固定合成输入和工具调用，记录真实宿主请求。
@@ -392,3 +408,30 @@ Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过
 | `node --check index.js`、`node --check test/acceptance.js`、`node --check test/staging.test.js`、`node --check client.js` | 0 | 语法检查通过 |
 
 本轮隔离验收全部使用脚本化环回响应器与合成夹具，未调用真实推理或嵌入服务，未修改日常环境。合并冲突由工作树文件解决，未操作 Git 元数据。
+
+## PR #39 整合 origin/main 复验（issue #12 工作区继承与复查开关）
+
+在现有 PR #39 工作树解决 `README.md`、`index.js`、`test/EVIDENCE.md`、`test/acceptance.js` 与 `test/staging.test.js` 的合并冲突：保留 #10 去重快照、#11 复核纠正、#15 存储占用、#16 手动清理、#17 跨水位回收、#18 额度暂停，以及 #12 全局与工作区独立继承、停用清零未执行候选、重开不追溯和按 ID 回读。`apply` 的 `resolveSettings` 与快照/配额/设置路由共存，停用与归档继续释放会话状态，压力批量提交同时检查插件是否已卸载。
+
+复查纠正卡写入补上用户开关约束：`context_staging_review` 的只读复核与 `context_staging_read` 在关闭压缩后仍可用；带 `correction` 的写入在停用或工作区覆盖停用时明确返回 `Context staging is disabled`，在途执行在插件停用后也不再写入。额度暂停继续返回暂停原因，手动清理释放展示原文后继续返回 `unverified` 且不写数据。
+
+红轮为临时移除上述两处开关判断的版本，绿轮为最终合并版本。
+
+| 命令或操作 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern='disabling workspace compression rejects\|in-flight correction cannot' test/staging.test.js` 红轮 | 1 | 2 项全部失败：工作区停用时纠正未被拒绝（Missing expected rejection）；在途纠正返回 `database is not open` 而非停用原因 |
+| 同上绿轮 | 0 | 2 项全部通过。工作区停用后同 ID 原文逐字回读、显式复核可用、纠正写入被拒绝且占用与旧卡不变；重新开启后可纠正；在途停用拒绝写入；暂停返回 `/paused/i`，手动清理缺失原文返回 `unverified` |
+| `npm test` | 0 | 62 项全部通过，包含安装态注册、工作区覆盖继承、停用回读、去重、复核纠正、清理与额度暂停回归 |
+| `node test/acceptance.js --native --workspace-lifecycle` | 0 | `.acceptance-70GYcd`。关闭对照 4 请求，工作区开启组 10 请求；停用重开 4 请求、重新开启重开 2 请求，安装与宿主均退出 0；同会话同 ID 回读一致，展示摘要 `6d9645221045211467b10c3ca7ab8b44ce2cf454f90c4eb42541cd9c70dfdfb8`，重开不追溯历史输出 |
+| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-r4Y02b/on`。13 次脚本请求，观测 `unchanged`、`changed`、`corrected`，旧卡回读逐字一致并附纠正提示 |
+| `node test/acceptance.js --batch` | 0 | `.acceptance-6CseZ7`。两组各 6 次请求，比较请求消息字节 58,573 → 41,939 |
+| `node test/acceptance.js --auto-stage` | 0 | `.acceptance-E421Sf`。两组各 5 次请求并成功重开，比较请求消息字节 49,382 → 40,842 |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-AqI2fJ`。`expand` 17 次、`release` 5+10 次脚本请求；超额暂停、暂停期回读、扩额与释放后同进程恢复，通知序列 `paused`/`resumed` 保持 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-vQ41G9`。三段隔离 DSH 分别 12/12/4 次请求；默认 2 GiB、跨线通知、归档回收 255 B、自定义顺序持久化与恢复默认，官方哨兵未变 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-mq2RJ2/on`。31 次请求；未认证 HTTP 401、运行中删除 HTTP 409、释放 67 B 自有快照并保留 567 B 卡片资料，重开核对原文缺失、卡片缺失与宿主历史保留 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-risX60/on`。13 次请求，两条 7,340 B 同源原事件分别回读，第二卡文件增量 0 B，两次跨会话拒绝 |
+| `node test/spill-acceptance.js` | 0 | `.acceptance-rT4Qj7`。六组隔离安装与宿主均退出 0，官方 Spill 与插件回读共存路径保持 |
+| `node test/acceptance.js --native --native-handoff` | 0 | `.acceptance-26Hknj`。关闭组 6 请求、开启组 9 请求并成功重开，官方裁剪/摘要后回读保持 |
+| `node --check index.js`、`node --check client.js`、`node --check test/acceptance.js`、`node --check test/staging.test.js` | 0 | 语法检查通过 |
+
+本轮隔离回归全部使用脚本化环回响应器与合成夹具，未调用真实推理或嵌入服务，未修改日常环境。真实模型对照本轮未重跑；关闭压缩后的纠正写入与显式查询/回读由公开工具入口与隔离 SQLite 夹具核对。合并冲突仅通过工作树文件解决，未操作 Git 元数据、未提交推送。
