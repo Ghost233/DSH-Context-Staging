@@ -620,3 +620,53 @@ Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过
 | `node --check index.js` | 0 | 语法通过。 |
 
 以上隔离 DSH 证据均为本地脚本化环回响应器；未重试失败的本地 `--real` 轮。
+
+## 整合 origin/main 后的混合检索复核（#20 工作树）
+
+工作树 `DSH-Context-Staging/20-hybrid-search`，分支 `issue/20-hybrid-search`。仅在现有 PR #47 工作树解析 `.gitignore`、`README.md`、`index.js`、`package.json`、`test/EVIDENCE.md`、`test/acceptance.js`、`test/staging.test.js` 冲突并补回归；未执行 `git add/commit/push` 或修改 Git 元数据。已自动合并的 `client.js`、`cordis.patch.yml`、`test/fixture.js`、清理/额度/Spill 辅助文件保持主线内容；保留双方测试与 `engines.dsh: 0.3.0-rc.1 || 0.3.0-rc.2`。所有运行都在工作树内隔离 headless profile、独立 home/工作区和合成夹具中完成，未改动日常 Station。
+
+实现沿用主线按需检索、旧卡未知时间、首项预算防卡页与 #15–18 增量存储计量/回收，将 #20 本地向量接入：
+
+- 仅新增卡片通过 `save` 的 `indexRecord(..., { embed: true })` 请求本地回环嵌入；旧卡重建/回填不嵌入，只发送 `task + conclusion + carry` 精简文本，不发送原始输出、保留片段、历史快照或外置引用，不解析外置文件。查询向量只发送当前查询文本。
+- 仍只接受回环 HTTP(S) 基址，拒绝重定向/凭据/非本地地址；缺少配置为 `disabled`，扩展加载失败、服务离线、超时或返回错误为 `unavailable` 并保留纯全文（索引损坏时降级扫描），不自动启动模型、不读取外部记忆库、不回退在线。
+- `sqlite-vec` 实际加载并创建 `card_vectors`；`card_embedding_map` 记录卡片 rowid、会话、模型、维度和精简文本摘要。`storage_usage.vector_bytes` 由 `card_embedding_map` 触发器增量维护，旧库迁移回填；占用报表/总额、额度回收和删除路径都计入 `vectorBytes`。
+- 删除卡片/会话、归档卡片回收、索引孤立行修复与重建同步删除 `card_embedding_map` 和 `card_vectors` 对应行，并取消该卡片/会话的待处理嵌入等待。延迟返回的嵌入在写入前（事务外与 `BEGIN IMMEDIATE` 内）核对 `card_index` 行仍存在且精简文本摘要一致，因此不会复活已删除/归档清理的卡片或给重建后不同文本的卡片写旧向量。
+- 仅新建路径排队嵌入；中断/取消后的重试命中既有卡片提前返回，不重复调用嵌入也不重复增加 `vector_bytes`。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `npm test` | 0 | 104 项全部通过（合并后双方原有 100 项 + 新增 4 项向量整合回归）。含 sqlite-vec v0.1.9 实际加载与原始连接 `vec_version()`/`card_vectors` 校验、同义改写仅语义命中、RRF 融合、会话隔离、缺配置/扩展失败/离线/HTTP 503/超时回退 `fts`、慢嵌入不阻塞暂存、仅新增精简文本嵌入且旧卡不补齐、阶段卡事务嵌入、`vectorBytes` 增量计量与总额、删卡清理、归档仅释放证据保留向量、归档卡片回收释放向量、延迟返回不复活已删卡片、取消重试单次嵌入、旧卡未知时间、首项超预算、额度暂停可读、索引按需读取回归。 |
+| 红轮探针：`node --test --test-name-pattern='vector bytes are metered\|archived evidence release keeps vectors\|delayed embedding response\|canceled retry of a saved card' test/.probe/merge-red/test/staging.test.js` | 1 | 在忽略目录探针副本中分别屏蔽向量占用读取、删除向量行清理与延迟写入卡片存在/摘要校验后，新增 4 项整合用例为 3 fail / 1 pass（计量、删除/归档回收、延迟返回三组失败；重试去重用例保持通过并作为回归守卫）。 |
+| 同一定向用例在当前源码 | 0 | 4 pass / 0 fail；`npm test` 中同四项通过。 |
+| `node test/acceptance.js --native --hybrid` | 0 | 最终源码复跑 `.acceptance-BSwhAs`（早先同参数运行 `.acceptance-lVpHBc` 结果一致）。四组各 8 次脚本化宿主请求，安装/宿主退出均 0。本地 GMD 模型清单与 `embeddinggemma-2-f16` 路由探针返回 768 个有限值；本地记录代理仅转发到该回环路由。`on` 组关键词与同义改写均为 `hybrid`、`vector.status=used`、`backend=sqlite-vec`、`model=embeddinggemma-2-f16`、`dimensions=768`，同义改写首位命中温度卡；嵌入输入恰好 5 条（两张新增卡片精简文本 + 三个查询），原始夹具输出/隐藏标记未出现在嵌入请求。`hybrid-offline` 返回 `fts`/`unavailable`（`embedding service unavailable`）、`hybrid-missing-config` 返回 `fts`/`disabled`（`embedding service is not configured`）、`hybrid-extension-failure` 返回 `fts`/`unavailable`（`sqlite-vec extension unavailable`），三组均保留关键词命中且同义无全文命中时返回 0 条；缺少配置与扩展失败组未向代理发请求。 |
+| `node test/acceptance.js --native --search` | 0 | 最终源码复跑 `.acceptance-EvVfzK`（早先同参数运行 `.acceptance-jsNXrG` 结果一致）。18 次脚本化宿主请求，安装/宿主退出 0；中文关键词、精确 ID、纠正筛选、跨层去重、父到子路径、分页 `[2,1]` 通过，温度回执 `415/1000` Token（新增 `vector` 标注在未配置嵌入时为 `disabled`，检索行为不变）。 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-c2nS5f`。31 次请求，401/409、释放 67 B 快照并保留 567 B 卡片资料、重开缺失提示且宿主历史保留通过。 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-8Vtv8Q`。三段隔离宿主 12/12/4 次请求均退出 0；默认 2 GiB、水位通知去重、运行中保护、归档自动回收 `freedBytes=499`、自定义顺序持久化与恢复默认、官方哨兵不变通过。 |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-YsWSsO`。`expand` 17 次、`release` 5+10 次脚本请求均退出 0；超额暂停、只读回读、扩额与释放（`releasedBytes=514` 含索引字节）后同进程恢复，通知序列保持。 |
+| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-lMBECZ`。13 次请求，`unchanged`/`changed`/`corrected`、历史逐字回读与纠正提示通过。 |
+| `node test/acceptance.js --native` | 0 | `.acceptance-5q3iKe`。关闭/开启/保存失败三组各 4 次请求，安装与宿主均退出 0。 |
+| 语法检查：`node --check index.js`、`node --check test/staging.test.js`、`node --check test/acceptance.js` | 0 | 全部语法通过。 |
+
+本轮真实推理请求仍只用脚本化本地环回响应器，嵌入只调用本机 `127.0.0.1:54841/v1` 的 `embeddinggemma-2-f16`（经本地记录代理）；未运行 `--real` 真实推理，未调用其他嵌入服务或在线回退，未改动日常环境。以上失败项与通过项均来自实际运行输出；验收结束后无残留测试服务进程。
+
+## 两处整合缺口修正（#20 续）
+
+仍只编辑工作树文件，未操作 Git 元数据。针对复核指出的两处缺口：
+
+- 语义查询：`semanticLookup` 不再对全库 `card_embedding_map` 计数作为 k，也不在 SQL 结果上再逐条 `hitQuery.get` 取卡。新的单条连接查询在 `card_vectors` 的 `embedding MATCH ? AND k = ?` 上直接加 `rowid IN (SELECT card_rowid FROM card_embedding_map WHERE session_id = ? AND model = ?)` 预筛本会话模型，并在同一查询中 JOIN `card_embedding_map`、`card_index`、`snapshots` 返回完整命中行（含 `semantic_distance`），同时在 `card_embedding_map(session_id, model)` 建索引。k 固定用 sqlite-vec 上限 4096 而不是全库数量；命中恰好 4096 且本会话模型映射超过 4096 时，按本会话 rowid 分段（范围条件下推到 rowid IN 子查询内）逐段 KNN 后合并按距离与 ID 排序，避免超过 sqlite-vec k 上限或截断深层页/筛选结果。RRF 融合、分页、标签/来源/任务/类型等筛选仍在完整候选排序上进行，不静默丢弃候选。
+- 向量写入水位检查：`storeCardEmbedding` 仅在事务内复核卡片仍存在且摘要一致并 `COMMIT` 成功后返回 `true`；`queueEmbedding` 仅在该有效写入返回后调用 `runStorageCheck()`。因此卡片被删除/归档或插件卸载后的迟到响应返回 `false` 不触发检查也不复活，单靠向量字节跨过提醒/回收/软上限时会在本次提交后立即预警、回收或暂停。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| 红轮探针（忽略目录 `.probe/gap-red`，移除 KNN 的 rowid IN 预筛并去掉有效向量写入后的 `runStorageCheck`）：`node --test --test-name-pattern='prefilters session vectors\\|preserves semantic ranking\\|vector-only write crossing' test/.probe/gap-red/test/staging.test.js` | 1 | 4 项中 3 fail / 1 pass：其它会话 4096 个更近向量淹没当前会话卡片（查询无预筛且被全库候选遮挡）失败；警告/暂停与归档回收两组只写向量无检查失败；分页/筛选守卫通过。 |
+| 绿轮：同一定向 `--test-name-pattern` 对当前 `test/staging.test.js` | 0 | 4 pass / 0 fail：预筛 + 单条连接查询 SQL 探针（`card_vectors` KNN 查询恰好 1 条、含 rowid IN 本会话模型、无 `card_embedding_map` COUNT(*)、无逐卡 point lookup），4096 其它会话近邻 + 当前会话卡片仍 `hybrid` 且 `vector.matches=1`；7 张卡片同义排序跨 3 页无重复无缺失，任务/类型筛选与筛选后翻页结果正确；纯向量写入跨阈值产生 `warning-low`/`warning-high`/`reclaim`/`paused` 且后续写卡被拒；纯向量写入跨回收水位仅凭该写入使归档卡被 `archived-cards` 回收并释放其向量。 |
+| SQL 探针：本会话 4100 条向量超过 sqlite-vec k 上限 | 0 | 4097+4 分段 KNN 后合并得到 4100 条唯一卡片，按距离升序首条 `c0001`、末条 `c4100`（约 10 ms）；同时验证直接外层 `rowid BETWEEN` 与 rowid IN 并用在 sqlite-vec 0.1.9 会返回空，改用子查询内范围条件后结果完整。 |
+| `npm test` | 0 | 108 项全部通过（原 104 项 + 新增 4 项定向回归），0 失败。 |
+| `node test/acceptance.js --native --hybrid` | 0 | `.acceptance-RpMfhX`。四组各 8 次脚本化宿主请求，安装/宿主退出 0；`on` 组关键词与同义改写均 `hybrid`、`vector.status=used`、`backend=sqlite-vec`、`model=embeddinggemma-2-f16`、`dimensions=768`，同义首位命中温度卡，嵌入输入恰好 5 条且原始夹具输出未进入嵌入请求；离线/缺配置/扩展失败三组分别返回 `fts` + `unavailable`/`disabled`/`unavailable` 并保留关键词命中，缺少配置/扩展失败组未发嵌入请求。 |
+| `node test/acceptance.js --native --search` | 0 | `.acceptance-wxelSG`。18 次请求，中文关键词、精确 ID、纠正筛选、跨层去重、路径、分页 `[2,1]`、温度回执 `415/1000` Token 通过。 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-iyiZ48`。31 次请求，401/409、释放 67 B 快照保留 567 B 卡片资料、重开缺失提示与宿主历史保留通过。 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-R2CY4i`。12/12/4 次请求均退出 0；默认策略、水位通知、运行中保护、归档回收 `freedBytes=499`、自定义顺序与恢复默认通过。 |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-fUnPeH`。`expand` 17 次、`release` 5+10 次请求，释放 `releasedBytes=514`；超额暂停、读回、扩额/释放后同进程恢复通过。 |
+| 语法检查：`node --check index.js`、`node --check test/staging.test.js`、`node --check test/acceptance.js` | 0 | 语法通过。 |
+
+以上隔离 DSH 证据仍只用本地脚本化环回推理与本地 GMD `embeddinggemma-2-f16` 记录代理，未在线回退、未改日常环境；临时红轮探针与 SQL 探针脚本已清理。

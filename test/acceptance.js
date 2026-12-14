@@ -16,6 +16,8 @@ const snapshotReview = process.argv.includes('--snapshot-review')
 assert(!snapshotReview || (native && !real), 'Use --native with --snapshot-review for scripted isolated validation')
 const search = process.argv.includes('--search')
 assert(!search || (native && !real), 'Use --native with --search for scripted isolated validation')
+const hybrid = process.argv.includes('--hybrid')
+assert(!hybrid || (native && !real), 'Use --native with --hybrid for scripted isolated validation')
 const nativeHandoff = process.argv.includes('--native-handoff')
 const workspaceLifecycle = process.argv.includes('--workspace-lifecycle')
 assert(!workspaceLifecycle || (native && !nativeHandoff), 'Use --native with --workspace-lifecycle')
@@ -49,6 +51,13 @@ const bundle = resolve(import.meta.dirname, '..')
 const fixturePath = resolve(import.meta.dirname, 'fixture.js')
 const model = 'summarymodel'
 const gateway = 'http://127.0.0.1:54841/v1'
+const embeddingModel = 'embeddinggemma-2-f16'
+const hybridConclusionA = '温度记录确认传感器读数稳定可靠。'
+const hybridConclusionB = '部署流水线在构建阶段成功完成。'
+const hybridTaskA = '传感器温度排查'
+const hybridTaskB = '发布构建记录'
+const hybridCarryA = ['Unverified: long-term drift.']
+const hybridSynonymQuery = '设备发热怎么办'
 const visible = native ? '02e98a7dd4b06f2c' : 'fixture-display-7c643ea1'
 const hidden = 'fixture-uninspected-dc90af03'
 const card = 'Context staging card cs-'
@@ -113,7 +122,7 @@ const phasePrograms = batch ? [
 ]
 const phaseSibling = 'inspect("fixture-paired-sibling");'
 const cancelConclusion = 'The fixture contains temperature records.'
-const prompt = (search ? ['Run the scripted source review test.'] : safeCancel ? [
+const prompt = (search || hybrid ? ['Run the scripted source review test.'] : safeCancel ? [
   `Call staging_fixture exactly once. Then call context_staging_stage ${pruneAfterSnapshot ? 2 : 3} times in separate steps.`,
   `Each staging call must use exactly ${JSON.stringify({ conclusion: cancelConclusion })}. Omit sourceSeq.`,
   'The first two calls may be interrupted. Continue the sequence when you see a fixture message.',
@@ -146,6 +155,21 @@ if (real && !verifyDir) {
   assert(response.ok, `GMD model listing returned ${response.status}`)
   const { data } = await response.json()
   assert(data.some(item => item.id === model && item.owned_by === 'ghostmodeldeck'), 'The local GMD route is unavailable')
+}
+if (hybrid && !verifyDir) {
+  const response = await fetch(`${gateway}/models`, { redirect: 'error', signal: AbortSignal.timeout(5000) })
+  assert(response.ok, `GMD model listing returned ${response.status}`)
+  const { data } = await response.json()
+  const route = data.find(item => item.id === embeddingModel && item.owned_by === 'ghostmodeldeck')
+  assert(route, 'The local GMD embedding model route is unavailable')
+  const probe = await fetch(`${gateway}/embeddings`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: embeddingModel, input: ['route probe'] }), redirect: 'error', signal: AbortSignal.timeout(30000),
+  })
+  assert(probe.ok, `GMD embedding route probe returned ${probe.status}`)
+  const payload = await probe.json()
+  const vector = payload?.data?.[0]?.embedding
+  assert(Array.isArray(vector) && vector.length === 768 && vector.every(Number.isFinite), 'The local GMD embedding route returned no usable vector')
 }
 
 function fakeResponse(response, step, requests, probe, summary, programs, workspaceRun) {
@@ -215,6 +239,19 @@ function fakeResponse(response, step, requests, probe, summary, programs, worksp
       { id: firstId },
     ][step]
   }
+  if (hybrid) {
+    name = ['staging_fixture', 'context_staging_stage', 'staging_fixture', 'context_staging_stage',
+      'context_staging_search', 'context_staging_search', 'context_staging_search'][step]
+    args = [
+      {},
+      { conclusion: hybridConclusionA, task: hybridTaskA, carry: hybridCarryA },
+      {},
+      { conclusion: hybridConclusionB, task: hybridTaskB },
+      { query: '温度' },
+      { query: hybridSynonymQuery },
+      { query: '部署流水线' },
+    ][step]
+  }
   if (workspaceRun === 'disabled') {
     name = ['staging_fixture', 'context_staging_stage', 'context_staging_read'][step]
     args = [{}, { conclusion: 'Attempt to stage while disabled.' }, { id }][step]
@@ -243,14 +280,19 @@ function fakeResponse(response, step, requests, probe, summary, programs, worksp
   response.end(`data: ${chunk([{ index: 0, delta: {}, finish_reason: calls.length ? 'tool_calls' : 'stop' }])}\n\ndata: [DONE]\n\n`)
 }
 
-async function run(group, enabled, failSave = false) {
+async function run(group, enabled, failSave = false, options = {}) {
   if (verifyDir) {
     const load = async name => JSON.parse(await readFile(join(root, group, name), 'utf8'))
     const timing = await load('timing.json').catch(error => { if (error.code !== 'ENOENT') throw error })
-    return { requests: await load('requests.json'), responses: await load('usage.json'), elapsedMs: timing?.elapsedMs }
+    return {
+      requests: await load('requests.json'), responses: await load('usage.json'), elapsedMs: timing?.elapsedMs,
+      embeddingRequests: await load('embedding-requests.json').catch(() => []),
+    }
   }
   const requests = []
   const responses = []
+  const embeddingRequests = []
+  let embeddingServer
   let resumePrograms
   let resumeRequestIndex
   let resumeStarted
@@ -304,6 +346,44 @@ async function run(group, enabled, failSave = false) {
     await mkdir(home, { recursive: true })
     await mkdir(cwd, { recursive: true })
     if (phase) await writeFile(join(cwd, 'phase.txt'), 'fixture-nested-read\n')
+    let embeddingConfig = {}
+    if (hybrid && enabled && !failSave) {
+      const embeddingMode = options.embedding ?? 'local'
+      if (embeddingMode === 'offline') {
+        const closed = createServer()
+        closed.listen(0, '127.0.0.1')
+        await once(closed, 'listening')
+        const closedPort = closed.address().port
+        await new Promise(resolve => closed.close(resolve))
+        embeddingConfig = { embeddingBaseUrl: `http://127.0.0.1:${closedPort}/v1`, embeddingModel, embeddingTimeoutMs: 500 }
+      } else if (embeddingMode !== 'missing') {
+        embeddingServer = createServer(async (request, response) => {
+          try {
+            if (request.method !== 'POST' || request.url !== '/v1/embeddings') { response.writeHead(404).end(); return }
+            const parts = []
+            for await (const part of request) parts.push(part)
+            const raw = Buffer.concat(parts)
+            embeddingRequests.push(JSON.parse(raw.toString('utf8')))
+            const upstream = await fetch(`${gateway}/embeddings`, {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: raw,
+              redirect: 'error', signal: AbortSignal.timeout(30000),
+            })
+            const bytes = Buffer.from(await upstream.arrayBuffer())
+            response.writeHead(upstream.status, { 'Content-Type': upstream.headers.get('content-type') ?? 'application/json' })
+            response.end(bytes)
+          } catch (error) {
+            if (response.headersSent) response.destroy()
+            else response.writeHead(502).end(error.message)
+          }
+        })
+        embeddingServer.listen(0, '127.0.0.1')
+        await once(embeddingServer, 'listening')
+        embeddingConfig = {
+          embeddingBaseUrl: `http://127.0.0.1:${embeddingServer.address().port}/v1`, embeddingModel, embeddingTimeoutMs: 5000,
+          ...(options.sqliteVecPath ? { sqliteVecPath: options.sqliteVecPath } : {}),
+        }
+      }
+    }
     const toolPath = dirname(node)
     const env = {
       PATH: [join(toolPath, 'bin'), toolPath, process.env.PATH ?? '/usr/bin:/bin'].join(delimiter),
@@ -347,11 +427,12 @@ async function run(group, enabled, failSave = false) {
         { insert: [{ id: 'staging-reference-probe', name: resolve(import.meta.dirname, 'reference-probe.js'), config: { history } }] },
         { id: 'tool-result-pruner', config: { thresholdChars: 900, headChars: 400, tailChars: 400 } },
       ] : []),
-      ...(!enabled || failSave || pressureCheck || (phase && !batch) ? [{ id: 'context-staging', config: {
+      ...(!enabled || failSave || pressureCheck || (phase && !batch) || hybrid ? [{ id: 'context-staging', config: {
         enabled: autoStage || enabled, autoStage: !autoStage || enabled,
         snapshotPath: failSave ? home : join(home, 'storages', 'context-staging', 'snapshots.sqlite'),
         ...(phase && !batch ? { batchMinTokens: 1, batchMaxTokens: 1 } : {}),
         ...(pressureCheck ? { batchMinTokens: 8000, batchMaxTokens: 8000 } : {}),
+        ...embeddingConfig,
       } }] : []),
     ]
     const workspacePath = await realpath(cwd)
@@ -492,16 +573,26 @@ async function run(group, enabled, failSave = false) {
     if (resumeCode !== undefined) assert.equal(resumeCode, 0, resumeError)
     if (phase) assert(!stdout.includes('sandbox-unavailable'), 'Built-in PTC could not start its nested sandbox')
     if (enabled && !failSave) await access(join(home, 'storages', 'context-staging', 'snapshots.sqlite'))
-    return { requests, responses, elapsedMs, storageSizes }
+    if (hybrid) await writeFile(join(root, group, 'embedding-requests.json'), JSON.stringify(embeddingRequests, null, 2))
+    return { requests, responses, elapsedMs, storageSizes, embeddingRequests }
   } finally {
+    if (embeddingServer) {
+      embeddingServer.closeAllConnections?.()
+      await new Promise(resolve => embeddingServer.close(resolve))
+    }
     server.closeAllConnections()
     await new Promise(resolve => server.close(resolve))
   }
 }
 
-const off = mergeCards || snapshotReview || dedup || safeCancel || search ? undefined : await run('off', false)
-const on = await run('on', true)
-const failed = !workspaceLifecycle && !snapshotReview && !search && !dedup && !safeCancel && !nativeHandoff && !real && !multiRange && !mergeCards && !autoStage && (native || phase) ? await run('save-failure', true, true) : undefined
+const off = mergeCards || snapshotReview || dedup || safeCancel || search || hybrid ? undefined : await run('off', false)
+const on = await run('on', true, false, hybrid ? { embedding: 'local' } : {})
+const hybridOffline = hybrid ? await run('hybrid-offline', true, false, { embedding: 'offline' }) : undefined
+const hybridMissing = hybrid ? await run('hybrid-missing-config', true, false, { embedding: 'missing' }) : undefined
+const hybridExtensionFailure = hybrid ? await run('hybrid-extension-failure', true, false, {
+  embedding: 'local', sqliteVecPath: join(root, 'missing-sqlite-vec.dylib'),
+}) : undefined
+const failed = !workspaceLifecycle && !snapshotReview && !search && !hybrid && !dedup && !safeCancel && !nativeHandoff && !real && !multiRange && !mergeCards && !autoStage && (native || phase) ? await run('save-failure', true, true) : undefined
 const body = (group, index) => JSON.stringify(group.requests[index].messages)
 function toolMessages(request) { return request.messages.filter(message => message.role === 'tool') }
 function toolCalls(request) { return request.messages.flatMap(message => message.tool_calls ?? []) }
@@ -603,6 +694,77 @@ if (search) {
     search, mode: 'scripted loopback responder', cards: [firstId, secondId, parent.id, corrected],
     chineseKeyword: true, exactId: true, correctionFilter: true, crossLayerDedup: true,
     paths: true, pagination: [unique.total, page2.returned], budgets: [temperature.usedTokens, temperature.tokenBudget],
+  }))
+  process.exit(0)
+}
+if (hybrid) {
+  const groupSeen = (group, step, tool) => resultFor(group.requests[step], tool, call => call.id === `fixture-call-${step - 1}-0`)?.content
+  const cardIds = group => {
+    const firstId = groupSeen(group, 2, 'context_staging_stage').match(/Saved output (cs-[a-f0-9-]+)/)[1]
+    const secondId = groupSeen(group, 4, 'context_staging_stage').match(/Saved output (cs-[a-f0-9-]+)/)[1]
+    assert(firstId && secondId && firstId !== secondId)
+    return [firstId, secondId]
+  }
+  const [firstId, secondId] = cardIds(on)
+  const keyword = JSON.parse(groupSeen(on, 5, 'context_staging_search'))
+  assert.equal(keyword.searchMode, 'hybrid')
+  assert.equal(keyword.vector.status, 'used')
+  assert.equal(keyword.vector.backend, 'sqlite-vec')
+  assert.equal(keyword.vector.model, embeddingModel)
+  assert.equal(keyword.vector.dimensions, 768)
+  assert.equal(keyword.results[0].id, firstId)
+  const synonym = JSON.parse(groupSeen(on, 6, 'context_staging_search'))
+  assert.equal(synonym.searchMode, 'hybrid')
+  assert.equal(synonym.vector.status, 'used')
+  assert.equal(synonym.vector.backend, 'sqlite-vec')
+  assert.equal(synonym.results[0].id, firstId)
+  assert(synonym.results.some(item => item.id === secondId))
+  assert(!JSON.stringify(synonym).includes('fixture-display-7c643ea1'))
+  const deployed = JSON.parse(groupSeen(on, 7, 'context_staging_search'))
+  assert.equal(deployed.searchMode, 'hybrid')
+  assert.equal(deployed.results[0].id, secondId)
+
+  const expectedInputs = [
+    `${hybridTaskA}\n${hybridConclusionA}\n${hybridCarryA[0]}`,
+    `${hybridTaskB}\n${hybridConclusionB}`,
+    '温度', hybridSynonymQuery, '部署流水线',
+  ]
+  const embeddingRequests = on.embeddingRequests ?? []
+  const inputs = embeddingRequests.flatMap(request => Array.isArray(request.input) ? request.input : [request.input])
+  assert.equal(inputs.length, expectedInputs.length)
+  for (const expected of expectedInputs) {
+    assert.equal(inputs.filter(text => text === expected).length, 1, `Unexpected embedding input: ${expected}`)
+  }
+  assert(embeddingRequests.every(request => request.model === embeddingModel))
+  assert(!inputs.some(text => text.includes(visible) || text.includes(hidden) || text.includes('record 0 temperature')))
+
+  const fallbacks = []
+  for (const [group, label, expectedStatus, expectedReason] of [
+    [hybridOffline, 'offline', 'unavailable', /embedding service/i],
+    [hybridMissing, 'missing-config', 'disabled', /not configured/i],
+    [hybridExtensionFailure, 'extension-failure', 'unavailable', /sqlite-vec|extension/i],
+  ]) {
+    const [groupFirstId, groupSecondId] = cardIds(group)
+    const keywordFallback = JSON.parse(groupSeen(group, 5, 'context_staging_search'))
+    assert.equal(keywordFallback.searchMode, 'fts', label)
+    assert.equal(keywordFallback.vector.status, expectedStatus, label)
+    assert.match(keywordFallback.vector.reason, expectedReason, label)
+    assert.equal(keywordFallback.results[0].id, groupFirstId, label)
+    const synonymFallback = JSON.parse(groupSeen(group, 6, 'context_staging_search'))
+    assert.equal(synonymFallback.searchMode, 'fts', label)
+    assert.equal(synonymFallback.vector.status, expectedStatus, label)
+    assert.equal(synonymFallback.results.length, 0, label)
+    const deployFallback = JSON.parse(groupSeen(group, 7, 'context_staging_search'))
+    assert.equal(deployFallback.searchMode, 'fts', label)
+    assert.equal(deployFallback.results[0].id, groupSecondId, label)
+    if (label !== 'offline') assert.equal((group.embeddingRequests ?? []).length, 0, `${label} attempted an embedding request`)
+    fallbacks.push({ label, searchMode: keywordFallback.searchMode, vectorStatus: keywordFallback.vector.status, reason: keywordFallback.vector.reason })
+  }
+  console.log(JSON.stringify({
+    hybrid: true, mode: 'scripted loopback responder + local GMD embedding proxy', embeddingModel, embeddingDimensions: 768,
+    cards: [firstId, secondId], keywordMode: keyword.searchMode, synonymMode: synonym.searchMode,
+    synonymTop: synonym.results[0].id === firstId, embeddingInputs: inputs.length, rawOutputNotEmbedded: true,
+    fallbacks,
   }))
   process.exit(0)
 }

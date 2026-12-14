@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { dirname, isAbsolute } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setImmediate as yieldToHost } from 'node:timers/promises'
@@ -180,7 +181,50 @@ function searchRecord(id, saved, card) {
   const searchText = [task ?? '', conclusion, ...carry, ...retained].join('\n').normalize('NFKC').toLowerCase()
   return {
     kind, source, task, title: clipText(task ?? firstLine, 60), conclusion, carry, refs, corrects, searchText,
+    embeddingText: reducedEmbeddingText(task, conclusion, carry),
   }
+}
+
+const loopbackHosts = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
+const rrfRankOffset = 60
+const sqliteVecMaxK = 4096
+
+function reducedEmbeddingText(task, conclusion, carry = []) {
+  return [task, conclusion, ...(Array.isArray(carry) ? carry : [])]
+    .filter(segment => typeof segment === 'string' && segment.trim())
+    .join('\n')
+}
+
+function resolveEmbeddingConfig({ embeddingBaseUrl, embeddingModel, embeddingTimeoutMs = 2000, sqliteVecPath } = {}) {
+  if (!Number.isFinite(embeddingTimeoutMs) || embeddingTimeoutMs <= 0) {
+    throw new Error('Invalid context staging embedding timeout')
+  }
+  const base = typeof embeddingBaseUrl === 'string' ? embeddingBaseUrl.trim() : ''
+  const model = typeof embeddingModel === 'string' ? embeddingModel.trim() : ''
+  if (!base || !model) {
+    return { enabled: false, reason: 'embedding service is not configured', timeoutMs: embeddingTimeoutMs, sqliteVecPath }
+  }
+  let url
+  try { url = new URL(base) } catch { return { enabled: false, reason: 'invalid embedding service URL', timeoutMs: embeddingTimeoutMs, sqliteVecPath } }
+  if (!['http:', 'https:'].includes(url.protocol) || !loopbackHosts.has(url.hostname.toLowerCase()) ||
+    url.username || url.password || url.search || url.hash) {
+    return { enabled: false, reason: 'embedding service must be a local loopback URL', timeoutMs: embeddingTimeoutMs, sqliteVecPath }
+  }
+  const normalized = url.href.replace(/\/+$/, '')
+  return {
+    enabled: true, model, endpoint: normalized.endsWith('/embeddings') ? normalized : `${normalized}/embeddings`,
+    timeoutMs: embeddingTimeoutMs, sqliteVecPath,
+  }
+}
+
+function encodeVector(values) {
+  return new Uint8Array(Float32Array.from(values).buffer)
+}
+
+function embeddingFailure(reason) {
+  const error = new Error(reason)
+  error.embeddingReason = reason
+  return error
 }
 
 function parseTimeBound(value, label) {
@@ -440,7 +484,14 @@ const indexTextBytes = row => `(octet_length(${row}.id) + octet_length(${row}.ki
   + coalesce(octet_length(${row}.task), 0) + octet_length(${row}.title) + octet_length(${row}.conclusion)
   + octet_length(${row}.carry) + octet_length(${row}.search_text) + octet_length(${row}.tokens)
   + octet_length(${row}.refs) + coalesce(octet_length(${row}.corrects), 0))`
-function createIndexUsageTriggers(connection) {
+const vectorBytesText = row => `(${row}.dims * 4 + octet_length(${row}.card_id) + octet_length(${row}.model)
+  + octet_length(${row}.digest) + 16)`
+function createIndexUsageTriggers(connection, { recreate = false } = {}) {
+  if (recreate) connection.exec(`
+    DROP TRIGGER IF EXISTS card_index_usage_insert;
+    DROP TRIGGER IF EXISTS card_index_usage_delete;
+    DROP TRIGGER IF EXISTS card_index_usage_update;
+  `)
   connection.exec(`
     CREATE TRIGGER IF NOT EXISTS card_index_usage_insert AFTER INSERT ON card_index BEGIN
       INSERT INTO storage_usage (session_id, card_bytes, snapshot_bytes, index_bytes)
@@ -449,11 +500,28 @@ function createIndexUsageTriggers(connection) {
     END;
     CREATE TRIGGER IF NOT EXISTS card_index_usage_delete AFTER DELETE ON card_index BEGIN
       UPDATE storage_usage SET index_bytes = index_bytes - (${indexTextBytes('OLD')}) WHERE session_id = OLD.session_id;
-      DELETE FROM storage_usage WHERE session_id = OLD.session_id AND card_bytes = 0 AND snapshot_bytes = 0 AND index_bytes = 0;
+      DELETE FROM storage_usage WHERE session_id = OLD.session_id AND card_bytes = 0 AND snapshot_bytes = 0 AND index_bytes = 0 AND vector_bytes = 0;
     END;
     CREATE TRIGGER IF NOT EXISTS card_index_usage_update AFTER UPDATE ON card_index BEGIN
       UPDATE storage_usage SET index_bytes = index_bytes - (${indexTextBytes('OLD')}) + (${indexTextBytes('NEW')}) WHERE session_id = NEW.session_id;
-      DELETE FROM storage_usage WHERE session_id = NEW.session_id AND card_bytes = 0 AND snapshot_bytes = 0 AND index_bytes = 0;
+      DELETE FROM storage_usage WHERE session_id = NEW.session_id AND card_bytes = 0 AND snapshot_bytes = 0 AND index_bytes = 0 AND vector_bytes = 0;
+    END;
+  `)
+}
+function createVectorUsageTriggers(connection) {
+  connection.exec(`
+    CREATE TRIGGER IF NOT EXISTS card_embedding_map_usage_insert AFTER INSERT ON card_embedding_map BEGIN
+      INSERT INTO storage_usage (session_id, card_bytes, snapshot_bytes, index_bytes, vector_bytes)
+      VALUES (NEW.session_id, 0, 0, 0, ${vectorBytesText('NEW')})
+      ON CONFLICT (session_id) DO UPDATE SET vector_bytes = vector_bytes + excluded.vector_bytes;
+    END;
+    CREATE TRIGGER IF NOT EXISTS card_embedding_map_usage_delete AFTER DELETE ON card_embedding_map BEGIN
+      UPDATE storage_usage SET vector_bytes = vector_bytes - (${vectorBytesText('OLD')}) WHERE session_id = OLD.session_id;
+      DELETE FROM storage_usage WHERE session_id = OLD.session_id AND card_bytes = 0 AND snapshot_bytes = 0 AND index_bytes = 0 AND vector_bytes = 0;
+    END;
+    CREATE TRIGGER IF NOT EXISTS card_embedding_map_usage_update AFTER UPDATE ON card_embedding_map BEGIN
+      UPDATE storage_usage SET vector_bytes = vector_bytes - (${vectorBytesText('OLD')}) + (${vectorBytesText('NEW')}) WHERE session_id = NEW.session_id;
+      DELETE FROM storage_usage WHERE session_id = NEW.session_id AND card_bytes = 0 AND snapshot_bytes = 0 AND index_bytes = 0 AND vector_bytes = 0;
     END;
   `)
 }
@@ -461,6 +529,7 @@ function createIndexUsageTriggers(connection) {
 function initializeStorageUsage(connection) {
   const tableExists = () => connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'storage_usage'").get()
   const hasCardIndex = () => connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'card_index'").get()
+  const hasEmbeddingMap = () => connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'card_embedding_map'").get()
 
   const existed = Boolean(tableExists())
   connection.exec('BEGIN IMMEDIATE')
@@ -488,7 +557,8 @@ function initializeStorageUsage(connection) {
       connection.exec(`
         CREATE TABLE storage_usage (
           session_id TEXT PRIMARY KEY, card_bytes INTEGER NOT NULL DEFAULT 0,
-          snapshot_bytes INTEGER NOT NULL DEFAULT 0, index_bytes INTEGER NOT NULL DEFAULT 0
+          snapshot_bytes INTEGER NOT NULL DEFAULT 0, index_bytes INTEGER NOT NULL DEFAULT 0,
+          vector_bytes INTEGER NOT NULL DEFAULT 0
         ) STRICT, WITHOUT ROWID;
       `)
       for (const [table, bytes] of Object.entries(sources)) {
@@ -510,7 +580,7 @@ function initializeStorageUsage(connection) {
           CREATE TRIGGER ${table}_usage_delete AFTER DELETE ON ${table} BEGIN
             UPDATE storage_usage SET card_bytes = card_bytes - (${deleteCard}), snapshot_bytes = snapshot_bytes - (${deleteSnapshot})
             WHERE session_id = OLD.session_id;
-            DELETE FROM storage_usage WHERE session_id = OLD.session_id AND card_bytes = 0 AND snapshot_bytes = 0 AND index_bytes = 0;
+            DELETE FROM storage_usage WHERE session_id = OLD.session_id AND card_bytes = 0 AND snapshot_bytes = 0 AND index_bytes = 0 AND vector_bytes = 0;
           END;
         `)
       }
@@ -524,10 +594,20 @@ function initializeStorageUsage(connection) {
           ), 0)
         `)
       }
+      if (!columns.some(column => column.name === 'vector_bytes')) {
+        connection.exec('ALTER TABLE storage_usage ADD COLUMN vector_bytes INTEGER NOT NULL DEFAULT 0')
+        if (hasEmbeddingMap()) connection.exec(`
+          UPDATE storage_usage SET vector_bytes = coalesce((
+            SELECT sum(${vectorBytesText('card_embedding_map')}) FROM card_embedding_map
+            WHERE card_embedding_map.session_id = storage_usage.session_id
+          ), 0)
+        `)
+      }
     }
     // The FTS5 virtual table cannot own triggers. Its token payload is kept in
     // card_index.tokens and metered with the index row through these triggers.
-    if (hasCardIndex()) createIndexUsageTriggers(connection)
+    if (hasCardIndex()) createIndexUsageTriggers(connection, { recreate: true })
+    if (hasEmbeddingMap()) createVectorUsageTriggers(connection)
     connection.exec('COMMIT')
   } catch (error) {
     connection.exec('ROLLBACK')
@@ -577,6 +657,10 @@ export function resolveSettings(config = {}) {
 export function apply(ctx, config = {}) {
   const { snapshotPath } = config
   const settingsFor = resolveSettings(config)
+  const embedding = resolveEmbeddingConfig({
+    embeddingBaseUrl: config.embeddingBaseUrl, embeddingModel: config.embeddingModel,
+    embeddingTimeoutMs: config.embeddingTimeoutMs, sqliteVecPath: config.sqliteVecPath,
+  })
   let active = true
   let sessions = new WeakMap()
   const recoveries = new WeakMap()
@@ -586,6 +670,11 @@ export function apply(ctx, config = {}) {
   let archiveTicks = 0
   let checkingStorage = false
   let database
+  let disposed = false
+  let vectorReady = false
+  let vectorLoadError
+  const pendingEmbeddings = new Map()
+  const activeEmbeddingRequests = new Set()
   const searchIndexSynced = new Set()
   const cardIndexSql = `CREATE TABLE IF NOT EXISTS card_index (
     session_id TEXT NOT NULL, id TEXT NOT NULL, created_at INTEGER,
@@ -596,22 +685,49 @@ export function apply(ctx, config = {}) {
   ) STRICT;`
   function ensureSearchSchema(connection) {
     const existingIndexTable = connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'card_index'").get()
+    const clearVectorIndex = () => {
+      try { connection.prepare('DELETE FROM card_embedding_map').run() } catch (error) {
+        ctx.logger?.warn('Context staging vector map cleanup failed', error)
+      }
+      try {
+        if (connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'card_vectors'").get()) {
+          if (ensureVectorExtension(connection)) connection.exec('DELETE FROM card_vectors')
+        }
+      } catch (error) {
+        ctx.logger?.warn('Context staging stale vector table could not be cleared', error)
+      }
+    }
     const resetIndexMeter = () => {
-      if (connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'storage_usage'").get() &&
-        connection.prepare('PRAGMA table_info(storage_usage)').all().some(column => column.name === 'index_bytes')) {
-        connection.exec('UPDATE storage_usage SET index_bytes = 0')
+      if (connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'storage_usage'").get()) {
+        const usageColumns = connection.prepare('PRAGMA table_info(storage_usage)').all()
+        if (usageColumns.some(column => column.name === 'index_bytes')) {
+          const assignments = ['index_bytes = 0']
+          if (usageColumns.some(column => column.name === 'vector_bytes')) assignments.push('vector_bytes = 0')
+          connection.exec(`UPDATE storage_usage SET ${assignments.join(', ')}`)
+        }
       }
     }
     const restoreIndexMeter = () => {
-      if (connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'storage_usage'").get() &&
-        connection.prepare('PRAGMA table_info(storage_usage)').all().some(column => column.name === 'index_bytes')) {
+      const usageColumns = connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'storage_usage'").get()
+        ? connection.prepare('PRAGMA table_info(storage_usage)').all() : []
+      if (usageColumns.some(column => column.name === 'index_bytes') &&
+        usageColumns.some(column => column.name === 'vector_bytes')) {
         createIndexUsageTriggers(connection)
       }
     }
     connection.exec(cardIndexSql)
+    connection.exec(`
+      CREATE TABLE IF NOT EXISTS card_embedding_map (
+        card_rowid INTEGER PRIMARY KEY, session_id TEXT NOT NULL, card_id TEXT NOT NULL,
+        model TEXT NOT NULL, dims INTEGER NOT NULL, digest TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS vector_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+      CREATE INDEX IF NOT EXISTS card_embedding_map_scope ON card_embedding_map (session_id, model);
+    `)
     if (!existingIndexTable) {
       searchIndexSynced.clear()
       // A table dropped outside the plugin bypasses DELETE triggers.
+      clearVectorIndex()
       resetIndexMeter()
       restoreIndexMeter()
     }
@@ -624,6 +740,7 @@ export function apply(ctx, config = {}) {
     if (!compatible) {
       // Derived search metadata from an older schema is rebuilt from saved cards.
       connection.exec('DROP TABLE IF EXISTS card_index')
+      clearVectorIndex()
       resetIndexMeter()
       try { connection.exec('DROP TABLE IF EXISTS card_fts') } catch (error) {
         ctx.logger?.warn('Context staging stale full-text index could not be removed', error)
@@ -639,7 +756,7 @@ export function apply(ctx, config = {}) {
       ctx.logger?.warn('Context staging full-text index unavailable', error)
     }
   }
-  function indexRecord(connection, sessionId, id, seq, saved, card, createdAt = null) {
+  function indexRecord(connection, sessionId, id, seq, saved, card, createdAt = null, { embed = false } = {}) {
     const record = searchRecord(id, saved, card)
     const tokens = searchTokens(record.searchText)
     const values = [createdAt ?? null, record.kind, record.source, seq, record.task, record.title, record.conclusion,
@@ -665,6 +782,216 @@ export function apply(ctx, config = {}) {
     } catch (error) {
       ctx.logger?.warn('Context staging full-text index update failed', error)
       searchIndexSynced.delete(sessionId)
+    }
+    if (embed) queueEmbedding(connection, sessionId, rowid, id, record)
+  }
+  function ensureVectorExtension(connection) {
+    if (vectorReady) return true
+    if (vectorLoadError) return false
+    try {
+      let extensionPath = embedding.sqliteVecPath
+      if (typeof extensionPath !== 'string' || !extensionPath) {
+        const require = createRequire(import.meta.url)
+        extensionPath = require('sqlite-vec').getLoadablePath()
+      }
+      connection.loadExtension(extensionPath)
+      connection.prepare('SELECT vec_version() AS version').get()
+      vectorReady = true
+      return true
+    } catch (error) {
+      vectorLoadError = 'sqlite-vec extension unavailable'
+      ctx.logger?.warn('Context staging sqlite-vec extension unavailable; using full-text search', error)
+      return false
+    }
+  }
+  function ensureVector(connection) {
+    if (!embedding.enabled) return false
+    return ensureVectorExtension(connection)
+  }
+  async function fetchEmbedding(text, timeoutMs) {
+    const controller = new AbortController()
+    activeEmbeddingRequests.add(controller)
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    try {
+      const response = await fetch(embedding.endpoint, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: embedding.model, input: [text] }),
+        redirect: 'error', signal: controller.signal,
+      })
+      if (!response.ok) throw embeddingFailure(`embedding service returned HTTP ${response.status}`)
+      let payload
+      try { payload = await response.json() } catch { throw embeddingFailure('invalid embedding response') }
+      const vector = payload?.data?.[0]?.embedding
+      if (!Array.isArray(vector) || !vector.length || !vector.every(value => typeof value === 'number' && Number.isFinite(value))) {
+        throw embeddingFailure('invalid embedding response')
+      }
+      return vector
+    } catch (error) {
+      if (error?.embeddingReason) throw error
+      if (controller.signal.aborted) throw embeddingFailure(disposed ? 'embedding request cancelled' : 'embedding service timeout')
+      throw embeddingFailure('embedding service unavailable')
+    } finally {
+      clearTimeout(timer)
+      activeEmbeddingRequests.delete(controller)
+    }
+  }
+  function ensureVectorTable(connection, dims) {
+    const existing = connection.prepare("SELECT value FROM vector_meta WHERE key = 'dims'").get()
+    if (existing) {
+      const stored = Number(existing.value)
+      if (stored !== dims) throw new Error('Embedding dimensions do not match stored card vectors')
+      const table = connection.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'card_vectors'").get()
+      if (!table) connection.exec(`CREATE VIRTUAL TABLE card_vectors USING vec0(embedding float[${stored}] distance_metric=cosine)`)
+      return stored
+    }
+    connection.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS card_vectors USING vec0(embedding float[${dims}] distance_metric=cosine)`)
+    connection.prepare("INSERT INTO vector_meta (key, value) VALUES ('dims', ?)").run(String(dims))
+    return dims
+  }
+  const embeddingTextForRow = row => {
+    let carry = []
+    try { carry = JSON.parse(row.carry) } catch { carry = [] }
+    return reducedEmbeddingText(row.task, row.conclusion, carry)
+  }
+  function storeCardEmbedding(connection, entry, vector) {
+    if (disposed) return false
+    const lookup = () => connection.prepare('SELECT task, conclusion, carry FROM card_index WHERE rowid = ? AND session_id = ? AND id = ?')
+      .get(entry.rowid, entry.sessionId, entry.cardId)
+    const current = lookup()
+    if (!current || digest(embeddingTextForRow(current)) !== entry.digest) return false
+    const dims = ensureVectorTable(connection, vector.length)
+    connection.exec('BEGIN IMMEDIATE')
+    try {
+      const still = lookup()
+      if (!still || digest(embeddingTextForRow(still)) !== entry.digest) {
+        connection.exec('ROLLBACK')
+        return false
+      }
+      connection.prepare('DELETE FROM card_vectors WHERE rowid = ?').run(BigInt(entry.rowid))
+      connection.prepare('DELETE FROM card_embedding_map WHERE card_rowid = ?').run(entry.rowid)
+      connection.prepare('INSERT INTO card_vectors (rowid, embedding) VALUES (?, ?)').run(BigInt(entry.rowid), encodeVector(vector))
+      connection.prepare('INSERT INTO card_embedding_map (card_rowid, session_id, card_id, model, dims, digest) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(entry.rowid, entry.sessionId, entry.cardId, embedding.model, dims, entry.digest)
+      connection.exec('COMMIT')
+      return true
+    } catch (error) {
+      try { connection.exec('ROLLBACK') } catch {}
+      throw error
+    }
+  }
+  function cancelPendingEmbeddings(sessionId, cardId) {
+    for (const [key, item] of pendingEmbeddings) {
+      if (item.sessionId === sessionId && (cardId === undefined || item.cardId === cardId)) pendingEmbeddings.delete(key)
+    }
+  }
+  function queueEmbedding(connection, sessionId, rowid, cardId, record) {
+    if (!embedding.enabled || disposed) return
+    const text = record.embeddingText
+    if (!text.trim() || !ensureVector(connection)) return
+    const key = `${sessionId}\0${cardId}`
+    const entry = { rowid, sessionId, cardId, digest: digest(text) }
+    const task = (async () => {
+      try {
+        const vector = await fetchEmbedding(text, embedding.timeoutMs)
+        if (disposed || !database) return
+        try { if (storeCardEmbedding(database, entry, vector)) runStorageCheck() } catch (error) {
+          ctx.logger?.warn('Context staging card vector store failed', error)
+        }
+      } catch { /* Card and full-text index remain available when embedding fails. */ }
+    })()
+    pendingEmbeddings.set(key, { sessionId, cardId, promise: task })
+    task.finally(() => { if (pendingEmbeddings.get(key)?.promise === task) pendingEmbeddings.delete(key) })
+  }
+  function semanticVectorRows(connection, sessionId, vector, chunk) {
+    const rangeClause = chunk ? 'AND card_rowid BETWEEN ? AND ?' : ''
+    const sql = `
+      WITH knn AS (
+        SELECT rowid AS card_rowid, distance FROM card_vectors
+        WHERE embedding MATCH ? AND k = ?
+        AND rowid IN (SELECT card_rowid FROM card_embedding_map
+          WHERE session_id = ? AND model = ? ${rangeClause})
+      )
+      SELECT card_index.rowid AS idx_rowid, card_index.*, knn.distance AS semantic_distance
+      FROM knn
+      JOIN card_embedding_map AS map ON map.card_rowid = knn.card_rowid
+      JOIN card_index ON card_index.rowid = map.card_rowid AND card_index.session_id = map.session_id AND card_index.id = map.card_id
+      JOIN snapshots ON snapshots.session_id = card_index.session_id AND snapshots.id = card_index.id
+      WHERE map.session_id = ? AND map.model = ?
+      ORDER BY knn.distance ASC, card_index.id ASC
+    `
+    const statement = connection.prepare(sql)
+    if (chunk) {
+      return statement.all(encodeVector(vector), chunk.rowids.length, sessionId, embedding.model,
+        BigInt(chunk.min), BigInt(chunk.max), sessionId, embedding.model)
+    }
+    return statement.all(encodeVector(vector), sqliteVecMaxK, sessionId, embedding.model, sessionId, embedding.model)
+  }
+  async function semanticLookup(connection, sessionId, query) {
+    if (!embedding.enabled) return { status: 'disabled', reason: embedding.reason }
+    if (!ensureVector(connection)) return { status: 'unavailable', reason: vectorLoadError }
+    const deadline = Date.now() + embedding.timeoutMs
+    const pending = [...pendingEmbeddings.values()].filter(item => item.sessionId === sessionId).map(item => item.promise)
+    if (pending.length) {
+      let timer
+      try {
+        await Promise.race([
+          Promise.allSettled(pending),
+          new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, deadline - Date.now())) }),
+        ])
+      } finally { clearTimeout(timer) }
+    }
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return { status: 'unavailable', reason: 'embedding service timeout' }
+    let vector
+    try { vector = await fetchEmbedding(query, remaining) } catch (error) {
+      return { status: 'unavailable', reason: error.embeddingReason ?? 'embedding service unavailable' }
+    }
+    if (disposed) return { status: 'unavailable', reason: 'context staging is closed' }
+    try {
+      const table = connection.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'card_vectors'").get()
+      if (!table) return { status: 'unavailable', reason: 'no indexed card vectors available' }
+      const stored = connection.prepare("SELECT value FROM vector_meta WHERE key = 'dims'").get()
+      if (!stored || Number(stored.value) !== vector.length) return { status: 'unavailable', reason: 'incompatible embedding dimensions' }
+      let rows = semanticVectorRows(connection, sessionId, vector)
+      if (!rows.length) return { status: 'unavailable', reason: 'no indexed card vectors available' }
+      if (rows.length === sqliteVecMaxK) {
+        const rowids = connection.prepare('SELECT card_rowid FROM card_embedding_map WHERE session_id = ? AND model = ? ORDER BY card_rowid')
+          .all(sessionId, embedding.model).map(row => Number(row.card_rowid))
+        if (rowids.length > sqliteVecMaxK) {
+          const merged = []
+          for (let start = 0; start < rowids.length; start += sqliteVecMaxK) {
+            const slice = rowids.slice(start, start + sqliteVecMaxK)
+            merged.push(...semanticVectorRows(connection, sessionId, vector, { rowids: slice, min: slice[0], max: slice.at(-1) }))
+          }
+          rows = merged.sort((left, right) => left.semantic_distance - right.semantic_distance ||
+            (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
+        }
+      }
+      return { status: 'used', model: embedding.model, dimensions: vector.length, rows }
+    } catch (error) {
+      ctx.logger?.warn('Context staging vector query failed; using full-text search', error)
+      return { status: 'unavailable', reason: 'vector search failed' }
+    }
+  }
+  function deleteVectorRows(connection, filter, args) {
+    let rowids = []
+    try {
+      rowids = connection.prepare(`SELECT card_rowid FROM card_embedding_map WHERE ${filter}`).all(...args).map(row => Number(row.card_rowid))
+    } catch (error) {
+      ctx.logger?.warn('Context staging card vector map cleanup failed', error)
+    }
+    if (rowids.length && ensureVectorExtension(connection)) {
+      try {
+        const remove = connection.prepare('DELETE FROM card_vectors WHERE rowid = ?')
+        for (const rowid of rowids) remove.run(BigInt(rowid))
+      } catch (error) {
+        ctx.logger?.warn('Context staging card vector cleanup failed', error)
+      }
+    }
+    try {
+      connection.prepare(`DELETE FROM card_embedding_map WHERE ${filter}`).run(...args)
+    } catch (error) {
+      ctx.logger?.warn('Context staging card vector map cleanup failed', error)
     }
   }
   function fallbackIndexRows(connection, sessionId) {
@@ -695,6 +1022,7 @@ export function apply(ctx, config = {}) {
         )
       `).all(sessionId)
       for (const row of orphans) {
+        deleteVectorRows(connection, 'card_rowid = ?', [Number(row.rowid)])
         try {
           connection.prepare('DELETE FROM card_fts WHERE rowid = ?').run(Number(row.rowid))
         } catch (error) {
@@ -766,6 +1094,10 @@ export function apply(ctx, config = {}) {
   function deleteSearchRows(connection, sessionId, cardId) {
     const where = cardId === undefined ? 'session_id = ?' : 'session_id = ? AND id = ?'
     const args = cardId === undefined ? [sessionId] : [sessionId, cardId]
+    cancelPendingEmbeddings(sessionId, cardId)
+    const vectorWhere = cardId === undefined ? 'session_id = ?' : 'session_id = ? AND card_id = ?'
+    const vectorArgs = cardId === undefined ? [sessionId] : [sessionId, cardId]
+    deleteVectorRows(connection, vectorWhere, vectorArgs)
     try {
       connection.prepare(`DELETE FROM card_fts WHERE rowid IN (SELECT rowid FROM card_index WHERE ${where})`).run(...args)
     } catch (error) {
@@ -803,7 +1135,7 @@ export function apply(ctx, config = {}) {
       throw new Error('Configure an absolute context staging snapshotPath')
     }
     mkdirSync(dirname(snapshotPath), { recursive: true, mode: 0o700 })
-    const connection = new DatabaseSync(snapshotPath)
+    const connection = new DatabaseSync(snapshotPath, { allowExtension: true })
     try {
       connection.exec(`
         PRAGMA busy_timeout = 5000;
@@ -865,6 +1197,9 @@ export function apply(ctx, config = {}) {
   }
   ctx.effect(() => () => {
     active = false
+    disposed = true
+    for (const controller of activeEmbeddingRequests) controller.abort()
+    pendingEmbeddings.clear()
     sessions = new WeakMap()
     database?.close()
   })
@@ -911,11 +1246,12 @@ export function apply(ctx, config = {}) {
   function storageUsage(agents) {
     if (!database && (!snapshotPath || !existsSync(snapshotPath))) return { totalBytes: 0, sessions: [] }
     const rows = db().prepare(`
-      SELECT session_id AS sessionId, card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes, index_bytes AS indexBytes
-      FROM storage_usage ORDER BY card_bytes + snapshot_bytes + index_bytes DESC, session_id
+      SELECT session_id AS sessionId, card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes,
+        index_bytes AS indexBytes, vector_bytes AS vectorBytes
+      FROM storage_usage ORDER BY card_bytes + snapshot_bytes + index_bytes + vector_bytes DESC, session_id
     `).all()
-    const sessions = rows.map(row => ({ ...row, vectorBytes: 0, ...(isRunning(agents, row.sessionId) && { running: true }) }))
-    return { totalBytes: sessions.reduce((total, row) => total + row.cardBytes + row.snapshotBytes + row.indexBytes, 0), sessions }
+    const sessions = rows.map(row => ({ ...row, ...(isRunning(agents, row.sessionId) && { running: true }) }))
+    return { totalBytes: sessions.reduce((total, row) => total + row.cardBytes + row.snapshotBytes + row.indexBytes + row.vectorBytes, 0), sessions }
   }
 
   function releaseSession(sessionId) {
@@ -971,7 +1307,7 @@ export function apply(ctx, config = {}) {
   }
 
   function usageTotal(connection) {
-    return connection.prepare('SELECT coalesce(sum(card_bytes + snapshot_bytes + index_bytes), 0) AS total FROM storage_usage').get().total
+    return connection.prepare('SELECT coalesce(sum(card_bytes + snapshot_bytes + index_bytes + vector_bytes), 0) AS total FROM storage_usage').get().total
   }
 
   function archivedOrder(connection) {
@@ -1073,13 +1409,14 @@ export function apply(ctx, config = {}) {
   function reclaimStage(connection, kind, { archived, archivedSet, targetBytes, lastUsed, total }) {
     const agents = agentsService()
     const rows = connection.prepare(`
-      SELECT session_id AS sessionId, card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes, index_bytes AS indexBytes
+      SELECT session_id AS sessionId, card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes,
+        index_bytes AS indexBytes, vector_bytes AS vectorBytes
       FROM storage_usage
     `).all()
     const byId = new Map(rows.map(row => [row.sessionId, row]))
     const actions = []
     let remaining = total
-    const bytesOf = row => row ? row.cardBytes + row.snapshotBytes + row.indexBytes : 0
+    const bytesOf = row => row ? row.cardBytes + row.snapshotBytes + row.indexBytes + row.vectorBytes : 0
     const released = (sessionId, freedBytes, beforeSession, afterSession) => {
       if (freedBytes > 0) actions.push({ kind, sessionId, freedBytes, beforeBytes: beforeSession, afterBytes: afterSession })
       remaining -= freedBytes
@@ -1104,7 +1441,8 @@ export function apply(ctx, config = {}) {
           releaseSession(sessionId)
         }
         const afterRow = connection.prepare(`
-          SELECT card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes, index_bytes AS indexBytes FROM storage_usage WHERE session_id = ?
+          SELECT card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes, index_bytes AS indexBytes,
+            vector_bytes AS vectorBytes FROM storage_usage WHERE session_id = ?
         `).get(sessionId)
         const after = bytesOf(afterRow)
         released(sessionId, before - after, before, after)
@@ -1116,14 +1454,16 @@ export function apply(ctx, config = {}) {
       for (const row of candidates) {
         if (remaining <= targetBytes) break
         const current = connection.prepare(`
-          SELECT card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes, index_bytes AS indexBytes FROM storage_usage WHERE session_id = ?
+          SELECT card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes, index_bytes AS indexBytes,
+            vector_bytes AS vectorBytes FROM storage_usage WHERE session_id = ?
         `).get(row.sessionId)
         if (!current || current.snapshotBytes <= 0) continue
         const before = bytesOf(current)
         clearEvidence(connection, row.sessionId)
         connection.prepare('DELETE FROM snapshot_bodies WHERE session_id = ?').run(row.sessionId)
         const afterRow = connection.prepare(`
-          SELECT card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes, index_bytes AS indexBytes FROM storage_usage WHERE session_id = ?
+          SELECT card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes, index_bytes AS indexBytes,
+            vector_bytes AS vectorBytes FROM storage_usage WHERE session_id = ?
         `).get(row.sessionId)
         const after = bytesOf(afterRow)
         released(row.sessionId, before - after, before, after)
@@ -1141,7 +1481,8 @@ export function apply(ctx, config = {}) {
       try {
         const policy = effectiveStoragePolicy(connection)
         const rows = connection.prepare(`
-          SELECT session_id AS sessionId, card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes, index_bytes AS indexBytes FROM storage_usage
+          SELECT session_id AS sessionId, card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes,
+            index_bytes AS indexBytes, vector_bytes AS vectorBytes FROM storage_usage
         `).all()
         const usageIds = new Set(rows.map(row => row.sessionId))
         for (const sessionId of usageIds) {
@@ -1152,7 +1493,7 @@ export function apply(ctx, config = {}) {
         }
         const lastUsed = new Map(connection.prepare('SELECT session_id AS sessionId, last_used AS lastUsed FROM session_meta')
           .all().map(row => [row.sessionId, row.lastUsed]))
-        let total = rows.reduce((sum, row) => sum + row.cardBytes + row.snapshotBytes + row.indexBytes, 0)
+        let total = rows.reduce((sum, row) => sum + row.cardBytes + row.snapshotBytes + row.indexBytes + row.vectorBytes, 0)
         const now = Date.now()
         const previousLevel = Number(readState(connection, 'alertLevel') ?? 0) || 0
         let level = thresholdLevel(total, policy)
@@ -1478,7 +1819,7 @@ export function apply(ctx, config = {}) {
       try {
         connection.exec('SAVEPOINT save_search_index')
         try {
-          indexRecord(connection, session.id, id, seq, record, card, createdAt)
+          indexRecord(connection, session.id, id, seq, record, card, createdAt, { embed: true })
           connection.exec('RELEASE save_search_index')
         } catch (error) {
           connection.exec('ROLLBACK TO save_search_index; RELEASE save_search_index')
@@ -2409,6 +2750,7 @@ export function apply(ctx, config = {}) {
           returned: { type: 'integer' }, hasMore: { type: 'boolean' }, nextOffset: { type: 'integer' },
           tokenBudget: { type: 'integer' }, usedTokens: { type: 'integer' }, truncatedByTokens: { type: 'boolean' },
           searchMode: { type: 'string' },
+          vector: { type: 'object' },
         },
       },
       render: (_args, receipt) => [{ type: 'text', text: JSON.stringify(receipt) }],
@@ -2512,6 +2854,39 @@ export function apply(ctx, config = {}) {
         }
       }
       exec.signal?.throwIfAborted()
+      let vectorReceipt
+      if (indexUsable && isKeywordSearch) {
+        const semantic = await semanticLookup(connection, session.id, trimmedQuery)
+        exec.signal?.throwIfAborted()
+        if (semantic.status === 'used') {
+          const semanticRows = semantic.rows
+          const fused = new Map()
+          const addRank = (row, rank) => {
+            const score = 1 / (rrfRankOffset + rank)
+            const current = fused.get(row.id)
+            if (current) {
+              current.score += score
+              current.order = Math.min(current.order, rank)
+            } else fused.set(row.id, { row, score, order: rank })
+          }
+          rows.forEach((row, index) => addRank(row, index + 1))
+          semanticRows.forEach((row, index) => addRank(row, index + 1))
+          rows = [...fused.values()]
+            .sort((left, right) => right.score - left.score || left.order - right.order)
+            .map(entry => entry.row)
+          searchMode = 'hybrid'
+          vectorReceipt = {
+            status: 'used', backend: 'sqlite-vec', model: semantic.model,
+            dimensions: semantic.dimensions, matches: semanticRows.length,
+          }
+        } else {
+          vectorReceipt = {
+            status: semantic.status,
+            ...(embedding.enabled ? { model: embedding.model } : {}),
+            reason: semantic.reason,
+          }
+        }
+      }
       // Hit rows come from the index query. Ancestors, corrections and children load on demand.
       const metaById = new Map()
       let fallbackAll
@@ -2792,6 +3167,7 @@ export function apply(ctx, config = {}) {
           page, pageSize, total, returned: results.length, hasMore,
           ...(hasMore ? { nextOffset: start + results.length } : {}),
           tokenBudget: maxTokens, usedTokens: 0, truncatedByTokens, searchMode, results,
+          ...(vectorReceipt ? { vector: vectorReceipt } : {}),
         }
         for (let attempt = 0; attempt < 5; attempt++) {
           const used = measure(receipt)

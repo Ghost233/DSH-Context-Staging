@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { createHash } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import test from 'node:test'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
 import { apply, resolveSettings } from '../index.js'
 
 const installedDsh = process.env.DSH_INSTALL_DIR
@@ -3269,4 +3272,686 @@ test('token budget too small for the first result fails explicitly without an un
   const recovered = await search({ query: 'BudgetTokenSearch', pageSize: 5, maxTokens: observation.budget + 5000 })
   assert.deepEqual(recovered.results.map(item => item.id), full.results.map(item => item.id))
   assert.equal(recovered.hasMore, false)
+})
+
+
+async function startEmbeddingServer(t, vectorFor) {
+  const requests = []
+  const server = createServer(async (request, response) => {
+    try {
+      if (request.method !== 'POST' || request.url !== '/v1/embeddings') { response.writeHead(404).end(); return }
+      const parts = []
+      for await (const part of request) parts.push(part)
+      const body = JSON.parse(Buffer.concat(parts).toString())
+      requests.push(body)
+      const inputs = Array.isArray(body.input) ? body.input : [body.input]
+      const data = inputs.map((text, index) => ({ object: 'embedding', index, embedding: vectorFor(text) }))
+      response.writeHead(200, { 'Content-Type': 'application/json' })
+      response.end(JSON.stringify({ object: 'list', model: body.model, data, usage: { prompt_tokens: 1, total_tokens: 1 } }))
+    } catch (error) {
+      response.writeHead(500).end(String(error))
+    }
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => { server.closeAllConnections?.(); server.close() })
+  return { url: `http://127.0.0.1:${server.address().port}/v1`, requests, server }
+}
+
+async function unusedLocalUrl(t) {
+  const server = createServer()
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const port = server.address().port
+  await new Promise(resolve => server.close(resolve))
+  return `http://127.0.0.1:${port}/v1`
+}
+
+test('hybrid search loads sqlite-vec, fuses keyword and semantic ranks, and stays session-scoped', async t => {
+  const vectorFor = text => {
+    if (text === '压力') return [1, 0, 0]
+    if (text.includes('压力')) return [0, 1, 0]
+    if (/温度|发热|热度|冷却|热管理/.test(text)) return [1, 0, 0]
+    return [0, 0, 1]
+  }
+  const embedding = await startEmbeddingServer(t, vectorFor)
+  const { stage, call, result, search, snapshotPath, session } = phaseFixture(t, {
+    batchMinTokens: 1, batchMaxTokens: 1, searchTokenBudget: 10000,
+    embeddingBaseUrl: embedding.url, embeddingModel: 'test-embed', embeddingTimeoutMs: 1000,
+  })
+  async function makeCard(name, fields) {
+    const sourceSeq = result(call(name + '-source'), name + '-source')
+    call(name + '-stage')
+    const receipt = await stage({ sourceSeq, ...fields })
+    return receipt.id
+  }
+  const hot = await makeCard('hot', { conclusion: '温度记录确认传感器稳定。', task: '传感器温度排查', carry: ['Unverified: calibration drift.'] })
+  const pressure = await makeCard('pressure', { conclusion: '压力检查确认管道正常。', task: '管道压力排查' })
+
+  const synonym = await search({ query: '发热' })
+  assert.equal(synonym.searchMode, 'hybrid')
+  assert.equal(synonym.vector.status, 'used')
+  assert.equal(synonym.vector.backend, 'sqlite-vec')
+  assert.equal(synonym.vector.model, 'test-embed')
+  assert.equal(synonym.vector.dimensions, 3)
+  assert.equal(synonym.results[0].id, hot)
+  assert(synonym.results.some(item => item.id === pressure))
+  assert(synonym.usedTokens <= synonym.tokenBudget)
+
+  // Keyword hits only pressure; semantic ranks hot first and pressure second.
+  // RRF puts pressure (present in both lists) ahead of the semantic-only hit.
+  const fused = await search({ query: '压力' })
+  assert.equal(fused.searchMode, 'hybrid')
+  assert.equal(fused.vector.status, 'used')
+  assert.deepEqual(fused.results.map(item => item.id), [pressure, hot])
+
+  const foreign = await search({ query: '发热' }, { ...session, id: 'session-two' })
+  assert.deepEqual(foreign.results, [])
+
+  const raw = new DatabaseSync(snapshotPath, { allowExtension: true })
+  raw.loadExtension(createRequire(import.meta.url)('sqlite-vec').getLoadablePath())
+  assert.match(raw.prepare('SELECT vec_version() AS version').get().version, /^v0\./)
+  assert.equal(raw.prepare('SELECT COUNT(*) AS count FROM card_embedding_map').get().count, 2)
+  assert.equal(raw.prepare('SELECT COUNT(*) AS count FROM card_vectors').get().count, 2)
+  raw.close()
+})
+
+test('missing configuration and extension failures fall back to full-text without embedding requests', async t => {
+  const plain = phaseFixture(t)
+  const plainSeq = plain.result(plain.call('plain-source'), 'plain-source')
+  plain.call('plain-stage')
+  const plainReceipt = await plain.stage({ sourceSeq: plainSeq, conclusion: '缺少配置时的温度记录。', task: '温度排查' })
+  const plainSearch = await plain.search({ query: '温度' })
+  assert.equal(plainSearch.searchMode, 'fts')
+  assert.equal(plainSearch.vector.status, 'disabled')
+  assert.match(plainSearch.vector.reason, /not configured/i)
+  assert.equal(plainSearch.results[0].id, plainReceipt.id)
+
+  const embedding = await startEmbeddingServer(t, () => [1, 0, 0])
+  const broken = phaseFixture(t, {
+    batchMinTokens: 1, batchMaxTokens: 1,
+    embeddingBaseUrl: embedding.url, embeddingModel: 'test-embed', embeddingTimeoutMs: 1000,
+    sqliteVecPath: join(import.meta.dirname, 'missing-sqlite-vec-extension.dylib'),
+  })
+  const brokenSeq = broken.result(broken.call('broken-source'), 'broken-source')
+  broken.call('broken-stage')
+  const brokenReceipt = await broken.stage({ sourceSeq: brokenSeq, conclusion: '扩展失败时的压力记录。', task: '压力排查' })
+  const brokenSearch = await broken.search({ query: '压力' })
+  assert.equal(brokenSearch.searchMode, 'fts')
+  assert.equal(brokenSearch.vector.status, 'unavailable')
+  assert.match(brokenSearch.vector.reason, /sqlite-vec|extension/i)
+  assert.equal(brokenSearch.results[0].id, brokenReceipt.id)
+  assert.equal(embedding.requests.length, 0)
+})
+
+test('non-local embedding services are rejected and never used', async t => {
+  const { stage, call, result, search } = phaseFixture(t, {
+    batchMinTokens: 1, batchMaxTokens: 1, embeddingTimeoutMs: 1000,
+    embeddingBaseUrl: 'https://api.example.invalid/v1', embeddingModel: 'online-model',
+  })
+  const sourceSeq = result(call('offline-source'), 'offline-source')
+  call('offline-stage')
+  const { id } = await stage({ sourceSeq, conclusion: '仅保留本地全文的温度记录。', task: '本地检索' })
+  const started = performance.now()
+  const receipt = await search({ query: '温度' })
+  assert(performance.now() - started < 1000)
+  assert.equal(receipt.searchMode, 'fts')
+  assert.equal(receipt.vector.status, 'disabled')
+  assert.match(receipt.vector.reason, /local|loopback/i)
+  assert.equal(receipt.results[0].id, id)
+})
+
+test('offline or failing local embedding service keeps full-text search working', async t => {
+  const offlineUrl = await unusedLocalUrl(t)
+  const offline = phaseFixture(t, {
+    batchMinTokens: 1, batchMaxTokens: 1, embeddingTimeoutMs: 1000,
+    embeddingBaseUrl: offlineUrl, embeddingModel: 'test-embed',
+  })
+  const offlineSeq = offline.result(offline.call('offline-source'), 'offline-source')
+  offline.call('offline-stage')
+  const offlineCard = await offline.stage({ sourceSeq: offlineSeq, conclusion: '离线时的管道压力记录。', task: '离线压力' })
+  const offlineSearch = await offline.search({ query: '压力' })
+  assert.equal(offlineSearch.searchMode, 'fts')
+  assert.equal(offlineSearch.vector.status, 'unavailable')
+  assert.match(offlineSearch.vector.reason, /embedding service/i)
+  assert.equal(offlineSearch.results[0].id, offlineCard.id)
+
+  const failingServer = createServer((request, response) => { response.writeHead(503).end('busy') })
+  failingServer.listen(0, '127.0.0.1')
+  await once(failingServer, 'listening')
+  t.after(() => { failingServer.closeAllConnections?.(); failingServer.close() })
+  const failing = phaseFixture(t, {
+    batchMinTokens: 1, batchMaxTokens: 1, embeddingTimeoutMs: 1000,
+    embeddingBaseUrl: `http://127.0.0.1:${failingServer.address().port}/v1`, embeddingModel: 'test-embed',
+  })
+  const failingSeq = failing.result(failing.call('failing-source'), 'failing-source')
+  failing.call('failing-stage')
+  const failingCard = await failing.stage({ sourceSeq: failingSeq, conclusion: '模型返回错误时的温度记录。', task: '模型故障' })
+  const failingSearch = await failing.search({ query: '温度' })
+  assert.equal(failingSearch.searchMode, 'fts')
+  assert.equal(failingSearch.vector.status, 'unavailable')
+  assert.match(failingSearch.vector.reason, /embedding service/i)
+  assert.equal(failingSearch.results[0].id, failingCard.id)
+})
+
+test('slow embedding never blocks staging and times out search to full-text', async t => {
+  const pendingResponses = []
+  const slowServer = createServer((request, response) => { pendingResponses.push(response) })
+  slowServer.listen(0, '127.0.0.1')
+  await once(slowServer, 'listening')
+  t.after(() => { slowServer.closeAllConnections?.(); slowServer.close() })
+  const { stage, call, result, search, read } = phaseFixture(t, {
+    batchMinTokens: 1, batchMaxTokens: 1, embeddingTimeoutMs: 300,
+    embeddingBaseUrl: `http://127.0.0.1:${slowServer.address().port}/v1`, embeddingModel: 'test-embed',
+  })
+  const sourceSeq = result(call('slow-source'), 'slow-source')
+  call('slow-stage')
+  const stagingStarted = performance.now()
+  const { id } = await stage({ sourceSeq, conclusion: '慢请求时的压力记录。', task: '慢请求' })
+  const stagingMs = performance.now() - stagingStarted
+  assert(stagingMs < 150, `staging waited ${stagingMs}ms for embedding`)
+  assert((await read(id)).length > 0)
+  const searchStarted = performance.now()
+  const receipt = await search({ query: '压力' })
+  const searchMs = performance.now() - searchStarted
+  assert(searchMs < 1500, `search took ${searchMs}ms`)
+  assert.equal(receipt.searchMode, 'fts')
+  assert.equal(receipt.vector.status, 'unavailable')
+  assert.match(receipt.vector.reason, /timeout/i)
+  assert.equal(receipt.results[0].id, id)
+})
+
+test('only new reduced card text is embedded and old cards are not backfilled', async t => {
+  const vectorFor = text => text.includes('冷却') || text === '冷却' ? [1, 0, 0] : [0, 1, 0]
+  const embedding = await startEmbeddingServer(t, vectorFor)
+  const { stage, call, result, search, reopen, snapshotPath } = phaseFixture(t, { batchMinTokens: 1, batchMaxTokens: 1, searchTokenBudget: 10000 })
+  const oldSeq = result(call('old-source'), 'old-source')
+  call('old-stage')
+  const old = await stage({ sourceSeq: oldSeq, conclusion: '旧快照中的稳定读数。', task: '旧任务', carry: ['旧约束保留。'] })
+  reopen(true, { embeddingBaseUrl: embedding.url, embeddingModel: 'test-embed', embeddingTimeoutMs: 1000 })
+  const oldSearch = await search({ query: '旧快照' })
+  assert.equal(oldSearch.searchMode, 'fts')
+  assert.equal(oldSearch.results[0].id, old.id)
+  const oldInputs = embedding.requests.flatMap(request => Array.isArray(request.input) ? request.input : [request.input])
+  assert(oldInputs.every(text => text === '旧快照'))
+  assert(!oldInputs.some(text => text.includes('旧快照中的稳定读数') || text.includes('旧约束保留')))
+
+  const rawContent = [{ type: 'text', text: 'unique-visible-marker secret raw output ' + 'raw payload '.repeat(80) }]
+  const freshSeq = result(call('fresh-source'), 'fresh-source', false, rawContent)
+  call('fresh-stage')
+  const fresh = await stage({ sourceSeq: freshSeq, conclusion: '冷却液循环稳定。', task: '热管理排查', carry: ['Unverified: pump pressure.'] })
+  const hybrid = await search({ query: '冷却' })
+  assert.equal(hybrid.searchMode, 'hybrid')
+  assert.equal(hybrid.results[0].id, fresh.id)
+  const inputs = embedding.requests.flatMap(request => Array.isArray(request.input) ? request.input : [request.input])
+  const cardInput = inputs.find(text => text.includes('冷却液循环稳定'))
+  assert(cardInput, 'the newly added card was not embedded')
+  assert(cardInput.includes('热管理排查'))
+  assert(cardInput.includes('Unverified: pump pressure.'))
+  assert(!cardInput.includes('unique-visible-marker'))
+  assert(!cardInput.includes('secret raw output'))
+  assert(!cardInput.includes('旧快照中的稳定读数'))
+  const raw = new DatabaseSync(snapshotPath)
+  assert.equal(raw.prepare('SELECT COUNT(*) AS count FROM card_embedding_map').get().count, 1)
+  raw.close()
+  const afterNew = await search({ query: '旧快照' })
+  assert(afterNew.results.some(item => item.id === old.id))
+})
+
+
+test('phase cards embed only reduced card text inside their transaction', async t => {
+  const vectorFor = text => text.includes('压力') ? [0, 1, 0] : [1, 0, 0]
+  const embedding = await startEmbeddingServer(t, vectorFor)
+  const { phase, call, result, search } = phaseFixture(t, {
+    batchMinTokens: 1, batchMaxTokens: 1, searchTokenBudget: 10000,
+    embeddingBaseUrl: embedding.url, embeddingModel: 'test-embed', embeddingTimeoutMs: 1000,
+  })
+  const startSeq = call('phase-work')
+  const endSeq = result(startSeq, 'phase-work')
+  call('submit-phase')
+  const receipt = await phase({
+    action: 'submit', startSeq, endSeq, conclusion: '压力阶段结论。', retainSeqs: [], task: '阶段任务', carry: ['阶段约束。'],
+  })
+  assert.equal(receipt.status, 'committed')
+  const id = receipt.committed[0].id
+  const found = await search({ query: '压力' })
+  assert.equal(found.searchMode, 'hybrid')
+  assert.equal(found.vector.status, 'used')
+  assert.equal(found.results[0].id, id)
+  const inputs = embedding.requests.flatMap(request => Array.isArray(request.input) ? request.input : [request.input])
+  assert(inputs.includes('阶段任务\n压力阶段结论。\n阶段约束。'))
+  assert(!inputs.some(text => text.includes('CODE-phase-work') || text.includes('unique-visible-marker')))
+})
+
+async function waitForCondition(predicate, timeoutMs = 2000) {
+  const started = Date.now()
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error('Timed out waiting for fixture condition')
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+}
+
+async function startGatedEmbeddingServer(t, vectorFor, shouldHold) {
+  const requests = []
+  const held = []
+  const server = createServer(async (request, response) => {
+    try {
+      if (request.method !== 'POST' || request.url !== '/v1/embeddings') { response.writeHead(404).end(); return }
+      const parts = []
+      for await (const part of request) parts.push(part)
+      const body = JSON.parse(Buffer.concat(parts).toString())
+      requests.push(body)
+      const inputs = Array.isArray(body.input) ? body.input : [body.input]
+      const respond = () => {
+        const data = inputs.map((text, index) => ({ object: 'embedding', index, embedding: vectorFor(text) }))
+        response.writeHead(200, { 'Content-Type': 'application/json' })
+        response.end(JSON.stringify({ object: 'list', model: body.model, data, usage: { prompt_tokens: 1, total_tokens: 1 } }))
+      }
+      if (shouldHold(inputs)) held.push({ body, inputs, respond })
+      else respond()
+    } catch (error) {
+      try { response.writeHead(500).end(String(error)) } catch {}
+    }
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => { server.closeAllConnections?.(); server.close() })
+  return { url: `http://127.0.0.1:${server.address().port}/v1`, requests, held, server }
+}
+
+test('vector bytes are metered incrementally, released by card deletion and isolated per session', async t => {
+  const vectorFor = text => text.includes('温度') ? [1, 0, 0, 0] : [0, 1, 0, 0]
+  const embedding = await startEmbeddingServer(t, vectorFor)
+  const env = fixture(t, {
+    embeddingBaseUrl: embedding.url, embeddingModel: 'test-embed', embeddingTimeoutMs: 1000,
+  })
+  env.seen()
+  const { id } = await env.stage({ conclusion: '温度记录确认传感器稳定。', task: '温度排查', carry: ['Unverified: drift.'] })
+  const found = await env.search({ query: '温度', maxTokens: 10000 })
+  assert.equal(found.searchMode, 'hybrid')
+  assert.equal(found.vector.status, 'used')
+  const report = (await env.storage()).body
+  const row = report.sessions.find(item => item.sessionId === env.session.id)
+  assert.ok(row.cardBytes > 0 && row.indexBytes > 0 && row.vectorBytes > 0)
+  assert.equal(report.totalBytes, row.cardBytes + row.snapshotBytes + row.indexBytes + row.vectorBytes)
+  const raw = new DatabaseSync(env.snapshotPath, { allowExtension: true })
+  raw.loadExtension(createRequire(import.meta.url)('sqlite-vec').getLoadablePath())
+  try {
+    const usage = raw.prepare('SELECT vector_bytes AS vectorBytes FROM storage_usage WHERE session_id = ?').get(env.session.id)
+    assert.equal(usage.vectorBytes, row.vectorBytes)
+    const mapped = raw.prepare('SELECT card_id AS cardId, dims FROM card_embedding_map WHERE session_id = ?').all(env.session.id)
+      .map(item => ({ ...item }))
+    assert.deepEqual(mapped, [{ cardId: id, dims: 4 }])
+    assert.equal(raw.prepare('SELECT count(*) AS count FROM card_vectors').get().count, 1)
+  } finally { raw.close() }
+
+  const other = env.addSession('session-two', { time: 300 })
+  other.seen()
+  const { id: otherId } = await other.stage({ conclusion: '另一会话的温度记录。', task: '温度排查' })
+  const otherFound = await env.search({ query: '温度', maxTokens: 10000 }, other.session)
+  assert.equal(otherFound.searchMode, 'hybrid')
+  assert.deepEqual(otherFound.results.map(item => item.id), [otherId])
+  assert.deepEqual((await env.search({ query: '温度', maxTokens: 10000 })).results.map(item => item.id), [id])
+
+  const removed = await env.storage('DELETE', `?sessionId=${env.session.id}&scope=card&cardId=${id}`, {
+    'x-context-staging-confirm': 'delete-card',
+  })
+  assert.equal(removed.status, 200)
+  const afterDelete = (await env.storage()).body
+  assert.equal(afterDelete.sessions.length, 1)
+  assert.equal(afterDelete.sessions[0].sessionId, 'session-two')
+  assert.equal(afterDelete.totalBytes, afterDelete.sessions[0].cardBytes + afterDelete.sessions[0].snapshotBytes +
+    afterDelete.sessions[0].indexBytes + afterDelete.sessions[0].vectorBytes)
+  const afterRaw = new DatabaseSync(env.snapshotPath, { allowExtension: true })
+  afterRaw.loadExtension(createRequire(import.meta.url)('sqlite-vec').getLoadablePath())
+  try {
+    assert.equal(afterRaw.prepare('SELECT count(*) AS count FROM card_embedding_map WHERE session_id = ?').get(env.session.id).count, 0)
+    assert.equal(afterRaw.prepare('SELECT count(*) AS count FROM card_embedding_map WHERE session_id = ?').get('session-two').count, 1)
+    assert.equal(afterRaw.prepare('SELECT count(*) AS count FROM card_vectors').get().count, 1)
+  } finally { afterRaw.close() }
+  assert.equal((await env.search({ query: '温度', maxTokens: 10000 })).total, 0)
+  const stillOther = await env.search({ query: '温度', maxTokens: 10000 }, other.session)
+  assert.equal(stillOther.searchMode, 'hybrid')
+  assert.deepEqual(stillOther.results.map(item => item.id), [otherId])
+})
+
+test('archived evidence release keeps vectors searchable and archived-card reclaim frees them', async t => {
+  const vectorFor = text => text.includes('温度') ? [1, 0, 0, 0] : [0, 1, 0, 0]
+  const embedding = await startEmbeddingServer(t, vectorFor)
+  const env = fixture(t, {
+    embeddingBaseUrl: embedding.url, embeddingModel: 'test-embed', embeddingTimeoutMs: 1000,
+  })
+  env.services.workspaceRegistry = { archivedSessionIds: ['archived-vector'] }
+  const archived = env.addSession('archived-vector', { time: 100, ownDisplay: true })
+  archived.seen()
+  const { id: archivedId } = await archived.stage({ conclusion: 'ArchivedVectorToken 归档温度记录。', task: '归档温度任务' })
+  const active = env.addSession('active-vector', { time: 200, ownDisplay: false })
+  active.seen()
+  const { id: activeId } = await active.stage({ conclusion: 'ActiveVectorToken 活跃温度记录。', task: '活跃温度任务' })
+  const archivedFound = await env.search({ query: '归档温度', maxTokens: 10000 }, archived.session)
+  assert.equal(archivedFound.searchMode, 'hybrid')
+  assert.equal(archivedFound.results[0].id, archivedId)
+  const activeFound = await env.search({ query: '活跃温度', maxTokens: 10000 }, active.session)
+  assert.equal(activeFound.searchMode, 'hybrid')
+  assert.equal(activeFound.results[0].id, activeId)
+
+  const before = (await env.storage()).body
+  const archivedRow = before.sessions.find(row => row.sessionId === 'archived-vector')
+  assert.ok(archivedRow.vectorBytes > 0 && archivedRow.indexBytes > 0 && archivedRow.snapshotBytes > 0)
+  const evidenceOnly = await env.quota('PUT', {
+    quotaBytes: Math.ceil(before.totalBytes / 0.96), reclaimRatio: 0.95, reclaimTargetRatio: 0.8,
+    stages: [{ kind: 'archived-evidence', enabled: true }, { kind: 'archived-cards', enabled: false }, { kind: 'inactive-evidence', enabled: false }],
+  })
+  assert.equal(evidenceOnly.status, 200)
+  assert(evidenceOnly.body.lastReclaim.actions.some(action => action.kind === 'archived-evidence' && action.sessionId === 'archived-vector'))
+  const afterEvidence = (await env.storage()).body
+  const released = afterEvidence.sessions.find(row => row.sessionId === 'archived-vector')
+  assert.equal(released.snapshotBytes, 0)
+  assert.ok(released.vectorBytes > 0 && released.indexBytes > 0 && released.cardBytes > 0)
+  const archivedAfterEvidence = await env.search({ query: '归档温度', maxTokens: 10000 }, archived.session)
+  assert.equal(archivedAfterEvidence.searchMode, 'hybrid')
+  assert.equal(archivedAfterEvidence.results[0].id, archivedId)
+
+  const cardsOnly = await env.quota('PUT', {
+    quotaBytes: Math.ceil(afterEvidence.totalBytes / 0.96), reclaimRatio: 0.95, reclaimTargetRatio: 0.8,
+    stages: [{ kind: 'archived-evidence', enabled: false }, { kind: 'archived-cards', enabled: true }, { kind: 'inactive-evidence', enabled: false }],
+  })
+  assert.equal(cardsOnly.status, 200)
+  const cardAction = cardsOnly.body.lastReclaim.actions.find(action => action.kind === 'archived-cards')
+  assert(cardAction && cardAction.sessionId === 'archived-vector' && cardAction.freedBytes > 0)
+  const afterCards = (await env.storage()).body
+  assert.equal(afterCards.sessions.some(row => row.sessionId === 'archived-vector'), false)
+  const activeRow = afterCards.sessions.find(row => row.sessionId === 'active-vector')
+  assert.ok(activeRow.vectorBytes > 0)
+  assert.equal(afterCards.totalBytes, activeRow.cardBytes + activeRow.snapshotBytes + activeRow.indexBytes + activeRow.vectorBytes)
+  const raw = new DatabaseSync(env.snapshotPath, { allowExtension: true })
+  raw.loadExtension(createRequire(import.meta.url)('sqlite-vec').getLoadablePath())
+  try {
+    assert.equal(raw.prepare('SELECT count(*) AS count FROM card_embedding_map WHERE session_id = ?').get('archived-vector').count, 0)
+    assert.equal(raw.prepare('SELECT count(*) AS count FROM card_embedding_map WHERE session_id = ?').get('active-vector').count, 1)
+    assert.equal(raw.prepare('SELECT count(*) AS count FROM card_vectors').get().count, 1)
+  } finally { raw.close() }
+  assert.equal((await env.search({ query: '归档温度', maxTokens: 10000 }, archived.session)).total, 0)
+  const stillActive = await env.search({ query: '活跃温度', maxTokens: 10000 }, active.session)
+  assert.equal(stillActive.searchMode, 'hybrid')
+  assert.equal(stillActive.results[0].id, activeId)
+})
+
+test('a delayed embedding response cannot resurrect a deleted card or its vector', async t => {
+  const vectorFor = text => text.includes('删除前') ? [1, 0, 0] : [0, 0, 1]
+  const embedding = await startGatedEmbeddingServer(t, vectorFor, inputs => inputs.some(text => text.includes('删除前延迟向量温度记录')))
+  const env = fixture(t, {
+    embeddingBaseUrl: embedding.url, embeddingModel: 'test-embed', embeddingTimeoutMs: 5000,
+  })
+  env.seen()
+  const { id } = await env.stage({ conclusion: '删除前延迟向量温度记录。', task: '延迟删除任务' })
+  await waitForCondition(() => embedding.held.length === 1)
+  assert.equal((await env.storage()).body.sessions[0].vectorBytes, 0)
+  const removed = await env.storage('DELETE', `?sessionId=${env.session.id}&scope=card&cardId=${id}`, {
+    'x-context-staging-confirm': 'delete-card',
+  })
+  assert.equal(removed.status, 200)
+  assert.deepEqual((await env.storage()).body, { totalBytes: 0, sessions: [] })
+  const originalPrepare = DatabaseSync.prototype.prepare
+  const lateQueries = []
+  DatabaseSync.prototype.prepare = function (sql, ...args) {
+    lateQueries.push(String(sql))
+    return originalPrepare.call(this, sql, ...args)
+  }
+  try {
+    embedding.held[0].respond()
+    await new Promise(resolve => setTimeout(resolve, 60))
+  } finally { DatabaseSync.prototype.prepare = originalPrepare }
+  assert.equal(lateQueries.some(sql => /FROM storage_(?:policy|usage|notices)|storage_policy|storage_usage/i.test(sql)), false)
+  assert.deepEqual((await env.storage()).body, { totalBytes: 0, sessions: [] })
+  const raw = new DatabaseSync(env.snapshotPath, { allowExtension: true })
+  raw.loadExtension(createRequire(import.meta.url)('sqlite-vec').getLoadablePath())
+  try {
+    for (const table of ['snapshots', 'card_index', 'card_embedding_map']) {
+      assert.equal(raw.prepare(`SELECT count(*) AS count FROM ${table}`).get().count, 0, table)
+    }
+    const vectorTable = raw.prepare("SELECT 1 AS ok FROM sqlite_schema WHERE type = 'table' AND name = 'card_vectors'").get()
+    if (vectorTable) assert.equal(raw.prepare('SELECT count(*) AS count FROM card_vectors').get().count, 0)
+  } finally { raw.close() }
+  const after = await env.search({ query: '删除前延迟', maxTokens: 10000 })
+  assert.equal(after.total, 0)
+  assert.deepEqual(after.results, [])
+})
+
+test('a canceled retry of a saved card does not embed the same reduced text twice', async t => {
+  const vectorFor = text => text.includes('取消重试') ? [1, 0, 0] : [0, 0, 1]
+  const embedding = await startGatedEmbeddingServer(t, vectorFor, inputs => inputs.some(text => text.includes('取消重试温度记录')))
+  const env = fixture(t, {
+    embeddingBaseUrl: embedding.url, embeddingModel: 'test-embed', embeddingTimeoutMs: 5000,
+  })
+  env.seen()
+  let savedId
+  const estimate = env.meter.estimateMessage
+  let fired = false
+  env.meter.estimateMessage = message => {
+    if (!fired) {
+      fired = true
+      queueMicrotask(() => env.observe({ seq: 999, type: 'agent/inbox/spliced', data: { inserted: [{ role: 'user' }] } }))
+    }
+    return estimate(message)
+  }
+  await assert.rejects(env.stage({ conclusion: '取消重试温度记录。', task: '重试任务' }), error => {
+    savedId = error.message.match(/Saved output (cs-[a-f0-9-]+)/)?.[1]
+    return Boolean(savedId) && /user message arrived/i.test(error.message)
+  })
+  env.meter.estimateMessage = estimate
+  await waitForCondition(() => embedding.held.length === 1)
+  const retried = await env.stage({ conclusion: '取消重试温度记录。', task: '重试任务' })
+  assert.equal(retried.id, savedId)
+  const inputsBeforeRelease = embedding.requests.flatMap(request => Array.isArray(request.input) ? request.input : [request.input])
+  const cardText = '重试任务\n取消重试温度记录。'
+  assert.equal(inputsBeforeRelease.filter(text => text === cardText).length, 1)
+  embedding.held[0].respond()
+  const found = await env.search({ query: '取消重试', maxTokens: 10000 })
+  assert.equal(found.searchMode, 'hybrid')
+  assert.equal(found.vector.status, 'used')
+  assert.equal(found.results[0].id, savedId)
+  const afterInputs = embedding.requests.flatMap(request => Array.isArray(request.input) ? request.input : [request.input])
+  assert.equal(afterInputs.filter(text => text === cardText).length, 1)
+  const raw = new DatabaseSync(env.snapshotPath, { allowExtension: true })
+  raw.loadExtension(createRequire(import.meta.url)('sqlite-vec').getLoadablePath())
+  try {
+    assert.equal(raw.prepare('SELECT count(*) AS count FROM card_embedding_map').get().count, 1)
+    assert.equal(raw.prepare('SELECT count(*) AS count FROM card_vectors').get().count, 1)
+    assert.equal(raw.prepare('SELECT count(*) AS count FROM card_index').get().count, 1)
+  } finally { raw.close() }
+})
+
+function expectedVectorBytes(id, model, dims, text) {
+  const digestHex = createHash('sha256').update(text).digest('hex')
+  return dims * 4 + Buffer.byteLength(id) + Buffer.byteLength(model) + Buffer.byteLength(digestHex) + 16
+}
+
+async function waitForState(read, predicate, timeoutMs = 3000) {
+  const started = Date.now()
+  for (;;) {
+    const value = await read()
+    if (predicate(value)) return value
+    if (Date.now() - started > timeoutMs) throw new Error('Timed out waiting for storage state')
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+}
+
+test('hybrid search prefilters session vectors against near neighbors and other-session volume above k limit', async t => {
+  const vectorFor = text => {
+    if (text === '发热') return [1, 0, 0]
+    if (text.includes('当前会话')) return [0.6, 0.8, 0]
+    return [0, 0, 1]
+  }
+  const embedding = await startEmbeddingServer(t, vectorFor)
+  const env = fixture(t, {
+    embeddingBaseUrl: embedding.url, embeddingModel: 'test-embed', embeddingTimeoutMs: 2000,
+  })
+  env.seen()
+  const { id } = await env.stage({ conclusion: '当前会话冷却记录。', task: '本会话任务' })
+  const warm = await env.search({ query: '当前会话', maxTokens: 10000 })
+  assert.equal(warm.searchMode, 'hybrid')
+  const raw = new DatabaseSync(env.snapshotPath, { allowExtension: true })
+  raw.loadExtension(createRequire(import.meta.url)('sqlite-vec').getLoadablePath())
+  try {
+    raw.exec('BEGIN')
+    const insertVector = raw.prepare('INSERT INTO card_vectors (rowid, embedding) VALUES (?, ?)')
+    const insertMap = raw.prepare('INSERT INTO card_embedding_map (card_rowid, session_id, card_id, model, dims, digest) VALUES (?, ?, ?, ?, ?, ?)')
+    const nearVector = new Uint8Array(Float32Array.from([1, 0, 0]).buffer)
+    for (let index = 0; index < 4096; index++) {
+      const rowid = 100000 + index
+      insertVector.run(BigInt(rowid), nearVector)
+      insertMap.run(rowid, 'noisy-session', `noise-${index}`, 'test-embed', 3, 'noise')
+    }
+    raw.exec('COMMIT')
+  } finally { raw.close() }
+
+  const traced = await withSqlTrace(() => env.search({ query: '发热', maxTokens: 10000 }))
+  const receipt = traced.value
+  assert.equal(receipt.searchMode, 'hybrid')
+  assert.equal(receipt.vector.status, 'used')
+  assert.equal(receipt.vector.matches, 1)
+  assert.deepEqual(receipt.results.map(item => item.id), [id])
+  const vectorQueries = traced.queries.filter(query => /FROM card_vectors/i.test(query.sql))
+  assert.equal(vectorQueries.length, 1)
+  assert.match(vectorQueries[0].sql, /rowid IN \(SELECT card_rowid FROM card_embedding_map\s+WHERE session_id = \? AND model = \?\s*\)/i)
+  assert.equal(traced.queries.some(query => /COUNT\s*\(\s*\*\s*\)/i.test(query.sql) && /card_embedding_map/i.test(query.sql)), false)
+  assert.equal(traced.queries.filter(query => /WHERE card_index\.session_id = \? AND card_index\.id = \?$/i.test(query.sql)).length, 0)
+})
+
+test('hybrid search preserves semantic ranking across pages and filters', async t => {
+  const vectorFor = text => {
+    if (text === '同义检索') return [1, 0, 0]
+    const match = text.match(/同义记录 (\d+)/)
+    if (match) return [1, 0.04 * Number(match[1]), 0]
+    return [0, 1, 0]
+  }
+  const embedding = await startEmbeddingServer(t, vectorFor)
+  const harness = phaseFixture(t, {
+    batchMinTokens: 1, batchMaxTokens: 1, searchTokenBudget: 10000,
+    embeddingBaseUrl: embedding.url, embeddingModel: 'test-embed', embeddingTimeoutMs: 2000,
+  })
+  const { stage, call, result, search } = harness
+  const ids = []
+  for (let index = 0; index < 7; index++) {
+    const sourceSeq = result(call(`page-${index}`), `page-${index}`)
+    call(`page-${index}-stage`)
+    const receipt = await stage({
+      sourceSeq, conclusion: `同义记录 ${index}。`, task: index % 2 === 0 ? '偶数组' : '奇数组',
+    })
+    ids.push(receipt.id)
+  }
+  const page1 = await search({ query: '同义检索', page: 1, pageSize: 3, maxTokens: 10000 })
+  assert.equal(page1.searchMode, 'hybrid')
+  assert.equal(page1.total, 7)
+  assert.equal(page1.returned, 3)
+  assert.equal(page1.hasMore, true)
+  const page2 = await search({ query: '同义检索', page: 2, pageSize: 3, maxTokens: 10000 })
+  const page3 = await search({ query: '同义检索', page: 3, pageSize: 3, maxTokens: 10000 })
+  assert.deepEqual([...page1.results, ...page2.results, ...page3.results].map(item => item.id), ids)
+  assert.equal(page2.hasMore, true)
+  assert.equal(page3.hasMore, false)
+  const even = await search({ query: '同义检索', task: '偶数组', pageSize: 10, maxTokens: 10000 })
+  assert.equal(even.searchMode, 'hybrid')
+  assert.deepEqual(even.results.map(item => item.id), [ids[0], ids[2], ids[4], ids[6]])
+  const evenPage2 = await search({ query: '同义检索', task: '偶数组', page: 2, pageSize: 2, maxTokens: 10000 })
+  assert.equal(evenPage2.total, 4)
+  assert.deepEqual(evenPage2.results.map(item => item.id), [ids[4], ids[6]])
+  const stageOnly = await search({ query: '同义检索', type: 'stage', pageSize: 20, maxTokens: 10000 })
+  assert.equal(stageOnly.total, 7)
+  const wrongType = await search({ query: '同义检索', type: 'parent', pageSize: 20, maxTokens: 10000 })
+  assert.equal(wrongType.total, 0)
+})
+
+test('a vector-only write crossing quota thresholds triggers warnings, reclaim and pause', async t => {
+  const vectorFor = () => [1, 0, 0]
+  const embedding = await startGatedEmbeddingServer(t, vectorFor, inputs => inputs.some(text => text.includes('向量写入预警记录')))
+  const env = fixture(t, {
+    embeddingBaseUrl: embedding.url, embeddingModel: 'test-embed', embeddingTimeoutMs: 5000,
+  })
+  env.seen()
+  const { id } = await env.stage({ conclusion: '向量写入预警记录。', task: '预警任务' })
+  await waitForCondition(() => embedding.held.length === 1)
+  const before = (await env.storage()).body
+  const beforeRow = before.sessions.find(row => row.sessionId === env.session.id)
+  assert.equal(beforeRow.vectorBytes, 0)
+  const vectorBytes = expectedVectorBytes(id, 'test-embed', 3, '预警任务\n向量写入预警记录。')
+  const quotaBytes = Math.ceil(before.totalBytes + vectorBytes / 2)
+  const beforeRatio = before.totalBytes / quotaBytes
+  const warningLowRatio = beforeRatio + (1 - beforeRatio) * 0.2
+  const warningHighRatio = beforeRatio + (1 - beforeRatio) * 0.4
+  const reclaimRatio = beforeRatio + (1 - beforeRatio) * 0.6
+  const reclaimTargetRatio = beforeRatio + (1 - beforeRatio) * 0.1
+  const disabledStages = [
+    { kind: 'archived-evidence', enabled: false },
+    { kind: 'archived-cards', enabled: false },
+    { kind: 'inactive-evidence', enabled: false },
+  ]
+  const configured = await env.quota('PUT', {
+    quotaBytes, warningLowRatio, warningHighRatio, reclaimRatio, reclaimTargetRatio, stages: disabledStages,
+  })
+  assert.equal(configured.status, 200)
+  assert.equal(configured.body.paused, false)
+  assert.equal(configured.body.notices.length, 0)
+  embedding.held[0].respond()
+  const status = await waitForState(() => env.quota(), value => value.body.paused === true)
+  const kinds = status.body.notices.map(notice => notice.kind)
+  for (const kind of ['warning-low', 'warning-high', 'reclaim', 'paused']) assert(kinds.includes(kind), kind)
+  const after = (await env.storage()).body
+  const afterRow = after.sessions.find(row => row.sessionId === env.session.id)
+  assert.equal(afterRow.vectorBytes, vectorBytes)
+  assert.equal(after.totalBytes, before.totalBytes + vectorBytes)
+  const blocked = env.addSession('blocked-after-vector-quota', { time: 400 })
+  blocked.seen()
+  await assert.rejects(blocked.stage({ conclusion: '暂停后应拒绝新卡。' }), /paused/i)
+})
+
+test('a vector-only write crossing the reclaim watermark releases archived cards without another card write', async t => {
+  const vectorFor = () => [1, 0, 0]
+  const embedding = await startGatedEmbeddingServer(t, vectorFor, inputs => inputs.some(text => text.includes('触发回收记录')))
+  const env = fixture(t, {
+    embeddingBaseUrl: embedding.url, embeddingModel: 'test-embed', embeddingTimeoutMs: 5000,
+  })
+  env.services.workspaceRegistry = { archivedSessionIds: ['archived-reclaim'] }
+  const archived = env.addSession('archived-reclaim', { time: 100, ownDisplay: true })
+  archived.seen()
+  await archived.stage({ conclusion: '归档回收目标记录。', task: '归档任务' })
+  const archivedFound = await env.search({ query: '归档回收', maxTokens: 10000 }, archived.session)
+  assert.equal(archivedFound.searchMode, 'hybrid')
+  env.seen()
+  const { id } = await env.stage({ conclusion: '触发回收记录。', task: '回收任务' })
+  await waitForCondition(() => embedding.held.length === 1)
+  const before = (await env.storage()).body
+  const vectorBytes = expectedVectorBytes(id, 'test-embed', 3, '回收任务\n触发回收记录。')
+  const quotaBytes = Math.ceil(before.totalBytes + vectorBytes / 2)
+  const beforeRatio = before.totalBytes / quotaBytes
+  const warningLowRatio = beforeRatio + (1 - beforeRatio) * 0.2
+  const warningHighRatio = beforeRatio + (1 - beforeRatio) * 0.4
+  const reclaimRatio = beforeRatio + (1 - beforeRatio) * 0.6
+  const reclaimTargetRatio = 0.5
+  const configured = await env.quota('PUT', {
+    quotaBytes, warningLowRatio, warningHighRatio, reclaimRatio, reclaimTargetRatio,
+    stages: [
+      { kind: 'archived-evidence', enabled: false },
+      { kind: 'archived-cards', enabled: true },
+      { kind: 'inactive-evidence', enabled: false },
+    ],
+  })
+  assert.equal(configured.status, 200)
+  assert.equal(configured.body.lastReclaim, null)
+  embedding.held[0].respond()
+  const status = await waitForState(() => env.quota(), value => value.body.lastReclaim?.actions?.some(action => action.kind === 'archived-cards'))
+  const action = status.body.lastReclaim.actions.find(item => item.kind === 'archived-cards')
+  assert.equal(action.sessionId, 'archived-reclaim')
+  assert(action.freedBytes > 0)
+  assert(status.body.notices.some(notice => notice.kind === 'reclaim'))
+  const after = (await env.storage()).body
+  assert.equal(after.sessions.some(row => row.sessionId === 'archived-reclaim'), false)
+  const activeRow = after.sessions.find(row => row.sessionId === env.session.id)
+  assert.equal(activeRow.vectorBytes, vectorBytes)
+  assert.equal(after.totalBytes, activeRow.cardBytes + activeRow.snapshotBytes + activeRow.indexBytes + activeRow.vectorBytes)
+  assert.equal((await env.search({ query: '归档回收', maxTokens: 10000 }, archived.session)).total, 0)
+  const activeFound = await env.search({ query: '触发回收', maxTokens: 10000 })
+  assert.equal(activeFound.searchMode, 'hybrid')
+  assert.equal(activeFound.results[0].id, id)
 })

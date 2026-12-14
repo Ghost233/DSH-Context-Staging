@@ -172,12 +172,21 @@ const { id, children, skipped } = await tools.context_staging_merge({
 
 索引与卡片保存在同一插件 SQLite 中，使用 FTS5。写入卡片失败不会阻断暂存；索引写入在保存点内与卡片一同提交，失败时保留已保存卡片并在下次检索时修复。正常索引下，精确 ID 与关键词只读取命中行及其必要的父卡、子卡和纠正关系；同步用集合查询只取出缺失、孤立或 FTS 不一致的行，健康库重开不会拉取所有快照正文或逐卡检查、重写全文索引。只有索引缺失、损坏或旧库回填时才按需读取缺失快照并补齐索引。索引表缺失、损坏或插件停用时，仍可按 ID 回读卡片和证据，关键词检索降级为仅扫描当前会话已有卡片元数据，并在下次打开或检索时重建缺失索引。关闭压缩后检索与浏览仍可用；存储额度暂停新增压缩时，已有卡片仍可检索和回读。
 
+### 本地语义与混合排序
+
+在插件配置中提供 `embeddingBaseUrl` 和 `embeddingModel` 后，可为新保存的卡片补充本地向量召回。`embeddingBaseUrl` 是本地 OpenAI 兼容服务的基址，例如 `http://127.0.0.1:54841/v1`，实际请求其 `/embeddings`；`embeddingModel` 例如 `embeddinggemma-2-f16`。可选 `embeddingTimeoutMs` 默认 2000，`sqliteVecPath` 可指定 sqlite-vec 扩展路径，省略时解析已安装的 `sqlite-vec` 包。扩展列在可选依赖中，未安装时不阻断插件安装；本地 `link:` 安装可在工作树执行 `npm install` 获取该可选依赖。
+
+仅接受回环地址（`127.0.0.1`、`localhost`、`::1`），拒绝重定向、非本地地址和在线回退；不会自动启动模型或读取外部记忆库。只有新保存卡片的任务、结论和继承事实组成的精简文本会发送到本地嵌入服务，不发送原始工具输出、历史快照或外置引用，也不解析引用加载文件。旧卡片不会被默认补齐，核心压缩不等待嵌入请求。
+
+配置可用时，关键词结果与本地向量结果按 RRF（排名常数 60）融合，回执 `searchMode` 为 `hybrid`，`vector` 标明 `backend: "sqlite-vec"`、模型、维度和命中数。缺少配置时 `vector.status` 为 `disabled`；扩展加载失败、嵌入服务离线、超时或返回错误时为 `unavailable` 并给出 `reason`，查询仍按纯全文 `fts`（索引损坏时为 `scan`）返回。查询向量成功且当前会话存在匹配卡片向量时回执 `searchMode` 为 `hybrid`。向量 KNN 查询先用 `rowid IN` 限定当前会话与模型，单次连接查询直接返回卡片行，不再按全库计数选取 k 或逐卡取回；当前会话向量超过 sqlite-vec 的 k 上限时分段检索并合并排序，分页和筛选仍在完整候选排序上进行，不会因其它会话近邻或数量被遮挡。向量和映射计入存储占用的 `vectorBytes`，随卡片删除、手动清理、归档回收和索引重建一并释放；延迟返回的嵌入结果不会复活已删除卡片，取消后重试也不会重复嵌入同一张卡片。有效向量写入提交后会立即执行存储水位检查，因此单靠向量写入跨过提醒、回收或软上限时也会及时记录预警、执行回收或暂停新增压缩。
+
 ## 验收
 
 ```sh
 npm test
 node test/acceptance.js --native
 node test/acceptance.js --native --search
+node test/acceptance.js --native --hybrid
 node test/acceptance.js --safe-cancel
 node test/acceptance.js --safe-cancel
 node test/acceptance.js --safe-cancel-stop
@@ -233,6 +242,8 @@ PTC 验收在临时 headless overlay 中关闭内层文件沙箱，以兼容运�
 `--manual-cleanup` 使用隔离宿主的环回 HTTP 路由尝试清理运行会话，再从其他会话清理已结束会话的插件资产。重开原会话分别核对快照缺失、卡片缺失及宿主历史。
 
 `--native --search` 在隔离 headless DSH 的脚本化环回组中验证中文关键词与精确 ID、跨层去重与归属路径、纠正关系筛选、分页与 Token 预算，以及检索后按 ID 回读卡片和证据。
+
+`--native --hybrid` 先核对本地 GMD 清单及 `embeddinggemma-2-f16` 实际嵌入路由，再在隔离 headless DSH 中通过本地记录代理调用该本地嵌入服务，验证 sqlite-vec 实际加载、关键词与语义结果融合、同义改写命中且原始输出不进入嵌入请求；同时运行离线服务、缺少配置和 sqlite-vec 扩展加载失败三组，确认仍可按全文检索且不回退在线。
 
 `--pressure-check` 验证低于批量门槛的已登记阶段在提前跨线时收起，持续高占用时后续阶段保持原位。`--native-handoff` 使用宿主的官方裁剪和压力摘要，核对下一条实际请求的查询提示及摘要后和重开后的逐字回读。
 
