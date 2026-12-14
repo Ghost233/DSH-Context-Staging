@@ -29,7 +29,7 @@ test('the installed DSH registry accepts every staging tool definition', { skip:
     inject() {},
     on() {},
   }, { enabled: false })
-  assert.deepEqual(registered, ['context_staging_stage', 'context_staging_phase', 'context_staging_merge', 'context_staging_read'])
+  assert.deepEqual(registered, ['context_staging_stage', 'context_staging_phase', 'context_staging_merge', 'context_staging_review', 'context_staging_read'])
 })
 
 const original = [
@@ -111,6 +111,10 @@ function fixture(t, config = {}) {
   const merge = args => tools.get('context_staging_merge').execute(args, {
     agent: { session }, signal: new AbortController().signal,
   })
+  const review = (args, owner = session) => tools.get('context_staging_review').execute(args, {
+    agent: { session: owner }, signal: new AbortController().signal,
+  })
+  const readCard = id => tools.get('context_staging_read').execute({ id, view: 'card' }, { agent: { session } })
   async function storage(method = 'GET', query = '', headers = {}) {
     const path = '/api/context-staging/storage'
     const route = routes.get(path)
@@ -165,7 +169,7 @@ function fixture(t, config = {}) {
     }
     return controller
   }
-  return { session, agent, stage, read, seen, observe, event, reopen, phase, merge, preStep, services, storage, quota, addSession, listeners, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath }
+  return { session, agent, stage, read, readCard, review, seen, observe, event, reopen, phase, merge, preStep, services, storage, quota, addSession, listeners, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath }
 }
 
 test('Settings protects plugin data while the host agent is running', async t => {
@@ -395,6 +399,231 @@ function phaseFixture(t, config = { batchMinTokens: 1, batchMaxTokens: 1 }, cont
   }
   return { ...base, append, call, result, log }
 }
+
+test('an explicit reread of identical displayed evidence reuses the historical card', async t => {
+  const { stage, result, call, review, readCard, log, session } = phaseFixture(t)
+  const earlier = result(call('before'), 'before')
+  call('stage')
+  const { id } = await stage({ sourceSeq: earlier })
+  const card = await readCard(id)
+  const currentSeq = result(call('same'), 'same')
+  call('review')
+  const readEvents = session.readEvents
+  session.readEvents = (start, end) => {
+    assert.equal(end, start + 1)
+    assert.ok([earlier, currentSeq].includes(start))
+    return readEvents(start, end)
+  }
+  const before = log.length
+  const receipt = await review({ id, currentSeq })
+  assert.equal(receipt.status, 'unchanged')
+  assert.equal(receipt.id, id)
+  assert.equal(log.length, before)
+  assert.deepEqual(await readCard(id), card)
+})
+
+test('changed or unverified evidence leaves history intact until explicit correction', async t => {
+  const { stage, result, call, review, read, readCard, reopen, merge, append, session, log } = phaseFixture(t)
+  const earlier = result(call('before'), 'before')
+  call('stage')
+  const { id } = await stage({ sourceSeq: earlier, conclusion: 'Historical finding. '.repeat(20) })
+  const second = result(call('second'), 'second')
+  call('stage-again')
+  const sibling = await stage({ sourceSeq: second, conclusion: 'Sibling finding. '.repeat(20) })
+  const parent = await merge({ action: 'submit', childIds: [id, sibling.id], conclusion: 'Parent conclusion.' })
+  const historicalCard = await readCard(id)
+  const parentCard = await readCard(parent.id)
+  const changed = [{ type: 'text', text: 'Current evidence.' }]
+  const currentSeq = result(call('current'), 'current', false, changed)
+  const correction = { conclusion: 'Updated finding.', change: 'The measured value increased.' }
+  assert.equal((await review({ id, currentSeq, correction })).status, 'unverified')
+  call('ready')
+  assert.equal((await review({ id })).status, 'unverified')
+  assert.equal((await review({ id, currentSeq })).status, 'changed')
+  assert.deepEqual(await readCard(id), historicalCard)
+  await assert.rejects(review({ id, currentSeq, correction }, { ...session, id: 'another-session' }), /not found/i)
+  const confirmed = await review({ id, currentSeq, correction })
+  assert.equal(confirmed.status, 'corrected')
+  assert.equal((await review({ id, currentSeq, correction })).correctionId, confirmed.correctionId)
+  const beforeReference = log.length
+  append('user/message', { role: 'user', content: [{ type: 'text', text: `See card ${id}` }] })
+  assert.equal(log.length, beforeReference + 1)
+  reopen()
+  const historical = await readCard(id)
+  assert.deepEqual(historical.slice(0, 1), historicalCard)
+  assert.equal(historical.length, 2)
+  assert.ok(historical[1].text.includes(confirmed.correctionId))
+  assert.deepEqual((await read(id)).slice(0, original.length), original)
+  const correctionCard = (await readCard(confirmed.correctionId))[0].text
+  assert.ok(correctionCard.includes(id))
+  assert.ok(correctionCard.includes(correction.conclusion))
+  assert.ok(correctionCard.includes(correction.change))
+  assert.deepEqual(await read(confirmed.correctionId), changed)
+  assert.deepEqual(await readCard(parent.id), parentCard)
+})
+
+test('changing only an official-style temporary locator leaves the displayed evidence unchanged', async t => {
+  const { stage, result, call, review, read } = phaseFixture(t)
+  const preview = locator => [{ type: 'text', text: `${original[0].text}\n\n(Omitted 400 bytes. Full formatted result stored at: ${locator}. Use read to inspect it.)` }]
+  const before = preview('opaque-before')
+  const first = result(call('before'), 'before', false, before)
+  call('stage')
+  const { id } = await stage({ sourceSeq: first })
+  const currentSeq = result(call('current'), 'current', false, preview('opaque-current'))
+  call('review')
+  const receipt = await review({ id, currentSeq })
+  assert.equal(receipt.status, 'unchanged')
+  assert.match(receipt.message, /temporary content was not verified/i)
+  assert.deepEqual(await read(id), before)
+})
+
+test('a confirmed correction shares deduplicated evidence, meters its card and keeps historical and parent cards intact', async t => {
+  const { session, call, result, stage, merge, review, read, readCard, storage, reopen } = phaseFixture(t)
+  const derive = session.deriveEventMessage
+  const projections = new Map()
+  session.deriveEventMessage = event => projections.has(event.seq)
+    ? { ...event.data.message, content: projections.get(event.seq) }
+    : derive(event)
+  const beforeDisplay = [{ type: 'text', text: 'Historical displayed value: 98. '.repeat(40) }]
+  const changedDisplay = [{ type: 'text', text: 'Current displayed value: 103. '.repeat(40) }]
+  const aSeq = result(call('historical'), 'historical', false, [{ type: 'text', text: 'raw historical' }])
+  projections.set(aSeq, beforeDisplay)
+  call('stage-a')
+  const a = await stage({ sourceSeq: aSeq, task: 'temperature', conclusion: 'Temperature was stable at 98. '.repeat(8) })
+  const bSeq = result(call('witness'), 'witness', false, [{ type: 'text', text: 'raw witness' }])
+  projections.set(bSeq, changedDisplay)
+  call('stage-b')
+  const b = await stage({ sourceSeq: bSeq, task: 'temperature', conclusion: 'Witness observed 103. '.repeat(8) })
+  const parent = await merge({ action: 'submit', childIds: [a.id, b.id], conclusion: 'Parent conclusion stays fixed.' })
+  const parentCard = await readCard(parent.id)
+  const historicalCard = await readCard(a.id)
+  const before = (await storage()).body.sessions[0]
+  const currentSeq = result(call('current'), 'current', false, [{ type: 'text', text: 'raw current' }])
+  projections.set(currentSeq, changedDisplay)
+  call('ready')
+  assert.equal((await review({ id: a.id, currentSeq })).status, 'changed')
+  const correction = { conclusion: 'Temperature increased to 103.', change: 'Current measurement reports 103.' }
+  const confirmed = await review({ id: a.id, currentSeq, correction })
+  assert.equal(confirmed.status, 'corrected')
+  const after = (await storage()).body.sessions[0]
+  assert.equal(after.snapshotBytes, before.snapshotBytes, 'correction reused the existing display body')
+  assert.ok(after.cardBytes > before.cardBytes, 'correction card is metered')
+  assert.equal((await review({ id: a.id, currentSeq, correction })).correctionId, confirmed.correctionId)
+  assert.deepEqual((await storage()).body.sessions[0], after, 'repeated confirmation writes nothing')
+  const historical = await readCard(a.id)
+  assert.deepEqual(historical.slice(0, 1), historicalCard)
+  assert.equal(historical.length, 2)
+  assert.ok(historical[1].text.includes(confirmed.correctionId))
+  const evidence = await read(a.id)
+  assert.deepEqual(evidence.slice(0, beforeDisplay.length), beforeDisplay)
+  assert.ok(evidence.at(-1).text.includes(confirmed.correctionId))
+  assert.deepEqual(await readCard(parent.id), parentCard)
+  const correctionCard = (await readCard(confirmed.correctionId))[0].text
+  assert.ok(correctionCard.includes(a.id) && correctionCard.includes(correction.conclusion) && correctionCard.includes(correction.change))
+  assert.deepEqual(await read(confirmed.correctionId), changedDisplay)
+  reopen()
+  assert.deepEqual(await read(confirmed.correctionId), changedDisplay)
+  assert.equal((await readCard(a.id)).length, 2)
+})
+
+test('a confirmed correction respects storage pause and missing evidence stays unverified', async t => {
+  const { session, call, result, stage, review, read, readCard, storage, quota, reopen } = phaseFixture(t)
+  const derive = session.deriveEventMessage
+  const projections = new Map()
+  session.deriveEventMessage = event => projections.has(event.seq)
+    ? { ...event.data.message, content: projections.get(event.seq) }
+    : derive(event)
+  const beforeDisplay = [{ type: 'text', text: 'Historical projection: 98. '.repeat(40) }]
+  const changedDisplay = [{ type: 'text', text: 'Current projection: 103. '.repeat(40) }]
+  const aSeq = result(call('historical'), 'historical', false, [{ type: 'text', text: 'raw historical' }])
+  projections.set(aSeq, beforeDisplay)
+  call('stage')
+  const a = await stage({ sourceSeq: aSeq, conclusion: 'The value was stable at 98. '.repeat(8) })
+  const currentSeq = result(call('current'), 'current', false, [{ type: 'text', text: 'raw current' }])
+  projections.set(currentSeq, changedDisplay)
+  call('ready')
+  const correction = { conclusion: 'The value increased to 103.', change: 'The current projection reports 103.' }
+  const confirmed = await review({ id: a.id, currentSeq, correction })
+  assert.equal(confirmed.status, 'corrected')
+  const total = (await storage()).body.totalBytes
+  const stagesOff = defaultReclaimStages.map(stage => ({ ...stage, enabled: false }))
+  const paused = await quota('PUT', { quotaBytes: Math.ceil(total / 1.2), stages: stagesOff })
+  assert.equal(paused.status, 200)
+  assert.equal(paused.body.paused, true)
+  const snapshot = await storage()
+  const cardBefore = await readCard(a.id)
+  assert.equal(cardBefore.length, 2)
+  await assert.rejects(review({ id: a.id, currentSeq, correction: { conclusion: 'A later revision.', change: 'Another confirmed change.' } }), /paused/i)
+  assert.deepEqual((await storage()).body, snapshot.body)
+  assert.deepEqual(await readCard(a.id), cardBefore)
+  assert.equal((await review({ id: a.id, currentSeq })).status, 'changed')
+  const grown = await quota('PUT', { quotaBytes: total * 4 })
+  assert.equal(grown.body.paused, false)
+  const revised = await review({ id: a.id, currentSeq, correction: { conclusion: 'The value increased to 104.', change: 'A repeated reading confirmed the rise.' } })
+  assert.equal(revised.status, 'corrected')
+  assert.notEqual(revised.correctionId, confirmed.correctionId)
+  const updated = await readCard(a.id)
+  assert.deepEqual(updated.slice(0, 1), cardBefore.slice(0, 1))
+  assert.ok(updated[1].text.includes(revised.correctionId))
+  reopen()
+  const release = { 'x-context-staging-confirm': 'delete-evidence' }
+  assert.equal((await storage('DELETE', '?sessionId=' + session.id + '&scope=evidence', release)).status, 200)
+  assert.equal((await storage()).body.sessions[0].snapshotBytes, 0)
+  const retained = await readCard(a.id)
+  assert.deepEqual(retained.slice(0, 1), cardBefore.slice(0, 1))
+  assert.ok(retained[1].text.includes(revised.correctionId))
+  await assert.rejects(read(a.id), /original display snapshot is missing/i)
+  const bytes = (await storage()).body
+  const missing = await review({ id: a.id, currentSeq, correction })
+  assert.equal(missing.status, 'unverified')
+  assert.match(missing.message, /historical conclusion is unchanged/i)
+  assert.deepEqual((await storage()).body, bytes)
+  assert.match((await readCard(revised.correctionId))[0].text, /The value increased to 104/)
+  await assert.rejects(read(revised.correctionId), /original display snapshot is missing/i)
+})
+
+test('manual cleanup removes correction links and releases shared evidence safely', async t => {
+  const { session, call, result, stage, review, read, readCard, storage, snapshotPath } = phaseFixture(t)
+  const derive = session.deriveEventMessage
+  const projections = new Map()
+  session.deriveEventMessage = event => projections.has(event.seq)
+    ? { ...event.data.message, content: projections.get(event.seq) }
+    : derive(event)
+  const beforeDisplay = [{ type: 'text', text: 'Historical owned projection. '.repeat(40) }]
+  const changedDisplay = [{ type: 'text', text: 'Shared changed projection. '.repeat(40) }]
+  const aSeq = result(call('historical'), 'historical', false, [{ type: 'text', text: 'raw historical' }])
+  projections.set(aSeq, beforeDisplay)
+  call('stage-a')
+  const a = await stage({ sourceSeq: aSeq, conclusion: 'Historical conclusion. '.repeat(8) })
+  const bSeq = result(call('witness'), 'witness', false, [{ type: 'text', text: 'raw witness' }])
+  projections.set(bSeq, changedDisplay)
+  call('stage-b')
+  const b = await stage({ sourceSeq: bSeq, conclusion: 'Witness conclusion. '.repeat(8) })
+  const currentSeq = result(call('current'), 'current', false, [{ type: 'text', text: 'raw current' }])
+  projections.set(currentSeq, changedDisplay)
+  call('ready')
+  const confirmed = await review({ id: a.id, currentSeq, correction: { conclusion: 'Updated conclusion.', change: 'The current projection differs.' } })
+  assert.equal(confirmed.status, 'corrected')
+  const historicalCard = (await readCard(a.id))[0]
+  const beforeDelete = (await storage()).body.sessions[0]
+  const remove = id => storage('DELETE', '?sessionId=' + session.id + '&scope=card&cardId=' + id, { 'x-context-staging-confirm': 'delete-card' })
+  assert.equal((await remove(b.id)).status, 200)
+  assert.equal((await storage()).body.sessions[0].snapshotBytes, beforeDelete.snapshotBytes, 'shared body stays with the correction card')
+  assert.deepEqual(await read(confirmed.correctionId), changedDisplay)
+  assert.equal((await readCard(a.id)).length, 2)
+  assert.equal((await remove(confirmed.correctionId)).status, 200)
+  const afterDelete = (await storage()).body.sessions[0]
+  assert.equal(afterDelete.snapshotBytes, beforeDelete.snapshotBytes - Buffer.byteLength(JSON.stringify(changedDisplay)))
+  assert.deepEqual(await readCard(a.id), [historicalCard])
+  assert.deepEqual(await read(a.id), beforeDisplay)
+  const confirmedDelete = { 'x-context-staging-confirm': 'delete-session' }
+  assert.equal((await storage('DELETE', '?sessionId=' + session.id, confirmedDelete)).status, 200)
+  await assert.rejects(read(a.id), /historical card may have been deleted/i)
+  const database = new DatabaseSync(snapshotPath)
+  const remaining = database.prepare('SELECT count(*) AS count FROM corrections').get().count
+  database.close()
+  assert.equal(remaining, 0)
+})
 
 test('independent cards share only identical owned display evidence in the same session', async t => {
   const text = '原文\r\n' + 'synthetic evidence '.repeat(8192)

@@ -254,6 +254,23 @@
 | `node test/acceptance.js --native --native-handoff` | 0 | `.acceptance-pBseqb`，关闭组 6 次及开启组 9 次请求，单条历史提示及重开回读通过 |
 | `node test/acceptance.js --auto-stage` | 0 | `.acceptance-AxxVUi`，两组各 5 次请求。重开的首个请求为 48,329 → 39,789 消息字节，已确认结论只出现一次，未决范围仍在 |
 
+## Issue #11 旧快照复核与明确纠正
+
+基准 `ceb06ef`，分支 `issue/11-snapshot-compare`。在普通 `workspace-write` 下使用隔离 headless DSH、独立 profile、工作区和存储。脚本化环回响应器固定合成输入和工具调用，记录真实宿主请求。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="explicit reread" test/staging.test.js` | 1 → 0 | 红轮缺复核入口，绿轮同源一致时返回原 ID，并只做单事件读取 |
+| `node --test --test-name-pattern="explicit correction" test/staging.test.js` | 1 | 红轮仅报告变化，尚无明确纠正结果 |
+| `node --test --test-name-pattern="changing only" test/staging.test.js` | 1 | 红轮把临时定位符轮换误报为展示证据变化 |
+| `npm test` | 0 | 37 项通过，覆盖安装态工具注册、未读拒绝、同会话隔离、明确纠正重试、重开后旧证据回读和父卡原样返回 |
+| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-bLkLBN`。安装与宿主退出均为 0。13 次实际请求观测到 `unchanged`、`changed`、`corrected`，差异定位到第 1 块第 104 行。确认前回读与初次展示逐字一致，确认后附独立纠正 ID |
+| `node test/acceptance.js --native --session-reference` | 0 | `.acceptance-YK1Dp6`。关闭及开启组各 9 次请求并成功重开，保存失败组 4 次请求 |
+| `node test/spill-acceptance.js --ranged` | 0 | `.acceptance-s0RFe4`。6 组安装与宿主均退出 0。官方临时文件删除并确认 `ENOENT` 后，重开仍可逐字读取完整预览和指定片段，显式复核返回 `unverified` |
+| `node --test test/cost-benchmark.test.js` | 0 | 1 项通过 |
+
+本地 GMD 模型目录返回 HTTP 200，确认 `summarymodel` 由 `ghostmodeldeck` 提供。最小本地推理探测在 15 秒预算内超时，退出 1。本轮停在该探测，隔离宿主的行为证据来自脚本化响应。未回退到在线服务，未调用嵌入服务。
+
 ## #10 同源独立卡片与会话内原文去重
 
 基准 `ceb06ef`，隔离 DSH `0.3.0-rc.1`，外层 `workspace-write`。脚本化宿主验收使用环回应答和合成数据。批量与压力回归仅在各自的临时测试仓库中初始化 Git。
@@ -355,3 +372,23 @@ Web 探针保留在本轮忽略目录 `.acceptance-storage-boot-sbC5pg`，通过
 | `node --check index.js`、`node --check client.js`、`node --check test/staging.test.js`、`node --check test/quota-probe.js`、`node --check test/quota-pause-acceptance.js` | 0 | 入口、设置页与测试脚本语法检查通过 |
 
 **范围与简化。** 复用插件既有 SQLite `storage_state` 键值与 `storage_notices` 表，没有新增表、路由或迁移；`checkStorage` 在既有回收后按最终占用超过 `quotaBytes` 进入暂停，占用回到额度内即恢复，状态变化各记录一次 `paused`/`resumed` 通知并在 `GET /api/context-staging/storage/quota` 返回 `paused`。新增压缩拦截集中在 `context_staging_stage`、`context_staging_phase` 的 `submit`/`record`、`context_staging_merge` 的 `submit` 以及压力批量提交入口，均在保存前检查；保存失败仍走原有错误与跳过路径，不改动上下文替换顺序。`context_staging_read`、设置与存储查询、宿主原生展示、外置和读取没有新限制。测试探针只通过插件公开的认证存储删除路由释放隔离会话数据；README 已补充暂停、恢复、状态字段与新验收命令。所有验收子进程均已等待退出，HTTP 服务器在脚本 finally 中关闭，无新增后台任务或常驻进程。
+
+## PR #38 整合 origin/main 复验（issue #11 与 #10/#15–#18）
+
+在现有 PR #38 工作树内解决 `index.js`、`test/acceptance.js`、`test/staging.test.js` 与 `test/EVIDENCE.md` 的合并冲突：保留纠正表与复核工具，同时保留去重快照正文、占用计量、手动清理、跨水位回收与额度暂停。纠正卡写入受额度暂停约束，并在提交后执行额度检查；删除卡片、删除会话与归档卡片回收同时移除对应的纠正关系，释放展示原文保留旧卡与更新提示。
+
+红轮使用仅解决冲突、未加入暂停与关系清理的插件副本 `test/.probe/reconcile-red` 运行新增兼容测试，退出 1：暂停期间纠正写入未被拒绝；删除卡片与会话后 `corrections` 关系未清理，仍剩余 1 行。绿轮为最终合并版本。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `node --test --test-name-pattern="confirmed correction\|manual cleanup removes correction" test/.probe/reconcile-red/staging.test.js` 红轮 | 1 | 3 项中 1 项通过、2 项失败：暂停期间纠正未拒绝；会话清理后纠正关系仍为 1 |
+| `npm test` | 0 | 56 项通过。新增 3 项覆盖：纠正卡复用同会话相同展示正文，`snapshotBytes` 不变而 `cardBytes` 增加；重复确认幂等；旧卡正文与父卡逐字不变并附纠正提示；暂停拒绝新纠正且不写数据，只读复核仍可用，扩额后新纠正成功；释放展示原文后旧卡保留提示、回读与复核明确 `unverified`；删除共享正文的见证卡仍保留纠正证据，删除纠正卡后关系解除、提示消失并回收正文；删除会话后 `corrections` 为 0 |
+| `node test/acceptance.js --native --snapshot-review` | 0 | `.acceptance-EOb0MB/on`。安装与宿主退出 0，13 次脚本请求；观测 `unchanged`、`changed`、`corrected`，确认前回读逐字一致，确认后旧卡附纠正提示，纠正卡可读 |
+| `node test/acceptance.js --native --dedup-snapshots` | 0 | `.acceptance-FWjGDN/on`。重开退出 0，13 次请求；两条 7,340 B 同源原事件分别回读，第二卡文件增量 0 B，两次跨会话拒绝 |
+| `node test/spill-acceptance.js --ranged` | 0 | `.acceptance-4Bwaul`。六组安装与宿主均退出 0；官方临时全文过期后，原事件引用与自有内联快照对照重开均可逐字回读，Spill 探针 `rangedAfterExpiry=true` |
+| `node test/quota-pause-acceptance.js` | 0 | `.quota-pause-acceptance-dPcvhQ`。`expand` 17 次、`release` 5+10 次脚本请求均退出 0；超额暂停、只读回读、同进程扩额恢复与释放资料恢复、通知序列保持 |
+| `node test/quota-acceptance.js` | 0 | `.quota-acceptance-DjDF7N`。三段隔离 DSH 各退出 0；默认 2 GiB、跨线通知、归档回收 255 B、恢复默认及哨兵检查保持 |
+| `node test/acceptance.js --native --manual-cleanup` | 0 | `.acceptance-j5yhac/on`。31 次请求；未认证 401、运行中删除 409、释放 67 B 自有快照、保留 567 B 卡片资料；重开提示缺失原文、缺失卡片且宿主历史保留 |
+| `node --check index.js`、`node --check test/acceptance.js`、`node --check test/staging.test.js`、`node --check client.js` | 0 | 语法检查通过 |
+
+本轮隔离验收全部使用脚本化环回响应器与合成夹具，未调用真实推理或嵌入服务，未修改日常环境。合并冲突由工作树文件解决，未操作 Git 元数据。
