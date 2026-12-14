@@ -148,3 +148,71 @@
 已完成简化核查。两种阶段触发共用原有候选复核、SQLite 写入、Session 批量提交和按 ID 查询。按位置替换各自携带一条宿主计量事件。新增的运行态只跟踪压力跨线和宿主摘要事务。有效阈值使用公开配置及路由元数据，安装版的原生阈值求值函数未公开导出。公共计量会生成当前表面测量，提前检查仅在有待处理阶段时调用。
 
 全部脚本化子进程的退出码均已收集。唯一后台任务已结束。系统级 `ps` 被外层沙箱拒绝，额外进程表核验不可用。
+
+## Issue #5 父卡片与重开追溯
+
+基准 `6a3804c`，分支 `issue/5-merge-cards`，隔离 DSH `0.3.0-rc.1`。使用工作树内的独立 headless profile、既有 PTC overlay 与合成夹具，所有运行均在外层 `workspace-write` 下执行。真实路由只允许预检确认的本地 GMD `summarymodel`，没有调用嵌入服务。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `npm test` 初轮 | 1 | 原有 15 项通过，新增公开入口回归因合并工具缺失而失败 |
+| `npm test` 最终轮 | 0 | 18 项全通过。真实宿主注册、V4 事件持久化编码和请求投影，覆盖跨任务拒绝、选中与未选项、宿主已覆盖子卡、递归合并、单结果工具配对和回读后再次收束 |
+| `node test/acceptance.js --merge-cards` | 0 | `.acceptance-kU5vNp`，离线安装、首进程与重开均退出 0。13 次出站请求，第 8→9 次完整请求消息 41,553→41,104 字节。两个选中子正文消失，父正文一次，保留事实和子 ID 都出现。第 10 次为同一会话重开的首次请求，随后按父→A→A 原始展示定点回读。证据文本比较 SHA-256 为 `343dba326911b2e000ba0be08dcd944fdcecec0106f83cf553a434bf059e677c` |
+| `node test/acceptance.js --native --session-reference` | 0 | `.acceptance-G1whBM`，#1 的官方裁剪与插件替换重开、逐字读取及保存失败对照通过 |
+| `node test/acceptance.js --multi-range --multi-range-prune` | 0 | `.acceptance-dKD8Ll`，#3 的官方裁剪、有效区间提交和穿插工具配对通过 |
+| `node test/spill-acceptance.js` | 0 | `.acceptance-v1CeDx`，六组安装与宿主均退出 0，过期 Spill 预览通过当前引用和旧快照两条路径回读。初轮 `.acceptance-WyJ30M` 退出 1，定位到单输出引用字段层级变化，复验前恢复原 `sha256` 位置 |
+| `node test/acceptance.js --merge-cards --real` 首轮 | 1 | `.acceptance-YIkSKy`，安装、首进程、重开都退出 0，15 次请求全为 GMD 环回 HTTP 200。初版比较遗漏回读打印添加的一处末尾换行 |
+| `node test/acceptance.js --merge-cards --real --verify test/.acceptance-YIkSKy` | 0 | 同一真实捕获，按 PTC 的单个打印分隔符逐字验证。第 10→11 次请求 50,902→50,717 消息字节，13,438→13,566 总输入 tokens。两段子正文消失、父正文一次，第 12 次重开后按父→A→证据逐级回读 |
+| `node test/acceptance.js --merge-cards --real` 最终复跑 | 1 | `.acceptance-DZvXDO`，首宿主收到 `UND_ERR_SOCKET` 并以 1 退出，未到达重开。对应实测结束，无在线回退 |
+| `git diff --check`、`node --check index.js`、`node --check test/acceptance.js`、`node --check test/staging.test.js` | 0 | 补齐最终格式及脚本语法检查 |
+
+恢复沿用 #1 已验证的 Session 原事件定点读取及展示投影快照。父卡片只返回直接子 ID。验收重开后仅读取指定的 A，并把回读内容与首次出站的 A 精确比对，未展示夹具数据在全部请求中均缺席。较早版本写入的卡片仍支持按 ID 回读。合并需要卡片位置元数据，旧版记录缺少该字段。
+## Issue #4 展示原文保留验收
+
+基准 `6a3804c`，分支 `issue/4-retain-lines`，隔离宿主 `DSH 0.3.0-rc.1`。沿用 #3 的隔离 headless overlay 和外层 `workspace-write`。所有测试材料均为合成数据。真实推理仅使用 `127.0.0.1:54841/v1` 的 `gmd/summarymodel`，启动前核对本地模型清单。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `npm test` 红轮 | 1 | 15 项通过，新增用例失败。原卡片只有结论，缺少转换后事件的展示坐标、片段和截断提示 |
+| `npm test` 最终绿轮 | 0 | 17 项通过，含安装态注册。覆盖转换后的多文本块、重叠选择合并、CRLF、空行、尾部空格、重开后范围读取、块号或行范围无效、来源不明和整组保留 |
+| `node test/acceptance.js --retain-lines` | 0 | `.acceptance-7LPVQN`。两组各 7 次请求且隔离安装、宿主均退出 0。第 5 次请求为 55,608 → 39,232 消息字节 |
+| `node test/acceptance.js --retain-lines --real` | 0 | `.acceptance-EgyUxW`。两组各 7 次本地 HTTP 200。第 5 次请求为 15,473 → 10,544 输入 tokens，56,803 → 39,684 消息字节 |
+| `node test/acceptance.js --retain-lines --real` 复测 | 1 | `.acceptance-l3drlH`。开启组的模型跳过调查 B，夹具无法返回完整阶段区间，验收在缺少提交回执处失败 |
+| `node test/acceptance.js --retain-lines --real` 最终复跑 | 0 | `.acceptance-vX4Aq0`。关闭组 7 次、开启组 8 次本地 HTTP 200。第 5 次请求为 15,373 → 10,608 输入 tokens，56,480 → 39,987 消息字节。开启组额外发起一次 Git 查询，整轮输入为 96,837 → 101,032 tokens |
+| `node test/acceptance.js --retain-lines --real --verify test/.acceptance-vX4Aq0` | 0 | 对最终捕获复验出站消息、来源指纹、CRLF、尾空格、阶段结论、原位配对及读取结果 |
+| `node test/spill-acceptance.js --ranged` | 0 | `.acceptance-912Eji`。六组安装及宿主均退出 0。成功外置组删除隔离 Spill 文件后重开原会话，仍能逐字取回预览或按展示坐标回读 |
+| `node test/spill-acceptance.js --ranged --verify test/.acceptance-912Eji` | 0 | 复验过期后范围读取、原 `[...]` 中段省略标记、上游截断提示和官方 Spill 通知 |
+| `node test/acceptance.js --multi-range --multi-range-prune` | 0 | `.acceptance-EEyi1I`。官方替换过的 A 跳过，其余 B 仍提交，穿插的 Git 调用及插入指令保持顺序 |
+| `node test/acceptance.js --native --session-reference` | 0 | `.acceptance-IZy6aK`。重开后官方裁剪和插件替换两种场景均从原 Session 事件恢复相同内容，保存失败组继续显示原文 |
+| `git diff --check` 及 `node --check` 各改动 JS 文件 | 0 | 格式与语法检查通过 |
+
+真实请求逐字核对调查 B 展示块 1 的第 3–4 行，包括 CRLF 和第 3 行的两个尾空格。这段文本及原截断通知与阶段结论和卡片 ID 一起出现在一条消息中，原调查调用及结果移出请求，穿插的 Git 调用和用户指令位置保持。完整回读先触发 DSH 的 PTC 输出预算，范围回读返回同一事件和展示 SHA-256 下的目标文本，读取未重新执行调查 B。旧 Spill 预览的中段从未展示，回读继续保留原省略标记。
+
+设计简化复核沿用现有 `context_staging_phase`、`context_staging_read`、Session 事件序号、展示副本和事件摘要，压缩与回读共用逐字切片逻辑。现有 SQLite 记录支持按原入口读取。新增入参只表达原入口无法指定的展示块和行范围。验收使用宿主已有的 PTC 输出预算及官方 Spill。
+
+## PR #34 合并复验
+
+合并基线为 `641ad08` 和 `b573b7e`。通过工作树内的独立 DSH headless profile 运行脚本化环回验收，外层权限为普通 `workspace-write`。所有数字均来自合成夹具。
+
+| 命令 | 退出码 | 脱敏证据 |
+| --- | ---: | --- |
+| `npm test` | 0 | 28 项通过。跨功能回归验证多区间引用和精确片段计量、任务归属及同任务父卡片合并 |
+| `node test/acceptance.js --batch` | 0 | `.acceptance-E8dsxO`，两组各 6 次请求。第 5 次请求 57,157 → 40,523 消息字节，两张卡片可分别回读 |
+| `node test/acceptance.js --retain-lines` | 0 | `.acceptance-MOKQH5`，两组各 7 次请求。第 5 次请求 57,382 → 41,022 消息字节，展示片段和精确回读断言通过 |
+| `node test/acceptance.js --merge-cards` | 0 | `.acceptance-OhGuMZ`，共 13 次请求，第 10 次为重开首请求。父卡片逐级回读及原始展示摘要比对通过 |
+| `node test/acceptance.js --multi-range --multi-range-prune` | 0 | `.acceptance-SgSpnn`，两组各 6 次请求。第 5 次请求 44,328 → 41,897 消息字节，宿主裁剪组保留调用配对 |
+
+## PR #35 合并复验
+
+隔离 headless DSH 使用脚本化环回应答。外层权限为普通 `workspace-write`，数据来自合成夹具。
+
+| 命令 | 退出码 | 证据 |
+| --- | ---: | --- |
+| `npm test` | 0 | 30 项通过。提前压力提交的卡片保留 `task` 和 `carry`，可按任务推荐。原生压缩在合并读取期间开始时，提交停止并保留原卡片 |
+| `node test/acceptance.js --pressure-check` | 0 | `.acceptance-p0NxIO`，开关组各 6 次出站。首次跨线提交，持续高占用时第二阶段仍在原处 |
+| `node test/acceptance.js --native --native-handoff` | 0 | `.acceptance-9pkV97`，关闭组 6 次和开启组 9 次出站。摘要后只有一条查询提示，按 ID 读取与重开回读均一致 |
+| `node test/acceptance.js --batch` | 0 | `.acceptance-aooiEb`，第 5 次出站消息 57,156 → 40,522 字节，两张卡片分别回读 |
+| `node test/acceptance.js --retain-lines` | 0 | `.acceptance-VrQE4U`，第 5 次出站消息 57,381 → 41,021 字节，逐字片段及原位配对通过 |
+| `node test/acceptance.js --merge-cards` | 0 | `.acceptance-vhfs1y`，13 次出站。第 10 次为重开首请求，父卡片、子卡片和子证据定点回读通过 |
+| `node test/acceptance.js --multi-range --multi-range-prune` | 0 | `.acceptance-EFYFhT`，官方裁剪的调用保持配对，独立区间仍提交 |
+| `node test/acceptance.js --native --session-reference` | 0 | `.acceptance-StFDfm`，原事件引用、展示校验值与重开回读一致，保存失败时保留原文 |
