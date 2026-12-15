@@ -93,8 +93,8 @@ function fixture(t, config = {}) {
     { conclusion: 'The fixture confirms the expected shape.', ...args },
     { agent: { session: owner }, signal },
   )
-  const read = (id, owner = session, selection, view, callId) => tools.get('context_staging_read').execute(
-    { id, selection, view }, { agent: { session: owner }, callId },
+  const read = (id, owner = session, selection, view, callId, part) => tools.get('context_staging_read').execute(
+    { id, selection, view, part }, { agent: { session: owner }, callId },
   )
   function seen() {
     observe(event)
@@ -125,8 +125,8 @@ function fixture(t, config = {}) {
     agent: { session: owner }, signal: new AbortController().signal,
   })
   const readCard = id => tools.get('context_staging_read').execute({ id, view: 'card' }, { agent: { session } })
-  const search = (args = {}, owner = session) => tools.get('context_staging_search').execute(args, {
-    agent: { session: owner }, signal: new AbortController().signal,
+  const search = (args = {}, owner = session, callId) => tools.get('context_staging_search').execute(args, {
+    agent: { session: owner }, callId, signal: new AbortController().signal,
   })
   const backfill = (args = {}, owner = session) => tools.get('context_staging_backfill').execute(args, {
     agent: { session: owner }, signal: new AbortController().signal,
@@ -1661,6 +1661,10 @@ test('approved multi-tool turns keep the calls, one reply and exact evidence thr
     const list = (await h.cards('?sessionId=' + session.id)).body.cards
     assert.equal(list.length, 1)
     assert.deepEqual(list[0].entries.map(item => item.seq), [b, d])
+    assert.deepEqual(await h.read(id, session, undefined, 'evidence', undefined, 2), log[d].data.message.content)
+    await assert.rejects(h.read(id, session, undefined, 'evidence', undefined, 3), /part/i)
+    const lineRead = await h.read(id, session, { block: 1, startLine: 1, endLine: 1 }, 'evidence', undefined, 1)
+    assert.equal(lineRead.at(-1).text, line)
     assert(list[0].benefit.saved > 0)
     const extra = batchPhase(h, 'extra', 4500)
     const next = await h.phase({ action: 'submit', startSeq: extra.startSeq, endSeq: extra.endSeq, retainSeqs: [], conclusion: 'Complete. '.repeat(80) })
@@ -1729,13 +1733,87 @@ test('full native evidence retires only after a verified reply and a fresh sourc
     if (mode === 'inbox') append('agent/inbox/spliced', { inserted: [{}] }, {})
     if (mode === 'new-turn') append('turn/start', { turn: 2 }, {})
     await new Promise(resolve => setImmediate(resolve))
-    assert.equal(session.surface.nodes.includes(a), mode !== 'ok', mode)
-    assert.equal(session.surface.nodes.includes(b), mode !== 'ok', mode)
+    const retained = mode !== 'ok' && mode !== 'partial'
+    assert.equal(session.surface.nodes.includes(a), retained, mode)
+    assert.equal(session.surface.nodes.includes(b), retained, mode)
     if (mode === 'ok') assert.deepEqual(await h.read(id), original)
   }
 })
 
-test('recently repeated full readbacks keep the newest evidence on the request surface', async t => {
+test('native parallel readbacks retire atomically after the answer, with selected lookups and no new cards', async t => {
+  for (const mode of ['ok', 'failure', 'mixed', 'missing', 'changed', 'inbox', 'projected', 'partial', 'aborted', 'retain', 'retain-line', 'unselected', 'stopped', 'cancelled']) {
+    const h = phaseFixture(t)
+    const { append, call, result, session, log } = h
+    const ids = [], seqs = []
+    for (const key of ['alpha', 'beta']) {
+      const seq = result(call(key), key, false, [{ type: 'text', text: (key + ' evidence\n').repeat(140) }])
+      seqs.push(seq)
+      call('save-' + key)
+      ids.push((await h.stage({ sourceSeq: seq, conclusion: key + ' confirmed' })).id)
+    }
+    append('turn/start', { turn: 1 }, {})
+    async function pair(kind) {
+      const step = session.seq
+      const calls = ids.map((id, i) => ({ type: 'tool-call', id: kind + i, arguments: JSON.stringify({ id }),
+        name: kind === 'find' ? 'context_staging_search' : mode === 'mixed' && kind === 'read' && i ? 'other' : 'context_staging_read' }))
+      const entries = [append('assistant/message', { turn: 1, step, message: { role: 'assistant', content: calls } })]
+      for (const i of [1, 0]) {
+        const key = calls[i].id
+        if (mode === 'missing' && kind === 'read' && !i) continue
+        const content = kind === 'find' ? [{ type: 'text', text: JSON.stringify(await h.search({ id: ids[i] }, session, key)) }]
+          : await h.read(ids[i], session, mode === 'partial' && kind === 'read' ? { block: 1, startLine: 1, endLine: 45 } : undefined,
+            kind === 'info' ? 'card' : 'evidence', key)
+        if (mode === 'projected' && kind === 'read' && i) content[0] = { type: 'text', text: 'Other output' }
+        entries.push(result(step, key, mode === 'failure' && kind === 'read' && !i, content))
+      }
+      return entries
+    }
+    const lookup = [...await pair('find'), ...await pair('info')]
+    const reads = mode === 'unselected' ? [] : await pair('read')
+    if (mode === 'retain' || mode === 'retain-line') {
+      call('keep')
+      await h.phase({ action: 'submit', conclusion: 'Keep for later.', startSeq: reads[0], endSeq: reads.at(-1),
+        retainSeqs: mode === 'retain' ? [reads[1]] : [],
+        retain: mode === 'retain-line' ? [{ sourceSeq: reads[1], block: 1, startLine: 1, endLine: 1 }] : [] })
+    }
+    if (mode === 'changed') log[seqs[0]].data.message.content = [{ type: 'text', text: 'Updated' }]
+    if (mode === 'inbox') append('agent/inbox/spliced', { inserted: [{}] }, {})
+    assert([...lookup, ...reads].every(seq => session.surface.nodes.includes(seq)))
+    const stream = ['stopped', 'cancelled'].includes(mode) ? [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: 'stop' } } }] : []
+    const reply = append('assistant/message', { turn: 1, stream, message: { role: 'assistant', content: [{ type: 'text', text: 'New finding.' }] } })
+    const controller = new AbortController()
+    const completing = h.turnStopping(1, controller.signal)
+    if (mode === 'cancelled') controller.abort()
+    await completing
+    append('turn/end', { turn: 1, reason: { kind: mode === 'aborted' ? 'aborted' : 'completed' } }, {})
+    await new Promise(resolve => setImmediate(resolve))
+    if (mode === 'stopped') {
+      assert(session.surface.nodes.includes(reads[0]))
+      for (const s of reads.slice(1)) {
+        const e = log.find(x => x.surfaceOp?.startSeq === s)
+        assert.equal(e.type, 'tool/result')
+        assert.equal(e.data.message.source.callId, log[s].data.message.source.callId)
+        assert.match(e.data.message.content[0].text, /Original omitted/)
+      }
+      assert(lookup.every(s => !session.surface.nodes.includes(s)))
+      continue
+    }
+    const retired = mode === 'ok' || mode === 'partial'
+    for (const seq of [...lookup, ...reads]) assert.equal(session.surface.nodes.includes(seq), !retired, `${mode} #${seq}`)
+    assert(session.surface.nodes.includes(reply))
+    if (retired) {
+      const marker = log.find(e => e.surfaceOp?.startSeq === reads[0])
+      assert.deepEqual(marker.sourceEventSeqs, reads)
+      assert(ids.every(id => marker.data.content[0].text.includes(id)))
+      assert.match(marker.data.content[0].text, /context_staging_read/)
+      h.reopen(true)
+      assert.equal((await h.cards('?sessionId=' + session.id)).body.cards.length, 2)
+      for (const [i, id] of ids.entries()) assert.deepEqual(await h.read(id), log[seqs[i]].data.message.content)
+    }
+  }
+})
+
+test('repeated full readbacks release every verified copy at each completed turn', async t => {
   const h = phaseFixture(t)
   const { append, call, result, session } = h
   const sourceSeq = result(call('source-repeat'), 'source-repeat')
@@ -1759,29 +1837,7 @@ test('recently repeated full readbacks keep the newest evidence on the request s
     await new Promise(resolve => setImmediate(resolve))
     return seq
   }
-  assert.equal(session.surface.nodes.includes(await openAndAnswer(1)), false)
-  const repeated = await openAndAnswer(2)
-  assert.equal(session.surface.nodes.includes(repeated), true)
-  const newest = await openAndAnswer(3)
-  assert.equal(session.surface.nodes.includes(repeated), false)
-  assert.equal(session.surface.nodes.includes(newest), true)
-  const finish = async (turn, kind, content) => {
-    append('turn/start', { turn }, {})
-    if (content) append('assistant/message', { turn, message: { role: 'assistant', content } })
-    await h.turnStopping(turn, new AbortController().signal)
-    append('turn/end', { turn, reason: { kind } }, {})
-    await new Promise(resolve => setImmediate(resolve))
-  }
-  const answer = [{ type: 'text', text: 'Finished a separate check.' }]
-  await finish(4, 'completed', answer)
-  assert.equal(session.surface.nodes.includes(newest), true)
-  await finish(5, 'aborted', answer)
-  assert.equal(session.surface.nodes.includes(newest), true)
-  await finish(6, 'completed')
-  assert.equal(session.surface.nodes.includes(newest), true)
-  await finish(7, 'completed', answer)
-  assert.equal(session.surface.nodes.includes(newest), false)
-  assert.equal(session.surface.nodes.includes(await openAndAnswer(8)), false)
+  for (const turn of [1, 2, 3]) assert.equal(session.surface.nodes.includes(await openAndAnswer(turn)), false)
 })
 
 test('only a standalone PTC readback displaying the exact archived block may retire', async t => {

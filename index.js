@@ -2639,6 +2639,11 @@ export function apply(ctx, config = {}) {
     const message = type === 'tool/result' ? data.message : data
     const text = message?.content?.length === 1 && isText(message.content[0]) ? message.content[0].text : ''
     const paired = prune?.seq === event.seq - 1 && prune.startSeq === surfaceOp.startSeq && prune.endSeq === surfaceOp.endSeq
+    if (type === 'tool/result' && paired && message.source?.callId && /^\[Evidence read: cs-[a-f0-9-]+\. Original omitted\.\]$/.test(text)) {
+      const after = statsMessageTokens(message)
+      recordStatsEffect(stats.readback, prune.tokens !== null && after !== null ? prune.tokens - after : null)
+      return
+    }
     if (type === 'user/message' && message?.source?.kind === 'context-staging' && message.id?.startsWith('cs-receipt-')) {
       if (!paired) return
       const effect = text.startsWith('Evidence read: ') ? stats.readback : stats.management
@@ -3654,29 +3659,77 @@ export function apply(ctx, config = {}) {
     return undefined
   }
 
+  // Match the plugin's actual return value, never card-like text from another tool.
+  function trackLookup(exec, name, blocks, ids, evidence = false) {
+    const group = sessions.get(exec.agent?.session)?.management
+    const slot = group?.lookups?.get(exec.callId)
+    if (slot?.name === name && !slot.expected) slot.expected = { ids, evidence, digest: messageDigest(blocks) }
+    else if (evidence && exec.callId && group?.call?.name === 'run_code') {
+      group.read = { id: ids[0], callId: exec.callId, digest: messageDigest(blocks) }
+    }
+  }
 
-  // Only collapse a complete call/result pair. A nested dispatch alone is log-only,
+  function observeLookupResult(state, group, event) {
+    const { message, turn, step, error, interrupted } = event.data
+    const id = message.source?.callId
+    const expected = group.lookups.get(id)?.expected
+    if (!expected || error || interrupted || message.isError || message.role !== 'tool' ||
+      turn !== group.event.data.turn || step !== group.event.data.step || (message.toolCallId && message.toolCallId !== id) ||
+      messageDigest(message.content) !== expected.digest) {
+      state.management = undefined
+      return
+    }
+    group.lookups.delete(id)
+    group.entries.push({ event, displayDigest: messageDigest(message), cardId: expected.ids[0] })
+    for (const ref of expected.ids) (expected.evidence ? group.evidence : group.hints).add(ref)
+    if (group.lookups.size) return
+    state.management = undefined
+    if (!state.turn || state.turn.id !== turn || state.turn.ended) return
+    const ids = [...new Set([...group.evidence, ...group.hints])]
+    state.turn.readbacks ??= []
+    state.turn.readbacks.push({ entries: group.entries, ids, readback: true, hints: group.hints, evidence: group.evidence })
+  }
+
+  // Only collapse a complete call/result group. A nested dispatch alone is log-only,
   // and a run_code program can also print unrelated evidence or run other tools.
   function observeManagement(session, state, event) {
     const { type, data, surfaceOp } = event
-    if (type === 'compaction/start') state.recentReadbacks = undefined
     if (type === 'assistant/message' && surfaceOp === 'append') {
       state.management = undefined
-      // Reasoning can accompany a single tool call. Never discard visible assistant text.
+      // Never discard visible assistant text. Track lookup IDs even in mixed groups.
       const blocks = data.message?.content?.filter(block => block.type !== 'reasoning')
+      const lookups = new Map()
+      for (const block of blocks ?? []) {
+        if (block.type === 'tool-call' && typeof block.id === 'string' && block.id &&
+          (block.name === 'context_staging_read' || block.name === 'context_staging_search')) {
+          lookups.set(block.id, { name: block.name })
+        }
+      }
+      state.lookupIds = lookups.size ? new Set(lookups.keys()) : undefined
       if (state.turn && state.turn.id === data.turn) {
-        state.turn.answered = !data.interrupted && blocks?.some(block => isText(block) && block.text.trim()) &&
-          !blocks.some(block => block.type === 'tool-call')
+        const finish = data.stream?.at(-1)?.chunk
+        state.turn.answered = !data.interrupted && !data.error && (finish?.type !== 'finish' || finish.reason?.kind === 'stop') &&
+          blocks?.some(block => isText(block) && block.text.trim()) && !blocks.some(block => block.type === 'tool-call')
+        state.turn.stopped = state.turn.answered && finish?.type === 'finish' && finish.reason?.kind === 'stop'
+      }
+      if (!data.interrupted && lookups.size && lookups.size === blocks.length) {
+        state.management = { event, lookups, evidence: new Set(), hints: new Set(),
+          entries: [{ event, displayDigest: messageDigest(data.message) }] }
+        return
       }
       const call = blocks?.length === 1 && blocks[0]
       if (!data.interrupted && call?.type === 'tool-call' && typeof call.id === 'string' &&
-        ['run_code', 'context_staging_stage', 'context_staging_phase', 'context_staging_merge', 'context_staging_read'].includes(call.name)) {
+        ['run_code', 'context_staging_stage', 'context_staging_phase', 'context_staging_merge'].includes(call.name)) {
         state.management = { event, call, dispatches: 0 }
       }
       return
     }
     const group = state.management
     if (!group) return
+    if (group.lookups) {
+      if (type === 'tool/result' && surfaceOp === 'append') observeLookupResult(state, group, event)
+      return
+    }
     const { call, event: start } = group
     if (type === 'tool/ptc-dispatch' && data.parentCallId === call.id) {
       group.dispatches++
@@ -3690,13 +3743,11 @@ export function apply(ctx, config = {}) {
       data.step !== start.data.step) return
     if (group.read) {
       const sub = group.dispatch
-      const exact = call.name === 'run_code'
-        ? group.dispatches === 1 && sub?.name === 'context_staging_read' && !sub.isError &&
-          sub.subCallId === group.read.callId && sub.content?.length === 1 && isText(sub.content[0]) &&
-          group.read.digest === messageDigest(sub.content) && message.content.length === 1 &&
-          isText(message.content[0]) && message.content[0].text === sub.content[0].text + '\n'
-        : group.read.digest === messageDigest(message.content)
-      if (exact && call.name === 'run_code') recordNestedReadback(session, message)
+      const exact = group.dispatches === 1 && sub?.name === 'context_staging_read' && !sub.isError &&
+        sub.subCallId === group.read.callId && sub.content?.length === 1 && isText(sub.content[0]) &&
+        group.read.digest === messageDigest(sub.content) && message.content.length === 1 &&
+        isText(message.content[0]) && message.content[0].text === sub.content[0].text + '\n'
+      if (exact) recordNestedReadback(session, message)
       if (exact && state.turn) {
         const entries = [start, event].map(e => ({ event: e, displayDigest: messageDigest(e.data.message) }))
         state.turn.readbacks ??= []
@@ -3742,83 +3793,59 @@ export function apply(ctx, config = {}) {
   }
 
   function managementMarker(mergeId, readId) {
-    const text = readId ? `Evidence read: ${readId}.` : mergeId ? `Merged ${mergeId}.` : 'Staged.'
+    const text = readId
+      ? `Evidence read: ${readId}. See context_staging_read.`
+      : mergeId ? `Merged ${mergeId}.` : 'Staged.'
     return { role: 'user', id: `cs-receipt-${randomUUID()}`, source: { kind: 'context-staging' }, content: [{ type: 'text', text }] }
   }
 
-  const readbackFollowupTurns = 2
-
-  function readbackExpired(previous, turn) {
-    return previous?.retained?.length && turn.id - previous.turn >= readbackFollowupTurns
-  }
-
-  function hasExpiredReadbacks(state, turn) {
-    for (const previous of state.recentReadbacks?.values() ?? []) if (readbackExpired(previous, turn)) return true
-    return false
-  }
-
-  async function restoreReadbackPair(session, id, retained) {
-    if (!retained || retained.some(({ seq }) => surfacePosition(session, session.surface.nodes, seq) < 0)) return undefined
-    const entries = await Promise.all(retained.map(async ({ seq, displayDigest }) => {
-      const [event] = await session.readEvents(seq, seq + 1)
-      return event?.seq === seq ? { event, displayDigest } : undefined
-    }))
-    return entries.every(Boolean) ? { entries, ids: [id], readback: true } : undefined
+  // While the turn is open, keep the native read calls as examples and replace
+  // only their bulky results. The original call IDs still have one result each.
+  function shortenNativeEvidence(session, item) {
+    const updates = []
+    for (const { event, cardId } of item.entries.slice(1)) {
+      const { seq, data } = event
+      const message = { ...data.message, content: [{ type: 'text', text: `[Evidence read: ${cardId}. Original omitted.]` }] }
+      const shadowedTokenCount = ctx.tokenMeter.estimateMessage(data.message)
+      if (shadowedTokenCount <= ctx.tokenMeter.estimateMessage(message)) continue
+      updates.push(['compaction/prune', { shadowedRange: { start: seq, end: seq }, shadowedSeqs: [seq], shadowedTokenCount }],
+        ['tool/result', { ...data, message }, replaceAt(seq)])
+    }
+    if (updates.length) session.append(updates)
   }
 
   async function retireReadbacks(session, state, turn, current) {
-    const reads = new Map()
-    for (const item of turn.readbacks ?? []) {
-      const [id] = item.ids
-      if (!reads.has(id)) reads.set(id, [])
-      reads.get(id).push(item)
-    }
+    const reads = turn.readbacks
     turn.readbacks = undefined
-    const recent = state.recentReadbacks ??= new Map()
-    for (const [id, previous] of recent) {
-      if (readbackExpired(previous, turn) && !reads.has(id)) reads.set(id, [])
-    }
-    const stillCurrent = () => current() && state.recentReadbacks === recent &&
-      !submissionGuard(session, state, turn.signal, turn.agent)()
-    for (const [id, items] of reads) {
-      if (!stillCurrent()) return
-      const previous = recent.get(id)
+    const guard = submissionGuard(session, state, turn.signal, turn.agent)
+    const selected = new Set()
+    // Walk backwards. A lookup can retire only if all hits led to verified evidence.
+    for (const item of reads.reverse()) {
+      if (!current() || guard()) return
+      if (item.hints && [...item.hints].some(id => !selected.has(id))) continue
       try {
-        const confirm = await verifySavedEvidence(session, [id], new Set([id]))
-        if (!stillCurrent()) return
-        const older = await restoreReadbackPair(session, id, previous?.retained)
-        if (!stillCurrent()) return
+        const confirm = await verifySavedEvidence(session, item.ids, new Set(item.ids))
+        if (!current() || guard()) return
         confirm()
-        if (latestCorrection(session, id)) { recent.delete(id); continue }
-        const valid = items.filter(item => matchesSurface(session, item.entries))
-        const count = valid.length
-        if (!count && !readbackExpired(previous, turn)) continue
-        const repeated = count > 1 || (previous && turn.id - previous.turn <= readbackFollowupTurns)
-        const newest = repeated ? valid.pop() : undefined
-        if (older) valid.unshift(older)
-        if (valid.length) tryCompactManagement(session, state, valid)
-        recent.delete(id)
-        if (count) {
-          const retained = newest?.entries.map(({ event, displayDigest }) => ({ seq: event.seq, displayDigest }))
-          recent.set(id, { turn: turn.id, retained })
-          if (recent.size > 128) recent.delete(recent.keys().next().value)
-        }
+        if (state.committing || state.nativeCompleted || state.nativeCompaction ||
+          !matchesSurface(session, item.entries) || item.ids.some(id => latestCorrection(session, id))) continue
+        const openNative = !turn.ended && item.evidence?.size && !item.hints.size
+        if (!compactManagement(session, state, [item], openNative)) continue
+        for (const id of item.evidence ?? item.ids) selected.add(id)
       } catch (error) {
-        if (!stillCurrent()) return
-        if (readbackExpired(previous, turn)) recent.delete(id)
         ctx.logger?.warn('Context staging kept the displayed readback', error)
       }
     }
   }
 
-  function tryCompactManagement(session, state, readbacks) {
+  function tryCompactManagement(session, state) {
     if (state.committing || state.nativeCompleted || state.nativeCompaction) return
-    try { compactManagement(session, state, readbacks) } catch (error) {
+    try { compactManagement(session, state) } catch (error) {
       ctx.logger?.warn('Context staging could not shorten management receipts', error)
     }
   }
 
-  function compactManagement(session, state, readbacks) {
+  function compactManagement(session, state, readbacks, openNative = false) {
     const receipts = readbacks ?? state.receipts
     if (!receipts.length) return
     if (!readbacks) state.receipts = []
@@ -3827,20 +3854,25 @@ export function apply(ctx, config = {}) {
     const updates = []
     for (const item of receipts) {
       const { entries, ids, merge } = item
-      if (!merge && state.readSeq <= entries[1].event.seq) {
+      if (!merge && state.readSeq <= entries.at(-1).event.seq) {
         if (!item.readback) state.receipts.push(item)
         continue
       }
       if (!matchesSurface(session, entries) || !ids.every(id => confirmed.get(session.id, id))) continue
+      if (openNative) {
+        shortenNativeEvidence(session, item)
+        return true
+      }
       const seqs = entries.map(e => e.event.seq)
-      const [startSeq, endSeq] = seqs
-      const message = managementMarker(merge ? ids[0] : undefined, item.readback ? ids[0] : undefined)
+      const startSeq = seqs[0], endSeq = seqs.at(-1)
+      const message = managementMarker(merge ? ids[0] : undefined, item.readback ? ids.join(', ') : undefined)
       const shadowedTokenCount = entries.reduce((sum, e) => sum + ctx.tokenMeter.estimateMessage(e.event.data.message), 0)
       if (shadowedTokenCount <= ctx.tokenMeter.estimateMessage(message)) continue
       updates.push(['compaction/prune', { shadowedRange: { start: startSeq, end: endSeq }, shadowedSeqs: seqs, shadowedTokenCount }],
         ['user/message', message, { surfaceOp: { op: 'replace', startSeq, endSeq }, sourceEventSeqs: seqs }])
     }
     if (updates.length) session.append(updates)
+    return updates.length > 0
   }
 
   ctx.on('agent/pre-step', async (payload, next) => {
@@ -4056,6 +4088,10 @@ export function apply(ctx, config = {}) {
     Object.assign(pending, { agent, signal })
     // A tool/result replacement requires an open turn. Wait for an explicit stop
     // frame, and let the host await publication before writing turn/end.
+    if (pending.stopped && pending.readbacks?.length && !pending.recorded?.length) {
+      const current = () => state.turn === pending && !pending.ended && pending.stopped && !signal?.aborted
+      return retireReadbacks(agent.session, state, pending, current)
+    }
     if (pending.reply && !pending.ineligible && !pending.recorded?.length) {
       const current = () => state.turn === pending && !pending.ended && !pending.ineligible
       return reuseAnswer(agent.session, pending, current).catch(error => {
@@ -4111,8 +4147,7 @@ export function apply(ctx, config = {}) {
       turn.recent = undefined
       turn.recorded = undefined
       turn.calls = turn.sources = turn.observed = turn.reply = undefined
-      const retire = turn.answered && !recorded?.length && event.data.reason.kind === 'completed' &&
-        (turn.readbacks?.length || hasExpiredReadbacks(state, turn))
+      const retire = autoStage && turn.answered && !recorded?.length && event.data.reason.kind === 'completed' && turn.readbacks?.length
       if (!retire) turn.readbacks = undefined
       if ((retire || recorded?.length || state.receipts.length) && event.data.reason.kind === 'completed') {
         const { userSeq } = state
@@ -4138,7 +4173,8 @@ export function apply(ctx, config = {}) {
     if (event.type === 'tool/result' && event.surfaceOp === 'append') {
       const { message } = event.data
       if (message.isError || !message.content.length || message.content.some(block => block.type !== 'text')) return
-      if (group && group.call.id === message.source?.callId && group.call.name.startsWith('context_staging_')) {
+      if (state.lookupIds?.has(message.source?.callId) ||
+        (group?.call && group.call.id === message.source?.callId && group.call.name.startsWith('context_staging_'))) {
         state.latest = undefined
         return
       }
@@ -4253,7 +4289,7 @@ export function apply(ctx, config = {}) {
         ['tool/result', { ...event.data, message: replacement }, replaceAt(at)],
       )
     }
-    if (state.management?.call.name === 'context_staging_stage') after += ctx.tokenMeter.estimateMessage(managementMarker())
+    if (state.management?.call?.name === 'context_staging_stage') after += ctx.tokenMeter.estimateMessage(managementMarker())
     if (after >= before) {
       if (answerTool) return
       throw new Error('The card must use less context than the original output')
@@ -4351,6 +4387,11 @@ export function apply(ctx, config = {}) {
     const runs = []
     const skipped = []
     const retained = new Set(retainSeqs)
+    // Explicit retention protects the entire tool group, including parallel siblings.
+    if (state.turn?.readbacks?.length && (retained.size || retainBySeq.size)) {
+      state.turn.readbacks = state.turn.readbacks.filter(({ entries }) =>
+        !entries.some(({ event }) => retained.has(event.seq) || retainBySeq.has(event.seq)))
+    }
     for (const seq of retained) {
       const pending = state.pendingSources.get(seq)
       if (pending && ordered.some(range => observed(range) && inside(seq, range))) {
@@ -4762,7 +4803,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register({
     name: 'context_staging_search',
-    description: 'Find session cards by ID or keywords. Read details separately by ID.',
+    description: 'Find unknown card IDs. For a known ID use context_staging_read directly.',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -5233,6 +5274,9 @@ export function apply(ctx, config = {}) {
       const hasMore = start + results.length < total
       const receipt = buildReceipt(results, truncatedByTokens, hasMore)
       if (receipt.usedTokens > maxTokens) throw new Error('Search token budget is too small for the response envelope')
+      if (results.length && results.length === total && !results.some(hit => hit.correctionId || hit.corrects || hit.related?.length)) {
+        trackLookup(exec, 'context_staging_search', [{ type: 'text', text: JSON.stringify(receipt) }], results.map(hit => hit.id))
+      }
       return receipt
     },
   })
@@ -5300,20 +5344,21 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register({
     name: 'context_staging_read',
-    description: 'Read by saved ID if needed. Card lists children; evidence restores original text.',
+    description: 'Read omitted historical text by ID directly. For a specific tool result use {id, part} from its n/total marker. Card view only gives the summary.',
     parameters: {
       type: 'object', required: ['id'], additionalProperties: false,
       properties: {
         id: { type: 'string' },
         view: { type: 'string', enum: ['card', 'evidence'] },
+        part: { type: 'integer', description: 'Result number from n/total, starting at 1. Omit for all.' },
         selection: {
           ...selectionSchema, required: ['block'],
-          description: 'Displayed block or lines. Phase requires sourceSeq.',
+          description: 'Displayed block or lines. For multiple results use part or sourceSeq.',
         },
       },
     },
     output: { schema: { type: 'array', items: textBlock }, render: (_args, content) => content },
-    async execute({ id, view, selection }, exec) {
+    async execute({ id, view, selection, part }, exec) {
       const session = exec.agent?.session
       if (!session) throw new Error('A session is required')
       await recoveries.get(session)
@@ -5329,26 +5374,36 @@ export function apply(ctx, config = {}) {
       const withStatus = blocks => !row.status ? blocks : [...blocks, { type: 'text', text: row.status === 'unsubmitted'
         ? 'Replacement was not submitted. Saved evidence remains available.'
         : 'Replacement outcome is unknown. Saved evidence remains available.' }]
+      const returned = (blocks, evidence = true) => {
+        const result = withCorrection(blocks)
+        // Correction records lack a standalone conclusion and must remain visible.
+        if (!row.status && result === blocks && typeof saved.conclusion === 'string') {
+          trackLookup(exec, 'context_staging_read', blocks, [id], evidence)
+        }
+        return result
+      }
+      if (part !== undefined && (view === 'card' || selection?.sourceSeq !== undefined || saved.children)) {
+        throw new Error('Use part for evidence only, without selection.sourceSeq')
+      }
       if (view === 'card' || (saved.children && selection === undefined)) {
         const excerpts = saved.children && retainedCardExcerpts(id, saved, row.card)
         const text = excerpts ? cardWithExcerpts(cardText(id, saved.conclusion, saved.carry, saved.children, true), excerpts) : row.card
-        return withCorrection(withStatus([{ type: 'text', text }]))
+        return returned(withStatus([{ type: 'text', text }]), false)
       }
-      if (selection !== undefined) {
-        const source = archivedResult(row, saved, selection?.sourceSeq)
+      if (selection !== undefined || part !== undefined) {
+        let seq = selection?.sourceSeq
+        if (part !== undefined) {
+          const results = saved.entries?.filter(entry => entry.type === 'tool/result')
+          if (!Number.isSafeInteger(part) || part < 1 || part > (results?.length ?? 1)) throw new Error('Unknown evidence part')
+          seq = results ? results[part - 1].seq : row.source_seq
+        }
+        const source = archivedResult(row, saved, seq)
         if (!source) throw new Error('The requested source is not an archived tool result in this card')
         const displayed = await restoreContent(session, source.seq, source.type, source.content)
+        if (!selection) return returned(displayed)
         const excerpts = extractDisplay(source.seq, displayed, [selection])
         if (!excerpts) throw new Error('The displayed block or line range is out of bounds')
-        return withCorrection([{ type: 'text', text: 'Partial readback. Other displayed blocks or lines may be omitted.' }, ...excerpts])
-      }
-      const evidence = blocks => {
-        const group = sessions.get(session)?.management
-        if (!row.status && exec.callId && (group?.call.name === 'run_code' ||
-          (group?.call.name === 'context_staging_read' && group.call.id === exec.callId))) {
-          group.read = { id, callId: exec.callId, digest: messageDigest(blocks) }
-        }
-        return withCorrection(blocks)
+        return returned([{ type: 'text', text: 'Partial readback. Other displayed blocks or lines may be omitted.' }, ...excerpts])
       }
       if (Array.isArray(saved.entries)) {
         const blocks = []
@@ -5358,9 +5413,9 @@ export function apply(ctx, config = {}) {
             blocks.push(isText(block) ? block : { type: 'text', text: JSON.stringify(block) })
           }
         }
-        return evidence(blocks)
+        return returned(blocks)
       }
-      return evidence(await restoreContent(session, row.source_seq, 'tool/result', saved.output ?? saved))
+      return returned(await restoreContent(session, row.source_seq, 'tool/result', saved.output ?? saved))
     },
   })
 }

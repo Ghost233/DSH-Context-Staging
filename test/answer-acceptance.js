@@ -17,7 +17,8 @@ const bundle = resolve(import.meta.dirname, '..')
 const model = 'isolated-answer'
 const rolling = process.argv.includes('--rolling')
 const long = rolling || process.argv.includes('--long')
-const multi = long || process.argv.includes('--multi')
+const parallel = process.argv.includes('--parallel')
+const multi = parallel || long || process.argv.includes('--multi')
 const reply = 'The verified temperature is stable. Calibration remains unverified.'
 const requests = []
 const inputs = []
@@ -56,6 +57,19 @@ async function measure(inputs, original, cardId) {
     assert.equal(model, identity)
     return usage.prompt_tokens
   }
+  if (parallel) {
+    const restored = structuredClone(inputs[7])
+    const before = new Map([4, 6].flatMap(i => inputs[i].messages.slice(-2).map(m => [m.tool_call_id, m.content])))
+    assert.equal(before.size, 4)
+    for (const m of restored.messages) {
+      if (m.role === 'tool' && before.has(m.tool_call_id)) m.content = before.get(m.tool_call_id)
+    }
+    const originalTokens = await tokens(restored)
+    const shortenedTokens = await tokens(inputs[7])
+    assert(shortenedTokens < originalTokens)
+    console.log(JSON.stringify({ model: identity, originalTokens, shortenedTokens, savings: originalTokens - shortenedTokens }))
+    return
+  }
   if (long) {
     const rows = []
     const restored = new Map()
@@ -84,9 +98,9 @@ async function measure(inputs, original, cardId) {
   assert.equal(withoutCard.tools.length - baseline.tools.length, 7)
   const afterRead = inputs[4]
   const withRead = structuredClone(afterRead)
-  const i = withRead.messages.findIndex(m => m.role === 'user' && JSON.stringify(m.content).includes(`Evidence read: ${cardId}.`))
-  assert(i >= 0)
-  withRead.messages.splice(i, 1, ...inputs[3].messages.slice(-2))
+  const result = withRead.messages.find(m => m.role === 'tool' && m.content.includes(`Evidence read: ${cardId}.`))
+  assert(result)
+  result.content = inputs[3].messages.at(-1).content
   const baseTokens = await tokens(baseline)
   const rawTokens = await tokens(withoutCard)
   const stagedTokens = await tokens(withCard)
@@ -131,12 +145,17 @@ const server = createServer(async (req, res) => {
         assert.equal(m.content.includes('context_staging_read cs-'), index < archived)
       }
     }
-    const tool = long ? (i < 20 && i % 2 === 0 ? 'staging_fixture' : undefined)
+    const tool = parallel && [2, 3, 5].includes(i) ? 'context_staging_read' : long ? (i < 20 && i % 2 === 0 ? 'staging_fixture' : undefined)
       : i === 0 ? 'staging_fixture' : i === 2 ? 'context_staging_read' : undefined
     const delta = tool ? { role: 'assistant', tool_calls: [{ index: 0, id: `fixture-${i}`, type: 'function',
       function: { name: tool, arguments: JSON.stringify(tool === 'context_staging_read' ? { id: cardId } : {}) } }] } : { role: 'assistant', content: i === 1 ? reply : 'Done.' }
     if (multi && tool === 'staging_fixture') delta.tool_calls.push({ index: 1, id: `second-${i}`, type: 'function',
       function: { name: long ? 'staging_fixture' : 'staging_plain_fixture', arguments: '{}' } })
+    if (parallel && (i === 2 || i === 3 || i === 5)) {
+      const name = i === 2 ? 'context_staging_search' : 'context_staging_read'
+      delta.tool_calls = [1, 2].map((part, index) => ({ index, id: `step-${i}-${part}`, type: 'function',
+        function: { name, arguments: JSON.stringify(i === 2 ? { id: cardId } : { id: cardId, part }) } }))
+    }
     const chunk = (delta, finish_reason) => 'data: ' + JSON.stringify({ id: `request-${i}`, object: 'chat.completion.chunk', model,
       created: 0, choices: [{ index: 0, delta, finish_reason }] }) + '\n\n'
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
@@ -170,16 +189,38 @@ try {
     assert.equal(original.length, multi ? 2 : 1)
     assert(original[0].content.includes('02e98a7dd4b06f2c'))
     await turn('Check the historical evidence.')
-    const recovered = requests[3].at(-1).content
-    if (multi) {
-      for (const source of original) assert(recovered.includes(source.content))
-    } else assert.equal(recovered, original[0].content)
-    await turn('Continue from the conclusion.')
-    assert.equal(requests.length, 5)
-    assert(!JSON.stringify(requests[4]).includes('02e98a7dd4b06f2c'))
-    assert(JSON.stringify(requests[4]).includes(cardId))
-    assert(requests[4].every(m => !m.tool_calls?.some(c => c.function.name === 'context_staging_read')))
-    console.log(JSON.stringify({ requests: requests.length, exactReadback: true, reopened: 2 }))
-    if (process.argv.includes('--measure')) await measure(inputs, original, cardId)
+    if (parallel) {
+      assert.equal(requests.length, 5)
+      assert.deepEqual(requests[4].slice(-2).map(m => m.content), original.map(m => m.content))
+      await turn('Read those two pieces again.')
+      assert.deepEqual(requests[6].slice(-2).map(m => m.content), original.map(m => m.content))
+      await turn('Continue from the two answers.')
+      for (const i of [5, 7]) {
+        const text = JSON.stringify(requests[i])
+        assert(!text.includes('02e98a7dd4b06f2c'))
+        assert(requests[i].every(m => !m.tool_calls?.some(c => c.function.name === 'context_staging_search')))
+        const reads = requests[i].flatMap(m => (m.tool_calls ?? []).filter(c => c.function.name === 'context_staging_read'))
+        assert.equal(reads.length, i === 5 ? 2 : 4)
+        for (const call of reads) {
+          const response = requests[i].find(m => m.tool_call_id === call.id)
+          assert(response.content.includes(cardId) || response.content === 'fixture-nested-plain')
+        }
+      }
+      console.log(JSON.stringify({ requests: requests.length, parallel: true, exactReadback: true, reopened: 3 }))
+      if (process.argv.includes('--measure')) await measure(inputs)
+    } else {
+      const recovered = requests[3].at(-1).content
+      if (multi) {
+        for (const source of original) assert(recovered.includes(source.content))
+      } else assert.equal(recovered, original[0].content)
+      await turn('Continue from the conclusion.')
+      assert.equal(requests.length, 5)
+      assert(!JSON.stringify(requests[4]).includes('02e98a7dd4b06f2c'))
+      assert(JSON.stringify(requests[4]).includes(cardId))
+      assert(requests[4].some(m => m.tool_calls?.some(c => c.function.name === 'context_staging_read')))
+      assert(requests[4].some(m => m.role === 'tool' && m.content.includes(`Evidence read: ${cardId}.`)))
+      console.log(JSON.stringify({ requests: requests.length, exactReadback: true, reopened: 2 }))
+      if (process.argv.includes('--measure')) await measure(inputs, original, cardId)
+    }
   }
 } finally { server.closeAllConnections(); server.close() }
