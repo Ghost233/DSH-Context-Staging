@@ -35,7 +35,8 @@ const multiRange = batch || retainLines || process.argv.includes('--multi-range'
 const nativePrune = process.argv.includes('--multi-range-prune')
 assert(!nativePrune || (multiRange && !batch && !retainLines), 'Use --multi-range-prune with --multi-range')
 const mergeCards = process.argv.includes('--merge-cards')
-const drilldownCards = process.argv.includes('--drilldown-cards')
+const nestedRetain = process.argv.includes('--nested-retain')
+const drilldownCards = nestedRetain || process.argv.includes('--drilldown-cards')
 const autoStage = process.argv.includes('--auto-stage')
 const phase = mergeCards || drilldownCards || multiRange || autoStage || process.argv.includes('--phase')
 assert(!phase || !native, 'Phase acceptance requires the built-in PTC runtime')
@@ -109,7 +110,9 @@ const phasePrograms = batch ? [
 ] : mergeCards || drilldownCards ? [
   "inspect(await tools.context_staging_phase({ action: 'mark' }));",
   "inspect((await tools.staging_fixture({})).visible.slice(0, 2600));",
-  childPhase('A', preservedFacts.slice(0, 1)),
+  nestedRetain ? childPhase('A', preservedFacts.slice(0, 1)).replace('carry:',
+    'retain: [{ sourceSeq: await tools.staging_last_result_fixture({}), block: 1, startLine: 3, endLine: 4 }], carry:')
+    : childPhase('A', preservedFacts.slice(0, 1)),
   ...(drilldownCards ? ["inspect(await tools.staging_interleave_fixture({}));"] : []),
   "inspect(await tools.context_staging_phase({ action: 'mark' }));",
   "inspect((await tools.staging_fixture({})).visible.slice(2600, 5200));",
@@ -1119,6 +1122,15 @@ function verifyDrilldown() {
   assert.equal(afterRoot.split(`Context staging card ${root.id}`).length - 1, 1)
   assert(afterRoot.includes('Root conclusion for nested drilldown.'))
   assert(afterRoot.includes('Interleaved user instruction for drilldown.'))
+  if (nestedRetain) {
+    const child = cardTexts(on.requests[parentRequest - 1]).find(text => text.includes(childSeed('A')))
+    const excerpt = child?.match(/Session event [^\n]+SHA-256 [a-f0-9]{64}[^\n]*\n[^\n]*\n[^\n]*/)?.[0]
+    assert(excerpt?.includes('record 1 temperature stable checksum 127'), 'Missing source lines in child card')
+    for (const card of [parentCards[0], rootCards[0]]) {
+      assert.equal(card.split(excerpt).length, 2, 'Keep the exact original excerpt once in every merged card')
+      assert(!card.includes('record 3 temperature stable checksum 381'))
+    }
+  }
   for (const fact of [...preservedFacts, 'Unverified: drilldown C remaining check.']) assert(afterRoot.includes(fact))
   for (const id of [parent.id, childC]) assert(afterRoot.includes(id))
   for (const request of on.requests) {
