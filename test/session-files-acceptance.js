@@ -36,7 +36,7 @@ const env = {
   npm_config_store_dir: join(home, 'pnpm-store'),
 }
 
-let run
+let run, activeChild
 const processMeasurements = []
 const server = createServer(async (request, response) => {
   try {
@@ -58,26 +58,29 @@ const server = createServer(async (request, response) => {
     if (summary) run.summaries++
     const planned = summary ? 'Native checkpoint for synthetic records.' : run.plan[step]
     const action = typeof planned === 'function' ? planned(run.requests) : planned
+    if (action === 'STOP_HOST') { activeChild.kill('SIGKILL'); response.destroy(); return }
     assert(action, `Unexpected model request ${run.label}/${step}`)
+    const text = typeof action === 'string' ? action : action.truncatedText
     const actions = Array.isArray(action) ? action : [action]
-    const delta = typeof action === 'string' ? { role: 'assistant', content: action } : {
+    const delta = text === undefined ? {
       role: 'assistant', content: 'I will inspect the evidence.', tool_calls: actions.map((call, index) => ({ index,
         id: `${run.label}-${step}${index ? `-${index}` : ''}`,
         type: 'function', function: { name: call.name, arguments: JSON.stringify(call.args) } })),
-    }
+    } : { role: 'assistant', content: text }
     const send = (delta, finish_reason) => `data: ${JSON.stringify({ object: 'chat.completion.chunk',
       id: `${run.label}-${step}`, created: 0, model: 'fixture', choices: [{ index: 0, delta, finish_reason }] })}\n\n`
     response.writeHead(200, { 'Content-Type': 'text/event-stream' })
     response.write(send(delta, null))
-    response.end(send({}, typeof action === 'string' ? 'stop' : 'tool_calls') + 'data: [DONE]\n\n')
+    response.end(send({}, text === undefined ? 'tool_calls' : action.truncatedText === undefined ? 'stop' : 'length') + 'data: [DONE]\n\n')
   } catch (error) { response.writeHead(500).end(String(error)) }
 })
 server.listen(0, '127.0.0.1')
 await once(server, 'listening')
 
-async function command(label, args, { fault, expectedSignal } = {}) {
+async function command(label, args, { fault, expectedSignal, expectedOutcome } = {}) {
   const timed = process.platform === 'darwin' && (process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement'))
   const child = spawn(timed ? '/usr/bin/time' : node, timed ? ['-l', node, cli, ...args] : [cli, ...args], { cwd, env: { ...env, ...(fault ? { STAGING_TEST_CRASH: fault } : {}) }, stdio: ['ignore', 'pipe', 'pipe'], timeout: 45000 })
+  activeChild = child
   let stdout = '', stderr = ''
   child.stdout.setEncoding('utf8').on('data', text => { stdout += text })
   child.stderr.setEncoding('utf8').on('data', text => { stderr += text })
@@ -88,13 +91,19 @@ async function command(label, args, { fault, expectedSignal } = {}) {
   if (rss) processMeasurements.push({ label, peakRssBytes: Number(rss[1]) })
   await writeFile(join(root, `${label}.process.json`), JSON.stringify({ pid: child.pid, code, signal }))
   if (expectedSignal) assert.equal(signal, expectedSignal, stderr || stdout)
-  else assert.equal(code, 0, stderr || stdout)
+  else {
+    assert.equal(code, expectedOutcome === 'max-tokens' ? 1 : 0, stderr || stdout)
+    if (expectedOutcome) {
+      const final = stdout.trim().split('\n').map(line => JSON.parse(line)).find(event => event.type === 'final')
+      assert.equal(final?.reason.kind, expectedOutcome)
+    }
+  }
   assert(!stderr.includes('entry did not activate'), `${label}: ${stderr}`)
   return stdout
 }
 
 async function session(label, dir, plan, sessionId, config = {}, spill = false, fault, compaction) {
-  const { bounded = false, modelWindow = 65536, userPrompt = `User instruction ${label}.`, ptc = false, finalAnswerTools = ['read'],
+  const { bounded = false, stopHost = false, expectedOutcome, modelWindow = 65536, userPrompt = `User instruction ${label}.`, ptc = false, finalAnswerTools = ['read'],
     spillTokens, finalAnswerRetain = Object.fromEntries(finalAnswerTools.map(name => [name, []])), ...pluginConfig } = config
   const patch = join(root, `${label}.json`)
   const disabled = ['settings', 'llm-deepseek', 'llm-deepseek-account', 'session-title-llm', 'deepseek-auth',
@@ -126,7 +135,7 @@ async function session(label, dir, plan, sessionId, config = {}, spill = false, 
   let stdout
   try {
     stdout = await command(label, ['--profile', 'headless', '--patch', patch, '--json',
-      ...(sessionId ? ['--session-id', sessionId] : []), userPrompt], fault ? { fault, expectedSignal: 'SIGKILL' } : {})
+      ...(sessionId ? ['--session-id', sessionId] : []), userPrompt], { fault, expectedSignal: fault || stopHost ? 'SIGKILL' : undefined, expectedOutcome })
   } finally {
     await writeFile(join(root, `${label}.requests.json`), JSON.stringify(run.requests, null, 2))
     await writeFile(join(root, `${label}.wire-bytes.json`), JSON.stringify(run.requestBytes))
@@ -230,6 +239,65 @@ async function checkCitedConclusion() {
   assert.deepEqual(await readFile(legacy), legacyStat)
   console.log(JSON.stringify({ sessionId: reopened.id, observation: citation.observation, selectedRange: selection,
     requests: [first.requests.length, compared.requests.length, reopened.requests.length], answerOccurrences: 1 }))
+}
+
+async function checkPausedConclusion() {
+  const dir = join(home, 'paused-conclusion-evidence')
+  const origin = await session('pause-origin', dir, [read, conclusion])
+  const display = toolOutput(origin.requests[1], 'pause-origin-0')
+  const line = display.split(/\r\n|\r|\n/).findIndex(value => value.includes(marker)) + 1
+  assert(line > 0)
+  const browse = args => ({ name: 'context_staging_browse', args })
+  const page = (requests, step, id) => JSON.parse(toolOutput(requests[step], id))
+  const select = citation => ({ name: 'context_staging_read', args: { id: citation.id, part: citation.part, selection: citation.selection, retain: true } })
+  const register = citation => ({ name: 'context_staging_phase', args: { action: 'record', citations: [citation], openItems: ['Timing remains open.'] } })
+  let citation
+  await session('pause-stopped', dir, [browse({}),
+    requests => browse({ snapshot: page(requests, 1, 'pause-stopped-0').snapshot, parent: 'recent' }),
+    requests => {
+      const { id, part, observation, version } = page(requests, 2, 'pause-stopped-1').entries[0]
+      citation = { id, part, observation, version, selection: { block: 1, startLine: line, endLine: line } }
+      return select(citation)
+    },
+    () => register(citation),
+    requests => {
+      assert.equal(page(requests, 4, 'pause-stopped-3').status, 'registered')
+      return 'STOP_HOST'
+    },
+  ], origin.id, { finalAnswerBatch: true, stopHost: true })
+  const interjected = await session('pause-interjection', dir, [browse({}), requests => {
+    const rootPage = page(requests, 1, 'pause-interjection-0')
+    assert(!rootPage.entries.some(entry => entry.path === 'conclusions'), 'Stopped selection must not publish')
+    assert.match(toolOutput(requests[0], 'pause-stopped-2'), new RegExp(marker))
+    assert(requests[0].messages.some(message => message.tool_calls?.some(call => call.function.arguments.includes('Timing remains open.'))))
+    return 'The interrupted investigation remains unfinished.'
+  }], origin.id, { userPrompt: 'Stop the previous investigation; start a different task.' })
+  await session('pause-limited', dir, [select(citation), () => register(citation), requests => {
+    assert.equal(page(requests, 2, 'pause-limited-1').status, 'registered')
+    return { truncatedText: 'The unfinished finding ends here.' }
+  }], interjected.id, { userPrompt: 'Recheck the historical observation.', expectedOutcome: 'max-tokens' })
+  await session('pause-continued', dir, [select(citation), () => register(citation), requests => {
+    assert.equal(page(requests, 2, 'pause-continued-1').status, 'registered')
+    return read
+  }, 'The investigation continued.'], interjected.id, { userPrompt: 'Check the file before settling the finding.' })
+  const answer = 'The independent task confirms the selected observation.'
+  await session('pause-independent', dir, [select(citation), () => register(citation), requests => {
+    assert.equal(page(requests, 2, 'pause-independent-1').status, 'registered')
+    return answer
+  }], interjected.id, { userPrompt: 'Independently verify the historical observation.', finalAnswerBatch: true })
+  await session('pause-reopened', dir, [browse({}), requests => {
+    const rootPage = page(requests, 1, 'pause-reopened-0')
+    return browse({ snapshot: rootPage.snapshot, parent: 'conclusions' })
+  }, requests => {
+    const entries = page(requests, 2, 'pause-reopened-1').entries
+    assert.equal(entries.length, 1, 'Only the independent task may publish')
+    assert.equal(entries[0].citations.length, 1)
+    assert.deepEqual(entries[0].citations[0], citation)
+    for (const request of requests) assert.equal(request.messages.filter(message => message.content === answer).length, 1)
+    return 'Independent conclusion verified.'
+  }], origin.id)
+  assert.deepEqual(await readFile(legacy), legacyStat)
+  console.log(JSON.stringify({ scenario: 'paused-conclusion', sessionId: origin.id, citation, answerOccurrences: 1 }))
 }
 
 async function crashBundle(anchors) {
@@ -958,7 +1026,8 @@ async function checkPtcDisplay() {
 try {
   const hostPruneSpill = process.argv.includes('--host-prune-spill')
   const citedConclusion = process.argv.includes('--cited-conclusion')
-  const isolatedBundle = hostPruneSpill || citedConclusion || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
+  const pausedConclusion = process.argv.includes('--paused-conclusion')
+  const isolatedBundle = hostPruneSpill || citedConclusion || pausedConclusion || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
     'before-save': 'save(cardPath(session, id),',
     'before-arm': 'save(submissionPath(session, routes[0].id, attempt),',
     'before-replace': "const receipts = replaceResults(session, outputs, generation, 'replacement')",
@@ -972,6 +1041,7 @@ try {
       await checkPtcDisplay()
       await checkDisabledHistory()
     } else if (citedConclusion) await checkCitedConclusion()
+    else if (pausedConclusion) await checkPausedConclusion()
     else if (process.argv.includes('--readback-retirement')) await checkReadbackRetirement()
     else if (process.argv.includes('--navigation-retirement')) await checkNavigationRetirement()
     else if (process.argv.includes('--shared-read-window')) await checkSharedReadWindow()
