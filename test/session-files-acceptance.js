@@ -94,27 +94,33 @@ async function command(label, args, { fault, expectedSignal } = {}) {
 }
 
 async function session(label, dir, plan, sessionId, config = {}, spill = false, fault, compaction) {
-  const { bounded = false, modelWindow = 65536, userPrompt = `User instruction ${label}.`, ...pluginConfig } = config
+  const { bounded = false, modelWindow = 65536, userPrompt = `User instruction ${label}.`, ptc = false, finalAnswerTools = ['read'],
+    spillTokens, finalAnswerRetain = Object.fromEntries(finalAnswerTools.map(name => [name, []])), ...pluginConfig } = config
   const patch = join(root, `${label}.json`)
   const disabled = ['settings', 'llm-deepseek', 'llm-deepseek-account', 'session-title-llm', 'deepseek-auth',
-    'web-search-deepseek', 'web-deepseek-api', 'llm-retry', 'tool-registry-ptc']
+   'web-search-deepseek', 'web-deepseek-api', 'llm-retry', 'tool-registry-ptc']
+    .concat(ptc ? [] : 'tool-registry-ptc')
   await writeFile(patch, JSON.stringify([
     ...disabled.map(id => ({ id, disabled: true })),
-    { id: 'tool-registry-native', disabled: false },
+    { id: 'tool-registry-native', disabled: ptc },
+    // The test command is already inside the outer worktree sandbox. macOS cannot apply a second Seatbelt profile.
+    ...(ptc ? [{ id: 'tool-registry-ptc', disabled: false }, { id: 'ptc-runtime', config: { maxOutputBytes: 8192 } },
+      { id: 'sandbox-policy', config: { mode: 'danger-full-access', workspaceRoot: cwd } },
+      { id: 'permission', config: { defaultPreset: 'danger-full-access' } }] : []),
     ...(bounded ? [{ insert: [{ id: 'bounded-fixture', name: boundedFixture }] }] : []),
     { id: 'agent-default-model', config: { provider: 'gmd', model: 'fixture' } },
     { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions',
       baseURL: `http://127.0.0.1:${server.address().port}/v1`, headers: { Authorization: 'Bearer loopback-fixture' },
       models: [{ id: 'fixture', contextWindow: modelWindow, maxTokens: 2048 }] } } } },
-    ...(spill ? [
-      { insert: [{ id: 'staging-fixture', name: join(import.meta.dirname, 'fixture.js'), config: { nativeHandoff: compaction === 'pressure' } }] },
-      { id: 'spill-policy', config: { maxInlineTokens: 500 } },
+    ...(spill ? [{ insert: [{ id: 'staging-fixture', name: join(import.meta.dirname, 'fixture.js'), config: { nativeHandoff: compaction === 'pressure' } }] }] : []),
+    ...(spill || spillTokens !== undefined ? [
+      { id: 'spill-policy', config: { maxInlineTokens: spillTokens ?? 500 } },
       { id: 'spill-local', config: { root: join(home, 'spill'), cleanupPeriodDays: 0 } },
     ] : []),
     ...(compaction ? [{ id: 'compaction-basic', disabled: false, config: { auto: true, thresholdRatio: compaction === 'pressure' ? 0.45 : 0.95, retainTokens: 200, headroomTokens: 4096, maxTokens: 1024, summarizationProvider: 'gmd', summarizationModel: 'fixture' } },
       { id: 'tool-result-pruner', config: { thresholdChars: 3200, headChars: 800, tailChars: 800 } }] : []),
     { id: 'context-staging', config: { storageMode: 'files', evidenceDir: dir, snapshotPath: legacy,
-      enabled: true, autoStage: true, finalAnswerTools: ['read'], ...pluginConfig } },
+      enabled: true, autoStage: true, finalAnswerTools, finalAnswerRetain, ...pluginConfig } },
   ]))
   run = { label, plan, requests: [], requestBytes: [], step: 0, summaries: 0, overflow: compaction === 'overflow' }
   let stdout
@@ -783,8 +789,85 @@ async function checkSessionFiles() {
     observations: candidates.map((candidate, index) => ({ ...candidate, wireSha256: sha256([displays[0], displays[1], revisedDisplay, partialDisplay][index]) })), root }))
 }
 
+async function checkDisabledHistory() {
+  for (const [label, config] of [
+    ['disabled-global', { enabled: false }],
+    ['disabled-workspace', { workspaceOverrides: { [cwd]: { enabled: false } } }],
+    ['retention-undeclared', { finalAnswerRetain: {} }],
+  ]) {
+    const dir = join(home, `${label}-evidence`)
+    const first = await session(label, dir, [read, conclusion], undefined, config)
+    const original = toolOutput(first.requests[1], `${label}-0`)
+    assert(original?.includes(marker))
+    const future = await session(`${label}-enabled`, dir, ['Continue with staging enabled.'], first.id)
+    assert.equal(toolOutput(future.requests[0], `${label}-0`), original)
+    await assert.rejects(stat(dir), { code: 'ENOENT' })
+  }
+}
+
+async function checkPtcDisplay() {
+  const tool = 'staging_bounded_fixture'
+  const visible = 'PTC-INITIAL-45e9'
+  const omitted = 'PTC-NOT-SERVED-f8d2'
+  const output = [visible, ...Array(900).fill('inspection record 1762'), omitted].join(String.fromCharCode(10))
+  await writeFile(boundedFixture, [
+    "export const inject = ['tools']",
+    'export function apply(ctx) { ctx.tools.register({',
+    `  name: '${tool}', description: 'Return synthetic PTC records.',`,
+    "  parameters: { type: 'object', properties: {} },",
+    "  output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },",
+    `  execute() { return ${JSON.stringify(output)} },`,
+    '}) }',
+  ].join(String.fromCharCode(10)))
+  const call = { name: 'run_code', args: { code: `inspect(await tools.${tool}({}))`, description: 'Inspect synthetic records' } }
+  const opts = { bounded: true, ptc: true, finalAnswerBatch: true, finalAnswerTools: [tool] }
+  for (const [label, spillTokens] of [['ptc-truncated', undefined], ['ptc-spill', 500]]) {
+    const dir = join(home, `${label}-evidence`)
+    const first = await session(label, dir, [call, conclusion], undefined, { ...opts, spillTokens })
+    const display = toolOutput(first.requests[1], `${label}-0`)
+    assert(display?.includes(visible) && !display.includes(omitted))
+    assert.match(display, /Program completed[.] Output was truncated/)
+    const asset = display.match(/Full formatted result stored at: (.+?). Use read/)?.[1]
+    assert.equal(Boolean(asset), Boolean(spillTokens))
+    if (asset) {
+      const path = await realpath(asset)
+      assert(path.startsWith(await realpath(join(home, 'spill')) + '/'))
+      await unlink(path)
+    }
+    const resumed = await session(`${label}-reopened`, dir, [requests => {
+      const { messages } = requests[0]
+      const staged = toolOutput(requests[0], `${label}-0`)
+      const id = staged?.match(/context_staging_read (cs-file-[a-f0-9-]+) 1\/1/)?.[1]
+      assert(id && staged.length < display.length)
+      assert(messages.some(message => message.role === 'assistant' && message.content === conclusion))
+      assert(messages.some(message => message.role === 'assistant' && message.content === 'I will inspect the evidence.' &&
+        message.tool_calls?.some(call => call.id === `${label}-0`)))
+      assert(messages.some(message => message.role === 'user' && JSON.stringify(message.content).includes(`User instruction ${label}.`)))
+      return { name: 'context_staging_read', args: { id, part: 1 } }
+    }, 'Exact display recovered.'], first.id, { enabled: false })
+    const recovered = toolOutput(resumed.requests[1], `${label}-reopened-0`)
+    assert.equal(recovered, display)
+    console.log(JSON.stringify({ label, displayBytes: Buffer.byteLength(display), displaySha256: sha256(display), readbackSha256: sha256(recovered) }))
+  }
+  for (const [label, code] of [
+    ['ptc-unrelated-output', `await tools.${tool}({}); inspect('other task records'.repeat(325))`],
+    ['ptc-mixed-dispatch', `inspect(await tools.${tool}({})); await tools.read({ file_path: ${JSON.stringify(input)} })`],
+  ]) {
+    const dir = join(home, `${label}-evidence`)
+    const first = await session(label, dir, [{ ...call, args: { ...call.args, code } }, conclusion], undefined, opts)
+    const display = toolOutput(first.requests[1], `${label}-0`)
+    assert(display?.includes(label === 'ptc-unrelated-output' ? 'other task records' : visible))
+    assert.doesNotMatch(display, /^Error:/)
+    const reopened = await session(`${label}-reopened`, dir, ['The display stays in place.'], first.id, { enabled: false })
+    assert.equal(sha256(toolOutput(reopened.requests[0], `${label}-0`)), sha256(display))
+    await assert.rejects(stat(dir), { code: 'ENOENT' })
+  }
+  assert.deepEqual(await readFile(legacy), legacyStat)
+}
+
 try {
-  const isolatedBundle = process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
+  const hostPruneSpill = process.argv.includes('--host-prune-spill')
+  const isolatedBundle = hostPruneSpill || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
     'before-save': 'save(cardPath(session, id),',
     'before-arm': 'save(submissionPath(session, routes[0].id, attempt),',
     'before-replace': "const receipts = replaceResults(session, outputs, generation, 'replacement')",
@@ -794,7 +877,10 @@ try {
   assert.equal(await realpath(join(home, 'profiles/headless/node_modules/dsh-context-staging')), await realpath(isolatedBundle))
   if (isolatedBundle === bundle) {
     assert.equal(env.NODE_PATH, undefined)
-    if (process.argv.includes('--readback-retirement')) await checkReadbackRetirement()
+    if (hostPruneSpill) {
+      await checkPtcDisplay()
+      await checkDisabledHistory()
+    } else if (process.argv.includes('--readback-retirement')) await checkReadbackRetirement()
     else if (process.argv.includes('--navigation-retirement')) await checkNavigationRetirement()
     else if (process.argv.includes('--shared-read-window')) await checkSharedReadWindow()
     else console.log(JSON.stringify(await checkBoundedReads()))
