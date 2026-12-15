@@ -142,6 +142,96 @@ const toolOutput = (request, label) => request.messages.find(message => message.
 const read = { name: 'read', args: { file_path: input } }
 const conclusion = 'The humidity records are documented.'
 
+async function checkCitedConclusion() {
+  const dir = join(home, 'cited-conclusion-evidence')
+  const first = await session('cited-origin', dir, [read, conclusion])
+  const browse = args => ({ name: 'context_staging_browse', args })
+  const phase = args => ({ name: 'context_staging_phase', args: { action: 'record', ...args } })
+  const page = (requests, step, label) => JSON.parse(toolOutput(requests[step], label))
+  const shownLines = toolOutput(first.requests[1], 'cited-origin-0').split(/\r\n|\r|\n/)
+  const markerLine = shownLines.findIndex(line => line.includes(marker)) + 1
+  assert(markerLine, 'The distinguishing marker must be present in the original host display')
+  const selection = { block: 1, startLine: markerLine, endLine: markerLine }
+  const openItems = ['Corroborate the recorded time.']
+  const answer = 'The selected observation supports the finding.'
+  const userPrompt = 'Use the historical humidity observation and leave the timing unresolved.'
+  await writeFile(boundedFixture, [
+    "import assert from 'node:assert/strict'",
+    "export const inject = ['tools']",
+    "export function apply(ctx) { ctx.tools.register({",
+    "name: 'staging_check_requirement', description: 'Check the original user event.',",
+    "parameters: { type: 'object', required: ['seq'], properties: { seq: { type: 'integer' } } },",
+    "output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },",
+    "async execute({ seq }, { agent }) {",
+    "  const [event] = await agent.session.readEvents(seq, seq + 1)",
+    "  assert.equal(event?.seq, seq)",
+    "  assert.equal(event.type, 'user/message')",
+    "  assert.equal(event.data.source.kind, 'user')",
+    `  assert(event.data.content.some(block => block.text === ${JSON.stringify(userPrompt)}))`,
+    "  return 'Original requirement verified.'",
+    "} }) }",
+  ].join('\n'))
+  let citation
+  const compared = await session('cited-investigation', dir, [
+    browse({}),
+    requests => browse({ snapshot: page(requests, 1, 'cited-investigation-0').snapshot, parent: 'recent' }),
+    requests => {
+      const [{ id, part, observation, version }] = page(requests, 2, 'cited-investigation-1').entries
+      citation = { id, part, observation, version, selection }
+      return { name: 'context_staging_read', args: { id, part, selection, retain: true } }
+    },
+    requests => {
+      assert.match(page(requests, 3, 'cited-investigation-2').pieces[0].text, new RegExp(marker))
+      return { name: 'context_staging_read', args: { id: citation.id, part: citation.part } }
+    },
+    requests => {
+      assert.equal(toolOutput(requests[4], 'cited-investigation-3'), toolOutput(first.requests[1], 'cited-origin-0'))
+      return read
+    },
+    () => phase({ citations: [citation], openItems }),
+    requests => {
+      const registered = page(requests, 6, 'cited-investigation-5')
+      assert.equal(registered.status, 'registered', JSON.stringify(registered))
+      return answer
+    },
+  ], first.id, { userPrompt, finalAnswerBatch: true })
+  const reopened = await session('cited-reopened', dir, [
+    browse({}),
+    requests => {
+      const rootPage = page(requests, 1, 'cited-reopened-0')
+      assert.match(toolOutput(requests[0], 'cited-investigation-4'), /context_staging_read cs-file-/)
+      const retired = page(requests, 0, 'cited-investigation-3')
+      assert.equal(retired.retired, true)
+      assert.equal(retired.reopen.id, citation.id)
+      assert.deepEqual(page(requests, 0, 'cited-investigation-2'), page(compared.requests, 3, 'cited-investigation-2'))
+      assert(rootPage.entries.some(item => item.path === 'conclusions'), JSON.stringify(rootPage))
+      return browse({ snapshot: rootPage.snapshot, parent: 'conclusions' })
+    },
+    requests => {
+      const [{ answer: reference, citations, openItems: pending, requirement }] = page(requests, 2, 'cited-reopened-1').entries
+      assert(Number.isSafeInteger(reference.seq))
+      assert.match(reference.digest, /^[a-f0-9]{64}$/)
+      assert.equal(citations.length, 1)
+      for (const [key, value] of Object.entries(citation)) assert.deepEqual(citations[0][key], value)
+      assert.deepEqual(pending, openItems)
+      for (const request of requests) assert.equal(request.messages.filter(message => message.content === answer).length, 1)
+      return { name: 'staging_check_requirement', args: { seq: requirement } }
+    },
+    requests => {
+      assert.equal(toolOutput(requests[3], 'cited-reopened-2'), 'Original requirement verified.')
+      const { id, part, selection } = page(requests, 2, 'cited-reopened-1').entries[0].citations[0]
+      return { name: 'context_staging_read', args: { id, part, selection } }
+    },
+    requests => {
+      assert.equal(page(requests, 4, 'cited-reopened-3').pieces[0].text, shownLines[markerLine - 1] + '\n')
+      return 'The saved citation is verifiable.'
+    },
+  ], compared.id, { bounded: true })
+  assert.deepEqual(await readFile(legacy), legacyStat)
+  console.log(JSON.stringify({ sessionId: reopened.id, observation: citation.observation, selectedRange: selection,
+    requests: [first.requests.length, compared.requests.length, reopened.requests.length], answerOccurrences: 1 }))
+}
+
 async function crashBundle(anchors) {
   const target = join(root, 'crash-bundle')
   await mkdir(target)
@@ -867,7 +957,8 @@ async function checkPtcDisplay() {
 
 try {
   const hostPruneSpill = process.argv.includes('--host-prune-spill')
-  const isolatedBundle = hostPruneSpill || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
+  const citedConclusion = process.argv.includes('--cited-conclusion')
+  const isolatedBundle = hostPruneSpill || citedConclusion || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
     'before-save': 'save(cardPath(session, id),',
     'before-arm': 'save(submissionPath(session, routes[0].id, attempt),',
     'before-replace': "const receipts = replaceResults(session, outputs, generation, 'replacement')",
@@ -880,7 +971,8 @@ try {
     if (hostPruneSpill) {
       await checkPtcDisplay()
       await checkDisabledHistory()
-    } else if (process.argv.includes('--readback-retirement')) await checkReadbackRetirement()
+    } else if (citedConclusion) await checkCitedConclusion()
+    else if (process.argv.includes('--readback-retirement')) await checkReadbackRetirement()
     else if (process.argv.includes('--navigation-retirement')) await checkNavigationRetirement()
     else if (process.argv.includes('--shared-read-window')) await checkSharedReadWindow()
     else console.log(JSON.stringify(await checkBoundedReads()))
