@@ -1,13 +1,106 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
-import { chmod, link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises'
+import { chmod, link, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises'
 import { registerHooks, syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import test from 'node:test'
-import { setTimeout as delay } from 'node:timers/promises'
+import { setImmediate as nextTick, setTimeout as delay } from 'node:timers/promises'
 
 const config = { storageMode: 'files', finalAnswerTools: ['fixture'], finalAnswerRetain: { fixture: [] }, enabled: true, autoStage: true }
+test('daily check queries only known plugin owners and records uncertain results without removing evidence', async t => {
+  const { root, mount, ranges } = await fixture(t)
+  const cards = join(root, 'cards')
+  await mkdir(cards)
+  const key = id => createHash('sha256').update(id).digest('hex')
+  const cardId = 'cs-file-11111111-1111-4111-8111-111111111111'
+  const sample = ['fixture-session', 'archive', 'released', 'missing', 'corrupt', 'wrong-id']
+  const owners = [...sample, 'more-1', 'more-2', 'more-3', 'more-4']
+  for (const id of owners) {
+    await writeFile(join(cards, `${key(id)}-${cardId}.json`), JSON.stringify({ version: 2, id: cardId, sessionId: id, results: [{ seq: 1 }] }))
+  }
+  // A prior process claimed an individual check and exited before publishing its result.
+  const today = new Date()
+  const day = [today.getFullYear(), String(today.getMonth() + 1).padStart(2, '0'), String(today.getDate()).padStart(2, '0')].join('-')
+  await mkdir(join(cards, `.daily-check-${day}`, key('interrupted')), { recursive: true })
+  await writeFile(join(cards, `${key('interrupted')}-${cardId}.json`), JSON.stringify({ sessionId: 'interrupted' }))
+  // A readable identity header suffices. The check never needs to parse the historical body.
+  await writeFile(join(cards, `${key('released')}-${cardId}.json`), `{"sessionId":"released","results":${' '.repeat(2048)}[incomplete`)
+  const orphan = `${key('unidentified')}-copy-${'a'.repeat(64)}.json`
+  await writeFile(join(cards, orphan), 'preserved copy')
+  const queried = []
+  let inFlight = 0, peak = 0
+  let forbiddenCalls = 0
+  const forbidden = () => { forbiddenCalls++; assert.fail('The daily check must not list or open host sessions') }
+  const registry = { archivedSessionIds: ['archive', 'no-plugin-material'], list: forbidden }
+  const dailyPersistence = { list: forbidden, open: forbidden, async stat(id, { signal }) {
+    assert.equal(signal.aborted, false)
+    queried.push(id)
+    peak = Math.max(peak, ++inFlight)
+    await nextTick()
+    inFlight--
+    if (id === 'corrupt') throw new Error('host metadata damaged')
+    if (id === 'missing') return undefined
+    return { header: { id: id === 'wrong-id' ? 'different' : id }, revision: 'fixture' }
+  } }
+  const before = await readdir(cards)
+  const first = mount(undefined, {}, { registry, dailyPersistence })
+  mount(undefined, {}, { registry, dailyPersistence })
+  const checks = async () => (await readdir(cards)).filter(name => name.includes('-daily-check-'))
+  for (let attempt = 0; attempt < 30 && (await checks()).length < owners.length + 1; attempt++) await nextTick()
+  assert.deepEqual(queried.sort(), owners.toSorted())
+  assert(peak > 1 && peak <= 8, 'The host metadata calls must be batched')
+  const records = new Map()
+  for (const name of await checks()) records.set(name.slice(0, 64), JSON.parse(await readFile(join(cards, name), 'utf8')))
+  assert.equal(records.size, owners.length + 1)
+  assert.deepEqual(sample.map(id => records.get(key(id))?.status), ['active', 'released', 'released', 'uncertain', 'uncertain', 'uncertain'])
+  assert.equal(records.get(key('archive')).archived, true)
+  assert.equal(records.get(key('released')).archived, false)
+  assert.equal(records.get(key('missing')).reason, 'not_found')
+  assert.equal(records.get(key('unidentified')).reason, 'owner_unknown')
+  first.unmount()
+  const reopened = mount(undefined, {}, { registry, dailyPersistence })
+  await nextTick()
+  assert.equal(queried.length, owners.length, 'A new instance must respect the durable day claim')
+  assert.equal(forbiddenCalls, 0)
+  assert.deepEqual(ranges, [])
+  assert.deepEqual((await readdir(cards)).filter(name => before.includes(name)), before)
+  assert.equal(await readFile(join(cards, orphan), 'utf8'), 'preserved copy')
+  const { storageRoute } = reopened
+  let details
+  await storageRoute.handler({ method: 'GET', url: `${storageRoute.path}?sessionId=fixture-session&detail=1` },
+    { writeHead() {}, end(body) { details = JSON.parse(body) } })
+  const currentPaths = [...before, ...await checks()].filter(name => name.startsWith(key('fixture-session')))
+  const bytes = await Promise.all(currentPaths.map(async name => (await stat(join(cards, name))).size))
+  assert.equal(details.current.metadataBytes, bytes.reduce((sum, size) => sum + size, 0))
+})
+
+test('daily check abandons in-flight results if the plugin storage directory was replaced', async t => {
+  const { root, mount } = await fixture(t)
+  const cards = join(root, 'cards')
+  await mkdir(cards)
+  const id = 'fixture-session'
+  const key = createHash('sha256').update(id).digest('hex')
+  const cardId = 'cs-file-11111111-1111-4111-8111-111111111111'
+  const cardPath = `${key}-${cardId}.json`
+  await writeFile(join(cards, cardPath), JSON.stringify({ sessionId: id }))
+  const entered = Promise.withResolvers()
+  const replacement = Promise.withResolvers()
+  mount(undefined, {}, { dailyPersistence: { async stat() {
+    entered.resolve()
+    await replacement.promise
+    return { header: { id } }
+  } } })
+  await entered.promise
+  const oldCards = join(root, 'removed-cards')
+  await rename(cards, oldCards)
+  await mkdir(cards)
+  replacement.resolve()
+  await nextTick()
+  assert.deepEqual(await readdir(cards), [])
+  assert.equal((await readdir(oldCards)).filter(name => name.endsWith('.json')).join(), cardPath)
+})
+
 test('storage detail preserves unknown ownership and archive totals', async t => {
   const { root, mount } = await fixture(t)
   const registry = { archivedSessionIds: ['archived'], list: () => [{ sessionIds: ['fixture-session', 'archived'] }] }
@@ -295,7 +388,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
       call.arguments = JSON.stringify({ file_path: join(root, chinese ? '中文资料.txt' : 'observed.txt') })
     }
   }
-  function mount(previous, overrides = {}, { id = 'fixture-session', offset = 0, storedId, registry } = {}) {
+  function mount(previous, overrides = {}, { id = 'fixture-session', offset = 0, storedId, registry, dailyPersistence } = {}) {
     const listeners = new Map()
     const tools = new Map()
     const warnings = []
@@ -354,26 +447,33 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
       },
     }
     const routes = new Map()
+    const disposers = []
     const ctx = {
       effect(fn) { fn() },
-      get(name) { return name === 'workspaceRegistry' ? registry : name === 'sessionPersistence' && { stat: async id => id === storedId ? { id } : undefined } },
-      inject(_services, callback) { callback({
-        effect(fn) { t.after(fn()) },
-        webServer: { register(route) { routes.set(route.path, route); return () => routes.delete(route.path) } },
-      }) },
+      get(name) { return name === 'workspaceRegistry' ? registry : name === 'sessionPersistence' && (dailyPersistence ?? { stat: async id => id === storedId ? { id } : undefined }) },
+      inject(services, callback) {
+        if (services.includes('sessionPersistence') && !dailyPersistence) return
+        callback({
+          effect(fn) { disposers.push(fn()) },
+          webServer: { register(route) { routes.set(route.path, route); return () => routes.delete(route.path) } },
+          sessionPersistence: dailyPersistence,
+        })
+      },
       logger: { warn(...args) { warnings.push(args) } },
       on(name, listener) { listeners.set(name, listener) },
       tools: { register(tool) { tools.set(tool.name, tool) } },
-      sessions: { get: () => session, flush: async () => session.flush ? session.flush() : flushed },
+      sessions: { get: queryId => !dailyPersistence || queryId === session.id ? session : undefined, flush: async () => session.flush ? session.flush() : flushed },
       tokenMeter: { measure: () => ({ totalTokens: 2048 }), estimateMessage: message => JSON.stringify(message.content).length },
     }
     apply(ctx, { ...options, ...(named ? { finalAnswerTools: ['read'], finalAnswerRetain: { read: [] } } : {}), ...overrides })
+    const unmount = () => { for (const dispose of disposers.splice(0)) dispose() }
+    t.after(unmount)
     listeners.get('session/created')?.(session)
     const agent = { session, inbox: { nextStep: [], nextTurn: [] } }
     const controller = new AbortController()
     const { signal } = controller
     return {
-      session, tools, warnings, storageRoute: routes.get('/api/context-staging/session-storage'), stop: () => controller.abort(),
+      session, tools, warnings, unmount, storageRoute: routes.get('/api/context-staging/session-storage'), stop: () => controller.abort(),
       async enter(messages = [], kind = 'enter', boundary = {}) {
         const next = async () => ({ kind, messages })
         return (listeners.get('agent/pre-step') ?? ((_payload, proceed) => proceed()))({ agent, signal, ...boundary }, next)

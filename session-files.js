@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { constants, closeSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, writeFileSync, realpathSync, renameSync, unlinkSync, lstatSync, readdirSync, watch } from 'node:fs'
+import { constants, closeSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync, realpathSync, renameSync, unlinkSync, lstatSync, readdirSync, watch } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { setImmediate as yieldToHost } from 'node:timers/promises'
+import { scheduleDailyCheck } from './session-daily-check.js'
 
 const hash = value => createHash('sha256').update(value).digest('hex')
 const digestPattern = /^[a-f0-9]{64}$/
@@ -277,6 +278,8 @@ export function applyFiles(ctx, config, helpers) {
   const usageBySession = new Map()
   const sequenceFile = /^(0|[1-9]\d*)\.json$/
   const indexDirectory = /^(source|version)-[a-f0-9]{64}$/
+  const dailyCheckFile = /^daily-check-\d{4}-\d{2}-\d{2}$/
+  const ownerHeader = /^\{(?:"version":[12],"id":"cs-file-[a-f0-9-]+",)?"sessionId":("(?:[^"\\]|\\.)*")[,}]/
   let usageWatcher, evidenceIdentity, usageIdle
 
   function fileStat(path) {
@@ -293,6 +296,7 @@ export function applyFiles(ctx, config, helpers) {
     return info
   }
   const directoryRevision = info => info && `${info.dev}:${info.ino}:${info.ctimeNs}:${info.mtimeNs}`
+  const directoryIdentity = info => info && `${info.dev}:${info.ino}`
   const ownsUsageInode = (names, nlink) => BigInt(names) === nlink
 
   function usageEntry(key, path) {
@@ -311,7 +315,7 @@ export function applyFiles(ctx, config, helpers) {
       if (submission && idPattern.test(submission[1])) return 'file'
     } else if (name === undefined && base.startsWith(`${key}-`) && base.endsWith('.json')) {
       const id = base.slice(key.length + 1, -5)
-      if (idPattern.test(id) || (id.startsWith('copy-') && digestPattern.test(id.slice(5)))) return 'file'
+      if (idPattern.test(id) || dailyCheckFile.test(id) || (id.startsWith('copy-') && digestPattern.test(id.slice(5)))) return 'file'
     }
   }
 
@@ -477,13 +481,7 @@ export function applyFiles(ctx, config, helpers) {
       }
       if (directoryRevision(root) !== directoryRevision(directoryStat(evidenceDir))) throw new Error('Storage changed')
       const states = new Map()
-      let archivedIds
-      try {
-        const registry = ctx.get?.('workspaceRegistry')
-        const ids = registry.archivedSessionIds
-        if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string' || !id)) throw new Error('Registry unavailable')
-        archivedIds = ids
-      } catch { /* Archive state cannot be inferred from workspace membership alone. */ }
+      const archivedIds = archiveSet()
       if (archivedIds) {
         if (saved) states.set(currentKey, 'unarchived')
         try {
@@ -586,6 +584,118 @@ export function applyFiles(ctx, config, helpers) {
     } finally { closeSync(fd) }
   }
   const readRecord = path => JSON.parse(readBytes(path).toString('utf8'))
+
+  function dailyOwners() {
+    const groups = new Map()
+    for (const name of readdirSync(evidenceDir)) {
+      const key = name.slice(0, 64)
+      if (!digestPattern.test(key) || !usageEntry(key, name) || dailyCheckFile.test(name.slice(65, -5))) continue
+      const names = groups.get(key) ?? []
+      names.push(name)
+      groups.set(key, names)
+    }
+    return groups
+  }
+
+  function ownerId(key, names) {
+    function readOwner(path) {
+      try {
+        const file = join(evidenceDir, path)
+        checkedDir(dirname(file))
+        const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+        let match
+        try {
+          if (!fstatSync(fd).isFile()) return
+          // New records and older cards put identity in the header. Do not load the body.
+          const header = Buffer.alloc(1024)
+          const bytes = readSync(fd, header)
+          match = ownerHeader.exec(header.toString('utf8', 0, bytes))
+        } finally { closeSync(fd) }
+        if (!match) return
+        const id = JSON.parse(match[1])
+        if (typeof id === 'string' && id && hash(id) === key) return id
+      } catch { /* Damaged or unavailable ownership metadata is inconclusive. */ }
+    }
+    for (const name of names) {
+      if (idPattern.test(name.slice(65, -5))) {
+        const id = readOwner(name)
+        if (id) return id
+      }
+    }
+    const observations = `${key}-observations`
+    if (!names.includes(observations)) return
+    try {
+      const directory = join(evidenceDir, observations)
+      if (!directoryStat(directory)) return
+      for (const name of readdirSync(directory)) {
+        const path = join(observations, name)
+        if (usageEntry(key, path) !== 'file' || name.includes('-submit-')) continue
+        const id = readOwner(path)
+        if (id) return id
+      }
+    } catch { /* Do not derive an ID from the directory name. */ }
+  }
+
+  function archiveSet() {
+    try {
+      const ids = ctx.get?.('workspaceRegistry')?.archivedSessionIds
+      if (Array.isArray(ids) && ids.every(id => typeof id === 'string' && id)) return new Set(ids)
+    } catch { /* The archive state can be temporarily unavailable. */ }
+  }
+
+  async function observeSession(persistence, sessionId, signal) {
+    if (!sessionId) return { status: 'uncertain', reason: 'owner_unknown' }
+    try {
+      const snapshot = await persistence.stat(sessionId, { signal })
+      if (snapshot === undefined) return { status: 'uncertain', reason: 'not_found' }
+      if (snapshot?.header?.id !== sessionId) return { status: 'uncertain', reason: 'invalid_header' }
+      return { status: ctx.sessions.get(sessionId)?.id === sessionId ? 'active' : 'released' }
+    } catch { return { status: 'uncertain', reason: 'host_unavailable' } }
+  }
+
+  async function checkSessions(persistence, { day, checkedAt, signal }) {
+    // The Web profile initializes its archive registry asynchronously. Headless has no registry.
+    await ctx.get?.('loader')?.await?.()
+    if (signal.aborted) return
+    const identity = directoryIdentity(directoryStat(evidenceDir))
+    if (!identity) return
+    const current = () => !signal.aborted && directoryIdentity(directoryStat(evidenceDir)) === identity
+    const owners = [...dailyOwners()]
+    if (!owners.length || !current()) return
+    const claims = join(evidenceDir, `.daily-check-${day}`)
+    claimDirectory(claims)
+    checkedDir(claims)
+    syncDirectory(evidenceDir)
+    const batchSize = 8
+    for (let offset = 0; offset < owners.length; offset += batchSize) {
+      if (!current()) return
+      const archived = archiveSet()
+      await Promise.all(owners.slice(offset, offset + batchSize).map(async ([key, names]) => {
+        const path = join(evidenceDir, `${key}-daily-check-${day}.json`)
+        const claim = join(claims, key)
+        if (fileStat(path) || fileStat(claim)) return
+        const sessionId = ownerId(key, names)
+        if (!current() || !claimDirectory(claim)) return
+        // A durable claim with no result is interrupted and provides no absence evidence.
+        syncDirectory(claims)
+        const observation = await observeSession(persistence, sessionId, signal)
+        if (!current()) return
+        save(path, { checkedAt, sessionId, archived: sessionId && archived ? archived.has(sessionId) : null, ...observation }, { exclusive: true })
+      }))
+      await yieldToHost()
+    }
+  }
+  function claimDirectory(path) {
+    try { mkdirSync(path, { mode: 0o700 }); return true } catch (error) {
+      if (error.code === 'EEXIST') return false
+      throw error
+    }
+  }
+
+  ctx.inject?.(['sessionPersistence'], child => child.effect(() => scheduleDailyCheck({
+    check: check => checkSessions(child.sessionPersistence, check),
+    onError: error => ctx.logger?.warn('Context staging daily session check could not finish', error),
+  })))
   function readOptional(path) {
     try { return readRecord(path) } catch (error) {
       if (error.code !== 'ENOENT') throw error
@@ -696,10 +806,13 @@ export function applyFiles(ctx, config, helpers) {
     }
     // A prior failed save can leave directories present with unsynced parent entries.
     for (let path = directory; ; path = dirname(path)) {
-      const dir = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
-      try { fsyncSync(dir) } finally { closeSync(dir) }
+      syncDirectory(path)
       if (dirname(path) === path) break
     }
+  }
+  function syncDirectory(path) {
+    const dir = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+    try { fsyncSync(dir) } finally { closeSync(dir) }
   }
   function cachedReadback(path, digest) {
     try {
@@ -729,7 +842,7 @@ export function applyFiles(ctx, config, helpers) {
       save(join(candidatePath(session, key, route[key]), `${route.observation}.json`), route.observation)
     }
   }
-  const routeFor = (session, id, result, index) => ({ ...locator(id, result), sessionId: session.id,
+  const routeFor = (session, id, result, index) => ({ sessionId: session.id, ...locator(id, result),
     receiptOffset: index * 2, replacementDigest: result.replacementDigest,
     task: result.task, displayBlocks: result.displayBlocks, sourceKind: result.sourceKind, copy: result.copy,
   })

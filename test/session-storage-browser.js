@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rename, stat, symlink, truncate, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rename, stat, symlink, truncate, unlink, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { ab, abWait, baseOverlayRows, cleanupAbSession, hostCli, isolatedEnv, runCommand, sha256,
   startScriptedResponder, startWebServer, writePatch, writeWorkspaceState } from './ui-harness.js'
@@ -124,10 +124,10 @@ try {
   const conclusion = join(observations, 'conclusion-4.json')
   await mkdir(observations)
   await writeFile(copy, '🌱')
-  await writeFile(conclusion, '{"conclusion":"fixture"}')
+  await writeFile(conclusion, JSON.stringify({ sessionId: ids[0], card: { kind: 'conclusion', answer: { seq: 4 } } }))
   await writeFile(legacy, 'legacy sentinel')
   await symlink(legacy, join(evidenceDir, `${sha256(ids[0])}-copy-${'b'.repeat(64)}.json`))
-  const bytes = async () => (await stat(copy)).size + (await stat(conclusion)).size
+  const bytes = async () => (await stat(copy)).size + (await stat(conclusion)).size + dailyBytes
 
   web = await startWebServer({ home, workspacePath, patchPath, label: 'storage', logDir: artifacts, env })
   opened = true
@@ -137,6 +137,14 @@ try {
     if (next) { next.click(); return false; }
     return document.querySelector('[role=treeitem]') !== null;
   })()`, { ...options, label: 'workspace ready' })
+  const day = (await readdir(evidenceDir)).find(name => name.startsWith(`${sha256(ids[0])}-daily-check-`))
+  assert(day, 'Web startup must record a daily check for the known plugin session')
+  const daily = join(evidenceDir, day)
+  const check = JSON.parse(await readFile(daily, 'utf8'))
+  assert.equal(check.sessionId, ids[0])
+  assert.equal(check.archived, false)
+  const dailyBytes = (await stat(daily)).size
+  report.checks.push({ label: 'daily check metadata counted in alpha storage', bytes: dailyBytes, status: check.status, archived: check.archived })
   await selectSession('Storage fixture alpha')
   const quotaStatus = await abWait(browser, `fetch('/api/context-staging/storage/quota').then(response => ({ status: response.status }))`,
     { ...options, label: 'retired settings route' })
@@ -147,7 +155,7 @@ try {
   await selectSession('Storage fixture beta')
   await selectSession('Storage fixture alpha')
   await inspectDock('alpha over former 2 GiB soft limit', '2048 MiB', 'alpha-over-former-limit')
-  assert.equal(await bytes(), 2 * 1024 ** 3 + 1 + (await stat(conclusion)).size)
+  assert.equal(await bytes(), 2 * 1024 ** 3 + 1 + (await stat(conclusion)).size + dailyBytes)
   await truncate(copy, 4)
   await selectSession('Storage fixture beta')
   await selectSession('Storage fixture alpha')
@@ -163,7 +171,7 @@ try {
     await inspectDock('beta after alpha deletion', '0 B')
     await selectSession('Storage fixture alpha')
   }
-  await inspectDock('alpha reflects deletion', `${(await stat(conclusion)).size} B`)
+  await inspectDock('alpha reflects deletion', `${(await stat(conclusion)).size + dailyBytes} B`)
   await writeFile(copy, 'x'.repeat(211))
   browserCommand(['reload'])
   await selectSession('Storage fixture alpha')
@@ -176,7 +184,7 @@ try {
   const copyBytes = (await stat(copy)).size
   const alphaExpected = { totalBytes: alphaBytes + betaBytes, unarchivedBytes: alphaBytes + betaBytes,
     archivedBytes: 0, unclassifiedBytes: 0, bytes: alphaBytes, conclusionBytes,
-    snapshotBytes: copyBytes, copyBytes: 0, metadataBytes: 0, complete: true }
+    snapshotBytes: copyBytes, copyBytes: 0, metadataBytes: dailyBytes, complete: true }
   await selectSession('Storage fixture beta')
   await selectSession('Storage fixture alpha')
   await inspectDialog('alpha storage detail', ids[0], alphaExpected, 'dialog-alpha')

@@ -7,6 +7,7 @@ import { existsSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { DatabaseSync } from 'node:sqlite'
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { copyBundleFiles } from './bundle-copy.js'
 
 const cli = process.env.DSH_INSTALL_DIR && resolve(process.env.DSH_INSTALL_DIR, 'lib/bin.js')
 assert(cli, 'Set DSH_INSTALL_DIR to the installed DSH CLI package')
@@ -24,13 +25,9 @@ const spillPattern = /Full formatted result stored at: (.+?)\. Use read/
 const sha256 = value => createHash('sha256').update(value).digest('hex')
 
 async function copyCandidate(source, destination) {
-  await mkdir(join(destination, 'locale'), { recursive: true })
-  for (const name of ['package.json', 'index.js', 'session-files.js', 'client.js', 'cordis.patch.yml', 'icon.svg', 'README.md']) {
-    if (existsSync(join(source, name))) await cp(join(source, name), join(destination, name))
-  }
-  for (const name of await readdir(join(source, 'locale'))) {
-    if (name.endsWith('.json')) await cp(join(source, 'locale', name), join(destination, 'locale', name))
-  }
+  await mkdir(destination, { recursive: true })
+  await copyBundleFiles(source, destination)
+  if (existsSync(join(source, 'README.md'))) await cp(join(source, 'README.md'), join(destination, 'README.md'))
   const pkgBytes = await readFile(join(destination, 'package.json'))
   const pkg = JSON.parse(pkgBytes)
   const index = await readFile(join(destination, 'index.js'))
