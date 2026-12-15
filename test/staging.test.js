@@ -1641,6 +1641,55 @@ test('full native evidence retires only after a verified reply and a fresh sourc
   }
 })
 
+test('recently repeated full readbacks keep the newest evidence on the request surface', async t => {
+  const h = phaseFixture(t)
+  const { append, call, result, session } = h
+  const sourceSeq = result(call('source-repeat'), 'source-repeat')
+  call('save-repeat')
+  const { id } = await h.stage({ sourceSeq })
+  const openAndAnswer = async turn => {
+    append('turn/start', { turn }, {})
+    const callId = `read-${turn}`
+    const start = append('assistant/message', { turn, step: session.seq, message: { role: 'assistant', content: [
+      { type: 'tool-call', id: callId, name: 'context_staging_read', arguments: JSON.stringify({ id }) },
+    ] } })
+    const blocks = await h.read(id, session, undefined, 'evidence', callId)
+    assert.deepEqual(blocks, original)
+    const seq = append('tool/result', { turn, step: start, message: {
+      role: 'tool', source: { callId }, toolCallId: callId, content: blocks,
+    } })
+    await h.preStep()
+    append('assistant/message', { turn, message: { role: 'assistant', content: [{ type: 'text', text: 'Evidence checked.' }] } })
+    await h.turnStopping(turn, new AbortController().signal)
+    append('turn/end', { turn, reason: { kind: 'completed' } }, {})
+    await new Promise(resolve => setImmediate(resolve))
+    return seq
+  }
+  assert.equal(session.surface.nodes.includes(await openAndAnswer(1)), false)
+  const repeated = await openAndAnswer(2)
+  assert.equal(session.surface.nodes.includes(repeated), true)
+  const newest = await openAndAnswer(3)
+  assert.equal(session.surface.nodes.includes(repeated), false)
+  assert.equal(session.surface.nodes.includes(newest), true)
+  const finish = async (turn, kind, content) => {
+    append('turn/start', { turn }, {})
+    if (content) append('assistant/message', { turn, message: { role: 'assistant', content } })
+    await h.turnStopping(turn, new AbortController().signal)
+    append('turn/end', { turn, reason: { kind } }, {})
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  const answer = [{ type: 'text', text: 'Finished a separate check.' }]
+  await finish(4, 'completed', answer)
+  assert.equal(session.surface.nodes.includes(newest), true)
+  await finish(5, 'aborted', answer)
+  assert.equal(session.surface.nodes.includes(newest), true)
+  await finish(6, 'completed')
+  assert.equal(session.surface.nodes.includes(newest), true)
+  await finish(7, 'completed', answer)
+  assert.equal(session.surface.nodes.includes(newest), false)
+  assert.equal(session.surface.nodes.includes(await openAndAnswer(8)), false)
+})
+
 test('only a standalone PTC readback displaying the exact archived block may retire', async t => {
   for (const mode of ['exact', 'extra-tool', 'extra-output', 'wrong-id']) {
     const h = phaseFixture(t)
@@ -5746,6 +5795,65 @@ test('auto recall injects only compact high-relevance clues for meaningful curre
   assert.equal(foreignResult.messages.length, 1)
 })
 
+test('recall and keyword search rank a matching task ahead of an incidental mention', async t => {
+  const h = recallHarness(t, { recallTokenBudget: 400 })
+  const taskCard = await h.card('task-anchored', 'Use the verified reference procedure.', 'Atlas Calibration')
+  const incidental = await h.card('incidental', 'Atlas Calibration appears in this unrelated report.', 'Quarterly inventory')
+  const recalled = (await h.step('Atlas Calibration')).messages[1]
+  assert.deepEqual(recalled.source.recall.clues.map(clue => clue.id), [taskCard, incidental])
+  assert.match(recalled.content[0].text, /same task/i)
+  const searched = await h.search({ query: 'Atlas Calibration', maxTokens: 10000 })
+  assert.deepEqual(searched.results.map(item => item.id), [taskCard, incidental])
+})
+
+test('auto recall emits one inherited clue across a nested parent chain', async t => {
+  const h = recallHarness(t, { recallMaxResults: 5, recallTokenBudget: 1000 })
+  const carry = ['Restart marker persists after a warm reload.']
+  const source = async (name, notes = []) => {
+    const startSeq = h.call(name)
+    const endSeq = h.result(startSeq, name)
+    h.call('submit-' + name)
+    const receipt = await h.phase({ action: 'submit', startSeq, endSeq, conclusion: `${name} findings.`, retainSeqs: [], carry: notes })
+    assert.equal(receipt.status, 'committed')
+    return receipt.committed[0].id
+  }
+  const child = await source('Child', carry)
+  const sibling = await source('Sibling')
+  const other = await source('Other')
+  const parent = await h.merge({ action: 'submit', childIds: [child, sibling], conclusion: 'Parent findings.' })
+  await h.merge({ action: 'submit', childIds: [parent.id, other], conclusion: 'Root findings.' })
+  const hint = (await h.step('restart marker')).messages[1]
+  assert.deepEqual(hint.source.recall.clues.length, 1)
+  assert.match(hint.content[0].text, /persists after a warm reload/)
+})
+
+test('a historical keyword recalls the latest confirmed correction before stale evidence', async t => {
+  const h = recallHarness(t, { recallTokenBudget: 600 })
+  const historical = await h.card('historical', 'Atlas valve threshold was 80.', 'Atlas valve')
+  assert.equal((await h.step('threshold', { turn: 1 })).messages[1].source.recall.clues[0].id, historical)
+  const currentSeq = h.result(h.call('current'), 'current', false, [{ type: 'text', text: 'New verified measurement 96.' }])
+  h.call('confirm-current')
+  const corrected = await h.review({ id: historical, currentSeq, correction: { conclusion: 'Use the verified value 96.', change: 'Atlas valve was measured again.' } })
+  const hint = (await h.step('threshold', { turn: 2 })).messages[1]
+  assert.deepEqual(hint.source.recall.clues.map(clue => clue.id), [corrected.correctionId])
+  assert.match(hint.content[0].text, /confirmed correction/i)
+  assert.match(hint.content[0].text, /Use the verified value 96/)
+  assert.doesNotMatch(hint.content[0].text, /threshold was 80/)
+  const searched = await h.search({ query: 'Atlas valve', maxTokens: 10000 })
+  assert.deepEqual(searched.results.map(item => item.id), [corrected.correctionId, historical])
+  assert.equal(searched.results[1].correctionId, corrected.correctionId)
+})
+
+test('auto recall skips a recently injected clue across turns and can recall it again after a gap', async t => {
+  const h = recallHarness(t, { recallTokenBudget: 400 })
+  const id = await h.card('prior', 'Atlas Calibration succeeded.', 'Atlas Calibration')
+  const ask = turn => h.step('Atlas Calibration', { turn })
+  assert.equal((await ask(1)).messages[1].source.recall.clues[0].id, id)
+  assert.equal((await ask(2)).messages.length, 1)
+  assert.equal((await ask(3)).messages.length, 1)
+  assert.equal((await ask(4)).messages[1].source.recall.clues[0].id, id)
+})
+
 test('auto recall skips duplicate clues within one turn and applies count and token budgets', async t => {
   const h = recallHarness(t, { recallTimeoutMs: 100, recallMaxResults: 2, recallTokenBudget: 320 })
   for (let index = 0; index < 5; index++) {
@@ -5782,8 +5890,7 @@ test('auto recall silent mode still supplies clues while marked silent for the f
   const gate = await h.step('继续', { turn: 2, id: 'ack-gate' })
   assert.equal(gate.messages.length, 1)
   const afterAck = await h.step('温度传感器校准', { turn: 2, id: 'after-ack' })
-  assert.equal(afterAck.messages.length, 2, 'a new turn still recalls after an acknowledgement')
-  assert(afterAck.messages[1].content[0].text.includes(id))
+  assert.equal(afterAck.messages.length, 1, 'acknowledgements do not reset the recent clue window')
 })
 
 test('auto recall follows global and workspace switches independently from compression', async t => {
@@ -5886,16 +5993,16 @@ test('auto recall cools down a repeatedly failing provider and recovers after th
   assert(first.messages[1].content[0].text.includes(id))
   const second = await h.step('温度传感器校准', { turn: 2 })
   assert.equal(calls, 2)
-  assert.equal(second.messages.length, 2)
-  const cooling = await h.step('温度传感器校准', { turn: 3 })
+  assert.equal(second.messages.length, 1)
+  const cooling = await h.step('温度传感器校准', { turn: 4 })
   assert.equal(calls, 2, 'provider in cooldown is skipped')
   assert.equal(cooling.messages.length, 2, 'keyword recall still works while embedding cools down')
   await new Promise(resolve => setTimeout(resolve, 120))
-  const retry = await h.step('温度传感器校准', { turn: 4 })
+  const retry = await h.step('温度传感器校准', { turn: 7 })
   assert.equal(calls, 3, 'provider retries after cooldown')
   assert.equal(retry.messages.length, 2)
   await new Promise(resolve => setTimeout(resolve, 120))
-  const ack = await h.step('继续', { turn: 5 })
+  const ack = await h.step('继续', { turn: 8 })
   assert.equal(ack.messages.length, 1)
   assert.equal(calls, 3)
 })
@@ -5921,7 +6028,7 @@ test('automatic keyword and semantic recall exclude every unsettled submission',
 
   const keyword = await h.step('Reticulated calibration', { turn: 1 })
   assert.deepEqual(keyword.messages[1]?.source.recall.clues.map(clue => clue.id), [committed])
-  const semantic = await h.step('thermal instrument readings', { turn: 2 })
+  const semantic = await h.step('thermal instrument readings', { turn: 4 })
   assert.deepEqual(semantic.messages[1]?.source.recall.clues.map(clue => clue.id), [committed])
   for (const id of statuses.keys()) {
     assert.match((await h.readCard(id))[0].text, /Reticulated calibration/)
@@ -6191,7 +6298,7 @@ test('auto recall cools down a failing keyword source without repairing its inde
   assert.equal(Number(keyword.failures), 1)
   assert.equal(Number(keyword.cooldown_until), 0)
   const second = await h.step('温度传感器校准', { turn: 2, id: 'keyword-fail-2' })
-  assert.equal(second.messages.length, 2)
+  assert.equal(second.messages.length, 1)
   rows = recallHealthRows(h.snapshotPath, h.session.id)
   keyword = rows.find(row => row.provider === 'keyword')
   assert.equal(Number(keyword.failures), 2)
@@ -6203,7 +6310,7 @@ test('auto recall cools down a failing keyword source without repairing its inde
     return originalPrepare.call(this, sql)
   }
   let third
-  try { third = await h.step('温度传感器校准', { turn: 3, id: 'keyword-fail-3' }) } finally { DatabaseSync.prototype.prepare = originalPrepare }
+  try { third = await h.step('温度传感器校准', { turn: 4, id: 'keyword-fail-3' }) } finally { DatabaseSync.prototype.prepare = originalPrepare }
   assert.equal(third.messages.length, 2, 'semantic source still works while keyword is cooling down')
   assert.equal(traced.some(sql => /card_fts/i.test(sql)), false, 'cooling keyword source is not queried')
   const rawAfter = new DatabaseSync(h.snapshotPath)

@@ -138,6 +138,11 @@ function searchTokens(text) {
   return textTokens(text).join(' ')
 }
 
+function taskMatchesQuery(task, normalizedQuery) {
+  const normalizedTask = task ? searchTokens(task) : ''
+  return Boolean(normalizedTask && normalizedQuery.includes(` ${normalizedTask} `))
+}
+
 function queryTerms(query) {
   return String(query).normalize('NFKC').toLowerCase().split(/[\s\p{P}]+/u).filter(Boolean)
 }
@@ -239,23 +244,18 @@ function recallScoreRow(row, features, minScore) {
   return { score, matched }
 }
 
-function recallSummary(row, matched, terms) {
-  const segments = [row.conclusion, ...recallCarry(row)]
+function segmentSnippets(segments, terms, width) {
   const seen = new Set()
   const snippets = []
   for (const segment of segments) {
     if (typeof segment !== 'string' || !segment.trim()) continue
-    const normalized = segment.normalize('NFKC').toLowerCase()
-    if (matched.length && !matched.some(term => normalized.includes(term))) continue
     const flat = segment.replace(/\s+/g, ' ').trim()
     const key = flat.normalize('NFKC').toLowerCase()
-    if (seen.has(key)) continue
+    if (seen.has(key) || !terms.some(term => key.includes(term))) continue
     seen.add(key)
-    snippets.push(excerptAround(flat, matched.length ? matched : terms, 80))
-    if (snippets.length === 2) break
+    snippets.push({ key, text: excerptAround(flat, terms, width) })
   }
-  if (!snippets.length) snippets.push(excerptAround(String(row.conclusion || row.task || row.title || ''), terms, 100))
-  return clipText(snippets.join(' … '), 120)
+  return snippets
 }
 
 function recallFtsQuery(features) {
@@ -3228,7 +3228,11 @@ export function apply(ctx, config = {}) {
   }
 
   function buildRecallMessage(list, settings) {
-    const body = list.map(clue => '- ' + clue.id + ' [' + clue.kind + '] ' + clue.title + ': ' + clue.summary).join('\n')
+    const body = list.map(({ id, kind, title, summary, sameTask, corrects }) => {
+      const label = corrects ? 'confirmed correction' : kind
+      const text = corrects ? `${summary} (corrects ${corrects})` : `${title}: ${summary}`
+      return `- ${id} [${label}${sameTask ? ', same task' : ''}] ${text}`
+    }).join('\n')
     const messageId = 'cs-recall-' + randomUUID()
     const compose = used => ({
       id: messageId,
@@ -3253,11 +3257,11 @@ export function apply(ctx, config = {}) {
 
   async function planRecall({ session, state, messages, turn, settings, signal }) {
     if (!active || disposed) return undefined
-    state.recall ??= { turn: undefined, injected: new Set(), seenMessages: new Set(), providers: new Map() }
-    if (turn !== undefined && turn !== state.recall.turn) {
-      state.recall.turn = turn
-      state.recall.injected = new Set()
-    }
+    state.recall ??= { turn: 0, injected: new Map(), seenMessages: new Set(), providers: new Map() }
+    const recallTurn = turn ?? state.recall.turn
+    state.recall.turn = recallTurn
+    const recent = state.recall.injected
+    for (const [key, lastTurn] of recent) if (recallTurn - lastTurn > 2) recent.delete(key)
     if (!Array.isArray(messages) || !messages.length) return undefined
     const candidates = []
     for (const message of messages) {
@@ -3283,6 +3287,7 @@ export function apply(ctx, config = {}) {
       if (!db().prepare('SELECT 1 AS ok FROM snapshots WHERE session_id = ? LIMIT 1').get(session.id)) return undefined
     } catch { return undefined }
     const queryText = candidates.map(candidate => candidate.text).join('\n')
+    const normalizedQuery = ` ${searchTokens(queryText)} `
     const featureMap = new Map()
     for (const feature of candidates.flatMap(candidate => candidate.features)) {
       const previous = featureMap.get(feature.term)
@@ -3320,7 +3325,7 @@ export function apply(ctx, config = {}) {
     if (embedding.enabled && ready('semantic')) tasks.push({ name: 'semantic', run: runSignal => semanticRecallProvider(session, queryText, settings, runSignal, deadline, vectorLimit) })
     if (!tasks.length) return undefined
     const { results, aborted } = await collectRecall(tasks, deadline, signal)
-    if (aborted || signal.aborted || disposed || !active || sessions.get(session) !== state) return undefined
+    if (aborted || signal.aborted || disposed || !active || sessions.get(session) !== state || state.recall.turn !== recallTurn) return undefined
     for (const [index, task] of tasks.entries()) {
       const result = results[index]
       const previous = readHealth(task.name)
@@ -3346,9 +3351,11 @@ export function apply(ctx, config = {}) {
         }
       }
     }
-    const excluded = state.recall.injected
-    const ranked = [...byId.values()].filter(hit => !excluded.has(hit.id)).sort((left, right) =>
-      right.score - left.score || ((right.row?.created_at ?? 0) - (left.row?.created_at ?? 0)) || left.id.localeCompare(right.id))
+    const ranked = [...byId.values()].map(hit => {
+      const sameTask = taskMatchesQuery(hit.row?.task, normalizedQuery)
+      return { ...hit, sameTask, rank: hit.score + (sameTask ? 0.15 : 0) }
+    }).sort((left, right) => right.rank - left.rank ||
+      ((right.row?.created_at ?? 0) - (left.row?.created_at ?? 0)) || left.id.localeCompare(right.id))
     if (!ranked.length) return undefined
     let connection
     try { connection = db() } catch (error) {
@@ -3356,26 +3363,103 @@ export function apply(ctx, config = {}) {
       return undefined
     }
     const lookup = connection.prepare(`
-      SELECT i.id, i.kind, i.title, i.conclusion, i.task, i.carry FROM card_index AS i
+      SELECT i.id, i.kind, i.title, i.conclusion, i.task, i.carry, i.refs, i.corrects,
+        c.correction_id FROM card_index AS i
       JOIN snapshots AS card ON card.session_id = i.session_id AND card.id = i.id
+      LEFT JOIN corrections AS c ON c.session_id = i.session_id AND c.card_id = i.id
       WHERE i.session_id = ? AND i.id = ? AND ${submittedOnly('i')}
     `)
+    const rows = new Map()
+    let relationReads = 0
+    const loadRow = id => {
+      if (rows.has(id)) return rows.get(id)
+      if (!byId.has(id) && ++relationReads > 160) return undefined
+      const row = lookup.get(session.id, id)
+      rows.set(id, row)
+      return row
+    }
+    const descendants = new Map()
+    const childrenOf = row => {
+      if (row?.kind !== 'parent') return []
+      return JSON.parse(row.refs)
+    }
+    const descendantsOf = row => {
+      if (descendants.has(row.id)) return descendants.get(row.id)
+      const seen = new Set([row.id])
+      const stack = [...childrenOf(row)]
+      // Traverse referenced cards by ID within a shared bound. Unrelated index rows are never visited.
+      while (stack.length && seen.size < 160) {
+        const id = stack.pop()
+        if (seen.has(id)) continue
+        seen.add(id)
+        stack.push(...childrenOf(loadRow(id)))
+      }
+      descendants.set(row.id, seen)
+      return seen
+    }
+    const currentRow = row => {
+      const seen = new Set()
+      // Review records stay readable. Automatic hints follow the confirmed current conclusion.
+      if (row.corrects) {
+        const target = loadRow(row.corrects)
+        if (target?.correction_id) row = target
+      }
+      while (row?.correction_id) {
+        if (seen.has(row.id)) return undefined
+        seen.add(row.id)
+        row = loadRow(row.correction_id)
+      }
+      return row
+    }
     const clues = []
-    for (const hit of ranked.slice(0, Math.max(settings.recallMaxResults * 3, settings.recallMaxResults))) {
-      const row = lookup.get(session.id, hit.id)
-      if (!row) continue
+    const terms = features.map(feature => feature.term)
+    for (const hit of ranked) {
+      const historical = loadRow(hit.id)
+      if (!historical) continue
+      const row = currentRow(historical)
+      if (!row || recent.has(row.id) || clues.some(clue => clue.id === row.id)) continue
+      if (row.corrects) {
+        const current = row.conclusion.split('\nCorrects ')[0]
+        clues.push({ id: row.id, kind: row.kind, title: clipText(current, 60), summary: clipText(current, 120),
+          sameTask: hit.sameTask, corrects: row.corrects, keys: new Set(), row })
+        if (clues.length === settings.recallMaxResults) break
+        continue
+      }
       const matched = [...hit.matched]
-      const summary = matched.length
-        ? recallSummary(row, matched, features.map(feature => feature.term))
-        : clipText(row.conclusion || row.task || row.title || '', 90)
-      clues.push({ id: row.id, kind: row.kind, title: clipText(row.title || row.task || row.id, 60), summary })
+      const fallback = row.conclusion || row.task || row.title || ''
+      const matches = segmentSnippets([row.conclusion, ...recallCarry(row)], matched, 80)
+      if (!matches.length) matches.push({
+        key: fallback.replace(/\s+/g, ' ').trim().normalize('NFKC').toLowerCase(),
+        text: matched.length ? excerptAround(fallback, terms, 100) : clipText(fallback, 90),
+      })
+      const stale = new Set()
+      if (row.kind === 'parent') {
+        for (const id of descendantsOf(row)) {
+          if (id === row.id) continue
+          const child = rows.get(id)
+          if (!child?.correction_id) continue
+          for (const { key } of segmentSnippets(recallCarry(child), matched, 80)) stale.add(key)
+        }
+      }
+      const unique = matches.filter(({ key }) => !stale.has(key) && !recent.has(`text:${digest(key)}`) &&
+        !clues.some(clue => clue.keys.has(key) &&
+          (descendantsOf(row).has(clue.id) || descendantsOf(clue.row).has(row.id))))
+      if (!unique.length) continue
+      const summary = clipText(unique.slice(0, 2).map(match => match.text).join(' … '), 120)
+      clues.push({ id: row.id, kind: row.kind, title: clipText(row.title || row.task || row.id, 60), summary,
+        sameTask: hit.sameTask, keys: new Set(unique.slice(0, 2).map(match => match.key)), row })
+      if (clues.length === settings.recallMaxResults) break
     }
     if (!clues.length) return undefined
     for (let count = Math.min(clues.length, settings.recallMaxResults); count >= 1; count--) {
       const list = clues.slice(0, count)
       const message = buildRecallMessage(list, settings)
       if (estimateRecallTokens(message) <= settings.recallTokenBudget) {
-        for (const clue of list) state.recall.injected.add(clue.id)
+        for (const clue of list) {
+          recent.set(clue.id, recallTurn)
+          for (const key of clue.keys) recent.set(`text:${digest(key)}`, recallTurn)
+        }
+        while (recent.size > 640) recent.delete(recent.keys().next().value)
         return message
       }
     }
@@ -3387,10 +3471,15 @@ export function apply(ctx, config = {}) {
   // and a run_code program can also print unrelated evidence or run other tools.
   function observeManagement(state, event) {
     const { type, data, surfaceOp } = event
+    if (type === 'compaction/start') state.recentReadbacks = undefined
     if (type === 'assistant/message' && surfaceOp === 'append') {
       state.management = undefined
       // Reasoning can accompany a single tool call. Never discard visible assistant text.
       const blocks = data.message?.content?.filter(block => block.type !== 'reasoning')
+      if (state.turn && state.turn.id === data.turn) {
+        state.turn.answered = !data.interrupted && blocks?.some(block => isText(block) && block.text.trim()) &&
+          !blocks.some(block => block.type === 'tool-call')
+      }
       const call = blocks?.length === 1 && blocks[0]
       if (!data.interrupted && call?.type === 'tool-call' && typeof call.id === 'string' &&
         ['run_code', 'context_staging_stage', 'context_staging_phase', 'context_staging_merge', 'context_staging_read'].includes(call.name)) {
@@ -3468,19 +3557,66 @@ export function apply(ctx, config = {}) {
     return { role: 'user', id: `cs-receipt-${randomUUID()}`, source: { kind: 'context-staging' }, content: [{ type: 'text', text }] }
   }
 
+  const readbackFollowupTurns = 2
+
+  function readbackExpired(previous, turn) {
+    return previous?.retained?.length && turn.id - previous.turn >= readbackFollowupTurns
+  }
+
+  function hasExpiredReadbacks(state, turn) {
+    for (const previous of state.recentReadbacks?.values() ?? []) if (readbackExpired(previous, turn)) return true
+    return false
+  }
+
+  async function restoreReadbackPair(session, id, retained) {
+    if (!retained || retained.some(({ seq }) => surfacePosition(session, session.surface.nodes, seq) < 0)) return undefined
+    const entries = await Promise.all(retained.map(async ({ seq, displayDigest }) => {
+      const [event] = await session.readEvents(seq, seq + 1)
+      return event?.seq === seq ? { event, displayDigest } : undefined
+    }))
+    return entries.every(Boolean) ? { entries, ids: [id], readback: true } : undefined
+  }
+
   async function retireReadbacks(session, state, turn, current) {
-    const reads = turn.readbacks ?? []
-    turn.readbacks = undefined
-    for (const item of reads) {
-      if (!current() || submissionGuard(session, state, turn.signal, turn.agent)()) return
+    const reads = new Map()
+    for (const item of turn.readbacks ?? []) {
       const [id] = item.ids
+      if (!reads.has(id)) reads.set(id, [])
+      reads.get(id).push(item)
+    }
+    turn.readbacks = undefined
+    const recent = state.recentReadbacks ??= new Map()
+    for (const [id, previous] of recent) {
+      if (readbackExpired(previous, turn) && !reads.has(id)) reads.set(id, [])
+    }
+    const stillCurrent = () => current() && state.recentReadbacks === recent &&
+      !submissionGuard(session, state, turn.signal, turn.agent)()
+    for (const [id, items] of reads) {
+      if (!stillCurrent()) return
+      const previous = recent.get(id)
       try {
-        const confirm = await verifySavedEvidence(session, item.ids, new Set(item.ids))
-        if (!current() || submissionGuard(session, state, turn.signal, turn.agent)()) return
+        const confirm = await verifySavedEvidence(session, [id], new Set([id]))
+        if (!stillCurrent()) return
+        const older = await restoreReadbackPair(session, id, previous?.retained)
+        if (!stillCurrent()) return
         confirm()
-        if (latestCorrection(session, id)) continue
-        tryCompactManagement(session, state, [item])
+        if (latestCorrection(session, id)) { recent.delete(id); continue }
+        const valid = items.filter(item => matchesSurface(session, item.entries))
+        const count = valid.length
+        if (!count && !readbackExpired(previous, turn)) continue
+        const repeated = count > 1 || (previous && turn.id - previous.turn <= readbackFollowupTurns)
+        const newest = repeated ? valid.pop() : undefined
+        if (older) valid.unshift(older)
+        if (valid.length) tryCompactManagement(session, state, valid)
+        recent.delete(id)
+        if (count) {
+          const retained = newest?.entries.map(({ event, displayDigest }) => ({ seq: event.seq, displayDigest }))
+          recent.set(id, { turn: turn.id, retained })
+          if (recent.size > 128) recent.delete(recent.keys().next().value)
+        }
       } catch (error) {
+        if (!stillCurrent()) return
+        if (readbackExpired(previous, turn)) recent.delete(id)
         ctx.logger?.warn('Context staging kept the displayed readback', error)
       }
     }
@@ -3718,6 +3854,7 @@ export function apply(ctx, config = {}) {
       if (state.turn) {
         state.turn.recorded = undefined
         state.turn.readbacks = undefined
+        state.turn.answered = false
       }
     }
     const turn = state.turn
@@ -3726,7 +3863,8 @@ export function apply(ctx, config = {}) {
       turn.ended = true
       turn.recorded = undefined
       turn.calls = turn.sources = turn.observed = turn.reply = undefined
-      const retire = turn.readbacks?.length && turn.answered && !recorded?.length && event.data.reason.kind === 'completed'
+      const retire = turn.answered && !recorded?.length && event.data.reason.kind === 'completed' &&
+        (turn.readbacks?.length || hasExpiredReadbacks(state, turn))
       if (!retire) turn.readbacks = undefined
       if ((retire || recorded?.length || state.receipts.length) && event.data.reason.kind === 'completed') {
         const { userSeq } = state
@@ -3760,8 +3898,6 @@ export function apply(ctx, config = {}) {
       state.latest = event.seq
     } else if (event.type === 'assistant/message' && !event.data.interrupted) {
       state.readSeq = event.seq
-      if (turn?.readbacks) turn.answered = event.data.message?.content?.some(block => isText(block) && block.text.trim()) &&
-        !event.data.message.content.some(block => block.type === 'tool-call')
     } else if (event.surfaceOp?.op === 'replace') {
       const source = event.data.source
       if (source?.kind === 'compact-checkpoint' && state.nativeCompaction && state.nativeCompaction.id === source.compactionId) {
@@ -4545,6 +4681,11 @@ export function apply(ctx, config = {}) {
           }
         }
       }
+      const normalizedQuery = ` ${searchTokens(trimmedQuery)} `
+      if (isKeywordSearch) {
+        const sameTask = new Set(rows.filter(row => taskMatchesQuery(row.task, normalizedQuery)).map(row => row.id))
+        rows.sort((left, right) => Number(sameTask.has(right.id)) - Number(sameTask.has(left.id)))
+      }
       // Hit rows come from the index query. Ancestors, corrections and children load on demand.
       const metaById = new Map()
       let fallbackAll
@@ -4744,22 +4885,6 @@ export function apply(ctx, config = {}) {
         pathCache.set(id, path)
         return path
       }
-      const matchedSnippets = meta => {
-        const segments = [meta.task, meta.conclusion, ...meta.carry]
-          .filter(segment => typeof segment === 'string' && segment.trim())
-        const seen = new Set()
-        const matches = []
-        for (const segment of segments) {
-          const normalized = segment.normalize('NFKC').toLowerCase()
-          if (!terms.some(term => normalized.includes(term))) continue
-          const flat = segment.replace(/\s+/g, ' ').trim()
-          const key = flat.normalize('NFKC').toLowerCase()
-          if (seen.has(key)) continue
-          seen.add(key)
-          matches.push({ key, text: excerptAround(flat, terms, 140) })
-        }
-        return matches
-      }
       const ordered = filteredRows.map((row, index) => ({ row, index })).sort((left, right) =>
         ownershipPath(left.row.id).length - ownershipPath(right.row.id).length || left.index - right.index)
       const emitted = []
@@ -4777,7 +4902,7 @@ export function apply(ctx, config = {}) {
         const seen = seenByFamily.get(familyId) ?? new Map()
         seenByFamily.set(familyId, seen)
         if (isKeywordSearch) {
-          const matches = matchedSnippets(meta)
+          const matches = segmentSnippets([meta.task, meta.conclusion, ...meta.carry], terms, 140)
           if (matches.length) {
             uniqueMatches = matches.filter(match => !seen.has(match.key))
             if (!uniqueMatches.length) {
@@ -4805,7 +4930,13 @@ export function apply(ctx, config = {}) {
         for (const match of uniqueMatches) seen.set(match.key, item)
         emitted.push({ item, index })
       }
-      const items = emitted.sort((left, right) => left.index - right.index).map(entry => entry.item)
+      const indexesById = new Map(emitted.map(({ item, index }) => [item.id, index]))
+      const searchRank = ({ item, index }) => {
+        const targetIndex = indexesById.get(item.corrects)
+        return isKeywordSearch && hitCorrections.get(item.corrects) === item.id && targetIndex !== undefined
+          ? Math.min(index, targetIndex - 0.5) : index
+      }
+      const items = emitted.sort((left, right) => searchRank(left) - searchRank(right)).map(entry => entry.item)
       const total = items.length
       const start = offset ?? (page - 1) * pageSize
       const pageItems = items.slice(start, start + pageSize)
