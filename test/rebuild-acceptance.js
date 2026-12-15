@@ -268,8 +268,7 @@ try {
   const profile = JSON.parse(await readFile(join(home, 'profiles', 'headless', 'package.json'), 'utf8'))
   assert(profile.dsh.profile.bundles.includes('dsh-context-staging'))
   const snapshotPath = join(home, 'storages', 'context-staging', 'snapshots.sqlite')
-  // Count only search, backfill and rebuild embeddings; auto recall has its own acceptance coverage.
-  const basePlugin = { autoRecall: false, embeddingTimeoutMs: 5000, backfillBatchSize: 1, backfillConcurrency: 1 }
+  const basePlugin = { embeddingTimeoutMs: 5000, backfillBatchSize: 1, backfillConcurrency: 1 }
 
   const oldProxy = await startEmbeddingProxy({})
   proxies.push(oldProxy)

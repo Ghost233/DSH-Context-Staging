@@ -148,14 +148,32 @@ test('reopening reclaims only proven unsubmitted rows and retains shared evidenc
   assert.deepEqual(await read.execute({ id: 'owner', view: 'evidence' }, { agent: { session } }), evidence)
 })
 
+test('removed recall settings cannot be read or saved after loading an older configuration', async t => {
+  const retired = { autoRecall: true, recallSilent: true, recallTimeoutMs: 0, recallMaxResults: 3,
+    recallTokenBudget: 200, recallMinScore: 0.3, recallCooldownMs: 30000, recallFailureThreshold: 2 }
+  const workspace = '/fixture'
+  const { request, remount } = fixture(t, { config: { enabled: true, ...retired,
+    workspaceOverrides: { [workspace]: { enabled: false, ...retired } } } })
+  const read = async () => (await request('settings')).body
+  const initial = await read()
+  for (const key of Object.keys(retired)) assert.equal(Object.hasOwn(initial.global, key), false)
+  assert.deepEqual(initial.workspaces[0].overrides, { enabled: false })
+  for (const where of [{}, { workspace }]) {
+    assert.equal((await request('settings', 'PUT', { ...where, values: { autoRecall: true } })).status, 400)
+  }
+  assert.equal((await request('settings', 'PUT', { workspace, values: { autoStage: false } })).status, 200)
+  remount()
+  assert.deepEqual((await read()).workspaces[0].overrides, { enabled: false, autoStage: false })
+})
+
 test('settings save global values and per-workspace inheritance through the config editor', async t => {
-  const { request, settings, remount } = fixture(t, { config: { enabled: true, workspaceOverrides: { '/fixture': { autoRecall: false } } } })
+  const { request, settings, remount } = fixture(t, { config: { enabled: true, workspaceOverrides: { '/fixture': { autoStage: false } } } })
   const get = () => request('settings')
   const put = body => request('settings', 'PUT', body)
   const initial = await get()
   assert.equal(initial.body.global.enabled, true)
-  assert.equal(initial.body.global.recallTimeoutMs, 300)
-  assert.deepEqual(initial.body.workspaces, [{ path: '/fixture', title: 'Fixture', overrides: { autoRecall: false } }])
+  assert.equal(initial.body.global.batchMaxTokens, 8000)
+  assert.deepEqual(initial.body.workspaces, [{ path: '/fixture', title: 'Fixture', overrides: { autoStage: false } }])
   assert.equal((await put({ values: { enabled: false, batchMinTokens: 1200, searchPageSize: 7, embeddingBaseUrl: 'https://example.com/v1', embeddingModel: 'mock' } })).status, 400)
   assert.equal(settings().enabled, true)
   assert.equal((await put({ values: { enabled: false, batchMinTokens: 1200, searchPageSize: 7, embeddingBaseUrl: 'http://127.0.0.1:9/v1', embeddingModel: 'mock' } })).status, 200)
@@ -163,11 +181,11 @@ test('settings save global values and per-workspace inheritance through the conf
   assert.equal((await get()).body.global.enabled, false)
   assert.equal((await get()).body.global.embeddingModel, 'mock')
   assert.equal((await put({ workspace: '/fixture', values: { embeddingModel: 'other' } })).status, 400)
-  assert.equal((await put({ workspace: '/fixture', values: { enabled: true, autoRecall: null, recallTimeoutMs: 150 } })).status, 200)
+  assert.equal((await put({ workspace: '/fixture', values: { enabled: true, autoStage: null, batchMaxTokens: 1500 } })).status, 200)
   remount()
-  assert.deepEqual((await get()).body.workspaces[0].overrides, { enabled: true, recallTimeoutMs: 150 })
+  assert.deepEqual((await get()).body.workspaces[0].overrides, { enabled: true, batchMaxTokens: 1500 })
   assert.equal(settings().searchPageSize, 7)
-  assert.equal(settings().autoRecall, undefined)
+  assert.equal(settings().autoStage, undefined)
 })
 
 test('isolated Web settings save and reload through the shipped profile editor', {
@@ -210,16 +228,16 @@ test('isolated Web settings save and reload through the shipped profile editor',
     assert.equal(initial.status, 200)
     assert.equal(initial.body.canSave, true)
     assert.equal(initial.body.workspaces.find(item => item.path === workspace).title, 'workspace')
-    assert.equal((await request('PUT', { values: { enabled: false, autoRecall: false, recallTimeoutMs: 200 } })).status, 200)
+    assert.equal((await request('PUT', { values: { enabled: false, autoStage: false, batchMaxTokens: 4000 } })).status, 200)
     assert.equal((await request()).body.global.enabled, false)
-    assert.equal((await request('PUT', { workspace, values: { enabled: true, autoRecall: true } })).status, 200)
-    assert.equal((await request('PUT', { workspace, values: { autoRecall: null } })).status, 200)
+    assert.equal((await request('PUT', { workspace, values: { enabled: true, autoStage: true } })).status, 200)
+    assert.equal((await request('PUT', { workspace, values: { autoStage: null } })).status, 200)
     await server.stop()
     request = await start()
     const reopened = (await request()).body
     assert.equal(reopened.global.enabled, false)
-    assert.equal(reopened.global.autoRecall, false)
-    assert.equal(reopened.global.recallTimeoutMs, 200)
+    assert.equal(reopened.global.autoStage, false)
+    assert.equal(reopened.global.batchMaxTokens, 4000)
     assert.deepEqual(reopened.workspaces.find(item => item.path === workspace).overrides, { enabled: true })
   } finally {
     await server?.stop()

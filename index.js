@@ -159,91 +159,6 @@ function ftsQuery(query) {
   return expressions.join(' AND ')
 }
 
-const recallAckPattern = /^(?:(?:好的?|好吧|好呀|好滴|行吧?|可以的?|嗯+|哦+|噢|收到(?:了)?|明白(?:了)?|知道了|谢谢(?:你)?|感谢|没问题|对的?|是的|继续(?:吧|啊|呀)?|同意(?:继续)?|开始吧|ok(?:ay)?|yes|yeah|yep|sure|thanks?|thankyou|continue|goon|goahead|done|no|nope|取消|不用了|停|停止|别继续|你好|您好|嗨|hi|hello)[\s\p{P}\p{S}]*)+$/iu
-const recallStopPhrases = [
-  '请帮我看看', '帮我看看', '帮忙看看', '排查一下', '检查一下', '怎么回事', '怎么样', '怎么办', '为什么', '是不是',
-  '有没有', '能不能', '可不可以', '之前那个', '上次那个', '想问一下', '还记得', '然后呢', '是什么', '有哪些', '在哪里',
-  '请问一下', '请问', '帮我', '帮忙', '一下', '关于', '那个', '这个', '那些', '这些', '什么', '怎么', '如何',
-  '哪里', '哪个', '哪些', '之前', '以前', '上次', '再次', '提起', '旧问题', '问题', '事情', '东西', '我们', '你们',
-  '他们', '她们', '它们', '现在', '目前', '然后', '而且', '但是', '所以', '因为', '如果', '的话', '还是', '或者',
-  '可以', '需要', '应该', '已经', '一直', '麻烦', '看看', '说说', '聊聊', '处理', '确认', '记得', '说过', '提过',
-  '为何', '可能', '大概', '好像', '想问', '谢谢',
-].sort((left, right) => right.length - left.length)
-const recallParticleChars = new Set('的了吗呢吧啊呀嘛哦嗯哈啦呐呗')
-const recallStopCjk = new Set('我你您他她它们这那哪谁啥就还也都很太更最又再也和与及或而但把被给让对从到为以于之其个些请')
-const recallEnglishStopwords = new Set([
-  'the', 'and', 'for', 'how', 'what', 'why', 'when', 'where', 'which', 'who', 'is', 'are', 'was', 'were', 'be',
-  'been', 'do', 'does', 'did', 'can', 'could', 'would', 'should', 'i', 'you', 'we', 'it', 'this', 'that', 'these',
-  'those', 'previous', 'again', 'about', 'with', 'from', 'on', 'in', 'at', 'as', 'by', 'please', 'help', 'check',
-  'to', 'of', 'a', 'an', 'or', 'my', 'our', 'your', 'me', 'us', 'there', 'here', 'still', 'have', 'has', 'had',
-])
-
-function isShortAcknowledgement(text) {
-  const normalized = String(text).normalize('NFKC').trim().toLowerCase()
-  if (!normalized) return true
-  if (!normalized.replace(/[\p{P}\p{S}\s]/gu, '')) return true
-  return recallAckPattern.test(normalized)
-}
-
-function recallFeatures(text) {
-  let normalized = String(text).normalize('NFKC').toLowerCase()
-  for (const phrase of recallStopPhrases) normalized = normalized.split(phrase).join(' ')
-  const found = new Map()
-  const add = (term, weight) => {
-    if (!term) return
-    const previous = found.get(term)
-    if (!previous || previous.weight < weight) found.set(term, { term, weight })
-  }
-  for (const match of normalized.matchAll(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+|[\p{L}\p{N}_]+/gu)) {
-    const run = match[0]
-    if (cjkChar.test(run[0])) {
-      const chars = Array.from(run)
-      if (chars.length === 1) {
-        if (!recallStopCjk.has(chars[0]) && !recallParticleChars.has(chars[0])) add(chars[0], 0.5)
-      } else {
-        for (let index = 0; index + 1 < chars.length; index++) {
-          const pair = chars[index] + chars[index + 1]
-          if (recallParticleChars.has(chars[index]) || recallParticleChars.has(chars[index + 1])) continue
-          if (recallStopCjk.has(chars[index]) && recallStopCjk.has(chars[index + 1])) continue
-          add(pair, 1)
-        }
-      }
-    } else {
-      if (run.length < 2 || recallEnglishStopwords.has(run)) continue
-      add(run, run.length >= 3 ? 1 : 0.5)
-    }
-  }
-  return [...found.values()]
-}
-
-function recallCarry(row) {
-  try {
-    const parsed = JSON.parse(row.carry)
-    return Array.isArray(parsed) ? parsed.filter(item => typeof item === 'string') : []
-  } catch { return [] }
-}
-
-function recallSegments(row) {
-  return [row.task ?? '', row.conclusion ?? '', ...recallCarry(row)].filter(segment => typeof segment === 'string' && segment.trim())
-}
-
-function recallScoreRow(row, features, minScore) {
-  if (!features.length) return undefined
-  const haystack = recallSegments(row).join('\n').normalize('NFKC').toLowerCase()
-  const matched = []
-  let matchedWeight = 0
-  let totalWeight = 0
-  for (const feature of features) {
-    totalWeight += feature.weight
-    if (haystack.includes(feature.term)) { matched.push(feature.term); matchedWeight += feature.weight }
-  }
-  if (!matched.length) return undefined
-  if (features.length > 1 && matched.length < 2) return undefined
-  const score = matchedWeight / totalWeight
-  if (score < minScore) return undefined
-  return { score, matched }
-}
-
 function segmentSnippets(segments, terms, width) {
   const seen = new Set()
   const snippets = []
@@ -258,27 +173,8 @@ function segmentSnippets(segments, terms, width) {
   return snippets
 }
 
-function recallFtsQuery(features) {
-  const expressions = []
-  for (const feature of features) {
-    const tokens = textTokens(feature.term)
-    if (!tokens.length) continue
-    const phrase = `"${tokens.join(' ')}"`
-    expressions.push(cjkChar.test(feature.term) ? phrase : phrase + '*')
-  }
-  return [...new Set(expressions)].join(' OR ')
-}
-
-function recallFtsCandidateLimit(settings) {
-  return Math.min(96, Math.max(24, settings.recallMaxResults * 8))
-}
-
-function recallVectorCandidateLimit(settings) {
-  return Math.min(64, Math.max(16, settings.recallMaxResults * 4))
-}
-
-function submittedOnly(alias, idColumn = 'id') {
-  return `NOT EXISTS (SELECT 1 FROM submissions AS s WHERE s.session_id = ${alias}.session_id AND s.id = ${alias}.${idColumn})`
+function submittedOnly(alias) {
+  return `NOT EXISTS (SELECT 1 FROM submissions AS s WHERE s.session_id = ${alias}.session_id AND s.id = ${alias}.id)`
 }
 
 function searchRecord(id, saved, card) {
@@ -823,19 +719,25 @@ function initializeStorageUsage(connection) {
   }
 }
 const defaults = {
-  enabled: true, autoRecall: true, autoStage: true, batchRatio: 0.05, batchMinTokens: 2000, batchMaxTokens: 8000,
+  enabled: true, autoStage: true, batchRatio: 0.05, batchMinTokens: 2000, batchMaxTokens: 8000,
   nativePressureRatio: 0.8, searchPageSize: 5, searchTokenBudget: 1000,
-  recallTimeoutMs: 300, recallMaxResults: 3, recallTokenBudget: 200, recallMinScore: 0.3,
-  recallCooldownMs: 30000, recallFailureThreshold: 2, recallSilent: false,
+}
+
+const retiredRecallSettings = new Set([
+  'autoRecall', 'recallTimeoutMs', 'recallMaxResults', 'recallTokenBudget', 'recallMinScore',
+  'recallCooldownMs', 'recallFailureThreshold', 'recallSilent',
+])
+
+function withoutRecallSettings(config) {
+  return Object.fromEntries(Object.entries(config).filter(([key]) => !retiredRecallSettings.has(key)))
 }
 const embeddingDefaults = {
   embeddingBaseUrl: '', embeddingModel: '', embeddingTimeoutMs: 2000, backfillBatchSize: 8, backfillConcurrency: 2,
 }
 
-function validateSettings({ enabled, autoRecall, autoStage, recallSilent, batchRatio, batchMinTokens, batchMaxTokens,
-  nativePressureRatio, searchPageSize, searchTokenBudget, recallTimeoutMs, recallMaxResults, recallTokenBudget,
-  recallMinScore, recallCooldownMs, recallFailureThreshold }) {
-  if ([enabled, autoRecall, autoStage, recallSilent].some(value => typeof value !== 'boolean')) {
+function validateSettings({ enabled, autoStage, batchRatio, batchMinTokens, batchMaxTokens,
+  nativePressureRatio, searchPageSize, searchTokenBudget }) {
+  if ([enabled, autoStage].some(value => typeof value !== 'boolean')) {
     throw new Error('Context staging switches must be boolean')
   }
   if (!Number.isFinite(batchRatio) || batchRatio <= 0 || batchRatio > 1 ||
@@ -850,29 +752,11 @@ function validateSettings({ enabled, autoRecall, autoStage, recallSilent, batchR
     !Number.isSafeInteger(searchTokenBudget) || searchTokenBudget < 1) {
     throw new Error('Invalid context staging search defaults')
   }
-  if (!Number.isFinite(recallTimeoutMs) || recallTimeoutMs <= 0 || recallTimeoutMs > 60000) {
-    throw new Error('Invalid context staging recall timeout')
-  }
-  if (!Number.isSafeInteger(recallMaxResults) || recallMaxResults < 1 || recallMaxResults > 20) {
-    throw new Error('Invalid context staging recall result limit')
-  }
-  if (!Number.isSafeInteger(recallTokenBudget) || recallTokenBudget < 1) {
-    throw new Error('Invalid context staging recall token budget')
-  }
-  if (!Number.isFinite(recallMinScore) || recallMinScore <= 0 || recallMinScore > 1) {
-    throw new Error('Invalid context staging recall relevance threshold')
-  }
-  if (!Number.isFinite(recallCooldownMs) || recallCooldownMs < 0) {
-    throw new Error('Invalid context staging recall cooldown')
-  }
-  if (!Number.isSafeInteger(recallFailureThreshold) || recallFailureThreshold < 1) {
-    throw new Error('Invalid context staging recall failure threshold')
-  }
 }
 
 export function resolveSettings(config = {}) {
   const { snapshotPath, workspaceOverrides = {}, ...global } = config
-  const inherited = { ...defaults, ...global }
+  const inherited = { ...defaults, ...withoutRecallSettings(global) }
   validateSettings(inherited)
   if (!workspaceOverrides || typeof workspaceOverrides !== 'object' || Array.isArray(workspaceOverrides)) {
     throw new Error('Configure context staging workspaceOverrides as a map of absolute paths')
@@ -880,10 +764,10 @@ export function resolveSettings(config = {}) {
   const workspaces = new Map()
   for (const [path, override] of Object.entries(workspaceOverrides)) {
     if (!isAbsolute(path) || !override || typeof override !== 'object' || Array.isArray(override) ||
-      Object.keys(override).some(key => !Object.hasOwn(defaults, key))) {
+      Object.keys(override).some(key => !Object.hasOwn(defaults, key) && !retiredRecallSettings.has(key))) {
       throw new Error('Invalid context staging workspace override')
     }
-    const settings = { ...inherited, ...override }
+    const settings = { ...inherited, ...withoutRecallSettings(override) }
     validateSettings(settings)
     workspaces.set(path, settings)
   }
@@ -1081,10 +965,6 @@ export function apply(ctx, config = {}) {
       ) STRICT;
       CREATE TABLE IF NOT EXISTS vector_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
       CREATE INDEX IF NOT EXISTS card_embedding_map_scope ON card_embedding_map (session_id, model);
-      CREATE TABLE IF NOT EXISTS recall_health (
-        session_id TEXT NOT NULL, provider TEXT NOT NULL, failures INTEGER NOT NULL, cooldown_until INTEGER NOT NULL,
-        PRIMARY KEY (session_id, provider)
-      ) STRICT;
     `)
     if (!existingIndexTable) {
       searchIndexSynced.clear()
@@ -1234,13 +1114,10 @@ export function apply(ctx, config = {}) {
     resetVectorSpace(connection)
     return true
   }
-  async function fetchEmbedding(text, timeoutMs, outerSignal) {
+  async function fetchEmbedding(text, timeoutMs) {
     if (disposed) throw embeddingFailure('embedding request cancelled')
-    if (outerSignal?.aborted) throw embeddingFailure('embedding service timeout')
     const controller = new AbortController()
     activeEmbeddingRequests.add(controller)
-    const onOuterAbort = () => controller.abort()
-    outerSignal?.addEventListener('abort', onOuterAbort, { once: true })
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
       const response = await fetch(embedding.endpoint, {
@@ -1262,7 +1139,6 @@ export function apply(ctx, config = {}) {
       throw embeddingFailure('embedding service unavailable')
     } finally {
       clearTimeout(timer)
-      outerSignal?.removeEventListener('abort', onOuterAbort)
       activeEmbeddingRequests.delete(controller)
     }
   }
@@ -1456,15 +1332,14 @@ export function apply(ctx, config = {}) {
     }
     return { status: scheduled ? 'scheduled' : 'idle', scheduled }
   }
-  function semanticVectorRows(connection, sessionId, vector, chunk, limit = sqliteVecMaxK, autoRecall = false) {
+  function semanticVectorRows(connection, sessionId, vector, chunk) {
     const rangeClause = chunk ? 'AND card_rowid BETWEEN ? AND ?' : ''
     const sql = `
       WITH knn AS (
         SELECT rowid AS card_rowid, distance FROM card_vectors
         WHERE embedding MATCH ? AND k = ?
         AND rowid IN (SELECT card_rowid FROM card_embedding_map
-          WHERE session_id = ? AND model = ? ${rangeClause}
-          ${autoRecall ? `AND ${submittedOnly('card_embedding_map', 'card_id')}` : ''})
+          WHERE session_id = ? AND model = ? ${rangeClause})
       )
       SELECT card_index.rowid AS idx_rowid, card_index.*, knn.distance AS semantic_distance
       FROM knn
@@ -1479,67 +1354,35 @@ export function apply(ctx, config = {}) {
       return statement.all(encodeVector(vector), chunk.rowids.length, sessionId, embedding.model,
         BigInt(chunk.min), BigInt(chunk.max), sessionId, embedding.model)
     }
-    const k = Number.isSafeInteger(limit) && limit > 0 ? Math.min(sqliteVecMaxK, limit) : sqliteVecMaxK
-    return statement.all(encodeVector(vector), k, sessionId, embedding.model, sessionId, embedding.model)
+    return statement.all(encodeVector(vector), sqliteVecMaxK, sessionId, embedding.model, sessionId, embedding.model)
   }
-  async function semanticLookup(connection, sessionId, query, options = {}) {
-    const autoRecall = options.autoRecall === true
+  async function semanticLookup(connection, sessionId, query) {
     if (!embedding.enabled) return { status: 'disabled', reason: embedding.reason }
     if (disposed) return { status: 'unavailable', reason: 'context staging is closed', failure: true }
-    if (options.signal?.aborted) return { status: 'unavailable', reason: 'embedding service timeout', failure: true }
-    if (autoRecall) {
-      if (!ensureVectorExtension(connection)) {
-        return { status: 'unavailable', reason: vectorLoadError ?? 'sqlite-vec extension unavailable', failure: true }
-      }
-      const meta = readVectorMeta(connection)
-      if (meta.model !== embedding.model || meta.dims === undefined) {
-        return { status: 'unavailable', reason: 'embedding space changed; using full-text search', failure: true }
-      }
-      const table = connection.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'card_vectors'").get()
-      if (!table) return { status: 'unavailable', reason: 'no indexed card vectors available', failure: true }
-    } else if (!syncEmbeddingSpace(connection)) {
+    if (!syncEmbeddingSpace(connection)) {
       return { status: 'unavailable', reason: vectorLoadError }
     }
-    const deadline = options.deadline ?? (performance.now() + (options.timeoutMs ?? embedding.timeoutMs))
+    const deadline = performance.now() + embedding.timeoutMs
     const pending = [...cardEmbeddingJobs.values()]
       .filter(job => job.sessionId === sessionId && job.foreground).map(job => job.promise)
     if (pending.length) {
       let timer
-      let onAbort
       try {
-        const raced = [
+        await Promise.race([
           Promise.allSettled(pending),
           new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, deadline - performance.now())) }),
-        ]
-        if (options.signal) {
-          raced.push(new Promise(resolve => {
-            onAbort = resolve
-            if (options.signal.aborted) resolve()
-            else options.signal.addEventListener('abort', resolve, { once: true })
-          }))
-        }
-        await Promise.race(raced)
+        ])
       } finally {
         clearTimeout(timer)
-        if (onAbort) options.signal?.removeEventListener('abort', onAbort)
       }
     }
     if (disposed) return { status: 'unavailable', reason: 'context staging is closed', failure: true }
-    if (options.signal?.aborted) return { status: 'unavailable', reason: 'embedding service timeout', failure: true }
     const remaining = deadline - performance.now()
     if (remaining <= 0) return { status: 'unavailable', reason: 'embedding service timeout', failure: true }
-    if (autoRecall) {
-      // Read-only preflight: automatic recall must not embed a query when this
-      // session/model has no vector rows to search.
-      const mapped = connection.prepare(`SELECT 1 AS ok FROM card_embedding_map
-        WHERE session_id = ? AND model = ? AND ${submittedOnly('card_embedding_map', 'card_id')} LIMIT 1`)
-        .get(sessionId, embedding.model)
-      if (!mapped) return { status: 'unavailable', reason: 'no indexed card vectors available' }
-    }
     // Record the space this query is about to embed for, so a response arriving after a reset is discarded.
     const querySpace = { version: vectorSpaceVersion, meta: readVectorMeta(connection) }
     let vector
-    try { vector = await fetchEmbedding(query, remaining, options.signal) } catch (error) {
+    try { vector = await fetchEmbedding(query, remaining) } catch (error) {
       return { status: 'unavailable', reason: error.embeddingReason ?? 'embedding service unavailable', failure: true }
     }
     if (disposed) return { status: 'unavailable', reason: 'context staging is closed' }
@@ -1547,32 +1390,21 @@ export function apply(ctx, config = {}) {
       const currentMeta = readVectorMeta(connection)
       if (querySpace.version !== vectorSpaceVersion || currentMeta.model !== embedding.model ||
         currentMeta.model !== querySpace.meta.model || currentMeta.dims !== querySpace.meta.dims) {
-        return { status: 'unavailable', reason: 'embedding space changed; using full-text search', ...(autoRecall ? { failure: true } : {}) }
+        return { status: 'unavailable', reason: 'embedding space changed; using full-text search' }
       }
       const table = connection.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'card_vectors'").get()
       const stored = connection.prepare("SELECT value FROM vector_meta WHERE key = 'dims'").get()
-      if (!autoRecall && table && stored && Number(stored.value) !== vector.length) {
+      if (table && stored && Number(stored.value) !== vector.length) {
         resetVectorSpace(connection, { dims: vector.length })
         triggerBackfill(connection, sessionId)
         return { status: 'unavailable', reason: 'embedding dimensions changed; rebuilding card vectors' }
       }
-      if (autoRecall && stored && Number(stored.value) !== vector.length) {
-        // Automatic recall is read-only: manual search or backfill owns rebuilding the vector space.
-        return { status: 'unavailable', reason: 'embedding dimensions changed; rebuild required', failure: true }
-      }
       if (!table || !stored) {
-        return { status: 'unavailable', reason: 'no indexed card vectors available', ...(autoRecall ? { failure: true } : {}) }
+        return { status: 'unavailable', reason: 'no indexed card vectors available' }
       }
-      let rows
-      if (autoRecall) {
-        const limit = Number.isSafeInteger(options.maxCandidates) && options.maxCandidates > 0
-          ? Math.min(sqliteVecMaxK, options.maxCandidates) : recallVectorCandidateLimit(defaults)
-        rows = semanticVectorRows(connection, sessionId, vector, undefined, limit, true)
-      } else {
-        rows = semanticVectorRows(connection, sessionId, vector)
-      }
+      let rows = semanticVectorRows(connection, sessionId, vector)
       if (!rows.length) return { status: 'unavailable', reason: 'no indexed card vectors available' }
-      if (!autoRecall && rows.length === sqliteVecMaxK) {
+      if (rows.length === sqliteVecMaxK) {
         const rowids = connection.prepare('SELECT card_rowid FROM card_embedding_map WHERE session_id = ? AND model = ? ORDER BY card_rowid')
           .all(sessionId, embedding.model).map(row => Number(row.card_rowid))
         if (rowids.length > sqliteVecMaxK) {
@@ -1588,7 +1420,7 @@ export function apply(ctx, config = {}) {
       return { status: 'used', model: embedding.model, dimensions: vector.length, rows }
     } catch (error) {
       ctx.logger?.warn('Context staging vector query failed; using full-text search', error)
-      return { status: 'unavailable', reason: 'vector search failed', ...(autoRecall ? { failure: true } : {}) }
+      return { status: 'unavailable', reason: 'vector search failed' }
     }
   }
   function deleteVectorRows(connection, filter, args) {
@@ -2300,7 +2132,11 @@ export function apply(ctx, config = {}) {
           connection.prepare('DELETE FROM snapshots WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM corrections WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM submissions WHERE session_id = ?').run(sessionId)
-          try { connection.prepare('DELETE FROM recall_health WHERE session_id = ?').run(sessionId) } catch (error) {
+          try {
+            if (connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'recall_health'").get()) {
+              connection.prepare('DELETE FROM recall_health WHERE session_id = ?').run(sessionId)
+            }
+          } catch (error) {
             ctx.logger?.warn('Context staging recall health cleanup failed', error)
           }
           connection.prepare('DELETE FROM session_meta WHERE session_id = ?').run(sessionId)
@@ -2383,7 +2219,7 @@ export function apply(ctx, config = {}) {
     const registry = ctx.get?.('workspaceRegistry')
     const workspaces = new Map((registry?.list?.() ?? []).map(({ path, title }) => [path, { path, title, overrides: {} }]))
     for (const [path, overrides] of Object.entries(config.workspaceOverrides ?? {})) {
-      workspaces.set(path, { path, title: workspaces.get(path)?.title ?? path, overrides })
+      workspaces.set(path, { path, title: workspaces.get(path)?.title ?? path, overrides: withoutRecallSettings(overrides) })
     }
     const global = Object.fromEntries(Object.entries({ ...defaults, ...embeddingDefaults }).map(([key, value]) => [key, config[key] ?? value]))
     if (!resolveEmbeddingConfig({ embeddingBaseUrl: global.embeddingBaseUrl, embeddingModel: 'validate' }).enabled) {
@@ -3398,361 +3234,6 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  function estimateRecallTokens(message) {
-    try {
-      const used = ctx.tokenMeter?.estimateMessage?.(message)
-      if (Number.isFinite(used)) return Math.ceil(used)
-    } catch { /* Use a fixed-density fallback. */ }
-    return Math.ceil(JSON.stringify(message.content ?? '').length / 4)
-  }
-
-  function recallProviderKey(name) {
-    return name === 'semantic' ? 'semantic:' + embedding.model + ':' + embedding.endpoint : name
-  }
-
-  function keywordRecallProvider(session, features, settings) {
-    const expression = recallFtsQuery(features)
-    if (!expression) return []
-    const connection = db()
-    let rows
-    try {
-      rows = connection.prepare(`
-        SELECT card_index.rowid AS idx_rowid, card_index.id AS id, card_index.created_at AS created_at,
-          card_index.kind AS kind, card_index.source AS source, card_index.task AS task,
-          card_index.title AS title, card_index.conclusion AS conclusion, card_index.carry AS carry
-        FROM card_fts
-        JOIN card_index ON card_index.rowid = card_fts.rowid
-        JOIN snapshots ON snapshots.session_id = card_index.session_id AND snapshots.id = card_index.id
-        WHERE card_fts MATCH ? AND card_index.session_id = ?
-          AND ${submittedOnly('card_index')}
-        ORDER BY bm25(card_fts), card_index.created_at DESC, card_index.rowid DESC
-        LIMIT ?
-      `).all(expression, session.id, recallFtsCandidateLimit(settings))
-    } catch (error) {
-      // Automatic recall is read-only; missing or damaged indexes are reported
-      // as a keyword-source fault for cooldown, never repaired inline.
-      throw new Error('recall full-text index unavailable: ' + (error?.message ?? 'query failed'))
-    }
-    const hits = []
-    for (const row of rows) {
-      const scored = recallScoreRow(row, features, settings.recallMinScore)
-      if (!scored) continue
-      hits.push({ id: row.id, score: scored.score, row, matched: scored.matched })
-    }
-    hits.sort((left, right) => right.score - left.score ||
-      ((right.row?.created_at ?? 0) - (left.row?.created_at ?? 0)) ||
-      ((right.row?.idx_rowid ?? 0) - (left.row?.idx_rowid ?? 0)))
-    return hits
-  }
-
-  async function semanticRecallProvider(session, queryText, settings, signal, deadline, vectorLimit) {
-    if (disposed || signal?.aborted) return []
-    const outcome = await semanticLookup(db(), session.id, queryText, {
-      signal, deadline, autoRecall: true, maxCandidates: vectorLimit,
-    })
-    if (outcome.status !== 'used') {
-      if (outcome.failure) throw new Error(outcome.reason ?? 'embedding service unavailable')
-      return []
-    }
-    const hits = []
-    for (const row of outcome.rows ?? []) {
-      const distance = Number(row.semantic_distance)
-      if (!Number.isFinite(distance) || distance > 0.4) continue
-      hits.push({ id: row.id, score: Math.max(0, Math.min(1, 1 - distance)), row, matched: [] })
-    }
-    return hits
-  }
-
-  async function collectRecall(tasks, deadline, outerSignal) {
-    const results = new Array(tasks.length)
-    const settled = new Array(tasks.length).fill(false)
-    if (!tasks.length) return { results, aborted: outerSignal?.aborted ?? false }
-    const controller = new AbortController()
-    return new Promise(resolve => {
-      let finished = false
-      let timer
-      const finish = abort => {
-        if (finished) return
-        finished = true
-        clearTimeout(timer)
-        outerSignal?.removeEventListener('abort', onOuterAbort)
-        if (abort) controller.abort()
-        for (let index = 0; index < tasks.length; index++) {
-          if (!settled[index]) results[index] = { status: 'timeout' }
-        }
-        resolve({ results: results.slice(), aborted: Boolean(outerSignal?.aborted) })
-      }
-      const onOuterAbort = () => finish(true)
-      timer = setTimeout(() => finish(true), Math.max(0, deadline - performance.now()))
-      if (outerSignal) {
-        if (outerSignal.aborted) { finish(true); return }
-        outerSignal.addEventListener('abort', onOuterAbort, { once: true })
-      }
-      const settle = (index, ok, payload) => {
-        if (finished) return
-        settled[index] = true
-        if (performance.now() > deadline) {
-          results[index] = { status: 'timeout' }
-          finish(true)
-          return
-        }
-        results[index] = ok ? { status: 'fulfilled', value: payload } : { status: 'failed', error: payload }
-        if (settled.every(Boolean)) finish(false)
-        else if (performance.now() >= deadline) finish(true)
-      }
-      for (const [index, task] of tasks.entries()) {
-        Promise.resolve().then(() => {
-          if (finished) return
-          if (performance.now() >= deadline) { finish(true); return }
-          let outcome
-          try { outcome = task.run(controller.signal) } catch (error) { settle(index, false, error); return }
-          if (outcome && typeof outcome.then === 'function') {
-            outcome.then(value => settle(index, true, value), error => settle(index, false, error))
-          } else settle(index, true, outcome)
-        })
-      }
-    })
-  }
-
-  function buildRecallMessage(list, settings) {
-    const body = list.map(({ id, kind, title, summary, sameTask, corrects }) => {
-      const label = corrects ? 'confirmed correction' : kind
-      const text = corrects ? `${summary} (corrects ${corrects})` : `${title}: ${summary}`
-      return `- ${id} [${label}${sameTask ? ', same task' : ''}] ${text}`
-    }).join('\n')
-    const messageId = 'cs-recall-' + randomUUID()
-    const compose = used => ({
-      id: messageId,
-      role: 'user',
-      source: {
-        kind: 'context-staging',
-        recall: { collapsed: true, silent: settings.recallSilent, count: list.length, usedTokens: used,
-          clues: list.map(clue => ({ id: clue.id, kind: clue.kind, title: clue.title })) },
-      },
-      content: [{ type: 'text', text: 'Context Staging recall (' + list.length + ' clue' + (list.length === 1 ? '' : 's') + ', ' + used + ' tokens; cards only, not opened):\n' + body }],
-    })
-    let used = 0
-    let message = compose(used)
-    for (let attempt = 0; attempt < 12; attempt++) {
-      const actual = estimateRecallTokens(message)
-      if (actual === used) return message
-      used = actual
-      message = compose(used)
-    }
-    return message
-  }
-
-  async function planRecall({ session, state, messages, turn, settings, signal }) {
-    if (!active || disposed) return undefined
-    state.recall ??= { turn: 0, injected: new Map(), seenMessages: new Set(), providers: new Map() }
-    const recallTurn = turn ?? state.recall.turn
-    state.recall.turn = recallTurn
-    const recent = state.recall.injected
-    for (const [key, lastTurn] of recent) if (recallTurn - lastTurn > 2) recent.delete(key)
-    if (!Array.isArray(messages) || !messages.length) return undefined
-    const candidates = []
-    for (const message of messages) {
-      if (!message || message.role !== 'user' || message.source?.kind !== 'user') continue
-      const blocks = Array.isArray(message.content)
-        ? message.content.filter(block => block?.type === 'text' && typeof block.text === 'string') : []
-      const text = blocks.map(block => block.text).join('\n').trim()
-      if (!text) continue
-      const key = typeof message.id === 'string' && message.id ? message.id : digest(text)
-      if (state.recall.seenMessages.has(key)) continue
-      state.recall.seenMessages.add(key)
-      if (state.recall.seenMessages.size > 200) {
-        const oldest = state.recall.seenMessages.values().next().value
-        state.recall.seenMessages.delete(oldest)
-      }
-      if (isShortAcknowledgement(text)) continue
-      const features = recallFeatures(text)
-      if (!features.length) continue
-      candidates.push({ text, features })
-    }
-    if (!candidates.length) return undefined
-    try {
-      if (!db().prepare('SELECT 1 AS ok FROM snapshots WHERE session_id = ? LIMIT 1').get(session.id)) return undefined
-    } catch { return undefined }
-    const queryText = candidates.map(candidate => candidate.text).join('\n')
-    const normalizedQuery = ` ${searchTokens(queryText)} `
-    const featureMap = new Map()
-    for (const feature of candidates.flatMap(candidate => candidate.features)) {
-      const previous = featureMap.get(feature.term)
-      if (!previous || previous.weight < feature.weight) featureMap.set(feature.term, feature)
-    }
-    const features = [...featureMap.values()]
-    const health = state.recall.providers
-    const now = Date.now()
-    const readHealth = name => {
-      const key = recallProviderKey(name)
-      try {
-        const row = db().prepare('SELECT failures, cooldown_until FROM recall_health WHERE session_id = ? AND provider = ?').get(session.id, key)
-        if (row) return { failures: Number(row.failures), cooldownUntil: Number(row.cooldown_until) }
-      } catch { /* Fall back to the in-memory health cache. */ }
-      return health.get(key) ?? { failures: 0, cooldownUntil: 0 }
-    }
-    const writeHealth = (name, entry) => {
-      const key = recallProviderKey(name)
-      health.set(key, entry)
-      try {
-        db().prepare(
-          'INSERT INTO recall_health (session_id, provider, failures, cooldown_until) VALUES (?, ?, ?, ?) ' +
-          'ON CONFLICT(session_id, provider) DO UPDATE SET failures = excluded.failures, cooldown_until = excluded.cooldown_until'
-        ).run(session.id, key, entry.failures, entry.cooldownUntil)
-      } catch (error) { ctx.logger?.warn('Context staging recall health update failed', error) }
-    }
-    const ready = name => {
-      const entry = readHealth(name)
-      return !entry.cooldownUntil || entry.cooldownUntil <= now
-    }
-    const deadline = performance.now() + settings.recallTimeoutMs
-    const vectorLimit = recallVectorCandidateLimit(settings)
-    const tasks = []
-    if (ready('keyword')) tasks.push({ name: 'keyword', run: () => keywordRecallProvider(session, features, settings) })
-    if (embedding.enabled && ready('semantic')) tasks.push({ name: 'semantic', run: runSignal => semanticRecallProvider(session, queryText, settings, runSignal, deadline, vectorLimit) })
-    if (!tasks.length) return undefined
-    const { results, aborted } = await collectRecall(tasks, deadline, signal)
-    if (aborted || signal.aborted || disposed || !active || sessions.get(session) !== state || state.recall.turn !== recallTurn) return undefined
-    for (const [index, task] of tasks.entries()) {
-      const result = results[index]
-      const previous = readHealth(task.name)
-      if (result.status === 'fulfilled') writeHealth(task.name, { failures: 0, cooldownUntil: 0 })
-      else {
-        const failures = previous.failures + 1
-        writeHealth(task.name, { failures, cooldownUntil: failures >= settings.recallFailureThreshold ? Date.now() + settings.recallCooldownMs : 0 })
-        if (result.error) ctx.logger?.warn('Context staging auto recall provider failed', result.error)
-      }
-    }
-    const byId = new Map()
-    for (const result of results) {
-      if (result.status !== 'fulfilled' || !Array.isArray(result.value)) continue
-      for (const hit of result.value) {
-        if (!hit || typeof hit.id !== 'string' || !Number.isFinite(hit.score)) continue
-        const existing = byId.get(hit.id)
-        if (!existing) {
-          byId.set(hit.id, { id: hit.id, score: hit.score, row: hit.row, matched: new Set(hit.matched ?? []) })
-        } else {
-          existing.score = Math.max(existing.score, hit.score)
-          existing.row ??= hit.row
-          for (const term of hit.matched ?? []) existing.matched.add(term)
-        }
-      }
-    }
-    const ranked = [...byId.values()].map(hit => {
-      const sameTask = taskMatchesQuery(hit.row?.task, normalizedQuery)
-      return { ...hit, sameTask, rank: hit.score + (sameTask ? 0.15 : 0) }
-    }).sort((left, right) => right.rank - left.rank ||
-      ((right.row?.created_at ?? 0) - (left.row?.created_at ?? 0)) || left.id.localeCompare(right.id))
-    if (!ranked.length) return undefined
-    let connection
-    try { connection = db() } catch (error) {
-      ctx.logger?.warn('Context staging recall index unavailable', error)
-      return undefined
-    }
-    const lookup = connection.prepare(`
-      SELECT i.id, i.kind, i.title, i.conclusion, i.task, i.carry, i.refs, i.corrects,
-        c.correction_id FROM card_index AS i
-      JOIN snapshots AS card ON card.session_id = i.session_id AND card.id = i.id
-      LEFT JOIN corrections AS c ON c.session_id = i.session_id AND c.card_id = i.id
-      WHERE i.session_id = ? AND i.id = ? AND ${submittedOnly('i')}
-    `)
-    const rows = new Map()
-    let relationReads = 0
-    const loadRow = id => {
-      if (rows.has(id)) return rows.get(id)
-      if (!byId.has(id) && ++relationReads > 160) return undefined
-      const row = lookup.get(session.id, id)
-      rows.set(id, row)
-      return row
-    }
-    const descendants = new Map()
-    const childrenOf = row => {
-      if (row?.kind !== 'parent') return []
-      return JSON.parse(row.refs)
-    }
-    const descendantsOf = row => {
-      if (descendants.has(row.id)) return descendants.get(row.id)
-      const seen = new Set([row.id])
-      const stack = [...childrenOf(row)]
-      // Traverse referenced cards by ID within a shared bound. Unrelated index rows are never visited.
-      while (stack.length && seen.size < 160) {
-        const id = stack.pop()
-        if (seen.has(id)) continue
-        seen.add(id)
-        stack.push(...childrenOf(loadRow(id)))
-      }
-      descendants.set(row.id, seen)
-      return seen
-    }
-    const currentRow = row => {
-      const seen = new Set()
-      // Review records stay readable. Automatic hints follow the confirmed current conclusion.
-      if (row.corrects) {
-        const target = loadRow(row.corrects)
-        if (target?.correction_id) row = target
-      }
-      while (row?.correction_id) {
-        if (seen.has(row.id)) return undefined
-        seen.add(row.id)
-        row = loadRow(row.correction_id)
-      }
-      return row
-    }
-    const clues = []
-    const terms = features.map(feature => feature.term)
-    for (const hit of ranked) {
-      const historical = loadRow(hit.id)
-      if (!historical) continue
-      const row = currentRow(historical)
-      if (!row || recent.has(row.id) || clues.some(clue => clue.id === row.id)) continue
-      if (row.corrects) {
-        const current = row.conclusion.split('\nCorrects ')[0]
-        clues.push({ id: row.id, kind: row.kind, title: clipText(current, 60), summary: clipText(current, 120),
-          sameTask: hit.sameTask, corrects: row.corrects, keys: new Set(), row })
-        if (clues.length === settings.recallMaxResults) break
-        continue
-      }
-      const matched = [...hit.matched]
-      const fallback = row.conclusion || row.task || row.title || ''
-      const matches = segmentSnippets([row.conclusion, ...recallCarry(row)], matched, 80)
-      if (!matches.length) matches.push({
-        key: fallback.replace(/\s+/g, ' ').trim().normalize('NFKC').toLowerCase(),
-        text: matched.length ? excerptAround(fallback, terms, 100) : clipText(fallback, 90),
-      })
-      const stale = new Set()
-      if (row.kind === 'parent') {
-        for (const id of descendantsOf(row)) {
-          if (id === row.id) continue
-          const child = rows.get(id)
-          if (!child?.correction_id) continue
-          for (const { key } of segmentSnippets(recallCarry(child), matched, 80)) stale.add(key)
-        }
-      }
-      const unique = matches.filter(({ key }) => !stale.has(key) && !recent.has(`text:${digest(key)}`) &&
-        !clues.some(clue => clue.keys.has(key) &&
-          (descendantsOf(row).has(clue.id) || descendantsOf(clue.row).has(row.id))))
-      if (!unique.length) continue
-      const summary = clipText(unique.slice(0, 2).map(match => match.text).join(' … '), 120)
-      clues.push({ id: row.id, kind: row.kind, title: clipText(row.title || row.task || row.id, 60), summary,
-        sameTask: hit.sameTask, keys: new Set(unique.slice(0, 2).map(match => match.key)), row })
-      if (clues.length === settings.recallMaxResults) break
-    }
-    if (!clues.length) return undefined
-    for (let count = Math.min(clues.length, settings.recallMaxResults); count >= 1; count--) {
-      const list = clues.slice(0, count)
-      const message = buildRecallMessage(list, settings)
-      if (estimateRecallTokens(message) <= settings.recallTokenBudget) {
-        for (const clue of list) {
-          recent.set(clue.id, recallTurn)
-          for (const key of clue.keys) recent.set(`text:${digest(key)}`, recallTurn)
-        }
-        while (recent.size > 640) recent.delete(recent.keys().next().value)
-        return message
-      }
-    }
-    return undefined
-  }
-
   // Match the plugin's actual return value, never card-like text from another tool.
   function trackLookup(exec, name, blocks, ids, evidence = false) {
     const group = sessions.get(exec.agent?.session)?.management
@@ -3975,11 +3456,10 @@ export function apply(ctx, config = {}) {
   }
 
   ctx.on('agent/pre-step', async (payload, next) => {
-    const { agent, signal, modelSelection, messages = [], turn } = payload
+    const { agent, signal, modelSelection } = payload
     const { session } = agent
     const settings = settingsFor(session)
-    let state = sessions.get(session)
-    if (!state && settings.autoRecall) state = observeSession(session, session.seq ?? 0)
+    const state = observeSession(session, session.seq ?? 0)
     const check = submissionGuard(session, state, signal, agent)
     // Basic compaction runs its pressure/pruning logic before invoking next().
     let decision = await next()
@@ -4047,16 +3527,6 @@ export function apply(ctx, config = {}) {
             ctx.logger?.warn('Context staging pressure check could not verify the native budget', error)
           }
         }
-      }
-    }
-    if (settings.autoRecall) {
-      try {
-        const recallHint = await planRecall({ session, state, messages, turn, settings, signal })
-        if (recallHint && active && !disposed && !signal.aborted && !state.nativeCompaction && sessions.get(session) === state) {
-          return { ...decision, messages: [...decision.messages, recallHint] }
-        }
-      } catch (error) {
-        ctx.logger?.warn('Context staging auto recall failed', error)
       }
     }
     return decision

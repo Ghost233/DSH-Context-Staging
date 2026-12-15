@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, writeFileSync } from 'node:fs'
-import { mkdir, realpath, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, realpath } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import {
-  ab, abEval, abWait, baseOverlayRows, cleanupAbSession, hostCli, isolatedEnv,
-  prepareWebHome, runCommand, startScriptedResponder, startWebServer, writePatch,
+  ab, abEval, abWait, baseOverlayRows, cleanupAbSession, isolatedEnv,
+  prepareWebHome, startScriptedResponder, startWebServer, writePatch,
 } from './ui-harness.js'
 
 const worktreeRoot = resolve(import.meta.dirname, '..')
@@ -84,11 +84,10 @@ async function verifyScenario(artifacts, evidence, group, silent) {
 }
 
 try {
-  const { node } = hostCli()
-  const capture = await runCommand(node, [join(import.meta.dirname, 'recall-acceptance.js')], { cwd: worktreeRoot, env: process.env, timeout: 300000 })
-  await writeFile(join(artifactsRoot, 'recall-acceptance.log'), capture.stdout + capture.stderr)
-  assert.equal(capture.code, 0, capture.stderr || capture.stdout)
-  const record = capture.stdout.trim().split('\n').map(line => { try { return JSON.parse(line) } catch { return null } }).find(item => item?.artifacts)
+  const historical = process.env.RECALL_UI_CAPTURE
+  assert(historical, 'Set RECALL_UI_CAPTURE to the archived pre-removal recall-acceptance.log')
+  const lines = (await readFile(historical, 'utf8')).trim().split('\n')
+  const record = lines.map(line => { try { return JSON.parse(line) } catch { return null } }).find(item => item?.artifacts)
   assert.equal(record?.mode, 'scripted isolated loopback')
   summary.recallArtifacts = record.artifacts
   for (const [group, silent] of [['silent', true], ['core', false]]) {

@@ -1070,15 +1070,19 @@ async function checkSessionFiles() {
   assert(spillCard, 'The official Spill preview must be staged')
   const { id: previewId } = JSON.parse(await readFile(join(spillDir, spillCard), 'utf8'))
   // The official compactor must remove the old projected entry before it is restored.
+  const reopenedWorkspace = await realpath(cwd)
   const compacted = await session('native-compaction', spillDir, [
     { name: 'staging_pressure_fixture', args: {} }, browse({}), browse({}), 'Directory checked.',
-  ], spill.id, { enabled: false }, true, undefined, 'pressure')
+  ], spill.id, { enabled: false, autoRecall: true,
+    workspaceOverrides: { [reopenedWorkspace]: { autoRecall: true } },
+    userPrompt: 'Review the earlier temperature records.' }, true, undefined, 'pressure')
   const checkpoint = 'automatically generated checkpoint condensing an earlier span'
   assert(compacted.summaries > 0, 'A real native summarization request must occur')
   const afterCheckpoint = compacted.requests.filter(request => JSON.stringify(request.messages).includes(checkpoint))
   assert(afterCheckpoint.length >= 2, 'Inspect sequential requests after the native checkpoint')
   for (const request of afterCheckpoint) {
     assert.equal(JSON.stringify(request.messages).split(notice).length - 1, 1, 'Each projected request must have one fixed entry')
+    assert.doesNotMatch(JSON.stringify(request.messages), /Context Staging recall \(/)
     assert(request.tools.some(tool => tool.function.name === 'context_staging_browse'))
     assert(!JSON.stringify(request.messages).includes(omitted), 'Never inject undelivered content')
     for (const result of request.messages.filter(message => message.role === 'tool')) {
