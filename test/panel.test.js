@@ -244,7 +244,7 @@ test('statistics load only on disclosure and never show stale session data', asy
   reply(pending[1], 800)
   await microtasks()
   view = render('session-B')
-  assert.match(textOf(view), /待压缩预计可省 135/)
+  assert.doesNotMatch(textOf(view), /待压缩预计可省/)
   assert.match(textOf(view), /最近一次输入 不可用/)
   assert.match(textOf(view), /总输入8008001\/2/)
   assert.match(textOf(view), /未缓存输入001\/2/)

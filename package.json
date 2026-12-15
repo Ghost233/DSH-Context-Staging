@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "engines": { "dsh": "0.3.0-rc.1 || 0.3.0-rc.2" },
-  "scripts": { "test": "node --test test/staging.test.js test/client.test.js test/drilldown.test.js test/panel.test.js test/cost-benchmark.test.js test/lifecycle-settings.test.js test/tool-set.test.js test/stats.test.js test/session-files.test.js test/session-daily-check.test.js" },
+  "scripts": { "test": "node --test \"test/*.test.js\"" },
   "exports": { ".": "./index.js", "./client": "./client.js", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg" },
   "files": ["index.js", "session-files.js", "session-daily-check.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg"],
   "dsh": {

@@ -4,4 +4,4 @@
       config:
         enabled: true
         autoStage: true
-        snapshotPath: !!js dshHomePath('storages') + '/context-staging/snapshots.sqlite'
+        evidenceDir: !!js dshHomePath('storages') + '/context-staging/evidence'

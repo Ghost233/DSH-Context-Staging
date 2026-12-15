@@ -1,35 +1,32 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { createServer } from 'node:http'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
-import { apply } from '../index.js'
+import { apply, resolveEvidenceDir } from '../index.js'
 import { hostCli, isolatedEnv, model, runCommand } from './ui-harness.js'
 
 const names = suffixes => suffixes.map(name => 'context_staging_' + name)
-const full = names(['stage', 'phase', 'merge', 'review', 'read'])
+// Registration order is the published surface; sorting keeps the assertion stable.
+const full = names(['phase', 'merge', 'retry', 'browse', 'read']).sort()
+const evidenceDir = resolve(import.meta.dirname, 'fixture-evidence')
 
-test('file mode exposes one fixed history tool set regardless of obsolete toolSet', () => {
-  const expected = names(['phase', 'merge', 'retry', 'browse', 'read']).sort()
-  for (const toolSet of [undefined, 'full', 'minimal']) {
-    assert.deepEqual(mount({ storageMode: 'files', evidenceDir: resolve(import.meta.dirname, 'fixture-evidence'), toolSet }).registered.sort(), expected)
-  }
-})
-
-function mount(config, t) {
+function mount(config, t, { editor = true, workspaces } = {}) {
   const tools = new Map()
   const routes = new Map()
   const listeners = new Map()
   let writes = 0
   apply({
     fiber: { entry: 'context-staging' },
-    get: name => name === 'configEditor' ? { edit() { writes++ } } : undefined,
+    get: name => name === 'configEditor' && editor ? { edit() { writes++ } }
+      : name === 'workspaceRegistry' && workspaces ? { list: () => workspaces } : undefined,
     tools: { register(tool) { tools.set(tool.name, tool) } },
     sessions: { flush: async () => true },
     tokenMeter: { estimateMessage: message => JSON.stringify(message.content).length },
     agents: {},
-    webServer: { register(route) { routes.set(route.path, route) } },
+    webServer: { register(route) { routes.set(route.path, route); return () => routes.delete(route.path) } },
     inject(names, setup) { if (names.every(name => this[name])) setup(this) },
     on(name, handler) { listeners.set(name, handler) },
     effect(setup) {
@@ -37,91 +34,126 @@ function mount(config, t) {
       if (dispose && t) t.after(dispose)
     },
   }, config)
-  return { tools, listeners, registered: [...tools.keys()], writes: () => writes, async settings(method, body) {
+  async function settings(method, body) {
     const route = routes.get('/api/context-staging/settings')
+    assert.ok(route, 'Registered the settings route')
     assert.equal(route.auth, 'required')
     const result = {}
     await route.handler({ method, async *[Symbol.asyncIterator]() {
       if (body !== undefined) yield JSON.stringify(body)
     } }, { writeHead(status) { result.status = status }, end(value) { result.body = JSON.parse(value) } })
     return result
-  } }
+  }
+  return { tools, listeners, settings, routes: () => [...routes.keys()].sort(), registered: [...tools.keys()].sort(), writes: () => writes }
 }
 
-test('the plugin mount fixes the tool list independently of workspace behavior overrides', () => {
-  assert.deepEqual(mount({}).registered, full)
-  assert.deepEqual(mount({ toolSet: 'full', enabled: false }).registered, full)
-  assert.deepEqual(mount({ toolSet: 'minimal', workspaceOverrides: { '/fixture': { enabled: false } } }).registered, full)
-  assert.deepEqual(mount({ workspaceOverrides: { '/fixture': { toolSet: 'minimal' } } }).registered, full)
+test('file mode exposes one fixed history tool set regardless of obsolete toolSet', () => {
+  for (const toolSet of [undefined, 'full', 'minimal']) {
+    assert.deepEqual(mount({ storageMode: 'files', evidenceDir, toolSet }).registered, full)
+  }
 })
 
-test('the settings API omits tool set and rejects live or workspace changes', async () => {
-  assert.equal((await mount({}).settings('GET')).body.toolSet, undefined)
-  const app = mount({ toolSet: 'minimal' })
-  assert.equal((await app.settings('GET')).body.toolSet, undefined)
-  for (const scope of [{}, { workspace: '/fixture' }]) {
-    const response = await app.settings('PUT', { ...scope, values: { toolSet: 'full' } })
-    assert.deepEqual(response, { status: 400, body: { error: 'settings-invalid' } })
+test('the default mount exposes file tools and no legacy storage route', t => {
+  const app = mount({ evidenceDir }, t)
+  assert.deepEqual(app.registered, full)
+  assert.ok(app.routes().includes('/api/context-staging/session-storage'))
+  assert.ok(app.routes().includes('/api/context-staging/settings'))
+  assert.ok(app.routes().includes('/api/context-staging/stats'))
+  assert.equal(app.routes().includes('/api/context-staging/storage'), false)
+  for (const retired of names(['stage', 'review', 'search', 'backfill'])) {
+    assert.equal(app.registered.includes(retired), false, retired)
+  }
+})
+
+test('workspace overrides never change the mounted tool list', t => {
+  assert.deepEqual(mount({ evidenceDir, toolSet: 'full', enabled: false }, t).registered, full)
+  assert.deepEqual(mount({ evidenceDir, workspaceOverrides: { '/fixture': { enabled: false } } }, t).registered, full)
+  assert.deepEqual(mount({ evidenceDir, workspaceOverrides: { '/fixture': { toolSet: 'minimal' } } }, t).registered, full)
+})
+
+test('the evidence directory defaults under the harness home and honors an explicit path', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'cs-tool-set-default-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = root
+  try {
+    assert.equal(resolveEvidenceDir({}), join(root, 'storages', 'context-staging', 'evidence'))
+    process.env.DSH_HOME = '  '
+    assert.equal(resolveEvidenceDir({}), join(homedir(), '.dsh', 'storages', 'context-staging', 'evidence'))
+    process.env.DSH_HOME = '~/isolated-dsh'
+    assert.equal(resolveEvidenceDir({}), join(homedir(), 'isolated-dsh', 'storages', 'context-staging', 'evidence'))
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+  }
+  const explicit = join(root, 'explicit-evidence')
+  assert.equal(resolveEvidenceDir({ evidenceDir: explicit }), explicit)
+  assert.throws(() => resolveEvidenceDir({ evidenceDir: 'relative/evidence' }), /absolute evidenceDir is required/)
+})
+
+test('a legacy snapshotPath stays inert and is never created', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'cs-tool-set-legacy-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const snapshotPath = join(root, 'storages', 'context-staging', 'snapshots.sqlite')
+  const app = mount({ evidenceDir: join(root, 'evidence'), snapshotPath }, t)
+  assert.deepEqual(app.registered, full)
+  await assert.rejects(stat(snapshotPath), error => error.code === 'ENOENT')
+})
+
+test('mounting rejects invalid settings without writing configuration', async t => {
+  assert.throws(() => mount({ evidenceDir, enabled: 'yes' }, t), /boolean/)
+  assert.doesNotThrow(() => mount({ evidenceDir, batchMinTokens: 0 }, t))
+  assert.throws(() => mount({ evidenceDir, finalAnswerKeepLatest: true }, t), /does not defer current results/)
+  assert.throws(() => mount({ evidenceDir, workspaceOverrides: { relative: { enabled: false } } }, t), /workspace override/)
+  const app = mount({ evidenceDir, toolSet: 'minimal' }, t)
+  assert.ok(app.routes().includes('/api/context-staging/session-storage'))
+  assert.ok(app.routes().includes('/api/context-staging/settings'))
+  assert.ok(app.routes().includes('/api/context-staging/stats'))
+  assert.equal(app.routes().includes('/api/context-staging/storage'), false)
+  assert.equal(app.writes(), 0, 'No configuration is written at mount')
+})
+
+test('the settings API stays read-only without an editor and rejects retired keys', async t => {
+  const app = mount({ evidenceDir }, t, { editor: false })
+  const route = app.routes().includes('/api/context-staging/settings')
+  assert.equal(route, true)
+  const call = (method, body) => app.settings(method, body)
+  const initial = await call('GET')
+  assert.equal(initial.status, 200)
+  assert.equal(initial.body.canSave, false, 'No config editor in this mount')
+  assert.equal(initial.body.toolSet, undefined)
+  assert.equal((await call('PUT', { values: { enabled: false } })).status, 503)
+  assert.equal((await call('PUT', { values: { toolSet: 'full' } })).status, 503)
+  assert.equal((await call('DELETE')).status, 405)
+  assert.equal(app.writes(), 0)
+})
+
+test('the settings API validates keys and scopes through the config editor', async t => {
+  const app = mount({ evidenceDir, workspaceOverrides: { '/fixture': { autoStage: false } } }, t,
+    { workspaces: [{ path: '/fixture', title: 'Fixture' }] })
+  const call = (method, body) => app.settings(method, body)
+  const initial = await call('GET')
+  assert.equal(initial.body.canSave, true)
+  assert.deepEqual(initial.body.global, { enabled: true, autoStage: true })
+  assert.deepEqual(initial.body.workspaces, [{ path: '/fixture', title: 'Fixture', overrides: { autoStage: false } }])
+  assert.equal((await call('PUT', { values: { toolSet: 'full' } })).status, 400)
+  assert.equal((await call('PUT', { values: { enabled: 'yes' } })).status, 400)
+  assert.equal((await call('PUT', { values: { enabled: false }, workspace: 'relative' })).status, 400)
+  assert.equal(app.writes(), 0, 'Rejected requests never reach the editor')
+  for (const key of ['batchRatio', 'batchMinTokens', 'batchMaxTokens', 'nativePressureRatio']) {
+    assert.equal((await call('PUT', { values: { [key]: 1 } })).status, 400, key)
+    assert.equal((await call('PUT', { workspace: '/fixture', values: { [key]: 1 } })).status, 400, key)
   }
   assert.equal(app.writes(), 0)
-  assert.deepEqual(app.registered, full)
+  assert.equal((await call('PUT', { values: { enabled: false } })).status, 200)
+  assert.equal(app.writes(), 1)
+  assert.equal((await call('PUT', { workspace: '/fixture', values: { autoStage: null } })).status, 200)
+  assert.equal(app.writes(), 2)
 })
-
-test('fixed tools commit a phase and restore evidence using the receipt ID', async t => {
-  const root = await mkdtemp(join(import.meta.dirname, '.tool-set-session-'))
-  const { tools, listeners } = mount({ toolSet: 'minimal', autoRecall: false,
-    batchMinTokens: 1, batchMaxTokens: 1, snapshotPath: join(root, 'snapshots.sqlite') }, t)
-  t.after(() => rm(root, { recursive: true, force: true }))
-  const log = []
-  const session = {
-    id: 'synthetic-session', seq: 0, surface: { nodes: [], contentGeneration: 0 },
-    requestContext: () => ({ contextWindow: 65_536 }),
-    readEvents: async (start, end) => log.slice(start, end),
-    deriveEventMessage: event => event.data.message ?? event.data,
-    append: inputs => inputs.map(([type, data, meta]) => append(type, data, meta ?? {})),
-  }
-  function append(type, data, meta = { surfaceOp: 'append' }) {
-    const event = { seq: session.seq++, type, data, ...meta }
-    log.push(event)
-    const { nodes } = session.surface
-    if (meta.surfaceOp === 'append') nodes.push(event.seq)
-    else if (meta.surfaceOp?.op === 'replace') {
-      const first = nodes.indexOf(meta.surfaceOp.startSeq)
-      const last = nodes.indexOf(meta.surfaceOp.endSeq)
-      assert(first >= 0 && last >= first)
-      nodes.splice(first, last - first + 1, event.seq)
-      session.surface.contentGeneration++
-    }
-    listeners.get('session/event')(session, event)
-    return event.seq
-  }
-  const execute = (name, args) => tools.get('context_staging_' + name).execute(args, {
-    agent: { session }, signal: new AbortController().signal,
-  })
-  const original = 'exact synthetic tool evidence\n' + '  temperature reading 18.55\n'.repeat(110) + 'final checksum: 71b  '
-  append('user/message', { role: 'user', content: [{ type: 'text', text: 'Check the sensor.' }] })
-  assert.equal((await execute('phase', { action: 'mark' })).status, 'registered')
-  const start = append('assistant/message', { turn: 1, step: 1, message: {
-    role: 'assistant', content: [{ type: 'tool-call', id: 'source', name: 'run_code', arguments: '{}' }],
-  } })
-  const end = append('tool/result', { turn: 1, step: 1, message: {
-    role: 'tool', source: { callId: 'source' }, content: [{ type: 'text', text: original }],
-  } })
-  append('assistant/message', { turn: 1, step: 2, message: { role: 'assistant', content: [] } })
-  const conclusion = 'The synthetic temperature readings passed verification.'
-  const receipt = await execute('phase', { action: 'submit', conclusion, retainSeqs: [] })
-  assert.equal(receipt.status, 'committed', JSON.stringify(receipt))
-  const [{ id, startSeq, endSeq }] = receipt.committed
-  assert.deepEqual([startSeq, endSeq], [start, end])
-  assert(!session.surface.nodes.includes(end), 'The source was replaced on the active surface')
-  const recovered = await execute('read', { id, view: 'evidence' })
-  assert(recovered.some(block => block.text === original), 'Readback preserves the original block byte for byte')
-})
-
-test('installed DSH advertises fixed native and PTC tools in an isolated profile', {
+test('installed DSH advertises the fixed file-mode tool surface in an isolated profile', {
   skip: !process.env.DSH_INSTALL_DIR && 'Set DSH_INSTALL_DIR to run isolated host acceptance',
 }, async t => {
-  const root = await mkdtemp(join(import.meta.dirname, '.tool-set-'))
+  const root = await mkdtemp(join(tmpdir(), 'cs-tool-set-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const home = join(root, 'home')
   const cwd = join(root, 'workspace')
@@ -171,7 +203,7 @@ test('installed DSH advertises fixed native and PTC tools in an isolated profile
       { id: 'agent-default-model', config: { provider: 'fixture', model } },
       { id: 'llm-pi-ai', config: { providers: { fixture: { api: 'openai-completions', baseURL,
         headers: { Authorization: 'Bearer loopback-fixture' }, models: [{ id: model, contextWindow: 65536, maxTokens: 2048 }] } } } },
-      { id: 'context-staging', config: { toolSet, autoRecall: false, batchMinTokens: 1, batchMaxTokens: 1, snapshotPath: join(root, 'snapshots.sqlite') } },
+      { id: 'context-staging', config: { toolSet, evidenceDir: join(root, 'evidence') } },
     ]))
     const result = await runCommand(node, [cli, '--profile', 'headless', '--patch', patch, '--json', 'Run the synthetic tools.'], { cwd, env, timeout: 45_000 })
     if (failure) throw failure
@@ -185,12 +217,12 @@ test('installed DSH advertises fixed native and PTC tools in an isolated profile
   }
 
   try {
-    await run(undefined, [() => ['context_staging_phase', { action: 'mark' }]], full)
-    await run('minimal', [() => ['context_staging_phase', { action: 'mark' }]], full)
+    await run(undefined, [() => ['context_staging_browse', {}]], full)
+    await run('minimal', [() => ['context_staging_browse', {}]], full)
     const ptcRequest = await run('minimal', [], ['run_code'], true)
     const prompt = JSON.stringify(ptcRequest.messages.filter(message => ['system', 'developer'].includes(message.role)))
     for (const name of full) assert(prompt.includes(name), name)
-    for (const name of names(['search', 'backfill'])) assert(!prompt.includes(name), name)
+    for (const name of names(['search', 'backfill', 'stage'])) assert(!prompt.includes(name), name)
   } finally {
     await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
   }

@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -132,7 +133,7 @@ async function session(label, dir, plan, sessionId, config = {}, spill = false, 
     ] : []),
     ...(compaction ? [{ id: 'compaction-basic', disabled: false, config: { auto: true, thresholdRatio: compaction === 'pressure' ? 0.45 : 0.95, retainTokens: 200, headroomTokens: 4096, maxTokens: 1024, summarizationProvider: 'gmd', summarizationModel: 'fixture' } },
       { id: 'tool-result-pruner', config: { thresholdChars: 3200, headChars: 800, tailChars: 800 } }] : []),
-    { id: 'context-staging', config: { storageMode: 'files', evidenceDir: dir, snapshotPath: legacy,
+    { id: 'context-staging', config: { ...(dir ? { evidenceDir: dir, snapshotPath: legacy } : {}),
       enabled: true, autoStage: true, finalAnswerTools, finalAnswerRetain, ...pluginConfig } },
   ]))
   run = { label, plan, requests: [], requestBytes: [], step: 0, summaries: 0, overflow: compaction === 'overflow' }
@@ -1312,6 +1313,56 @@ async function checkStorageRetirement() {
     preservedDisplaySha256: sha256(unsaved), cardCountAfterFailure: 1, cardCountAfterRecovery: after.length }))
 }
 
+async function checkDefaultInstall() {
+  // A clean install must work with no plugin database, no embedding service and
+  // no explicit evidenceDir. The only files written are the file-format ones.
+  const absentEvidence = join(home, 'storages', 'context-staging', 'evidence')
+  assert.equal(existsSync(absentEvidence), false, 'The default evidence directory must not exist before first use')
+  const oldSettings = { toolSet: 'minimal', embeddingBaseUrl: 'http://127.0.0.1:9/v1', embeddingModel: 'obsolete' }
+  const first = await session('default-install', undefined, [read, conclusion])
+  const key = createHash('sha256').update(first.id).digest('hex')
+  const files = (await readdir(absentEvidence)).sort()
+  const cards = files.filter(name => name.startsWith(key + '-cs-file-'))
+  assert.equal(cards.length, 1, 'The default install must save exactly one file-format card')
+  const card = JSON.parse(await readFile(join(absentEvidence, cards[0]), 'utf8'))
+  assert.match(card.id, /^cs-file-/)
+  assert.deepEqual(files.filter(name => /[.]sqlite/.test(name)), [], 'No plugin database may be created')
+  assert.deepEqual(await readFile(legacy), legacyStat, 'A legacy database in the same home stays untouched')
+  assert.deepEqual(nonChatRequests, [], 'Retired embedding settings must not cause requests')
+  const historical = { name: 'context_staging_read', args: { id: card.id, part: 1 } }
+  const reopened = await session('default-reopen', undefined, [historical, 'History recovered.'], first.id, { ...oldSettings, enabled: false, snapshotPath: legacy })
+  assert.equal(toolOutput(reopened.requests[1], 'default-reopen-0'), toolOutput(first.requests[1], 'default-install-0'))
+  const browsed = await session('default-browse', undefined, [{ name: 'context_staging_browse', args: {} }, conclusion], first.id,
+    { ...oldSettings, enabled: false })
+  assert.match(toolOutput(browsed.requests[1], 'default-browse-0'), /"kind":"branch"|"entries"/)
+  // Compression: an explicitly selected, already delivered historical range is
+  // registered for the final answer without any plugin database.
+  const citation = { id: card.id, part: 1, observation: card.results[0].seq, version: card.results[0].digest }
+  const recorded = await session('default-record', undefined, [
+    historical,
+    { name: 'context_staging_phase', args: { action: 'record', citations: [citation], openItems: ['Timing unresolved.'] } },
+    'Recorded the selected evidence.',
+  ], first.id, oldSettings)
+  const registered = JSON.parse(toolOutput(recorded.requests[2], 'default-record-1'))
+  assert.ok(['recorded', 'registered', 'pending'].includes(registered.status), 'A delivered citation must register: ' + JSON.stringify(registered))
+  // A correction without a prior published conclusion in this session is refused,
+  // never silently published.
+  const refused = await session('default-refuse', undefined, [
+    historical,
+    { name: 'context_staging_phase', args: { action: 'record', citations: [citation],
+      correction: { corrects: 'conclusion-0-' + '0'.repeat(64), change: 'The earlier reading was incomplete.' } } },
+    'No correction published.',
+  ], first.id, oldSettings)
+  const refusedOutput = JSON.parse(toolOutput(refused.requests[2], 'default-refuse-1'))
+  assert.equal(refusedOutput.status, 'skipped', 'An unknown earlier conclusion must not publish a correction')
+  const tools = first.requests[0].tools.filter(tool => tool.function.name.startsWith('context_staging_'))
+    .map(tool => tool.function.name).sort()
+  assert.deepEqual(tools, ['context_staging_browse', 'context_staging_merge', 'context_staging_phase', 'context_staging_read', 'context_staging_retry'])
+  console.log(JSON.stringify({ scenario: 'default-install', root, sessionId: first.id, evidenceDir: absentEvidence,
+    cardId: card.id, cardSha256: sha256(await readFile(join(absentEvidence, cards[0]))), tools,
+    legacySha256: sha256(legacyStat), files: files.length }))
+}
+
 try {
   const hostPruneSpill = process.argv.includes('--host-prune-spill')
   const citedConclusion = process.argv.includes('--cited-conclusion')
@@ -1319,7 +1370,7 @@ try {
   const nestedEvidenceMerge = process.argv.includes('--nested-evidence-merge')
   const conclusionCorrection = process.argv.includes('--conclusion-correction')
   const fixedTools = process.argv.includes('--fixed-tools')
-  const isolatedBundle = fixedTools || hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || conclusionCorrection || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
+  const isolatedBundle = process.argv.includes('--default-install') || fixedTools || hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || conclusionCorrection || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
     'before-save': 'save(cardPath(session, id),',
     'before-arm': 'save(submissionPath(session, routes[0].id, attempt),',
     'before-replace': "const receipts = replaceResults(session, outputs, generation, 'replacement')",
@@ -1329,7 +1380,8 @@ try {
   assert.equal(await realpath(join(home, 'profiles/headless/node_modules/dsh-context-staging')), await realpath(isolatedBundle))
   if (isolatedBundle === bundle) {
     assert.equal(env.NODE_PATH, undefined)
-    if (fixedTools) await checkFixedTools()
+    if (process.argv.includes('--default-install')) await checkDefaultInstall()
+    else if (fixedTools) await checkFixedTools()
     else if (hostPruneSpill) {
       await checkPtcDisplay()
       await checkDisabledHistory()

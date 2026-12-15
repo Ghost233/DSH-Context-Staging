@@ -3,14 +3,16 @@ import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { cp, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { DatabaseSync } from 'node:sqlite'
 import { delimiter, dirname, join, resolve } from 'node:path'
 
-export const model = 'summarymodel'
+export const model = 'fixture'
 export const visible = '02e98a7dd4b06f2c'
 export const sha256 = value => createHash('sha256').update(value).digest('hex')
+
+// The plugin stores session evidence as files under the DSH home by default.
+export const defaultEvidenceDir = home => join(home, 'storages', 'context-staging', 'evidence')
 
 export async function runCommand(executable, args, { cwd, env = process.env, timeout = 120000 } = {}) {
   const started = performance.now()
@@ -73,8 +75,9 @@ export async function writeWorkspaceState(home, workspacePath, sessionId, worksp
   await writeFile(join(home, 'storages', 'workspace.json'), JSON.stringify(state, null, 2))
 }
 
-export async function prepareWebHome({ sourceHome, home, sessionId, workspacePath, bundle, artifactsRoot }) {
+export async function prepareWebHome({ sourceHome, home, sessionId, workspacePath, bundle, artifactsRoot, evidenceDir }) {
   await copyTree(sourceHome, home)
+  if (evidenceDir) await copyTree(evidenceDir, defaultEvidenceDir(home))
   for (const removable of ['profiles', 'node-compile-cache', 'pnpm', 'acceptance.yml']) {
     await rm(join(home, removable), { recursive: true, force: true })
   }
@@ -92,84 +95,82 @@ export async function prepareWebHome({ sourceHome, home, sessionId, workspacePat
   return { install, env }
 }
 
-export function seedLongCards(home, sessionId) {
-  const dbPath = join(home, 'storages', 'context-staging', 'snapshots.sqlite')
-  const db = new DatabaseSync(dbPath)
-  const hash = text => createHash('sha256').update(text).digest('hex')
-  const now = Date.now()
+const cardKey = sessionId => createHash('sha256').update(sessionId).digest('hex')
+const cardDigest = content => createHash('sha256').update(JSON.stringify(content)).digest('hex')
+function writeJson(path, value) {
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, JSON.stringify(value))
+}
+// File-mode cards live beside their observation routes under the evidence directory.
+export function seedLongCards(home, sessionId, evidenceDir = defaultEvidenceDir(home)) {
+  const key = cardKey(sessionId)
   const lines = Array.from({ length: 140 }, (_, i) => 'synthetic log line ' + String(i + 1).padStart(3, '0') + ' temperature sample value=' + (i * 7 % 100))
   const notice = '(Omitted 123 bytes. Full formatted result stored at: /synthetic/opaque-spill.txt. Use read with offset/limit, or grep this path to search within it.)'
-  const blocks = [
+  const seed = (id, blocks, { source, seq, task }) => {
+    const digest = cardDigest(blocks)
+    writeJson(join(evidenceDir, `${key}-copy-${digest}.json`), blocks)
+    writeJson(join(evidenceDir, `${key}-${id}.json`), { version: 2, id, sessionId, results: [
+      { part: 1, total: 1, tool: 'read', source, seq, digest, task, displayBlocks: blocks.length, sourceKind: 'path', copy: true },
+    ] })
+    writeJson(join(evidenceDir, `${key}-observations`, `${seq}.json`), { sessionId, id, part: 1, observation: seq,
+      source, version: digest, receiptOffset: 0, task, displayBlocks: blocks.length, sourceKind: 'path', copy: true })
+    return id
+  }
+  const longId = seed('cs-file-11111111-2222-4333-8444-555555555555', [
     { type: 'text', text: lines.join('\n') + '\n' + notice },
     { type: 'text', text: 'second block synthetic content\n' },
-  ]
-  const bodyText = JSON.stringify(blocks)
-  const bodyHash = hash(bodyText)
-  const longId = 'cs-11111111-2222-4333-8444-555555555555'
-  const switchId = 'cs-44444444-5555-4666-8777-888888888888'
-  const insertSnapshot = db.prepare('INSERT OR REPLACE INTO snapshots (session_id, id, source_seq, content, card, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-  const insertBody = db.prepare('INSERT OR REPLACE INTO snapshot_bodies (session_id, sha256, content) VALUES (?, ?, ?)')
-  try {
-    insertBody.run(sessionId, bodyHash, bodyText)
-    insertSnapshot.run(sessionId, longId, 17, JSON.stringify({
-      kind: 'output', title: '合成长日志卡片', task: 'temperature', conclusion: 'Long synthetic log retained for sidebar readback.',
-      carry: ['Synthetic unverified constraint for sidebar display.'], positions: [21], ranges: [{ startSeq: 17, endSeq: 21 }],
-      benefit: { before: 4000, after: 200, saved: 3800, ratio: 0.95 }, output: { snapshotHash: bodyHash },
-    }), 'Context staging card ' + longId + '\nLong synthetic log retained for sidebar readback.', now)
-    const switchBody = JSON.stringify([{ type: 'text', text: 'second synthetic card evidence line 1\nline 2\n' }])
-    const switchHash = hash(switchBody)
-    insertBody.run(sessionId, switchHash, switchBody)
-    insertSnapshot.run(sessionId, switchId, 17, JSON.stringify({
-      kind: 'output', title: '切换目标卡片', task: 'temperature', conclusion: 'Second synthetic card for sidebar switching.',
-      carry: [], positions: [21], ranges: [{ startSeq: 17, endSeq: 21 }],
-      benefit: { before: 100, after: 50, saved: 50, ratio: 0.5 }, output: { snapshotHash: switchHash },
-    }), 'Context staging card ' + switchId + '\nSecond synthetic card for sidebar switching.', now)
-  } finally {
-    db.close()
-  }
+  ], { source: '/synthetic/temperature.log', seq: 17, task: 4 })
+  const switchId = seed('cs-file-44444444-5555-4666-8777-888888888888', [
+    { type: 'text', text: 'second synthetic card evidence line 1\nline 2\n' },
+  ], { source: '/synthetic/second.log', seq: 18, task: 4 })
   return { longId, switchId, longLines: lines.length, notice }
 }
 
-export function readCardGraph(home, sessionId) {
-  const dbPath = join(home, 'storages', 'context-staging', 'snapshots.sqlite')
-  const db = new DatabaseSync(dbPath, { readOnly: true })
-  try {
-    const rows = db.prepare('SELECT id, content FROM snapshots WHERE session_id = ?').all(sessionId)
-      .map(row => ({ id: row.id, content: JSON.parse(row.content) }))
-    const parent = new Map()
-    for (const row of rows) for (const child of row.content.children ?? []) parent.set(child, row.id)
-    const roots = rows.filter(row => !parent.has(row.id) && Array.isArray(row.content.children) && row.content.children.length)
-    assert.equal(roots.length, 1, 'Expected one synthetic root parent card')
-    const root = roots[0]
-    const middle = rows.find(row => row.id === root.content.children.find(id => {
-      const candidate = rows.find(item => item.id === id)
-      return candidate?.content.children?.length
-    }))
-    const leaves = rows.filter(row => parent.get(row.id) === middle.id)
-    const other = rows.find(row => parent.get(row.id) === root.id && row.id !== middle.id)
-    assert(middle && leaves.length >= 2 && other, 'Expected three nested card layers plus sibling')
-    return {
-      rootId: root.id, middleId: middle.id, leafIds: leaves.map(row => row.id), siblingId: other.id,
-      conclusions: {
-        root: 'Root conclusion for nested drilldown.',
-        middle: 'Combined temperature checks resolved the fixture question.',
-        leafA: 'Investigation A reached its local finding.',
-        leafB: 'Investigation B reached its local finding.',
-        sibling: 'Investigation C reached its local finding.',
-      },
+// Read the conclusion and merge cards that the capture already wrote.
+export function readCardGraph(home, sessionId, evidenceDir = defaultEvidenceDir(home)) {
+  const key = cardKey(sessionId)
+  const routes = join(evidenceDir, `${key}-observations`)
+  const cards = new Map()
+  for (const name of readdirSync(routes)) {
+    if (/^conclusion-\d+\.json$/.test(name)) {
+      const stored = JSON.parse(readFileSync(join(routes, name), 'utf8'))
+      if (stored?.card?.kind === 'conclusion') cards.set(`conclusion-${stored.card.answer.seq}-${key}`, stored.card)
+    } else if (/^merge-.*\.json$/.test(name)) {
+      const stored = JSON.parse(readFileSync(join(routes, name), 'utf8'))
+      if (stored?.card?.kind === 'merge') cards.set(stored.card.id, stored.card)
     }
-  } finally {
-    db.close()
+  }
+  const rows = [...cards].map(([id, content]) => ({ id, content }))
+  const parent = new Map()
+  for (const row of rows) for (const child of row.content.children ?? []) parent.set(child, row.id)
+  const roots = rows.filter(row => !parent.has(row.id) && Array.isArray(row.content.children) && row.content.children.length)
+  assert.equal(roots.length, 1, 'Expected one captured parent card')
+  const root = roots[0]
+  const middle = rows.find(row => row.id === root.content.children.find(id => {
+    const candidate = rows.find(item => item.id === id)
+    return candidate?.content.children?.length
+  }))
+  const leaves = rows.filter(row => parent.get(row.id) === middle.id)
+  const other = rows.find(row => parent.get(row.id) === root.id && row.id !== middle.id)
+  assert(middle && leaves.length >= 2 && other, 'Expected three nested card layers plus sibling')
+  return {
+    rootId: root.id, middleId: middle.id, leafIds: leaves.map(row => row.id), siblingId: other.id,
+    conclusions: {
+      root: root.content.conclusion,
+      middle: middle.content.conclusion,
+      leafA: leaves[0].content.conclusion,
+      leafB: leaves[1].content.conclusion,
+      sibling: other.content.conclusion,
+    },
   }
 }
-
-export function baseOverlayRows(baseURL, snapshotPath) {
+export function baseOverlayRows(baseURL, { evidenceDir } = {}) {
   return [
     ...['llm-deepseek', 'llm-deepseek-account', 'session-title-llm', 'deepseek-auth', 'web-search-deepseek', 'web-deepseek-api', 'llm-retry']
       .map(id => ({ id, disabled: true })),
     { id: 'agent-default-model', config: { provider: 'gmd', model } },
     { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions', baseURL, headers: { Authorization: 'Bearer loopback-fixture' }, models: [{ id: model, contextWindow: 65536, maxTokens: 2048 }] } } } },
-    { id: 'context-staging', config: { enabled: true, autoStage: true, autoRecall: false, snapshotPath, batchMinTokens: 1, batchMaxTokens: 1 } },
+    { id: 'context-staging', config: { enabled: true, autoStage: true, batchMinTokens: 1, batchMaxTokens: 1, ...(evidenceDir && { evidenceDir }) } },
   ]
 }
 
@@ -321,25 +322,24 @@ export async function hashTree(root) {
 
 export async function generateDrilldownCapture(worktreeRoot, logPath) {
   const { node } = hostCli()
-  const result = await runCommand(node, [join(worktreeRoot, 'test', 'acceptance.js'), '--drilldown-cards'], {
+  const result = await runCommand(node, [join(worktreeRoot, 'test', 'session-files-acceptance.js'), '--nested-evidence-merge'], {
     cwd: worktreeRoot, env: process.env, timeout: 300000,
   })
   if (logPath) await writeFile(logPath, result.stdout + result.stderr)
   assert.equal(result.code, 0, result.stderr || result.stdout)
   const lines = result.stdout.trim().split('\n')
-  let artifacts
+  let capture
   for (const line of lines.reverse()) {
     try {
       const parsed = JSON.parse(line)
-      if (parsed.artifacts) { artifacts = parsed.artifacts; break }
+      if (parsed.scenario === 'nested-evidence-merge') { capture = parsed; break }
     } catch {}
   }
-  assert(artifacts, 'Drilldown capture did not report its artifact directory')
-  const groupDir = artifacts.endsWith('/on') || artifacts.endsWith('\\on') ? artifacts : join(artifacts, 'on')
-  const home = join(groupDir, 'home')
-  const sessionId = await findSessionId(home)
-  const workspacePath = await realpath(join(groupDir, 'workspace'))
-  return { artifacts: groupDir, groupDir, home, sessionId, workspacePath }
+  assert(capture?.root && capture.sessionId && capture.outer?.id && capture.inner?.id, 'Nested capture did not report its graph')
+  const home = join(capture.root, 'home')
+  const evidenceDir = join(home, 'nested-evidence-merge')
+  const workspacePath = await realpath(join(capture.root, 'workspace'))
+  return { artifacts: capture.root, home, sessionId: capture.sessionId, workspacePath, evidenceDir, graph: capture }
 }
 
 export async function openSyntheticSession(session, url, { cwd } = {}) {
@@ -351,8 +351,8 @@ export async function openSyntheticSession(session, url, { cwd } = {}) {
     if (clicked !== 'clicked') break
     await new Promise(resolve => setTimeout(resolve, 250))
   }
-  await abWait(session, "(() => { const items=[...document.querySelectorAll('[role=treeitem]')]; const ws=items.find(x=>x.textContent.trim().startsWith('workspace')); if(ws && ws.getAttribute('aria-expanded')==='false') ws.click(); return items.some(x=>/run_code|Use \\d+ separate/.test(x.textContent)); })()", { cwd, label: 'workspace tree' })
-  const clickedSession = abEval(session, "(() => { const items=[...document.querySelectorAll('[role=treeitem]')].filter(x=>/run_code|Use \\d+ separate/.test(x.textContent)); const item=items[0]; if(!item) return 'missing'; item.click(); return 'clicked'; })()", { cwd })
+  await abWait(session, "(() => { const items=[...document.querySelectorAll('[role=treeitem]')]; const ws=items.find(x=>x.textContent.trim().startsWith('workspace')); if(ws && ws.getAttribute('aria-expanded')==='false') ws.click(); return items.some(x=>x.textContent.includes('User instruction merge-original')); })()", { cwd, label: 'workspace tree' })
+  const clickedSession = abEval(session, "(() => { const items=[...document.querySelectorAll('[role=treeitem]')].filter(x=>x.textContent.includes('User instruction merge-original')); const item=items[0]; if(!item) return 'missing'; item.click(); return 'clicked'; })()", { cwd })
   assert.equal(clickedSession, 'clicked', 'Synthetic session was missing from the workspace tree')
   await abWait(session, "document.querySelectorAll('[data-context-staging-node=\"full\"]').length > 0", { cwd, label: 'full card and synthetic history' })
   return { opened: opened.stdout.trim() }

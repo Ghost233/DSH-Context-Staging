@@ -32,8 +32,7 @@ let browserStarted = false
 try {
   const capture = await generateDrilldownCapture(cwd, join(logDir, 'capture.log'))
   await prepareWebHome({ ...capture, sourceHome: capture.home, home, bundle: cwd, artifactsRoot: artifacts })
-  const snapshotPath = join(home, 'storages', 'context-staging', 'snapshots.sqlite')
-  const config = await writePatch(home, 'stats-web-patch.yml', baseOverlayRows('http://127.0.0.1:' + responder.address().port + '/v1', snapshotPath))
+  const config = await writePatch(home, 'stats-web-patch.yml', baseOverlayRows('http://127.0.0.1:' + responder.address().port + '/v1'))
   web = await startWebServer({ home, workspacePath: capture.workspacePath, patchPath: config, label: 'stats', logDir, env: isolatedEnv(home) })
   browserStarted = true
   await openSyntheticSession(browser, web.url, { cwd })
@@ -65,7 +64,12 @@ try {
   assert.equal(composer.status, 0, composer.stderr || composer.stdout)
   await abWait(browser, '[...document.querySelectorAll("button")].some(button => button.getAttribute("aria-label")?.includes("发送消息") && !button.disabled)', { cwd, label: 'composer send enabled' })
   assert.equal(ab(browser, ['find', 'role', 'button', 'click', '--name', '发送消息'], { cwd }).status, 0)
-  await abWait(browser, `document.body.innerText.includes(${JSON.stringify(reply)})`, { cwd, label: 'loopback responder reply' })
+  try {
+    await abWait(browser, `document.body.innerText.includes(${JSON.stringify(reply)})`, { cwd, label: 'loopback responder reply' })
+  } catch (error) {
+    report.page = abEval(browser, 'document.body.innerText.slice(-2500)', { cwd })
+    throw error
+  }
   const refresh = details + ' button'
   assert.equal(ab(browser, ['click', refresh], { cwd }).status, 0)
   report.stats = await abEval(browser, `fetch("/api/context-staging/stats?sessionId=" + ${JSON.stringify(capture.sessionId)}).then(response => response.json())`, { cwd })
@@ -76,7 +80,7 @@ try {
   assert.equal(report.stats.stats.metrics.cached.sum, 220)
   await abWait(browser, `document.querySelector(${JSON.stringify(details)})?.innerText.includes("920")`, { cwd, label: 'actual input visible in the panel' })
   report.panelText = abEval(browser, `document.querySelector(${JSON.stringify(details)}).innerText`, { cwd })
-  assert.match(report.panelText, /最近一次输入 920 .*待压缩预计可省 0/)
+  assert.match(report.panelText, /最近一次输入 920 Token/)
   assert.match(report.panelText, /总输入\s+920\s+920\s+1\/1/)
   assert.match(report.panelText, /未缓存输入\s+700\s+700\s+1\/1/)
   assert.match(report.panelText, /缓存输入\s+220\s+220\s+1\/1/)
