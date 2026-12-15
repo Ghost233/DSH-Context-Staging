@@ -249,7 +249,7 @@ async function runGroup({ group, workload, dir, cli, node }) {
       { id: 'agent-default-model', config: { provider: 'gmd', model } },
       { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions', baseURL, headers: { Authorization: 'Bearer loopback-fixture' }, models: [{ id: model, contextWindow: 65536, maxTokens: 64 }] } } } },
       { insert: [{ id: 'cost-fixture', name: join(import.meta.dirname, 'cost-fixture.js'), config: { tracePath, historyBytes: workload.historyBytes ?? 0 } }] },
-      { id: 'context-staging', config: { enabled: group === 'C', snapshotPath: join(storage, 'snapshots.sqlite') } },
+      { id: 'context-staging', config: { enabled: group === 'C', autoRecall: false, batchMinTokens: 1, batchMaxTokens: 1, snapshotPath: join(storage, 'snapshots.sqlite') } },
       ...(group === 'A' ? [] : [
         { id: 'spill-policy', config: { maxInlineTokens: 270 } },
         { id: 'spill-local', config: { root: spillRoot, cleanupPeriodDays: 0 } },

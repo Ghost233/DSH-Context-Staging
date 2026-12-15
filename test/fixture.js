@@ -94,8 +94,20 @@ function registerCancellationFixture(ctx, { snapshotPath, stop, prune }) {
     if (boundary === 'after-snapshot') {
       const observed = new Promise((resolve, reject) => {
         const deadline = performance.now() + 1000
+        function saved() {
+          if (!existsSync(snapshotPath)) return false
+          let connection
+          try {
+            connection = new DatabaseSync(snapshotPath, { readOnly: true })
+            return connection.prepare('SELECT count(*) AS count FROM snapshots WHERE session_id = ?').get(agent.session.id).count > 0
+          } catch {
+            return false
+          } finally {
+            connection?.close()
+          }
+        }
         function checkSnapshot() {
-          if (!existsSync(snapshotPath) && performance.now() < deadline) {
+          if (!saved() && performance.now() < deadline) {
             setImmediate(checkSnapshot)
             return
           }

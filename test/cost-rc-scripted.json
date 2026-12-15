@@ -1,0 +1,5397 @@
+{
+  "mode": "scripted",
+  "dshVersion": "0.3.0-rc.2",
+  "startedAt": "2026-12-14T17:55:14.835Z",
+  "cases": [
+    {
+      "name": "base",
+      "workload": {
+        "bytes": 12000,
+        "calls": 3,
+        "position": 0,
+        "span": 1
+      },
+      "groups": [
+        {
+          "name": "A",
+          "installExit": 0,
+          "requests": [
+            {
+              "phase": "start",
+              "requestBytes": 46309,
+              "received": 1797270917158,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270917158
+            },
+            {
+              "phase": "idle",
+              "requestBytes": 46637,
+              "received": 1797270917571,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270917571
+            },
+            {
+              "phase": "ordinary",
+              "requestBytes": 46967,
+              "received": 1797270917594,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270917595
+            },
+            {
+              "phase": "first",
+              "requestBytes": 51428,
+              "received": 1797270917626,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270917626
+            },
+            {
+              "phase": "history",
+              "requestBytes": 55889,
+              "received": 1797270917653,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270917653
+            },
+            {
+              "phase": "before",
+              "requestBytes": 60350,
+              "received": 1797270917675,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270917675
+            },
+            {
+              "phase": "after",
+              "requestBytes": 60969,
+              "received": 1797270917698,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270917699
+            },
+            {
+              "phase": "warm",
+              "requestBytes": 61301,
+              "received": 1797270917716,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270917716
+            }
+          ],
+          "readRequests": [
+            {
+              "phase": "reopen",
+              "requestBytes": 61783,
+              "received": 1797270918723,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270918724
+            },
+            {
+              "phase": "read-1",
+              "requestBytes": 62393,
+              "received": 1797270918856,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270918856
+            },
+            {
+              "phase": "read-2",
+              "requestBytes": 63003,
+              "received": 1797270918887,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270918887
+            },
+            {
+              "phase": "read-3",
+              "requestBytes": 63903,
+              "received": 1797270918933,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270918933
+            }
+          ],
+          "previewHashes": [
+            "b23b9dd9775246c794bed1c3f8f331e55c22210fd2a56adb5e103ae453aab656",
+            "86585b5bc5e51240a2d3baa96d7e6a284d00cf8b39f03a1cc50b626d4a5a798c",
+            "c2d1682cec581cc8c0833ab39a28e5f36a7a90c4b6f5fe2bf8ac44b573bba55c"
+          ],
+          "spillObserved": false,
+          "spillFiles": 0,
+          "hostSpillBytes": null,
+          "pluginPersistentBytes": 0,
+          "primary": {
+            "cliExit": 0,
+            "elapsedMs": 2164,
+            "resources": {
+              "userSeconds": 1.18,
+              "systemSeconds": 0.39,
+              "peakRssBytes": 316981248,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": {
+              "elapsedMs": 302,
+              "cpuMs": 1.534,
+              "blockReads": 0,
+              "blockWrites": 0
+            },
+            "startToFirstRequestMs": 1549,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "idle",
+                "hostGapMs": 413,
+                "toolWindow": {
+                  "elapsedMs": 387,
+                  "cpuMs": 40.788,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 18
+              },
+              {
+                "phase": "ordinary",
+                "hostGapMs": 23,
+                "toolWindow": {
+                  "elapsedMs": 6,
+                  "cpuMs": 11.88,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              },
+              {
+                "phase": "first",
+                "hostGapMs": 31,
+                "toolWindow": {
+                  "elapsedMs": 14,
+                  "cpuMs": 12.099,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 16
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 27,
+                "toolWindow": {
+                  "elapsedMs": 9,
+                  "cpuMs": 9.637,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 17
+              },
+              {
+                "phase": "before",
+                "hostGapMs": 22,
+                "toolWindow": {
+                  "elapsedMs": 8,
+                  "cpuMs": 8.442,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              },
+              {
+                "phase": "after",
+                "hostGapMs": 23,
+                "toolWindow": {
+                  "elapsedMs": 9,
+                  "cpuMs": 9.799,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              },
+              {
+                "phase": "warm",
+                "hostGapMs": 17,
+                "toolWindow": {
+                  "elapsedMs": 4,
+                  "cpuMs": 2.731,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              }
+            ]
+          },
+          "recovery": {
+            "cliExit": 0,
+            "elapsedMs": 1229,
+            "resources": {
+              "userSeconds": 1.09,
+              "systemSeconds": 0.31,
+              "peakRssBytes": 274235392,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": null,
+            "startToFirstRequestMs": 949,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "read-1",
+                "hostGapMs": 132,
+                "toolWindow": {
+                  "elapsedMs": 98,
+                  "cpuMs": 45.198,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 26
+              },
+              {
+                "phase": "read-2",
+                "hostGapMs": 31,
+                "toolWindow": {
+                  "elapsedMs": 11,
+                  "cpuMs": 20.429,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 17
+              },
+              {
+                "phase": "read-3",
+                "hostGapMs": 46,
+                "toolWindow": {
+                  "elapsedMs": 12,
+                  "cpuMs": 13.523,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 31
+              }
+            ]
+          }
+        },
+        {
+          "name": "B",
+          "installExit": 0,
+          "requests": [
+            {
+              "phase": "start",
+              "requestBytes": 46309,
+              "received": 1797270920547,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270920547
+            },
+            {
+              "phase": "idle",
+              "requestBytes": 46637,
+              "received": 1797270921240,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270921241
+            },
+            {
+              "phase": "ordinary",
+              "requestBytes": 46967,
+              "received": 1797270921267,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270921267
+            },
+            {
+              "phase": "first",
+              "requestBytes": 48388,
+              "received": 1797270921315,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270921315
+            },
+            {
+              "phase": "history",
+              "requestBytes": 49809,
+              "received": 1797270921353,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270921353
+            },
+            {
+              "phase": "before",
+              "requestBytes": 51230,
+              "received": 1797270921385,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270921385
+            },
+            {
+              "phase": "after",
+              "requestBytes": 51849,
+              "received": 1797270921413,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270921413
+            },
+            {
+              "phase": "warm",
+              "requestBytes": 52181,
+              "received": 1797270921439,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270921439
+            }
+          ],
+          "readRequests": [
+            {
+              "phase": "reopen",
+              "requestBytes": 52663,
+              "received": 1797270922365,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270922366
+            },
+            {
+              "phase": "read-1",
+              "requestBytes": 53309,
+              "received": 1797270922500,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270922500
+            },
+            {
+              "phase": "read-2",
+              "requestBytes": 53955,
+              "received": 1797270922538,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270922539
+            },
+            {
+              "phase": "read-3",
+              "requestBytes": 54891,
+              "received": 1797270922576,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270922576
+            }
+          ],
+          "previewHashes": [
+            "9b347745addb088f312b0bee91abca1e9fa89e7a631c93870abbdfda16ee0ade",
+            "b92889534ac18777015411ba87e1b147b56e76132a4fb4e1c83c74c7a45493fd",
+            "7f7037e8eed06c61b48a2b1eaebb467bb2839ff242268923cf70ab3ba12bf2a7"
+          ],
+          "spillObserved": true,
+          "spillFiles": 6,
+          "hostSpillBytes": 25530,
+          "pluginPersistentBytes": 0,
+          "primary": {
+            "cliExit": 0,
+            "elapsedMs": 1887,
+            "resources": {
+              "userSeconds": 1.17,
+              "systemSeconds": 0.34,
+              "peakRssBytes": 295780352,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": {
+              "elapsedMs": 301,
+              "cpuMs": 1.825,
+              "blockReads": 0,
+              "blockWrites": 0
+            },
+            "startToFirstRequestMs": 931,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "idle",
+                "hostGapMs": 693,
+                "toolWindow": {
+                  "elapsedMs": 665,
+                  "cpuMs": 52.038,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 18
+              },
+              {
+                "phase": "ordinary",
+                "hostGapMs": 26,
+                "toolWindow": {
+                  "elapsedMs": 7,
+                  "cpuMs": 12.7,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 17
+              },
+              {
+                "phase": "first",
+                "hostGapMs": 48,
+                "toolWindow": {
+                  "elapsedMs": 21,
+                  "cpuMs": 20.56,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 24
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 38,
+                "toolWindow": {
+                  "elapsedMs": 20,
+                  "cpuMs": 27.219,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 16
+              },
+              {
+                "phase": "before",
+                "hostGapMs": 32,
+                "toolWindow": {
+                  "elapsedMs": 15,
+                  "cpuMs": 15.361,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              },
+              {
+                "phase": "after",
+                "hostGapMs": 28,
+                "toolWindow": {
+                  "elapsedMs": 9,
+                  "cpuMs": 16.355,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 17
+              },
+              {
+                "phase": "warm",
+                "hostGapMs": 26,
+                "toolWindow": {
+                  "elapsedMs": 6,
+                  "cpuMs": 4.167,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 18
+              }
+            ]
+          },
+          "recovery": {
+            "cliExit": 0,
+            "elapsedMs": 1127,
+            "resources": {
+              "userSeconds": 1.08,
+              "systemSeconds": 0.27,
+              "peakRssBytes": 291962880,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": null,
+            "startToFirstRequestMs": 861,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "read-1",
+                "hostGapMs": 134,
+                "toolWindow": {
+                  "elapsedMs": 98,
+                  "cpuMs": 41.087,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 29
+              },
+              {
+                "phase": "read-2",
+                "hostGapMs": 38,
+                "toolWindow": {
+                  "elapsedMs": 11,
+                  "cpuMs": 20.942,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 24
+              },
+              {
+                "phase": "read-3",
+                "hostGapMs": 37,
+                "toolWindow": {
+                  "elapsedMs": 11,
+                  "cpuMs": 13.676,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 23
+              }
+            ]
+          }
+        },
+        {
+          "name": "C",
+          "installExit": 0,
+          "requests": [
+            {
+              "phase": "start",
+              "requestBytes": 46309,
+              "received": 1797270924147,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270924147
+            },
+            {
+              "phase": "idle",
+              "requestBytes": 46637,
+              "received": 1797270924569,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270924570
+            },
+            {
+              "phase": "ordinary",
+              "requestBytes": 46967,
+              "received": 1797270924591,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270924591
+            },
+            {
+              "phase": "first",
+              "requestBytes": 48388,
+              "received": 1797270924619,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270924619
+            },
+            {
+              "phase": "history",
+              "requestBytes": 49809,
+              "received": 1797270924645,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270924645
+            },
+            {
+              "phase": "before",
+              "requestBytes": 51230,
+              "received": 1797270924670,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270924670
+            },
+            {
+              "phase": "after",
+              "requestBytes": 50725,
+              "received": 1797270924706,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270924706
+            },
+            {
+              "phase": "warm",
+              "requestBytes": 51057,
+              "received": 1797270924721,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270924722
+            }
+          ],
+          "readRequests": [
+            {
+              "phase": "reopen",
+              "requestBytes": 51539,
+              "received": 1797270925747,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270925748
+            },
+            {
+              "phase": "read-1",
+              "requestBytes": 52044,
+              "received": 1797270925891,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270925891
+            },
+            {
+              "phase": "read-2",
+              "requestBytes": 52549,
+              "received": 1797270925922,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270925922
+            },
+            {
+              "phase": "read-3",
+              "requestBytes": 53344,
+              "received": 1797270925948,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270925949
+            }
+          ],
+          "previewHashes": [
+            "9b347745addb088f312b0bee91abca1e9fa89e7a631c93870abbdfda16ee0ade",
+            "b92889534ac18777015411ba87e1b147b56e76132a4fb4e1c83c74c7a45493fd",
+            "7f7037e8eed06c61b48a2b1eaebb467bb2839ff242268923cf70ab3ba12bf2a7"
+          ],
+          "spillObserved": true,
+          "spillFiles": 6,
+          "hostSpillBytes": 25530,
+          "pluginPersistentBytes": 131072,
+          "primary": {
+            "cliExit": 0,
+            "elapsedMs": 1501,
+            "resources": {
+              "userSeconds": 1.05,
+              "systemSeconds": 0.28,
+              "peakRssBytes": 312229888,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": {
+              "elapsedMs": 301,
+              "cpuMs": 1.656,
+              "blockReads": 0,
+              "blockWrites": 0
+            },
+            "startToFirstRequestMs": 876,
+            "replacements": [
+              {
+                "seq": 49,
+                "startSeq": 22,
+                "endSeq": 26
+              }
+            ],
+            "gaps": [
+              {
+                "phase": "idle",
+                "hostGapMs": 422,
+                "toolWindow": {
+                  "elapsedMs": 394,
+                  "cpuMs": 41.245,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 18
+              },
+              {
+                "phase": "ordinary",
+                "hostGapMs": 21,
+                "toolWindow": {
+                  "elapsedMs": 6,
+                  "cpuMs": 10.171,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 14
+              },
+              {
+                "phase": "first",
+                "hostGapMs": 28,
+                "toolWindow": {
+                  "elapsedMs": 12,
+                  "cpuMs": 15.174,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 14
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 26,
+                "toolWindow": {
+                  "elapsedMs": 9,
+                  "cpuMs": 11.48,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              },
+              {
+                "phase": "before",
+                "hostGapMs": 25,
+                "toolWindow": {
+                  "elapsedMs": 9,
+                  "cpuMs": 10.847,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              },
+              {
+                "phase": "after",
+                "hostGapMs": 36,
+                "toolWindow": {
+                  "elapsedMs": 23,
+                  "cpuMs": 26.043,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              },
+              {
+                "phase": "warm",
+                "hostGapMs": 15,
+                "toolWindow": {
+                  "elapsedMs": 4,
+                  "cpuMs": 2.453,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 10
+              }
+            ]
+          },
+          "recovery": {
+            "cliExit": 0,
+            "elapsedMs": 1235,
+            "resources": {
+              "userSeconds": 1.13,
+              "systemSeconds": 0.29,
+              "peakRssBytes": 300318720,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": null,
+            "startToFirstRequestMs": 973,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "read-1",
+                "hostGapMs": 143,
+                "toolWindow": {
+                  "elapsedMs": 113,
+                  "cpuMs": 50.133,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 20
+              },
+              {
+                "phase": "read-2",
+                "hostGapMs": 31,
+                "toolWindow": {
+                  "elapsedMs": 11,
+                  "cpuMs": 17.86,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 18
+              },
+              {
+                "phase": "read-3",
+                "hostGapMs": 26,
+                "toolWindow": {
+                  "elapsedMs": 8,
+                  "cpuMs": 7.394,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              }
+            ]
+          }
+        }
+      ],
+      "savedInputTokens": {
+        "first": null,
+        "after": null,
+        "warm": null,
+        "turn": null
+      }
+    },
+    {
+      "name": "history",
+      "workload": {
+        "bytes": 12000,
+        "calls": 3,
+        "position": 0,
+        "span": 1,
+        "historyBytes": 12000
+      },
+      "groups": [
+        {
+          "name": "A",
+          "installExit": 0,
+          "requests": [
+            {
+              "phase": "start",
+              "requestBytes": 46312,
+              "received": 1797270927398,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270927398
+            },
+            {
+              "phase": "idle",
+              "requestBytes": 58981,
+              "received": 1797270927823,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270927823
+            },
+            {
+              "phase": "ordinary",
+              "requestBytes": 59311,
+              "received": 1797270927847,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270927847
+            },
+            {
+              "phase": "first",
+              "requestBytes": 63772,
+              "received": 1797270927883,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270927883
+            },
+            {
+              "phase": "history",
+              "requestBytes": 68233,
+              "received": 1797270927915,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270927915
+            },
+            {
+              "phase": "before",
+              "requestBytes": 72694,
+              "received": 1797270927944,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270927944
+            },
+            {
+              "phase": "after",
+              "requestBytes": 73313,
+              "received": 1797270927967,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270927967
+            },
+            {
+              "phase": "warm",
+              "requestBytes": 73645,
+              "received": 1797270927982,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270927982
+            }
+          ],
+          "readRequests": [
+            {
+              "phase": "reopen",
+              "requestBytes": 74127,
+              "received": 1797270928975,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270928976
+            },
+            {
+              "phase": "read-1",
+              "requestBytes": 74740,
+              "received": 1797270929105,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270929105
+            },
+            {
+              "phase": "read-2",
+              "requestBytes": 75353,
+              "received": 1797270929134,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270929135
+            },
+            {
+              "phase": "read-3",
+              "requestBytes": 76256,
+              "received": 1797270929160,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270929161
+            }
+          ],
+          "previewHashes": [
+            "b23b9dd9775246c794bed1c3f8f331e55c22210fd2a56adb5e103ae453aab656",
+            "86585b5bc5e51240a2d3baa96d7e6a284d00cf8b39f03a1cc50b626d4a5a798c",
+            "c2d1682cec581cc8c0833ab39a28e5f36a7a90c4b6f5fe2bf8ac44b573bba55c"
+          ],
+          "spillObserved": false,
+          "spillFiles": 0,
+          "hostSpillBytes": null,
+          "pluginPersistentBytes": 0,
+          "primary": {
+            "cliExit": 0,
+            "elapsedMs": 1490,
+            "resources": {
+              "userSeconds": 1.06,
+              "systemSeconds": 0.28,
+              "peakRssBytes": 294158336,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": {
+              "elapsedMs": 301,
+              "cpuMs": 1.995,
+              "blockReads": 0,
+              "blockWrites": 0
+            },
+            "startToFirstRequestMs": 849,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "idle",
+                "hostGapMs": 425,
+                "toolWindow": {
+                  "elapsedMs": 389,
+                  "cpuMs": 40.682,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 30
+              },
+              {
+                "phase": "ordinary",
+                "hostGapMs": 24,
+                "toolWindow": {
+                  "elapsedMs": 8,
+                  "cpuMs": 12.824,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 14
+              },
+              {
+                "phase": "first",
+                "hostGapMs": 36,
+                "toolWindow": {
+                  "elapsedMs": 15,
+                  "cpuMs": 17.038,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 19
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 32,
+                "toolWindow": {
+                  "elapsedMs": 13,
+                  "cpuMs": 12.333,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 18
+              },
+              {
+                "phase": "before",
+                "hostGapMs": 29,
+                "toolWindow": {
+                  "elapsedMs": 10,
+                  "cpuMs": 10.63,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 17
+              },
+              {
+                "phase": "after",
+                "hostGapMs": 23,
+                "toolWindow": {
+                  "elapsedMs": 9,
+                  "cpuMs": 15.081,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 13
+              },
+              {
+                "phase": "warm",
+                "hostGapMs": 15,
+                "toolWindow": {
+                  "elapsedMs": 4,
+                  "cpuMs": 2.914,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 10
+              }
+            ]
+          },
+          "recovery": {
+            "cliExit": 0,
+            "elapsedMs": 1180,
+            "resources": {
+              "userSeconds": 1.13,
+              "systemSeconds": 0.29,
+              "peakRssBytes": 283836416,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": null,
+            "startToFirstRequestMs": 935,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "read-1",
+                "hostGapMs": 129,
+                "toolWindow": {
+                  "elapsedMs": 101,
+                  "cpuMs": 46.115,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 18
+              },
+              {
+                "phase": "read-2",
+                "hostGapMs": 29,
+                "toolWindow": {
+                  "elapsedMs": 9,
+                  "cpuMs": 17.92,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 18
+              },
+              {
+                "phase": "read-3",
+                "hostGapMs": 25,
+                "toolWindow": {
+                  "elapsedMs": 7,
+                  "cpuMs": 8.819,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 17
+              }
+            ]
+          }
+        },
+        {
+          "name": "B",
+          "installExit": 0,
+          "requests": [
+            {
+              "phase": "start",
+              "requestBytes": 46312,
+              "received": 1797270930720,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270930720
+            },
+            {
+              "phase": "idle",
+              "requestBytes": 58981,
+              "received": 1797270931142,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270931142
+            },
+            {
+              "phase": "ordinary",
+              "requestBytes": 59311,
+              "received": 1797270931163,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270931163
+            },
+            {
+              "phase": "first",
+              "requestBytes": 60731,
+              "received": 1797270931193,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270931193
+            },
+            {
+              "phase": "history",
+              "requestBytes": 62151,
+              "received": 1797270931219,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270931219
+            },
+            {
+              "phase": "before",
+              "requestBytes": 63571,
+              "received": 1797270931240,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270931241
+            },
+            {
+              "phase": "after",
+              "requestBytes": 64190,
+              "received": 1797270931285,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270931285
+            },
+            {
+              "phase": "warm",
+              "requestBytes": 64522,
+              "received": 1797270931311,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270931311
+            }
+          ],
+          "readRequests": [
+            {
+              "phase": "reopen",
+              "requestBytes": 65004,
+              "received": 1797270932188,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270932188
+            },
+            {
+              "phase": "read-1",
+              "requestBytes": 65653,
+              "received": 1797270932295,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270932296
+            },
+            {
+              "phase": "read-2",
+              "requestBytes": 66302,
+              "received": 1797270932320,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270932321
+            },
+            {
+              "phase": "read-3",
+              "requestBytes": 67241,
+              "received": 1797270932341,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270932341
+            }
+          ],
+          "previewHashes": [
+            "98a74a2e1aa5de9cb167e4f33a4185dd73cc87727f34c4ee251b9f2fb6297cc1",
+            "debc1e5d8a202681e0d76a0b8f20da2d8781855237145df66b14ba4a4ceddeb7",
+            "34de1aaf869fb4d2eb4f572dc88ba0c8a342612d4ce352ea5c121da3e72984f3"
+          ],
+          "spillObserved": true,
+          "spillFiles": 6,
+          "hostSpillBytes": 25539,
+          "pluginPersistentBytes": 0,
+          "primary": {
+            "cliExit": 0,
+            "elapsedMs": 1460,
+            "resources": {
+              "userSeconds": 1,
+              "systemSeconds": 0.28,
+              "peakRssBytes": 319455232,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": {
+              "elapsedMs": 300,
+              "cpuMs": 2.504,
+              "blockReads": 0,
+              "blockWrites": 0
+            },
+            "startToFirstRequestMs": 808,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "idle",
+                "hostGapMs": 422,
+                "toolWindow": {
+                  "elapsedMs": 387,
+                  "cpuMs": 43.404,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 28
+              },
+              {
+                "phase": "ordinary",
+                "hostGapMs": 21,
+                "toolWindow": {
+                  "elapsedMs": 5,
+                  "cpuMs": 9.634,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 14
+              },
+              {
+                "phase": "first",
+                "hostGapMs": 30,
+                "toolWindow": {
+                  "elapsedMs": 13,
+                  "cpuMs": 15.922,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 26,
+                "toolWindow": {
+                  "elapsedMs": 12,
+                  "cpuMs": 17.349,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 13
+              },
+              {
+                "phase": "before",
+                "hostGapMs": 21,
+                "toolWindow": {
+                  "elapsedMs": 8,
+                  "cpuMs": 9.637,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              },
+              {
+                "phase": "after",
+                "hostGapMs": 44,
+                "toolWindow": {
+                  "elapsedMs": 17,
+                  "cpuMs": 23.048,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 19
+              },
+              {
+                "phase": "warm",
+                "hostGapMs": 26,
+                "toolWindow": {
+                  "elapsedMs": 7,
+                  "cpuMs": 5.31,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 17
+              }
+            ]
+          },
+          "recovery": {
+            "cliExit": 0,
+            "elapsedMs": 1016,
+            "resources": {
+              "userSeconds": 0.94,
+              "systemSeconds": 0.25,
+              "peakRssBytes": 307134464,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": null,
+            "startToFirstRequestMs": 815,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "read-1",
+                "hostGapMs": 107,
+                "toolWindow": {
+                  "elapsedMs": 82,
+                  "cpuMs": 37.891,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 18
+              },
+              {
+                "phase": "read-2",
+                "hostGapMs": 24,
+                "toolWindow": {
+                  "elapsedMs": 9,
+                  "cpuMs": 15.384,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 13
+              },
+              {
+                "phase": "read-3",
+                "hostGapMs": 20,
+                "toolWindow": {
+                  "elapsedMs": 6,
+                  "cpuMs": 7.709,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 13
+              }
+            ]
+          }
+        },
+        {
+          "name": "C",
+          "installExit": 0,
+          "requests": [
+            {
+              "phase": "start",
+              "requestBytes": 46312,
+              "received": 1797270933934,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270933934
+            },
+            {
+              "phase": "idle",
+              "requestBytes": 58981,
+              "received": 1797270934357,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270934358
+            },
+            {
+              "phase": "ordinary",
+              "requestBytes": 59311,
+              "received": 1797270934384,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270934384
+            },
+            {
+              "phase": "first",
+              "requestBytes": 60731,
+              "received": 1797270934412,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270934413
+            },
+            {
+              "phase": "history",
+              "requestBytes": 62151,
+              "received": 1797270934438,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270934438
+            },
+            {
+              "phase": "before",
+              "requestBytes": 63571,
+              "received": 1797270934459,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270934459
+            },
+            {
+              "phase": "after",
+              "requestBytes": 63067,
+              "received": 1797270934494,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270934495
+            },
+            {
+              "phase": "warm",
+              "requestBytes": 63399,
+              "received": 1797270934511,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270934511
+            }
+          ],
+          "readRequests": [
+            {
+              "phase": "reopen",
+              "requestBytes": 63881,
+              "received": 1797270935348,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270935348
+            },
+            {
+              "phase": "read-1",
+              "requestBytes": 64386,
+              "received": 1797270935465,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270935465
+            },
+            {
+              "phase": "read-2",
+              "requestBytes": 64891,
+              "received": 1797270935490,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270935490
+            },
+            {
+              "phase": "read-3",
+              "requestBytes": 65686,
+              "received": 1797270935516,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270935516
+            }
+          ],
+          "previewHashes": [
+            "98a74a2e1aa5de9cb167e4f33a4185dd73cc87727f34c4ee251b9f2fb6297cc1",
+            "debc1e5d8a202681e0d76a0b8f20da2d8781855237145df66b14ba4a4ceddeb7",
+            "34de1aaf869fb4d2eb4f572dc88ba0c8a342612d4ce352ea5c121da3e72984f3"
+          ],
+          "spillObserved": true,
+          "spillFiles": 6,
+          "hostSpillBytes": 25539,
+          "pluginPersistentBytes": 131072,
+          "primary": {
+            "cliExit": 0,
+            "elapsedMs": 1595,
+            "resources": {
+              "userSeconds": 1.07,
+              "systemSeconds": 0.33,
+              "peakRssBytes": 325697536,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": {
+              "elapsedMs": 300,
+              "cpuMs": 2.371,
+              "blockReads": 0,
+              "blockWrites": 0
+            },
+            "startToFirstRequestMs": 960,
+            "replacements": [
+              {
+                "seq": 50,
+                "startSeq": 23,
+                "endSeq": 27
+              }
+            ],
+            "gaps": [
+              {
+                "phase": "idle",
+                "hostGapMs": 423,
+                "toolWindow": {
+                  "elapsedMs": 390,
+                  "cpuMs": 43.455,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 26
+              },
+              {
+                "phase": "ordinary",
+                "hostGapMs": 26,
+                "toolWindow": {
+                  "elapsedMs": 10,
+                  "cpuMs": 16.45,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 13
+              },
+              {
+                "phase": "first",
+                "hostGapMs": 28,
+                "toolWindow": {
+                  "elapsedMs": 12,
+                  "cpuMs": 13.047,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 14
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 25,
+                "toolWindow": {
+                  "elapsedMs": 11,
+                  "cpuMs": 16.289,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 13
+              },
+              {
+                "phase": "before",
+                "hostGapMs": 21,
+                "toolWindow": {
+                  "elapsedMs": 8,
+                  "cpuMs": 8.932,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              },
+              {
+                "phase": "after",
+                "hostGapMs": 35,
+                "toolWindow": {
+                  "elapsedMs": 23,
+                  "cpuMs": 26.01,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 11
+              },
+              {
+                "phase": "warm",
+                "hostGapMs": 16,
+                "toolWindow": {
+                  "elapsedMs": 3,
+                  "cpuMs": 2.729,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              }
+            ]
+          },
+          "recovery": {
+            "cliExit": 0,
+            "elapsedMs": 996,
+            "resources": {
+              "userSeconds": 0.9,
+              "systemSeconds": 0.24,
+              "peakRssBytes": 306642944,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": null,
+            "startToFirstRequestMs": 777,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "read-1",
+                "hostGapMs": 117,
+                "toolWindow": {
+                  "elapsedMs": 94,
+                  "cpuMs": 50.972,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              },
+              {
+                "phase": "read-2",
+                "hostGapMs": 25,
+                "toolWindow": {
+                  "elapsedMs": 7,
+                  "cpuMs": 15.524,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 16
+              },
+              {
+                "phase": "read-3",
+                "hostGapMs": 26,
+                "toolWindow": {
+                  "elapsedMs": 7,
+                  "cpuMs": 5.807,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 18
+              }
+            ]
+          }
+        }
+      ],
+      "savedInputTokens": {
+        "first": null,
+        "after": null,
+        "warm": null,
+        "turn": null
+      }
+    },
+    {
+      "name": "tools",
+      "workload": {
+        "bytes": 12000,
+        "calls": 6,
+        "position": 0,
+        "span": 1
+      },
+      "groups": [
+        {
+          "name": "A",
+          "installExit": 0,
+          "requests": [
+            {
+              "phase": "start",
+              "requestBytes": 46310,
+              "received": 1797270937498,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270937498
+            },
+            {
+              "phase": "idle",
+              "requestBytes": 46638,
+              "received": 1797270937910,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270937910
+            },
+            {
+              "phase": "ordinary",
+              "requestBytes": 46968,
+              "received": 1797270937933,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270937933
+            },
+            {
+              "phase": "first",
+              "requestBytes": 49393,
+              "received": 1797270937962,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270937962
+            },
+            {
+              "phase": "history",
+              "requestBytes": 51818,
+              "received": 1797270937988,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270937988
+            },
+            {
+              "phase": "history",
+              "requestBytes": 54243,
+              "received": 1797270938011,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270938011
+            },
+            {
+              "phase": "history",
+              "requestBytes": 56668,
+              "received": 1797270938032,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270938032
+            },
+            {
+              "phase": "history",
+              "requestBytes": 59093,
+              "received": 1797270938056,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270938056
+            },
+            {
+              "phase": "before",
+              "requestBytes": 61518,
+              "received": 1797270938079,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270938079
+            },
+            {
+              "phase": "after",
+              "requestBytes": 62137,
+              "received": 1797270938099,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270938099
+            },
+            {
+              "phase": "warm",
+              "requestBytes": 62469,
+              "received": 1797270938115,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270938115
+            }
+          ],
+          "readRequests": [
+            {
+              "phase": "reopen",
+              "requestBytes": 62951,
+              "received": 1797270939039,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270939039
+            },
+            {
+              "phase": "read-1",
+              "requestBytes": 63562,
+              "received": 1797270939145,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270939146
+            },
+            {
+              "phase": "read-2",
+              "requestBytes": 64173,
+              "received": 1797270939187,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270939187
+            },
+            {
+              "phase": "read-3",
+              "requestBytes": 65074,
+              "received": 1797270939214,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270939214
+            }
+          ],
+          "previewHashes": [
+            "77793fb3c8cba3a9ffce108dcbedf24a4f05751d6af4d0eee6f82dc76ec0ae68",
+            "b9ac3389f0b569c70b302b4c9ad92a1025f948bd32b7de80bbc97b1bebbcada0",
+            "ed5f8e29ecb1955fa0bd074e0432fd88033d61b23cb94d76fcf0b46b811e8a14",
+            "c7456b44e233d724c5d9f7d51425a9561e0b1d02310cb522b0d0db124570a2b7",
+            "d799fece9c7bb761e9fcbc93b98c8b35bbc3f2fa304546654eb85f7e08e863ed",
+            "9d28a9f65b8c551750b9a1de26ed28042e11afe8558ae01a3263a5a48f65f691"
+          ],
+          "spillObserved": false,
+          "spillFiles": 0,
+          "hostSpillBytes": null,
+          "pluginPersistentBytes": 0,
+          "primary": {
+            "cliExit": 0,
+            "elapsedMs": 1826,
+            "resources": {
+              "userSeconds": 1.26,
+              "systemSeconds": 0.38,
+              "peakRssBytes": 319127552,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": {
+              "elapsedMs": 302,
+              "cpuMs": 1.521,
+              "blockReads": 0,
+              "blockWrites": 0
+            },
+            "startToFirstRequestMs": 1153,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "idle",
+                "hostGapMs": 412,
+                "toolWindow": {
+                  "elapsedMs": 389,
+                  "cpuMs": 41.883,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              },
+              {
+                "phase": "ordinary",
+                "hostGapMs": 23,
+                "toolWindow": {
+                  "elapsedMs": 5,
+                  "cpuMs": 9.763,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              },
+              {
+                "phase": "first",
+                "hostGapMs": 29,
+                "toolWindow": {
+                  "elapsedMs": 13,
+                  "cpuMs": 11.096,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 26,
+                "toolWindow": {
+                  "elapsedMs": 8,
+                  "cpuMs": 9.14,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 16
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 23,
+                "toolWindow": {
+                  "elapsedMs": 8,
+                  "cpuMs": 6.4,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 13
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 21,
+                "toolWindow": {
+                  "elapsedMs": 8,
+                  "cpuMs": 9.083,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 24,
+                "toolWindow": {
+                  "elapsedMs": 8,
+                  "cpuMs": 6.701,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              },
+              {
+                "phase": "before",
+                "hostGapMs": 23,
+                "toolWindow": {
+                  "elapsedMs": 7,
+                  "cpuMs": 5.862,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              },
+              {
+                "phase": "after",
+                "hostGapMs": 20,
+                "toolWindow": {
+                  "elapsedMs": 7,
+                  "cpuMs": 5.594,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 11
+              },
+              {
+                "phase": "warm",
+                "hostGapMs": 16,
+                "toolWindow": {
+                  "elapsedMs": 4,
+                  "cpuMs": 5.853,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 10
+              }
+            ]
+          },
+          "recovery": {
+            "cliExit": 0,
+            "elapsedMs": 1100,
+            "resources": {
+              "userSeconds": 1,
+              "systemSeconds": 0.28,
+              "peakRssBytes": 291717120,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": null,
+            "startToFirstRequestMs": 867,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "read-1",
+                "hostGapMs": 106,
+                "toolWindow": {
+                  "elapsedMs": 84,
+                  "cpuMs": 37.606,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 16
+              },
+              {
+                "phase": "read-2",
+                "hostGapMs": 41,
+                "toolWindow": {
+                  "elapsedMs": 14,
+                  "cpuMs": 26.73,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 25
+              },
+              {
+                "phase": "read-3",
+                "hostGapMs": 27,
+                "toolWindow": {
+                  "elapsedMs": 8,
+                  "cpuMs": 10.188,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 17
+              }
+            ]
+          }
+        },
+        {
+          "name": "B",
+          "installExit": 0,
+          "requests": [
+            {
+              "phase": "start",
+              "requestBytes": 46310,
+              "received": 1797270940654,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270940654
+            },
+            {
+              "phase": "idle",
+              "requestBytes": 46638,
+              "received": 1797270941089,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270941089
+            },
+            {
+              "phase": "ordinary",
+              "requestBytes": 46968,
+              "received": 1797270941113,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270941113
+            },
+            {
+              "phase": "first",
+              "requestBytes": 48390,
+              "received": 1797270941139,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270941140
+            },
+            {
+              "phase": "history",
+              "requestBytes": 49812,
+              "received": 1797270941162,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270941162
+            },
+            {
+              "phase": "history",
+              "requestBytes": 51234,
+              "received": 1797270941188,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270941188
+            },
+            {
+              "phase": "history",
+              "requestBytes": 52656,
+              "received": 1797270941212,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270941212
+            },
+            {
+              "phase": "history",
+              "requestBytes": 54078,
+              "received": 1797270941240,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270941240
+            },
+            {
+              "phase": "before",
+              "requestBytes": 55500,
+              "received": 1797270941264,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270941265
+            },
+            {
+              "phase": "after",
+              "requestBytes": 56119,
+              "received": 1797270941291,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270941291
+            },
+            {
+              "phase": "warm",
+              "requestBytes": 56451,
+              "received": 1797270941313,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270941313
+            }
+          ],
+          "readRequests": [
+            {
+              "phase": "reopen",
+              "requestBytes": 56933,
+              "received": 1797270942309,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270942310
+            },
+            {
+              "phase": "read-1",
+              "requestBytes": 57580,
+              "received": 1797270942495,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270942496
+            },
+            {
+              "phase": "read-2",
+              "requestBytes": 58227,
+              "received": 1797270942534,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270942534
+            },
+            {
+              "phase": "read-3",
+              "requestBytes": 59164,
+              "received": 1797270942599,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270942599
+            }
+          ],
+          "previewHashes": [
+            "ae2731760c50ca47cf9fc1e92a3581b6b29710d2ecd3997a9fdc82c7ef2fc28f",
+            "82512b554cffbd0a146d45d3ed19aca52230a86fb92a4473c5fef0d05e7169eb",
+            "1b323f45b3bba7a2bea4a5c56cacf44a93f01304af9d62fc28e65ebde986a097",
+            "6c86764f3f828aaa6d85b50f9ff01962ae90e61809c81b5a6b04ddb8dd241ddf",
+            "5d86f631c18fbafeb568ee2d552ea84c6c5994551f051c046c831485a0473bba",
+            "7b578db0f94229acd35576ca388ca41f279fd32d2e10bc4384579f60d6b35c6a"
+          ],
+          "spillObserved": true,
+          "spillFiles": 12,
+          "hostSpillBytes": 26202,
+          "pluginPersistentBytes": 0,
+          "primary": {
+            "cliExit": 0,
+            "elapsedMs": 1535,
+            "resources": {
+              "userSeconds": 1.07,
+              "systemSeconds": 0.3,
+              "peakRssBytes": 319766528,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": {
+              "elapsedMs": 302,
+              "cpuMs": 2.322,
+              "blockReads": 0,
+              "blockWrites": 0
+            },
+            "startToFirstRequestMs": 816,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "idle",
+                "hostGapMs": 435,
+                "toolWindow": {
+                  "elapsedMs": 405,
+                  "cpuMs": 45.139,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 24
+              },
+              {
+                "phase": "ordinary",
+                "hostGapMs": 24,
+                "toolWindow": {
+                  "elapsedMs": 6,
+                  "cpuMs": 10.479,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 16
+              },
+              {
+                "phase": "first",
+                "hostGapMs": 26,
+                "toolWindow": {
+                  "elapsedMs": 12,
+                  "cpuMs": 11.573,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 13
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 22,
+                "toolWindow": {
+                  "elapsedMs": 7,
+                  "cpuMs": 9.23,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 14
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 26,
+                "toolWindow": {
+                  "elapsedMs": 7,
+                  "cpuMs": 6.96,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 18
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 24,
+                "toolWindow": {
+                  "elapsedMs": 9,
+                  "cpuMs": 10.369,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 14
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 28,
+                "toolWindow": {
+                  "elapsedMs": 12,
+                  "cpuMs": 13.062,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 14
+              },
+              {
+                "phase": "before",
+                "hostGapMs": 24,
+                "toolWindow": {
+                  "elapsedMs": 10,
+                  "cpuMs": 9.542,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 13
+              },
+              {
+                "phase": "after",
+                "hostGapMs": 26,
+                "toolWindow": {
+                  "elapsedMs": 9,
+                  "cpuMs": 7.127,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 16
+              },
+              {
+                "phase": "warm",
+                "hostGapMs": 22,
+                "toolWindow": {
+                  "elapsedMs": 6,
+                  "cpuMs": 4.804,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              }
+            ]
+          },
+          "recovery": {
+            "cliExit": 0,
+            "elapsedMs": 1281,
+            "resources": {
+              "userSeconds": 1.09,
+              "systemSeconds": 0.33,
+              "peakRssBytes": 295714816,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": null,
+            "startToFirstRequestMs": 934,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "read-1",
+                "hostGapMs": 185,
+                "toolWindow": {
+                  "elapsedMs": 150,
+                  "cpuMs": 49.826,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 28
+              },
+              {
+                "phase": "read-2",
+                "hostGapMs": 38,
+                "toolWindow": {
+                  "elapsedMs": 13,
+                  "cpuMs": 23.738,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 23
+              },
+              {
+                "phase": "read-3",
+                "hostGapMs": 65,
+                "toolWindow": {
+                  "elapsedMs": 20,
+                  "cpuMs": 15.395,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 42
+              }
+            ]
+          }
+        },
+        {
+          "name": "C",
+          "installExit": 0,
+          "requests": [
+            {
+              "phase": "start",
+              "requestBytes": 46310,
+              "received": 1797270944049,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270944050
+            },
+            {
+              "phase": "idle",
+              "requestBytes": 46638,
+              "received": 1797270944483,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270944483
+            },
+            {
+              "phase": "ordinary",
+              "requestBytes": 46968,
+              "received": 1797270944506,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270944506
+            },
+            {
+              "phase": "first",
+              "requestBytes": 48390,
+              "received": 1797270944535,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270944535
+            },
+            {
+              "phase": "history",
+              "requestBytes": 49812,
+              "received": 1797270944560,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270944560
+            },
+            {
+              "phase": "history",
+              "requestBytes": 51234,
+              "received": 1797270944582,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270944582
+            },
+            {
+              "phase": "history",
+              "requestBytes": 52656,
+              "received": 1797270944603,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270944603
+            },
+            {
+              "phase": "history",
+              "requestBytes": 54078,
+              "received": 1797270944623,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270944623
+            },
+            {
+              "phase": "before",
+              "requestBytes": 55500,
+              "received": 1797270944646,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270944647
+            },
+            {
+              "phase": "after",
+              "requestBytes": 54994,
+              "received": 1797270944684,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270944684
+            },
+            {
+              "phase": "warm",
+              "requestBytes": 55326,
+              "received": 1797270944700,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270944700
+            }
+          ],
+          "readRequests": [
+            {
+              "phase": "reopen",
+              "requestBytes": 55808,
+              "received": 1797270945557,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270945557
+            },
+            {
+              "phase": "read-1",
+              "requestBytes": 56313,
+              "received": 1797270945666,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270945666
+            },
+            {
+              "phase": "read-2",
+              "requestBytes": 56818,
+              "received": 1797270945689,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270945690
+            },
+            {
+              "phase": "read-3",
+              "requestBytes": 57613,
+              "received": 1797270945709,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270945710
+            }
+          ],
+          "previewHashes": [
+            "ae2731760c50ca47cf9fc1e92a3581b6b29710d2ecd3997a9fdc82c7ef2fc28f",
+            "82512b554cffbd0a146d45d3ed19aca52230a86fb92a4473c5fef0d05e7169eb",
+            "1b323f45b3bba7a2bea4a5c56cacf44a93f01304af9d62fc28e65ebde986a097",
+            "6c86764f3f828aaa6d85b50f9ff01962ae90e61809c81b5a6b04ddb8dd241ddf",
+            "5d86f631c18fbafeb568ee2d552ea84c6c5994551f051c046c831485a0473bba",
+            "7b578db0f94229acd35576ca388ca41f279fd32d2e10bc4384579f60d6b35c6a"
+          ],
+          "spillObserved": true,
+          "spillFiles": 12,
+          "hostSpillBytes": 26202,
+          "pluginPersistentBytes": 131072,
+          "primary": {
+            "cliExit": 0,
+            "elapsedMs": 1544,
+            "resources": {
+              "userSeconds": 1.1,
+              "systemSeconds": 0.3,
+              "peakRssBytes": 319619072,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": {
+              "elapsedMs": 301,
+              "cpuMs": 3.23,
+              "blockReads": 0,
+              "blockWrites": 0
+            },
+            "startToFirstRequestMs": 839,
+            "replacements": [
+              {
+                "seq": 70,
+                "startSeq": 22,
+                "endSeq": 26
+              }
+            ],
+            "gaps": [
+              {
+                "phase": "idle",
+                "hostGapMs": 433,
+                "toolWindow": {
+                  "elapsedMs": 391,
+                  "cpuMs": 46.752,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 35
+              },
+              {
+                "phase": "ordinary",
+                "hostGapMs": 23,
+                "toolWindow": {
+                  "elapsedMs": 5,
+                  "cpuMs": 9.816,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 16
+              },
+              {
+                "phase": "first",
+                "hostGapMs": 29,
+                "toolWindow": {
+                  "elapsedMs": 12,
+                  "cpuMs": 13.405,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 25,
+                "toolWindow": {
+                  "elapsedMs": 8,
+                  "cpuMs": 10.498,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 16
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 22,
+                "toolWindow": {
+                  "elapsedMs": 8,
+                  "cpuMs": 8.03,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 13
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 21,
+                "toolWindow": {
+                  "elapsedMs": 7,
+                  "cpuMs": 8.56,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 13
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 20,
+                "toolWindow": {
+                  "elapsedMs": 7,
+                  "cpuMs": 7.211,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              },
+              {
+                "phase": "before",
+                "hostGapMs": 23,
+                "toolWindow": {
+                  "elapsedMs": 9,
+                  "cpuMs": 7,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 13
+              },
+              {
+                "phase": "after",
+                "hostGapMs": 37,
+                "toolWindow": {
+                  "elapsedMs": 24,
+                  "cpuMs": 18.76,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              },
+              {
+                "phase": "warm",
+                "hostGapMs": 16,
+                "toolWindow": {
+                  "elapsedMs": 5,
+                  "cpuMs": 5.096,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 10
+              }
+            ]
+          },
+          "recovery": {
+            "cliExit": 0,
+            "elapsedMs": 1010,
+            "resources": {
+              "userSeconds": 0.9,
+              "systemSeconds": 0.25,
+              "peakRssBytes": 304283648,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": null,
+            "startToFirstRequestMs": 802,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "read-1",
+                "hostGapMs": 109,
+                "toolWindow": {
+                  "elapsedMs": 85,
+                  "cpuMs": 40.829,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 18
+              },
+              {
+                "phase": "read-2",
+                "hostGapMs": 23,
+                "toolWindow": {
+                  "elapsedMs": 8,
+                  "cpuMs": 16.344,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 13
+              },
+              {
+                "phase": "read-3",
+                "hostGapMs": 19,
+                "toolWindow": {
+                  "elapsedMs": 6,
+                  "cpuMs": 5.227,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              }
+            ]
+          }
+        }
+      ],
+      "savedInputTokens": {
+        "first": null,
+        "after": null,
+        "warm": null,
+        "turn": null
+      }
+    },
+    {
+      "name": "late",
+      "workload": {
+        "bytes": 12000,
+        "calls": 3,
+        "position": 2,
+        "span": 1
+      },
+      "groups": [
+        {
+          "name": "A",
+          "installExit": 0,
+          "requests": [
+            {
+              "phase": "start",
+              "requestBytes": 46309,
+              "received": 1797270947132,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270947132
+            },
+            {
+              "phase": "idle",
+              "requestBytes": 46637,
+              "received": 1797270947570,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270947570
+            },
+            {
+              "phase": "ordinary",
+              "requestBytes": 46967,
+              "received": 1797270947591,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270947591
+            },
+            {
+              "phase": "first",
+              "requestBytes": 51428,
+              "received": 1797270947620,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270947620
+            },
+            {
+              "phase": "history",
+              "requestBytes": 55889,
+              "received": 1797270947646,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270947647
+            },
+            {
+              "phase": "before",
+              "requestBytes": 60350,
+              "received": 1797270947668,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270947668
+            },
+            {
+              "phase": "after",
+              "requestBytes": 60969,
+              "received": 1797270947690,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270947690
+            },
+            {
+              "phase": "warm",
+              "requestBytes": 61301,
+              "received": 1797270947711,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270947711
+            }
+          ],
+          "readRequests": [
+            {
+              "phase": "reopen",
+              "requestBytes": 61783,
+              "received": 1797270948804,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270948804
+            },
+            {
+              "phase": "read-1",
+              "requestBytes": 62393,
+              "received": 1797270948969,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270948970
+            },
+            {
+              "phase": "read-2",
+              "requestBytes": 63003,
+              "received": 1797270948996,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270948997
+            },
+            {
+              "phase": "read-3",
+              "requestBytes": 63903,
+              "received": 1797270949020,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270949020
+            }
+          ],
+          "previewHashes": [
+            "b23b9dd9775246c794bed1c3f8f331e55c22210fd2a56adb5e103ae453aab656",
+            "86585b5bc5e51240a2d3baa96d7e6a284d00cf8b39f03a1cc50b626d4a5a798c",
+            "c2d1682cec581cc8c0833ab39a28e5f36a7a90c4b6f5fe2bf8ac44b573bba55c"
+          ],
+          "spillObserved": false,
+          "spillFiles": 0,
+          "hostSpillBytes": null,
+          "pluginPersistentBytes": 0,
+          "primary": {
+            "cliExit": 0,
+            "elapsedMs": 1493,
+            "resources": {
+              "userSeconds": 1.04,
+              "systemSeconds": 0.29,
+              "peakRssBytes": 326041600,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": {
+              "elapsedMs": 301,
+              "cpuMs": 2.578,
+              "blockReads": 0,
+              "blockWrites": 0
+            },
+            "startToFirstRequestMs": 852,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "idle",
+                "hostGapMs": 438,
+                "toolWindow": {
+                  "elapsedMs": 399,
+                  "cpuMs": 49.408,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 30
+              },
+              {
+                "phase": "ordinary",
+                "hostGapMs": 21,
+                "toolWindow": {
+                  "elapsedMs": 5,
+                  "cpuMs": 9.543,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 14
+              },
+              {
+                "phase": "first",
+                "hostGapMs": 29,
+                "toolWindow": {
+                  "elapsedMs": 12,
+                  "cpuMs": 12.623,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 26,
+                "toolWindow": {
+                  "elapsedMs": 12,
+                  "cpuMs": 15.451,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 13
+              },
+              {
+                "phase": "before",
+                "hostGapMs": 21,
+                "toolWindow": {
+                  "elapsedMs": 7,
+                  "cpuMs": 8.102,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 13
+              },
+              {
+                "phase": "after",
+                "hostGapMs": 22,
+                "toolWindow": {
+                  "elapsedMs": 8,
+                  "cpuMs": 12.379,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 13
+              },
+              {
+                "phase": "warm",
+                "hostGapMs": 21,
+                "toolWindow": {
+                  "elapsedMs": 6,
+                  "cpuMs": 4.038,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 14
+              }
+            ]
+          },
+          "recovery": {
+            "cliExit": 0,
+            "elapsedMs": 1307,
+            "resources": {
+              "userSeconds": 1.11,
+              "systemSeconds": 0.34,
+              "peakRssBytes": 285769728,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": null,
+            "startToFirstRequestMs": 1031,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "read-1",
+                "hostGapMs": 165,
+                "toolWindow": {
+                  "elapsedMs": 139,
+                  "cpuMs": 54.619,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 18
+              },
+              {
+                "phase": "read-2",
+                "hostGapMs": 26,
+                "toolWindow": {
+                  "elapsedMs": 9,
+                  "cpuMs": 16.338,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 16
+              },
+              {
+                "phase": "read-3",
+                "hostGapMs": 23,
+                "toolWindow": {
+                  "elapsedMs": 6,
+                  "cpuMs": 8.492,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              }
+            ]
+          }
+        },
+        {
+          "name": "B",
+          "installExit": 0,
+          "requests": [
+            {
+              "phase": "start",
+              "requestBytes": 46309,
+              "received": 1797270950478,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270950478
+            },
+            {
+              "phase": "idle",
+              "requestBytes": 46637,
+              "received": 1797270950897,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270950898
+            },
+            {
+              "phase": "ordinary",
+              "requestBytes": 46967,
+              "received": 1797270950920,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270950920
+            },
+            {
+              "phase": "first",
+              "requestBytes": 48388,
+              "received": 1797270950953,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270950953
+            },
+            {
+              "phase": "history",
+              "requestBytes": 49809,
+              "received": 1797270950982,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270950982
+            },
+            {
+              "phase": "before",
+              "requestBytes": 51230,
+              "received": 1797270951008,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270951008
+            },
+            {
+              "phase": "after",
+              "requestBytes": 51849,
+              "received": 1797270951031,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270951032
+            },
+            {
+              "phase": "warm",
+              "requestBytes": 52181,
+              "received": 1797270951049,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270951049
+            }
+          ],
+          "readRequests": [
+            {
+              "phase": "reopen",
+              "requestBytes": 52663,
+              "received": 1797270952040,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270952040
+            },
+            {
+              "phase": "read-1",
+              "requestBytes": 53309,
+              "received": 1797270952165,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270952166
+            },
+            {
+              "phase": "read-2",
+              "requestBytes": 53955,
+              "received": 1797270952200,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270952201
+            },
+            {
+              "phase": "read-3",
+              "requestBytes": 54891,
+              "received": 1797270952226,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270952226
+            }
+          ],
+          "previewHashes": [
+            "9b347745addb088f312b0bee91abca1e9fa89e7a631c93870abbdfda16ee0ade",
+            "b92889534ac18777015411ba87e1b147b56e76132a4fb4e1c83c74c7a45493fd",
+            "7f7037e8eed06c61b48a2b1eaebb467bb2839ff242268923cf70ab3ba12bf2a7"
+          ],
+          "spillObserved": true,
+          "spillFiles": 6,
+          "hostSpillBytes": 25530,
+          "pluginPersistentBytes": 0,
+          "primary": {
+            "cliExit": 0,
+            "elapsedMs": 1462,
+            "resources": {
+              "userSeconds": 1,
+              "systemSeconds": 0.28,
+              "peakRssBytes": 318111744,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": {
+              "elapsedMs": 300,
+              "cpuMs": 2.045,
+              "blockReads": 0,
+              "blockWrites": 0
+            },
+            "startToFirstRequestMs": 832,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "idle",
+                "hostGapMs": 419,
+                "toolWindow": {
+                  "elapsedMs": 388,
+                  "cpuMs": 43.236,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 22
+              },
+              {
+                "phase": "ordinary",
+                "hostGapMs": 22,
+                "toolWindow": {
+                  "elapsedMs": 6,
+                  "cpuMs": 11.074,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 14
+              },
+              {
+                "phase": "first",
+                "hostGapMs": 33,
+                "toolWindow": {
+                  "elapsedMs": 14,
+                  "cpuMs": 15.464,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 17
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 29,
+                "toolWindow": {
+                  "elapsedMs": 12,
+                  "cpuMs": 18.25,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              },
+              {
+                "phase": "before",
+                "hostGapMs": 26,
+                "toolWindow": {
+                  "elapsedMs": 9,
+                  "cpuMs": 10.139,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              },
+              {
+                "phase": "after",
+                "hostGapMs": 23,
+                "toolWindow": {
+                  "elapsedMs": 8,
+                  "cpuMs": 12.881,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 14
+              },
+              {
+                "phase": "warm",
+                "hostGapMs": 17,
+                "toolWindow": {
+                  "elapsedMs": 4,
+                  "cpuMs": 2.843,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              }
+            ]
+          },
+          "recovery": {
+            "cliExit": 0,
+            "elapsedMs": 1181,
+            "resources": {
+              "userSeconds": 1.06,
+              "systemSeconds": 0.3,
+              "peakRssBytes": 295649280,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": null,
+            "startToFirstRequestMs": 931,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "read-1",
+                "hostGapMs": 125,
+                "toolWindow": {
+                  "elapsedMs": 96,
+                  "cpuMs": 41.228,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 21
+              },
+              {
+                "phase": "read-2",
+                "hostGapMs": 34,
+                "toolWindow": {
+                  "elapsedMs": 12,
+                  "cpuMs": 22.079,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 20
+              },
+              {
+                "phase": "read-3",
+                "hostGapMs": 25,
+                "toolWindow": {
+                  "elapsedMs": 7,
+                  "cpuMs": 8.347,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 16
+              }
+            ]
+          }
+        },
+        {
+          "name": "C",
+          "installExit": 0,
+          "requests": [
+            {
+              "phase": "start",
+              "requestBytes": 46309,
+              "received": 1797270953766,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270953766
+            },
+            {
+              "phase": "idle",
+              "requestBytes": 46637,
+              "received": 1797270954176,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270954177
+            },
+            {
+              "phase": "ordinary",
+              "requestBytes": 46967,
+              "received": 1797270954199,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270954199
+            },
+            {
+              "phase": "first",
+              "requestBytes": 48388,
+              "received": 1797270954235,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270954235
+            },
+            {
+              "phase": "history",
+              "requestBytes": 49809,
+              "received": 1797270954265,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270954265
+            },
+            {
+              "phase": "before",
+              "requestBytes": 51230,
+              "received": 1797270954291,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270954291
+            },
+            {
+              "phase": "after",
+              "requestBytes": 50725,
+              "received": 1797270954364,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270954364
+            },
+            {
+              "phase": "warm",
+              "requestBytes": 51057,
+              "received": 1797270954384,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270954384
+            }
+          ],
+          "readRequests": [
+            {
+              "phase": "reopen",
+              "requestBytes": 51539,
+              "received": 1797270955161,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270955161
+            },
+            {
+              "phase": "read-1",
+              "requestBytes": 52044,
+              "received": 1797270955262,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270955262
+            },
+            {
+              "phase": "read-2",
+              "requestBytes": 52549,
+              "received": 1797270955283,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270955283
+            },
+            {
+              "phase": "read-3",
+              "requestBytes": 53344,
+              "received": 1797270955304,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270955304
+            }
+          ],
+          "previewHashes": [
+            "9b347745addb088f312b0bee91abca1e9fa89e7a631c93870abbdfda16ee0ade",
+            "b92889534ac18777015411ba87e1b147b56e76132a4fb4e1c83c74c7a45493fd",
+            "7f7037e8eed06c61b48a2b1eaebb467bb2839ff242268923cf70ab3ba12bf2a7"
+          ],
+          "spillObserved": true,
+          "spillFiles": 6,
+          "hostSpillBytes": 25530,
+          "pluginPersistentBytes": 131072,
+          "primary": {
+            "cliExit": 0,
+            "elapsedMs": 1510,
+            "resources": {
+              "userSeconds": 1.01,
+              "systemSeconds": 0.31,
+              "peakRssBytes": 313344000,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": {
+              "elapsedMs": 301,
+              "cpuMs": 2.014,
+              "blockReads": 0,
+              "blockWrites": 0
+            },
+            "startToFirstRequestMs": 837,
+            "replacements": [
+              {
+                "seq": 49,
+                "startSeq": 36,
+                "endSeq": 40
+              }
+            ],
+            "gaps": [
+              {
+                "phase": "idle",
+                "hostGapMs": 410,
+                "toolWindow": {
+                  "elapsedMs": 385,
+                  "cpuMs": 40.806,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 18
+              },
+              {
+                "phase": "ordinary",
+                "hostGapMs": 22,
+                "toolWindow": {
+                  "elapsedMs": 5,
+                  "cpuMs": 9.35,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 16
+              },
+              {
+                "phase": "first",
+                "hostGapMs": 36,
+                "toolWindow": {
+                  "elapsedMs": 16,
+                  "cpuMs": 17.519,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 18
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 30,
+                "toolWindow": {
+                  "elapsedMs": 11,
+                  "cpuMs": 13.357,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 17
+              },
+              {
+                "phase": "before",
+                "hostGapMs": 26,
+                "toolWindow": {
+                  "elapsedMs": 10,
+                  "cpuMs": 9.929,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              },
+              {
+                "phase": "after",
+                "hostGapMs": 73,
+                "toolWindow": {
+                  "elapsedMs": 56,
+                  "cpuMs": 54.026,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 14
+              },
+              {
+                "phase": "warm",
+                "hostGapMs": 20,
+                "toolWindow": {
+                  "elapsedMs": 6,
+                  "cpuMs": 3.169,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              }
+            ]
+          },
+          "recovery": {
+            "cliExit": 0,
+            "elapsedMs": 914,
+            "resources": {
+              "userSeconds": 0.85,
+              "systemSeconds": 0.22,
+              "peakRssBytes": 298745856,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": null,
+            "startToFirstRequestMs": 721,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "read-1",
+                "hostGapMs": 101,
+                "toolWindow": {
+                  "elapsedMs": 78,
+                  "cpuMs": 36.428,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 17
+              },
+              {
+                "phase": "read-2",
+                "hostGapMs": 21,
+                "toolWindow": {
+                  "elapsedMs": 7,
+                  "cpuMs": 12.103,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              },
+              {
+                "phase": "read-3",
+                "hostGapMs": 21,
+                "toolWindow": {
+                  "elapsedMs": 6,
+                  "cpuMs": 4.555,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 13
+              }
+            ]
+          }
+        }
+      ],
+      "savedInputTokens": {
+        "first": null,
+        "after": null,
+        "warm": null,
+        "turn": null
+      }
+    },
+    {
+      "name": "span",
+      "workload": {
+        "bytes": 12000,
+        "calls": 3,
+        "position": 0,
+        "span": 2
+      },
+      "groups": [
+        {
+          "name": "A",
+          "installExit": 0,
+          "requests": [
+            {
+              "phase": "start",
+              "requestBytes": 46309,
+              "received": 1797270956811,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270956811
+            },
+            {
+              "phase": "idle",
+              "requestBytes": 46637,
+              "received": 1797270957230,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270957230
+            },
+            {
+              "phase": "ordinary",
+              "requestBytes": 46967,
+              "received": 1797270957254,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270957254
+            },
+            {
+              "phase": "first",
+              "requestBytes": 51428,
+              "received": 1797270957285,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270957285
+            },
+            {
+              "phase": "history",
+              "requestBytes": 55889,
+              "received": 1797270957316,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270957316
+            },
+            {
+              "phase": "before",
+              "requestBytes": 60350,
+              "received": 1797270957345,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270957345
+            },
+            {
+              "phase": "after",
+              "requestBytes": 60969,
+              "received": 1797270957366,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270957366
+            },
+            {
+              "phase": "warm",
+              "requestBytes": 61301,
+              "received": 1797270957382,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270957382
+            }
+          ],
+          "readRequests": [
+            {
+              "phase": "reopen",
+              "requestBytes": 61783,
+              "received": 1797270958143,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270958143
+            },
+            {
+              "phase": "read-1",
+              "requestBytes": 62393,
+              "received": 1797270958252,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270958252
+            },
+            {
+              "phase": "read-2",
+              "requestBytes": 63003,
+              "received": 1797270958275,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270958275
+            },
+            {
+              "phase": "read-3",
+              "requestBytes": 63903,
+              "received": 1797270958295,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270958295
+            }
+          ],
+          "previewHashes": [
+            "b23b9dd9775246c794bed1c3f8f331e55c22210fd2a56adb5e103ae453aab656",
+            "86585b5bc5e51240a2d3baa96d7e6a284d00cf8b39f03a1cc50b626d4a5a798c",
+            "c2d1682cec581cc8c0833ab39a28e5f36a7a90c4b6f5fe2bf8ac44b573bba55c"
+          ],
+          "spillObserved": false,
+          "spillFiles": 0,
+          "hostSpillBytes": null,
+          "pluginPersistentBytes": 0,
+          "primary": {
+            "cliExit": 0,
+            "elapsedMs": 1575,
+            "resources": {
+              "userSeconds": 1.1,
+              "systemSeconds": 0.31,
+              "peakRssBytes": 302612480,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": {
+              "elapsedMs": 302,
+              "cpuMs": 1.269,
+              "blockReads": 0,
+              "blockWrites": 0
+            },
+            "startToFirstRequestMs": 953,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "idle",
+                "hostGapMs": 419,
+                "toolWindow": {
+                  "elapsedMs": 395,
+                  "cpuMs": 40.249,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 17
+              },
+              {
+                "phase": "ordinary",
+                "hostGapMs": 24,
+                "toolWindow": {
+                  "elapsedMs": 6,
+                  "cpuMs": 9.926,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 17
+              },
+              {
+                "phase": "first",
+                "hostGapMs": 31,
+                "toolWindow": {
+                  "elapsedMs": 13,
+                  "cpuMs": 12.94,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 16
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 31,
+                "toolWindow": {
+                  "elapsedMs": 12,
+                  "cpuMs": 11.041,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 18
+              },
+              {
+                "phase": "before",
+                "hostGapMs": 29,
+                "toolWindow": {
+                  "elapsedMs": 15,
+                  "cpuMs": 16.225,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              },
+              {
+                "phase": "after",
+                "hostGapMs": 21,
+                "toolWindow": {
+                  "elapsedMs": 9,
+                  "cpuMs": 12.29,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 11
+              },
+              {
+                "phase": "warm",
+                "hostGapMs": 16,
+                "toolWindow": {
+                  "elapsedMs": 5,
+                  "cpuMs": 2.586,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 10
+              }
+            ]
+          },
+          "recovery": {
+            "cliExit": 0,
+            "elapsedMs": 915,
+            "resources": {
+              "userSeconds": 0.84,
+              "systemSeconds": 0.23,
+              "peakRssBytes": 302923776,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": null,
+            "startToFirstRequestMs": 709,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "read-1",
+                "hostGapMs": 109,
+                "toolWindow": {
+                  "elapsedMs": 86,
+                  "cpuMs": 38.558,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 17
+              },
+              {
+                "phase": "read-2",
+                "hostGapMs": 23,
+                "toolWindow": {
+                  "elapsedMs": 7,
+                  "cpuMs": 13.367,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 14
+              },
+              {
+                "phase": "read-3",
+                "hostGapMs": 20,
+                "toolWindow": {
+                  "elapsedMs": 6,
+                  "cpuMs": 6.975,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 13
+              }
+            ]
+          }
+        },
+        {
+          "name": "B",
+          "installExit": 0,
+          "requests": [
+            {
+              "phase": "start",
+              "requestBytes": 46309,
+              "received": 1797270959864,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270959864
+            },
+            {
+              "phase": "idle",
+              "requestBytes": 46637,
+              "received": 1797270960295,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270960295
+            },
+            {
+              "phase": "ordinary",
+              "requestBytes": 46967,
+              "received": 1797270960316,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270960317
+            },
+            {
+              "phase": "first",
+              "requestBytes": 48388,
+              "received": 1797270960348,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270960348
+            },
+            {
+              "phase": "history",
+              "requestBytes": 49809,
+              "received": 1797270960379,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270960379
+            },
+            {
+              "phase": "before",
+              "requestBytes": 51230,
+              "received": 1797270960402,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270960402
+            },
+            {
+              "phase": "after",
+              "requestBytes": 51849,
+              "received": 1797270960425,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270960425
+            },
+            {
+              "phase": "warm",
+              "requestBytes": 52181,
+              "received": 1797270960443,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270960444
+            }
+          ],
+          "readRequests": [
+            {
+              "phase": "reopen",
+              "requestBytes": 52663,
+              "received": 1797270961272,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270961272
+            },
+            {
+              "phase": "read-1",
+              "requestBytes": 53309,
+              "received": 1797270961393,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270961394
+            },
+            {
+              "phase": "read-2",
+              "requestBytes": 53955,
+              "received": 1797270961421,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270961422
+            },
+            {
+              "phase": "read-3",
+              "requestBytes": 54891,
+              "received": 1797270961444,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270961444
+            }
+          ],
+          "previewHashes": [
+            "9b347745addb088f312b0bee91abca1e9fa89e7a631c93870abbdfda16ee0ade",
+            "b92889534ac18777015411ba87e1b147b56e76132a4fb4e1c83c74c7a45493fd",
+            "7f7037e8eed06c61b48a2b1eaebb467bb2839ff242268923cf70ab3ba12bf2a7"
+          ],
+          "spillObserved": true,
+          "spillFiles": 6,
+          "hostSpillBytes": 25530,
+          "pluginPersistentBytes": 0,
+          "primary": {
+            "cliExit": 0,
+            "elapsedMs": 1606,
+            "resources": {
+              "userSeconds": 1.1,
+              "systemSeconds": 0.32,
+              "peakRssBytes": 316882944,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": {
+              "elapsedMs": 300,
+              "cpuMs": 3.471,
+              "blockReads": 0,
+              "blockWrites": 0
+            },
+            "startToFirstRequestMs": 966,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "idle",
+                "hostGapMs": 431,
+                "toolWindow": {
+                  "elapsedMs": 390,
+                  "cpuMs": 46.226,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 34
+              },
+              {
+                "phase": "ordinary",
+                "hostGapMs": 21,
+                "toolWindow": {
+                  "elapsedMs": 7,
+                  "cpuMs": 11.135,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              },
+              {
+                "phase": "first",
+                "hostGapMs": 31,
+                "toolWindow": {
+                  "elapsedMs": 15,
+                  "cpuMs": 16.434,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 31,
+                "toolWindow": {
+                  "elapsedMs": 15,
+                  "cpuMs": 22.412,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              },
+              {
+                "phase": "before",
+                "hostGapMs": 23,
+                "toolWindow": {
+                  "elapsedMs": 10,
+                  "cpuMs": 10.536,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              },
+              {
+                "phase": "after",
+                "hostGapMs": 23,
+                "toolWindow": {
+                  "elapsedMs": 8,
+                  "cpuMs": 15.453,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 13
+              },
+              {
+                "phase": "warm",
+                "hostGapMs": 18,
+                "toolWindow": {
+                  "elapsedMs": 5,
+                  "cpuMs": 3.39,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              }
+            ]
+          },
+          "recovery": {
+            "cliExit": 0,
+            "elapsedMs": 993,
+            "resources": {
+              "userSeconds": 0.89,
+              "systemSeconds": 0.26,
+              "peakRssBytes": 307347456,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": null,
+            "startToFirstRequestMs": 766,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "read-1",
+                "hostGapMs": 121,
+                "toolWindow": {
+                  "elapsedMs": 96,
+                  "cpuMs": 55.87,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 18
+              },
+              {
+                "phase": "read-2",
+                "hostGapMs": 27,
+                "toolWindow": {
+                  "elapsedMs": 9,
+                  "cpuMs": 16.078,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 16
+              },
+              {
+                "phase": "read-3",
+                "hostGapMs": 22,
+                "toolWindow": {
+                  "elapsedMs": 6,
+                  "cpuMs": 8.254,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 14
+              }
+            ]
+          }
+        },
+        {
+          "name": "C",
+          "installExit": 0,
+          "requests": [
+            {
+              "phase": "start",
+              "requestBytes": 46309,
+              "received": 1797270962930,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270962930
+            },
+            {
+              "phase": "idle",
+              "requestBytes": 46637,
+              "received": 1797270963351,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270963351
+            },
+            {
+              "phase": "ordinary",
+              "requestBytes": 46967,
+              "received": 1797270963372,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270963372
+            },
+            {
+              "phase": "first",
+              "requestBytes": 48388,
+              "received": 1797270963418,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270963418
+            },
+            {
+              "phase": "history",
+              "requestBytes": 49809,
+              "received": 1797270963452,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270963452
+            },
+            {
+              "phase": "before",
+              "requestBytes": 51230,
+              "received": 1797270963478,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270963478
+            },
+            {
+              "phase": "after",
+              "requestBytes": 49304,
+              "received": 1797270963514,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270963514
+            },
+            {
+              "phase": "warm",
+              "requestBytes": 49636,
+              "received": 1797270963531,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270963532
+            }
+          ],
+          "readRequests": [
+            {
+              "phase": "reopen",
+              "requestBytes": 50118,
+              "received": 1797270964344,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270964344
+            },
+            {
+              "phase": "read-1",
+              "requestBytes": 50623,
+              "received": 1797270964444,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270964444
+            },
+            {
+              "phase": "read-2",
+              "requestBytes": 51128,
+              "received": 1797270964464,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270964464
+            },
+            {
+              "phase": "read-3",
+              "requestBytes": 51923,
+              "received": 1797270964484,
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "prefillMs": null,
+              "firstTokenMs": null,
+              "firstTextMs": null,
+              "totalMs": null,
+              "correct": null,
+              "released": 1797270964485
+            }
+          ],
+          "previewHashes": [
+            "9b347745addb088f312b0bee91abca1e9fa89e7a631c93870abbdfda16ee0ade",
+            "b92889534ac18777015411ba87e1b147b56e76132a4fb4e1c83c74c7a45493fd",
+            "7f7037e8eed06c61b48a2b1eaebb467bb2839ff242268923cf70ab3ba12bf2a7"
+          ],
+          "spillObserved": true,
+          "spillFiles": 6,
+          "hostSpillBytes": 25530,
+          "pluginPersistentBytes": 131072,
+          "primary": {
+            "cliExit": 0,
+            "elapsedMs": 1563,
+            "resources": {
+              "userSeconds": 1.08,
+              "systemSeconds": 0.31,
+              "peakRssBytes": 315965440,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": {
+              "elapsedMs": 302,
+              "cpuMs": 2.013,
+              "blockReads": 0,
+              "blockWrites": 0
+            },
+            "startToFirstRequestMs": 910,
+            "replacements": [
+              {
+                "seq": 49,
+                "startSeq": 22,
+                "endSeq": 33
+              }
+            ],
+            "gaps": [
+              {
+                "phase": "idle",
+                "hostGapMs": 421,
+                "toolWindow": {
+                  "elapsedMs": 395,
+                  "cpuMs": 43.196,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 18
+              },
+              {
+                "phase": "ordinary",
+                "hostGapMs": 21,
+                "toolWindow": {
+                  "elapsedMs": 7,
+                  "cpuMs": 12.108,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              },
+              {
+                "phase": "first",
+                "hostGapMs": 46,
+                "toolWindow": {
+                  "elapsedMs": 24,
+                  "cpuMs": 17.081,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 20
+              },
+              {
+                "phase": "history",
+                "hostGapMs": 34,
+                "toolWindow": {
+                  "elapsedMs": 18,
+                  "cpuMs": 15.996,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 14
+              },
+              {
+                "phase": "before",
+                "hostGapMs": 26,
+                "toolWindow": {
+                  "elapsedMs": 10,
+                  "cpuMs": 10.487,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 15
+              },
+              {
+                "phase": "after",
+                "hostGapMs": 36,
+                "toolWindow": {
+                  "elapsedMs": 24,
+                  "cpuMs": 27.328,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 11
+              },
+              {
+                "phase": "warm",
+                "hostGapMs": 17,
+                "toolWindow": {
+                  "elapsedMs": 4,
+                  "cpuMs": 2.614,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              }
+            ]
+          },
+          "recovery": {
+            "cliExit": 0,
+            "elapsedMs": 952,
+            "resources": {
+              "userSeconds": 0.85,
+              "systemSeconds": 0.24,
+              "peakRssBytes": 304545792,
+              "blockReads": 0,
+              "blockWrites": 0,
+              "readBytes": null,
+              "writeBytes": null
+            },
+            "idle": null,
+            "startToFirstRequestMs": 760,
+            "replacements": [],
+            "gaps": [
+              {
+                "phase": "read-1",
+                "hostGapMs": 100,
+                "toolWindow": {
+                  "elapsedMs": 81,
+                  "cpuMs": 43.651,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 13
+              },
+              {
+                "phase": "read-2",
+                "hostGapMs": 20,
+                "toolWindow": {
+                  "elapsedMs": 7,
+                  "cpuMs": 12.625,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              },
+              {
+                "phase": "read-3",
+                "hostGapMs": 20,
+                "toolWindow": {
+                  "elapsedMs": 6,
+                  "cpuMs": 5.809,
+                  "blockReads": 0,
+                  "blockWrites": 0
+                },
+                "resultToRequestMs": 12
+              }
+            ]
+          }
+        }
+      ],
+      "savedInputTokens": {
+        "first": null,
+        "after": null,
+        "warm": null,
+        "turn": null
+      }
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "mode": "real",
+  "dshVersion": "0.3.0-rc.2",
+  "startedAt": "2026-12-14T17:56:13.258Z",
+  "cases": [
+    {
+      "name": "base",
+      "workload": {
+        "bytes": 12000,
+        "calls": 3,
+        "position": 0,
+        "span": 1
+      },
+      "groups": []
+    }
+  ],
+  "failure": "A/primary: Local GMD stopped after 60004 ms (aborted)"
+}
