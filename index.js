@@ -3363,7 +3363,8 @@ export function apply(ctx, config = {}) {
     const { type, data, surfaceOp } = event
     if (type === 'assistant/message' && surfaceOp === 'append') {
       state.management = undefined
-      const blocks = data.message?.content
+      // Reasoning can accompany a single tool call. Never discard visible assistant text.
+      const blocks = data.message?.content?.filter(block => block.type !== 'reasoning')
       const call = blocks?.length === 1 && blocks[0]
       if (!data.interrupted && call?.type === 'tool-call' && typeof call.id === 'string' &&
         ['run_code', 'context_staging_stage', 'context_staging_phase', 'context_staging_merge'].includes(call.name)) {
@@ -3420,6 +3421,18 @@ export function apply(ctx, config = {}) {
     state.receipts.push({ entries, ids, merge })
   }
 
+  function managementMarker(mergeId) {
+    const text = mergeId ? `Merged ${mergeId}.` : 'Staged.'
+    return { role: 'user', id: `cs-receipt-${randomUUID()}`, source: { kind: 'context-staging' }, content: [{ type: 'text', text }] }
+  }
+
+  function tryCompactManagement(session, state) {
+    if (state.committing || state.nativeCompleted || state.nativeCompaction) return
+    try { compactManagement(session, state) } catch (error) {
+      ctx.logger?.warn('Context staging could not shorten management receipts', error)
+    }
+  }
+
   function compactManagement(session, state) {
     if (!state.receipts.length) return
     const receipts = state.receipts
@@ -3436,8 +3449,7 @@ export function apply(ctx, config = {}) {
       if (!matchesSurface(session, entries) || !ids.every(id => confirmed.get(session.id, id))) continue
       const seqs = entries.map(e => e.event.seq)
       const [startSeq, endSeq] = seqs
-      const text = merge ? `Merged ${ids[0]}.` : 'Staged.'
-      const message = { role: 'user', id: `cs-receipt-${randomUUID()}`, source: { kind: 'context-staging' }, content: [{ type: 'text', text }] }
+      const message = managementMarker(merge ? ids[0] : undefined)
       const shadowedTokenCount = entries.reduce((sum, e) => sum + ctx.tokenMeter.estimateMessage(e.event.data.message), 0)
       if (shadowedTokenCount <= ctx.tokenMeter.estimateMessage(message)) continue
       updates.push(['compaction/prune', { shadowedRange: { start: startSeq, end: endSeq }, shadowedSeqs: seqs, shadowedTokenCount }],
@@ -3456,11 +3468,7 @@ export function apply(ctx, config = {}) {
     // Basic compaction runs its pressure/pruning logic before invoking next().
     let decision = await next()
     if (decision.kind !== 'enter' || check()) return decision
-    if (settings.enabled && !state.committing && !state.nativeCompleted) {
-      try { compactManagement(session, state) } catch (error) {
-        ctx.logger?.warn('Context staging could not shorten management receipts', error)
-      }
-    }
+    if (settings.enabled) tryCompactManagement(session, state)
     const recovery = recoveries.get(session)
     if (recovery) {
       const retained = await recovery
@@ -3579,12 +3587,16 @@ export function apply(ctx, config = {}) {
       const recorded = turn.recorded
       turn.ended = true
       turn.recorded = undefined
-      if (recorded?.length && event.data.reason.kind === 'completed') {
+      if ((recorded?.length || state.receipts.length) && event.data.reason.kind === 'completed') {
         const { userSeq } = state
         const current = () => active && sessions.get(session) === state &&
           state.userSeq === userSeq && state.turn === turn && !turn.signal?.aborted
         queueMicrotask(async () => {
-          for (const phase of recorded) {
+          // A final answer has no following pre-step in this process. Finish the
+          // receipt pair through the same surface checks before the host closes.
+          if (!current() || submissionGuard(session, state, turn.signal, turn.agent)()) return
+          tryCompactManagement(session, state)
+          for (const phase of recorded ?? []) {
             if (!current()) break
             try {
               await submitPhase(session, state, phase, { current, signal: turn.signal, agent: turn.agent })
@@ -3624,12 +3636,12 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register({
     name: 'context_staging_stage',
-    description: 'Save and replace one successful text tool output after reaching a conclusion about it. Use only for the intended result.',
+    description: 'Archive one settled text result. Skip small results. Save a compact checkpoint, omit derivations and avoid repeating the reply.',
     parameters: {
       type: 'object', required: ['conclusion'], additionalProperties: false,
       properties: {
         ...cardFields,
-        conclusion: { type: 'string', description: 'Short conclusion that should remain in context.' },
+        conclusion: { type: 'string', description: 'Keep only key outcomes, verified subtotals, exceptions and unresolved facts. Prefer a single concise line. Do not repeat these in carry.' },
         sourceSeq: { type: 'integer', description: 'Session event sequence of the intended result. Omit only to select the most recent observed successful text tool result.' },
       },
     },
@@ -3669,7 +3681,11 @@ export function apply(ctx, config = {}) {
       const content = [{ type: 'text', text: card }]
       const replacement = { ...original, content }
       const shadowedTokenCount = ctx.tokenMeter.estimateMessage(original)
-      const replacementTokens = ctx.tokenMeter.estimateMessage(replacement)
+      // A pure native save leaves at least the short marker on the surface.
+      // Do not advertise that minimum overhead as savings from the card.
+      const markerTokens = state.management?.call.name === 'context_staging_stage'
+        ? ctx.tokenMeter.estimateMessage(managementMarker()) : 0
+      const replacementTokens = ctx.tokenMeter.estimateMessage(replacement) + markerTokens
       if (replacementTokens >= shadowedTokenCount) {
         throw new Error('The card must use less context than the original output')
       }
@@ -4728,7 +4744,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register({
     name: 'context_staging_read',
-    description: 'Read a card or its archived evidence from this session. Card view reports an interrupted replacement when applicable. Parent cards list child IDs.',
+    description: 'Use the saved ID before re-running a historical query. Prefer card for conclusions and child IDs, selection for specific lines, evidence for original text.',
     parameters: {
       type: 'object', required: ['id'], additionalProperties: false,
       properties: {

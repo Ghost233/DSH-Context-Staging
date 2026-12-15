@@ -347,6 +347,9 @@ async function fakeResponse(response, step, requests, probe, summary, programs, 
   })) } : { role: 'assistant', content: summary ? 'Native checkpoint for synthetic records.' : 'DONE' }
   const chunk = choices => JSON.stringify({ object: 'chat.completion.chunk', id: `fixture-${step}`, created: 0, model, choices })
   response.writeHead(200, { 'Content-Type': 'text/event-stream' })
+  if (dedup && calls[0]?.[0] === 'context_staging_stage') {
+    response.write(`data: ${chunk([{ index: 0, delta: { role: 'assistant', reasoning_content: 'fixture analysis' }, finish_reason: null }])}\n\n`)
+  }
   response.write(`data: ${chunk([{ index: 0, delta, finish_reason: null }])}\n\n`)
   response.end(`data: ${chunk([{ index: 0, delta: {}, finish_reason: calls.length ? 'tool_calls' : 'stop' }])}\n\ndata: [DONE]\n\n`)
   if (activeBackfillState) activeBackfillState.responseEnds[step] = performance.now()
@@ -955,6 +958,12 @@ if (dedup) {
   const originalText = sources[0].content
   assert.equal(sources[1].content, originalText)
   const ids = savedIds(on.requests[4])
+  assert.equal(ids.length, 2)
+  const reopened = on.requests[5]
+  assert.deepEqual(savedIds(reopened), ids)
+  assert(!toolCalls(reopened).some(call => call.function.name === 'context_staging_stage'))
+  assert(!results(reopened).some(text => text.startsWith('Saved output cs-')))
+  assert(toolMessages(reopened).every(result => toolCalls(reopened).some(call => call.id === result.tool_call_id)))
   for (const [index, id] of ids.entries()) {
     const request = on.requests[6 + index * 2]
     assert(toolMessages(request).at(-1).content.includes(dedupFindings[index]))

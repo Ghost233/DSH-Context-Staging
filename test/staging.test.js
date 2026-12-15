@@ -1488,6 +1488,54 @@ test('completed management pairs leave the surface together without swallowing m
   }
 })
 
+test('native staging leaves a marginal result intact when the receipt would consume its savings', async t => {
+  const h = phaseFixture(t)
+  const seq = h.result(h.call('source'), 'source')
+  const step = h.session.seq
+  h.append('assistant/message', { turn: 1, step, message: { role: 'assistant', content: [
+    { type: 'tool-call', id: 'save', name: 'context_staging_stage', arguments: '{}' },
+  ] } })
+  const before = [...h.session.surface.nodes]
+  h.meter.estimateMessage = message => message.role === 'user' ? 8 : message.content === original ? 100 : 95
+  await assert.rejects(h.stage({ sourceSeq: seq }), /less context/)
+  assert.deepEqual(h.session.surface.nodes, before)
+  assert.deepEqual((await h.cards('?sessionId=' + h.session.id)).body.cards, [])
+})
+
+test('a completed final reply retires a native save with reasoning before reopening, but never user-visible prose or interrupted work', async t => {
+  for (const mode of ['normal', 'plain', 'prose', 'stopped', 'failed', 'new-input', 'native-prune', 'retry', 'unconfirmed']) {
+    const h = phaseFixture(t)
+    const { session, append, log, call, result } = h
+    append('turn/start', { turn: 1 }, {})
+    const seq = result(call('source'), 'source')
+    const content = [{ type: 'tool-call', id: 'stage', name: 'context_staging_stage', arguments: '{}' }]
+    if (mode !== 'plain') content.unshift({ type: 'reasoning', text: 'internal' })
+    if (mode === 'prose') content.unshift({ type: 'text', text: 'Keep my explanation.' })
+    const a = append('assistant/message', { turn: 1, step: session.seq, message: { role: 'assistant', content } })
+    if (mode === 'unconfirmed') h.services.sessions.flush = async () => false
+    const { id } = await h.stage({ sourceSeq: seq })
+    const b = result(a, 'stage', false, [{ type: 'text', text: `Saved output ${id}.` }])
+    await h.preStep()
+    assert(session.surface.nodes.includes(b))
+    const final = mode !== 'retry' && append('assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Finished.' }] } })
+    const originalLog = JSON.stringify(log)
+    const controller = new AbortController()
+    h.turnStopping(1, controller.signal)
+    append('turn/end', { turn: 1, reason: { kind: mode === 'failed' ? 'error' : 'completed' } }, {})
+    if (mode === 'new-input') append('user/message', { role: 'user', content: [{ type: 'text', text: 'Change task.' }] })
+    if (mode === 'stopped') controller.abort()
+    if (mode === 'native-prune') append('compaction/start', { compactionId: 'host' }, {})
+    await new Promise(resolve => setImmediate(resolve))
+    const keep = !['normal', 'plain'].includes(mode)
+    assert.equal(session.surface.nodes.includes(a), keep, mode)
+    assert.equal(session.surface.nodes.includes(b), keep, mode)
+    if (final) assert(session.surface.nodes.includes(final))
+    assert.equal(JSON.stringify(log.slice(0, (final || b) + 1)), originalLog)
+    h.reopen(true)
+    assert.deepEqual(await h.read(id), original)
+  }
+})
+
 test('a rejected batch preserves both sides of a user message and can be resubmitted', async t => {
   const { session, append, call, result, phase, log } = phaseFixture(t)
   const first = call('before')
