@@ -157,6 +157,12 @@ export async function runAutonomous({ manifest, root, reverse = false, upstream 
               if (!row.models.length) { unverified.push(data); continue }
               for (const prefix of unverified.splice(0)) res.write(prefix)
             }
+            if (response.ok && original.stream && row.completedStream) {
+              disconnected.signal.throwIfAborted()
+              // Complete the relay before the client closes and release the upstream body.
+              res.end(data)
+              break
+            }
             res.write(data)
           }
           if (!response.ok) row.failedHttpBody = Buffer.concat(failed).toString('utf8')
@@ -168,7 +174,7 @@ export async function runAutonomous({ manifest, root, reverse = false, upstream 
             row.modelCoverage = 'uncovered'
             if (joint) proxyError ??= 'Upstream response omitted the exact model identity'
           }
-          res.end()
+          if (!res.writableEnded) res.end()
         } catch (error) {
           proxyError = String(error)
           if (row) { row.error = proxyError; recorder.endRequest(row) }
