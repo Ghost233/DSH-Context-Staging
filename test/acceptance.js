@@ -98,7 +98,7 @@ const mergeTask = 'fixture-temperature'
 const childSeed = suffix => `Investigation ${suffix} reached its local finding. `
 const parentConclusion = 'Combined temperature checks resolved the fixture question.'
 const preservedFacts = ['Constraint: retain original units.', 'Failure: first calibration failed.', 'Unverified: production calibration.']
-const childPhase = (suffix, facts) => `var child${suffix} = (await tools.context_staging_phase({ ...${JSON.stringify(submit)}, task: '${mergeTask}', carry: ${JSON.stringify(facts)}, conclusion: '${childSeed(suffix)}'.repeat(14) })).committed?.[0]?.id; inspect(child${suffix});`
+const childPhase = (suffix, facts, keep = false) => `var child${suffix} = (await tools.context_staging_phase({ ...${JSON.stringify(submit)}, task: '${mergeTask}', ${keep ? 'retain: [{ sourceSeq: await tools.staging_last_result_fixture({}), block: 1, startLine: 3, endLine: 4 }], ' : ''}carry: ${JSON.stringify(facts)}, conclusion: '${childSeed(suffix)}'.repeat(14) })).committed?.[0]?.id; inspect(child${suffix});`
 const selectedLines = { block: 1, startLine: 3, endLine: 4 }
 const sourceSelection = `{ sourceSeq: ranges[1].endSeq, ...${JSON.stringify(selectedLines)} }`
 const phasePrograms = batch ? [
@@ -110,9 +110,7 @@ const phasePrograms = batch ? [
 ] : mergeCards || drilldownCards ? [
   "inspect(await tools.context_staging_phase({ action: 'mark' }));",
   "inspect((await tools.staging_fixture({})).visible.slice(0, 2600));",
-  nestedRetain ? childPhase('A', preservedFacts.slice(0, 1)).replace('carry:',
-    'retain: [{ sourceSeq: await tools.staging_last_result_fixture({}), block: 1, startLine: 3, endLine: 4 }], carry:')
-    : childPhase('A', preservedFacts.slice(0, 1)),
+  childPhase('A', preservedFacts.slice(0, 1), nestedRetain),
   ...(drilldownCards ? ["inspect(await tools.staging_interleave_fixture({}));"] : []),
   "inspect(await tools.context_staging_phase({ action: 'mark' }));",
   "inspect((await tools.staging_fixture({})).visible.slice(2600, 5200));",
@@ -518,7 +516,7 @@ async function run(group, enabled, failSave = false, options = {}) {
       { id: 'agent-default-model', config: { provider: 'gmd', model } },
       { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions', baseURL, headers: { Authorization: 'Bearer loopback-fixture' }, models: [{ id: model, contextWindow: 65536, maxTokens: 2048 }] } } } },
       { insert: [{ id: 'staging-fixture', name: fixturePath, config: {
-        splitBlocks: references && !failSave, phase, multiRange, nativePrune, nativeHandoff, pressureCheck, autoStage, interleave: drilldownCards, snapshotReview: snapshotReview || search,
+        splitBlocks: references && !failSave, phase, multiRange, nativePrune, nativeHandoff, pressureCheck, autoStage, interleave: drilldownCards, nestedRetain, snapshotReview: snapshotReview || search,
         ...(safeCancel ? { cancel: { snapshotPath: join(home, 'storages', 'context-staging', 'snapshots.sqlite'), stop: stopAfterSnapshot, prune: pruneAfterSnapshot } } : {}),
       } }] },
       ...(manualCleanup ? [{ insert: [

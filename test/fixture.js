@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const inject = ['tools']
 
-export function apply(ctx, { splitBlocks = false, phase = false, multiRange = false, nativePrune = false, nativeHandoff = false, pressureCheck = false, autoStage = false, snapshotReview = false, cancel, interleave = false } = {}) {
+export function apply(ctx, { splitBlocks = false, phase = false, multiRange = false, nativePrune = false, nativeHandoff = false, pressureCheck = false, autoStage = false, snapshotReview = false, cancel, interleave = false, nestedRetain = false } = {}) {
   if (snapshotReview) registerReviewFixture(ctx)
   if (cancel?.prune) ctx.inject(['toolResultPruner'], scope => registerCancellationFixture(scope, cancel))
   else if (cancel) registerCancellationFixture(ctx, cancel)
@@ -38,7 +38,7 @@ export function apply(ctx, { splitBlocks = false, phase = false, multiRange = fa
       return { visible: `${updated ? 'updated' : 'fixture-display-7c643ea1'}\n${lines.join('')}`, hidden: 'fixture-uninspected-dc90af03'.repeat(1000) }
     },
   })
-  if (interleave) {
+  if (nestedRetain) {
     const lastResult = new WeakMap()
     ctx.on('session/event', (session, event) => {
       if (event.type === 'tool/result' && event.surfaceOp === 'append') lastResult.set(session, event.seq)
