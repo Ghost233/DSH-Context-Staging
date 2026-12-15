@@ -161,6 +161,30 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
         const args = typeof input === 'string' ? { id: input, part: 1 } : input
         return tools.get('context_staging_read').execute(args, { agent, signal })
       },
+      async readBatch(calls, queued = []) {
+        agent.inbox.nextStep = queued
+        const step = 3
+        const emit = (type, data) => listeners.get('session/event')(session, {
+          seq: session.seq++, type, data: { turn: 2, step, ...data }, surfaceOp: 'append',
+        })
+        emit('assistant/message', { message: { role: 'assistant', content: calls.map(({ args, name }, index) => ({
+          type: 'tool-call', id: `batch-${index}`, name: name ?? 'context_staging_read', arguments: JSON.stringify(args),
+        })) } })
+        const outputs = []
+        for (const [index, { args, content, prompts }] of calls.entries()) {
+          const callId = `batch-${index}`
+          const output = content ?? await tools.get('context_staging_read').execute(args, { agent, signal, callId })
+          listeners.get('tools/result')?.({ agent, callId }, { additionalContexts: prompts })
+          const message = { role: 'tool', source: { callId }, content: output }
+          session.messages.push(message)
+          emit('tool/result', { message })
+          outputs.push(output)
+        }
+        emit('step/end', {})
+        agent.inbox.nextStep = []
+        return outputs
+      },
+      meter: ctx.tokenMeter,
       browse(input = {}) {
         return tools.get('context_staging_browse').execute(input, { agent, signal })
       },
@@ -203,6 +227,97 @@ test('restores a missing fixed history entry after compactions and reopen', asyn
   reopened.admit(afterReopen)
   assert.deepEqual((await mount(reopened.session).enter()).messages, [])
   assert.equal(ranges.length, before, 'fixed entry discovery must not read host history')
+})
+
+test('two requested ranges share one native request allowance and both have a continuation', async t => {
+  const { mount } = await fixture(t, { multiple: true })
+  const owner = mount(undefined, { finalAnswerBatch: true })
+  const id = await owner.publish()
+  assert(id)
+  const price = content => JSON.stringify(content).length
+  owner.meter.measure = () => ({ totalTokens: 2048 + owner.session.messages.reduce((sum, message) => sum + price(message.content), 0) })
+  owner.session.requestContext = () => ({ provider: 'fixture', model: 'fixture', contextWindow: 4_872 })
+  const selection = { block: 1, maxBytes: 8192 }
+  const outputs = await owner.readBatch([1, 2].map(part => ({ args: { id, part, selection } })))
+  assert(outputs.reduce((sum, content) => sum + price(content), 0) <= 1800)
+  for (const [index, output] of outputs.entries()) {
+    const page = JSON.parse(output[0].text)
+    assert.equal(page.origin?.part, index + 1, output[0].text)
+    assert(page.pieces[0].text.length > 0)
+    assert.equal(page.unread.next.selection.block, 1)
+  }
+})
+
+test('a narrow explicit range and a smaller whole result both fit in either order', async t => {
+  const { mount } = await fixture(t, { multiple: true })
+  const baseline = mount(undefined, { finalAnswerBatch: true })
+  const id = await baseline.publish()
+  assert(id)
+  for (const order of [[1, 2], [2, 1]]) {
+    const owner = mount(baseline.session)
+    owner.session.requestContext = () => ({ provider: 'fixture', model: 'fixture', contextWindow: 4_872 })
+    owner.meter.measure = () => ({
+      totalTokens: 2048 + owner.session.messages.reduce((sum, message) => sum + JSON.stringify(message.content).length, 0),
+    })
+    const outputs = await owner.readBatch(order.map(part => ({ args: { id, part, ...(part === 2 ? {
+      selection: { block: 1, startLine: 1, endLine: 1, endColumn: 13, maxBytes: 100 },
+    } : {}) } })))
+    assert.deepEqual(outputs[order.indexOf(1)], displayed)
+    const narrow = JSON.parse(outputs[order.indexOf(2)][0].text)
+    assert.equal(narrow.pieces[0].text, 'second resul')
+    assert.equal(narrow.unread.next, null)
+  }
+})
+
+test('a bounded short interval leaves room for a larger explicit range in either order', async t => {
+  const { mount } = await fixture(t, { multiple: true })
+  const baseline = mount(undefined, { finalAnswerBatch: true })
+  const id = await baseline.publish()
+  assert(id)
+  const narrow = { block: 1, startLine: 1, endLine: 1, startColumn: 1, endColumn: 13, maxBytes: 100 }
+  const long = { block: 1, startLine: 2, endLine: 2 }
+  for (const order of [[1, 2], [2, 1]]) {
+    const owner = mount(baseline.session)
+    owner.session.requestContext = () => ({ provider: 'fixture', model: 'fixture', contextWindow: 5_432 })
+    owner.meter.measure = () => ({
+      totalTokens: 2048 + owner.session.messages.reduce((sum, message) => sum + JSON.stringify(message.content).length, 0),
+    })
+    const outputs = await owner.readBatch(order.map(part => ({ args: { id, part, selection: part === 1 ? long : narrow } })))
+    const expected = [displayed[0].text.slice('first block\r\n'.length), 'second resul']
+    for (const [index, output] of outputs.entries()) {
+      const page = JSON.parse(output[0].text)
+      assert.equal(page.pieces[0].text, expected[order[index] - 1])
+      assert.equal(page.unread.next, null)
+    }
+  }
+})
+
+test('queued prompts, deferred context and unknown siblings leave only a compact read notice', async t => {
+  const { mount } = await fixture(t)
+  const baseline = mount()
+  const id = await baseline.publish()
+  assert(id)
+  const read = { args: { id, part: 1, selection: { block: 1 } } }
+  const sibling = { name: 'other_tool', args: {}, content: [{ type: 'text', text: 'settled' }] }
+  const prompt = { role: 'user', content: [{ type: 'text', text: 'pending prompt '.repeat(110) }] }
+  const setup = () => {
+    const owner = mount(baseline.session)
+    owner.meter.measure = () => ({
+      totalTokens: 2048 + owner.session.messages.reduce((sum, message) => sum + JSON.stringify(message.content).length, 0),
+    })
+    owner.session.requestContext = () => ({ provider: 'fixture', model: 'fixture', contextWindow: 4800 })
+    return owner
+  }
+  const [, withRoom] = await setup().readBatch([sibling, read])
+  assert.equal(JSON.parse(withRoom[0].text).pieces[0].text, displayed[0].text)
+  for (const [index, calls, queued] of [
+    [0, [read, sibling], []],
+    [1, [{ ...sibling, prompts: [prompt] }, read], []],
+    [1, [sibling, read], [prompt]],
+  ]) {
+    const outputs = await setup().readBatch(calls, queued)
+    assert.equal(JSON.parse(outputs[index][0].text).status, 'insufficient_capacity')
+  }
 })
 
 test('does not advertise a pending submission or another session’s evidence', async t => {

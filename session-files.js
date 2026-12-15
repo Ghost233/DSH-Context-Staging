@@ -14,9 +14,12 @@ const historyEntryText = 'Session history is available. Use context_staging_brow
 const isHistoryEntry = message => message?.role === 'user' && message.source?.kind === 'context-staging' &&
   message.source.entry === 'history' && message.content?.some(block => block.type === 'text' && block.text === historyEntryText)
 const maxPageBytes = 8192
+const readToolName = 'context_staging_read'
 const selectionFields = ['block', 'startLine', 'endLine', 'startColumn', 'endColumn', 'maxBytes']
 const asText = text => [{ type: 'text', text }]
 const pageOutput = page => asText(JSON.stringify(page))
+const capacityNotice = () => pageOutput({ status: 'insufficient_capacity', delivery: 'none',
+  hint: 'Retry separately when the context has room, or narrow the request.' })
 
 function validateSelection(selection = {}) {
   if (!selection || typeof selection !== 'object' || Array.isArray(selection) ||
@@ -73,14 +76,113 @@ function pageEnd(text, start, end, maxBytes) {
   return offset
 }
 
-function readAllowance(session, tokenMeter) {
-  const route = session.requestContext?.()
-  const header = session.requestHeader?.()
-  const reserved = header?.config?.maxTokens
-  if (!isPart(route?.contextWindow) || !isPart(reserved) ||
-      route.provider !== header.config.provider || route.model !== header.config.model) return
-  const used = tokenMeter.measure?.(session)?.totalTokens
-  if (isObservation(used)) return route.contextWindow - reserved - used
+function requestedRange(args) {
+  return args?.cursor !== undefined || args?.selection?.block !== undefined
+}
+
+function boundedInterval(args) {
+  if (typeof args?.id !== 'string' || !isPart(args.part) || args.cursor !== undefined ||
+      [args.source, args.version, args.observation].some(value => value !== undefined)) return
+  const selection = validateSelection(args.selection)
+  const { block, startLine, endLine, startColumn = 1, endColumn, maxBytes = maxPageBytes } = selection
+  if (block === undefined || startLine === undefined || startLine !== endLine || endColumn === undefined) return
+  const columns = endColumn - startColumn
+  // A full interval is known to fit the page byte limit even with four-byte code points.
+  if (columns < 0 || columns * 4 > maxBytes) return
+  return { id: args.id, part: args.part, selection, columns,
+    start: { line: startLine, column: startColumn }, end: { line: endLine, column: endColumn } }
+}
+
+function readBatch({ turn, step, message }) {
+  if (!message.content.some(call => call.type === 'tool-call' && call.name === readToolName)) return
+  const pending = new Map()
+  for (const call of message.content) {
+    if (call.type !== 'tool-call') continue
+    const sibling = { read: call.name === readToolName, weight: 1 }
+    if (sibling.read) {
+      try {
+        const args = JSON.parse(call.arguments)
+        sibling.weight = requestedRange(args) ? 2 : 1
+        sibling.interval = boundedInterval(args)
+      } catch { /* Invalid arguments cannot supply a reliable interval. */ }
+    }
+    pending.set(call.id, sibling)
+  }
+  return { turn, step, pending, deferredTokens: 0 }
+}
+
+function toolMessage(callId, content) {
+  return { role: 'tool', content, source: { callId }, isError: false }
+}
+
+function promptTokens(tokenMeter, prompt) {
+  // Attachments can require adapter-specific pricing once admitted to the surface.
+  if (!prompt.content.every(block => block.type === 'text')) return NaN
+  const tokens = tokenMeter.estimateMessage(prompt)
+  return isObservation(tokens) ? tokens : NaN
+}
+
+function readAllowance(exec, batch, tokenMeter, explicit, knownLocator) {
+  const { agent, callId, parent } = exec
+  const { session } = agent
+  // A PTC program can aggregate or duplicate inner return values arbitrarily.
+  if (parent || (callId !== undefined && !batch?.pending.get(callId)?.read)) return
+  try {
+    const route = session.requestContext?.()
+    const header = session.requestHeader?.()
+    const selected = agent.model?.current?.()
+    const reserved = header?.config?.maxTokens
+    if (!isPart(route?.contextWindow) || !isPart(reserved) ||
+        route.provider !== header.config.provider || route.model !== header.config.model ||
+        (selected && (selected.provider !== route.provider || selected.model !== route.model))) return
+    // Give explicitly selected ranges more of the remaining space. Unused space
+    // stays available to later reads once the host settles the current result.
+    const weight = explicit ? 2 : 1
+    let reservedForPeers = 0, totalWeight = weight
+    const bounded = []
+    for (const [id, sibling] of batch?.pending ?? []) {
+      if (id === callId) continue
+      // The host commits native serial results before starting the next call.
+      // Until a foreign result settles, its model-visible size has no safe bound here.
+      if (!sibling.read) return
+      const notice = tokenMeter.estimateMessage(toolMessage(id, capacityNotice()))
+      if (!isObservation(notice)) return
+      reservedForPeers += notice
+      totalWeight += sibling.weight
+      const interval = sibling.interval
+      const origin = interval && knownLocator?.(interval)
+      if (origin) {
+        // Price the actual response shape with worst-case JSON escaping per code point.
+        const page = displayOutput(origin, interval.selection, {
+          block: interval.selection.block, start: interval.start, end: interval.end, text: '\0'.repeat(interval.columns),
+        }, null)
+        const estimate = tokenMeter.estimateMessage(toolMessage(id, page))
+        if (isObservation(estimate)) bounded.push({ weight: sibling.weight, extra: Math.max(0, estimate - notice) })
+      }
+    }
+    const used = tokenMeter.measure?.(session, header)?.totalTokens
+    const deferred = batch?.deferredTokens ?? 0
+    if (!isObservation(used) || !isObservation(deferred)) return
+    let queued = 0
+    for (const prompt of agent.inbox?.nextStep ?? []) queued += promptTokens(tokenMeter, prompt)
+    if (!isObservation(queued)) return
+    const notice = tokenMeter.estimateMessage(toolMessage(callId ?? readToolName, capacityNotice()))
+    if (!isObservation(notice)) return
+    let remaining = route.contextWindow - reserved - used - deferred - queued - reservedForPeers - notice
+    if (remaining <= 0) return remaining + notice
+    // If a short interval costs less than its share, reserve only what it can use.
+    for (const peer of bounded.sort((a, b) => a.extra / a.weight - b.extra / b.weight)) {
+      if (peer.extra / peer.weight > remaining / totalWeight) break
+      remaining -= peer.extra
+      totalWeight -= peer.weight
+    }
+    return notice + Math.floor(remaining * (weight / totalWeight))
+  } catch { /* Missing reliable measurements leave only the capacity notice. */ }
+}
+
+function displayOutput(selected, selection, piece, next) {
+  return pageOutput({ origin: { ...selected, sourceCoordinates: 'unknown' }, requested: selection, pieces: [piece],
+    unread: { next }, sourceCoverage: 'unknown', delivery: 'prepared' })
 }
 
 function displayPage(sessionKey, selected, content, selection, cursor, fits) {
@@ -101,17 +203,15 @@ function displayPage(sessionKey, selected, content, selection, cursor, fits) {
     throw new Error('Display continuation does not match this observation and range')
   }
   const begin = offset ?? start
-  const origin = { ...selected, sourceCoordinates: 'unknown' }
   const fromPosition = displayPosition(text, lines, begin)
   let bytes = selection.maxBytes ?? maxPageBytes
   while (bytes > 0) {
     const stop = pageEnd(text, begin, end, bytes)
     if (stop === begin && begin < end) break
     const next = stop < end ? checkpoint(block, stop) : block < last ? checkpoint(block + 1, 0) : null
-    const reply = pageOutput({ origin, requested: selection,
-      pieces: [{ block, start: fromPosition, end: displayPosition(text, lines, stop), text: text.slice(begin, stop) }],
-      unread: { next: next && { id: selected.id, part: selected.part, selection, cursor: next } },
-      sourceCoverage: 'unknown', delivery: 'prepared' })
+    const reply = displayOutput(selected, selection, {
+      block, start: fromPosition, end: displayPosition(text, lines, stop), text: text.slice(begin, stop),
+    }, next && { id: selected.id, part: selected.part, selection, cursor: next })
     if (fits(reply)) return reply
     bytes = Math.floor(bytes / 2)
   }
@@ -572,6 +672,14 @@ export function applyFiles(ctx, config, helpers) {
   }
   ctx.effect(() => () => { active = false })
   ctx.on('session/disposed', session => states.delete(session))
+  ctx.on('tools/result', (exec, result) => {
+    if (exec.parent || !result.additionalContexts?.length) return
+    const batch = states.get(exec.agent?.session)?.readBatch
+    if (!batch?.pending.has(exec.callId)) return
+    try {
+      for (const prompt of result.additionalContexts) batch.deferredTokens += promptTokens(ctx.tokenMeter, prompt)
+    } catch { batch.deferredTokens = NaN }
+  })
   ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
     const decision = await next()
     if (decision.kind !== 'enter') return decision
@@ -598,6 +706,12 @@ export function applyFiles(ctx, config, helpers) {
   ctx.on('session/event', (session, event) => {
     if (!active) return
     const state = stateFor(session)
+    if (event.type === 'assistant/message' && event.surfaceOp === 'append') state.readBatch = readBatch(event.data)
+    const batch = state.readBatch
+    if (batch && batch.turn === event.data.turn && batch.step === event.data.step) {
+      if (event.type === 'tool/result' && event.surfaceOp === 'append') batch.pending.delete(event.data.message.source.callId)
+      if (event.type === 'step/end') state.readBatch = undefined
+    }
     if (event.type === 'user/message' && event.surfaceOp === 'append') {
       if (isHistoryEntry(event.data)) {
         state.entryGeneration = session.surface.contentGeneration
@@ -747,7 +861,7 @@ export function applyFiles(ctx, config, helpers) {
     },
   })
   ctx.tools.register({
-    name: 'context_staging_read',
+    name: readToolName,
     description: 'Recover a historical display by card ID and part, exact source, display digest, or observation. Replay unread.next to continue a page. Page text is in pieces[].text.',
     parameters: { type: 'object', additionalProperties: false, properties: {
       id: { type: 'string' }, part: { type: 'integer', minimum: 1 }, source: { type: 'string' },
@@ -774,6 +888,16 @@ export function applyFiles(ctx, config, helpers) {
         if ((version !== undefined && (typeof version !== 'string' || !digestPattern.test(version))) ||
           (source !== undefined && (typeof source !== 'string' || !source)) ||
           (observation !== undefined && !isObservation(observation))) throw new Error('Invalid historical selector')
+        const callId = exec.callId ?? readToolName
+        const explicit = requestedRange({ selection: range, cursor })
+        const allowanceNow = knownLocator => readAllowance(exec, states.get(session)?.readBatch, ctx.tokenMeter, explicit, knownLocator)
+        const fits = (content, allowance) => allowance > 0 && ctx.tokenMeter.estimateMessage(toolMessage(callId, content)) <= allowance
+        const locatorOutput = value => {
+          const allowance = allowanceNow()
+          if (!(allowance > 0)) return capacityNotice()
+          const output = pageOutput(value)
+          return fits(output, allowance) ? output : capacityNotice()
+        }
         let candidates, results
         if (id !== undefined) {
           if (source !== undefined || version !== undefined || observation !== undefined) throw new Error('Use a card ID or a historical selector')
@@ -787,16 +911,25 @@ export function applyFiles(ctx, config, helpers) {
           if (source === undefined && version === undefined && observation === undefined) throw new Error('A card ID or historical selector is required')
           const { routes, pending } = await findRoutes(session, { source, version, observation, part })
           candidates = routes
-          if (!routes.length && pending.length) return [{ type: 'text', text: JSON.stringify({ pending }) }]
+          if (!routes.length && pending.length) return locatorOutput({ pending })
           if (!candidates.length) throw new Error('Historical observation not found in this session')
         }
-        if (candidates.length > 1) return [{ type: 'text', text: JSON.stringify({ candidates }) }]
+        if (candidates.length > 1) return locatorOutput({ candidates })
         const selected = candidates[0]
         results ??= load(session, selected.id)
         const result = results.find(result => result.part === selected.part)
         if (!result || result.seq !== selected.observation || result.digest !== selected.version || result.source !== selected.source) {
           throw new Error('Historical evidence is missing or unavailable')
         }
+        const knownLocator = ({ id, part }) => {
+          // Only use metadata already loaded for this authorized read.
+          if (id !== selected.id) return
+          const peer = results.find(item => item.part === part)
+          if (peer) return locator(id, peer)
+        }
+        const revision = session.seq
+        const initialAllowance = allowanceNow(knownLocator)
+        if (!(initialAllowance > 0)) return capacityNotice()
         const original = await readPoint(session, result.seq)
         const message = result.messageDigest
           ? [original?.projected, original?.raw].find(value => messageDigest(value) === result.messageDigest)
@@ -812,13 +945,10 @@ export function applyFiles(ctx, config, helpers) {
         }
         if (!Array.isArray(content) || hash(JSON.stringify(content)) !== result.digest) throw new Error('Historical evidence is missing or unavailable')
         exec.signal?.throwIfAborted()
-        const allowance = readAllowance(session, ctx.tokenMeter)
-        const fits = content => allowance > 0 && ctx.tokenMeter.estimateMessage({ role: 'tool', content,
-          source: { callId: exec.callId ?? 'context_staging_read' }, isError: false }) <= allowance
-        if (selection === undefined && content.reduce((total, block) => total + Buffer.byteLength(block.text), 0) <= maxPageBytes && fits(content)) return content
-        const page = displayPage(keyFor(session), selected, content, range, cursor, fits)
-        if (!page) return pageOutput({ status: 'insufficient_capacity', delivery: 'none',
-          hint: 'The current host allowance or page size cannot fit the next display fragment. Retry when capacity is available or increase maxBytes.' })
+        const allowance = session.seq === revision ? initialAllowance : allowanceNow(knownLocator)
+        if (selection === undefined && content.reduce((total, block) => total + Buffer.byteLength(block.text), 0) <= maxPageBytes && fits(content, allowance)) return content
+        const page = displayPage(keyFor(session), selected, content, range, cursor, output => fits(output, allowance))
+        if (!page) return capacityNotice()
         const path = copyPath(session, result.digest)
         if (!cachedReadback(path, result.digest)) {
           try { save(path, content, { mode: 0o400 }) } catch (error) {

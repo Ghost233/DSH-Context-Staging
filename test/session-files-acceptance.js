@@ -37,12 +37,15 @@ const env = {
 }
 
 let run
+const processMeasurements = []
 const server = createServer(async (request, response) => {
   try {
     assert.equal(request.url, '/v1/chat/completions')
     const chunks = []
     for await (const chunk of request) chunks.push(chunk)
-    const body = JSON.parse(Buffer.concat(chunks))
+    const wire = Buffer.concat(chunks)
+    const body = JSON.parse(wire)
+    run.requestBytes.push(wire.length)
     run.requests.push(body)
     const summary = JSON.stringify(body.messages.at(-1)?.content).includes('Output only the checkpoint text')
     if (!summary && run.overflow) {
@@ -72,13 +75,16 @@ server.listen(0, '127.0.0.1')
 await once(server, 'listening')
 
 async function command(label, args, { fault, expectedSignal } = {}) {
-  const child = spawn(node, [cli, ...args], { cwd, env: { ...env, ...(fault ? { STAGING_TEST_CRASH: fault } : {}) }, stdio: ['ignore', 'pipe', 'pipe'], timeout: 45000 })
+  const timed = process.platform === 'darwin' && process.argv.includes('--shared-read-window')
+  const child = spawn(timed ? '/usr/bin/time' : node, timed ? ['-l', node, cli, ...args] : [cli, ...args], { cwd, env: { ...env, ...(fault ? { STAGING_TEST_CRASH: fault } : {}) }, stdio: ['ignore', 'pipe', 'pipe'], timeout: 45000 })
   let stdout = '', stderr = ''
   child.stdout.setEncoding('utf8').on('data', text => { stdout += text })
   child.stderr.setEncoding('utf8').on('data', text => { stderr += text })
   const [code, signal] = await once(child, 'close')
   await writeFile(join(root, `${label}.out`), stdout)
   await writeFile(join(root, `${label}.err`), stderr)
+  const rss = stderr.match(/(\d+)\s+maximum resident set size/)
+  if (rss) processMeasurements.push({ label, peakRssBytes: Number(rss[1]) })
   await writeFile(join(root, `${label}.process.json`), JSON.stringify({ pid: child.pid, code, signal }))
   if (expectedSignal) assert.equal(signal, expectedSignal, stderr || stdout)
   else assert.equal(code, 0, stderr || stdout)
@@ -87,7 +93,7 @@ async function command(label, args, { fault, expectedSignal } = {}) {
 }
 
 async function session(label, dir, plan, sessionId, config = {}, spill = false, fault, compaction) {
-  const { bounded = false, ...pluginConfig } = config
+  const { bounded = false, modelWindow = 65536, ...pluginConfig } = config
   const patch = join(root, `${label}.json`)
   const disabled = ['settings', 'llm-deepseek', 'llm-deepseek-account', 'session-title-llm', 'deepseek-auth',
     'web-search-deepseek', 'web-deepseek-api', 'llm-retry', 'tool-registry-ptc']
@@ -98,7 +104,7 @@ async function session(label, dir, plan, sessionId, config = {}, spill = false, 
     { id: 'agent-default-model', config: { provider: 'gmd', model: 'fixture' } },
     { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions',
       baseURL: `http://127.0.0.1:${server.address().port}/v1`, headers: { Authorization: 'Bearer loopback-fixture' },
-      models: [{ id: 'fixture', contextWindow: 65536, maxTokens: 2048 }] } } } },
+      models: [{ id: 'fixture', contextWindow: modelWindow, maxTokens: 2048 }] } } } },
     ...(spill ? [
       { insert: [{ id: 'staging-fixture', name: join(import.meta.dirname, 'fixture.js'), config: { nativeHandoff: compaction === 'pressure' } }] },
       { id: 'spill-policy', config: { maxInlineTokens: 500 } },
@@ -109,19 +115,20 @@ async function session(label, dir, plan, sessionId, config = {}, spill = false, 
     { id: 'context-staging', config: { storageMode: 'files', evidenceDir: dir, snapshotPath: legacy,
       enabled: true, autoStage: true, finalAnswerTools: ['read'], ...pluginConfig } },
   ]))
-  run = { label, plan, requests: [], step: 0, summaries: 0, overflow: compaction === 'overflow' }
+  run = { label, plan, requests: [], requestBytes: [], step: 0, summaries: 0, overflow: compaction === 'overflow' }
   let stdout
   try {
     stdout = await command(label, ['--profile', 'headless', '--patch', patch, '--json',
       ...(sessionId ? ['--session-id', sessionId] : []), `User instruction ${label}.`], fault ? { fault, expectedSignal: 'SIGKILL' } : {})
   } finally {
     await writeFile(join(root, `${label}.requests.json`), JSON.stringify(run.requests, null, 2))
+    await writeFile(join(root, `${label}.wire-bytes.json`), JSON.stringify(run.requestBytes))
   }
   assert.equal(run.step, plan.length)
   const identity = JSON.parse(stdout.split('\n').find(line => line.startsWith('{"type":"session"')) ?? '{}').sessionId
   assert(identity, 'Host did not publish a session ID')
   if (sessionId) assert.equal(identity, sessionId)
-  return { id: identity, requests: run.requests, summaries: run.summaries }
+  return { id: identity, requests: run.requests, requestBytes: run.requestBytes, summaries: run.summaries }
 }
 
 const toolOutput = (request, label) => request.messages.find(message => message.role === 'tool' && message.tool_call_id === label)?.content
@@ -212,6 +219,79 @@ async function checkBoundedReads() {
   assert.match(foreignPage, /not found|session/i)
   assert.doesNotMatch(foreignPage, /中🌱é/)
   return { root, sessionId: captured.id, pages: pageCount, blockSha256: output.map(sha256), observation: card.results[0].seq }
+}
+
+async function checkSharedReadWindow() {
+  const tool = 'staging_bounded_fixture'
+  const escaped = ['\0', '\t', '\\', '"', '🌱'].join('') + 'B'.repeat(15)
+  const blocks = ['A'.repeat(16000), escaped + 'B'.repeat(15980)]
+  await writeFile(boundedFixture, [
+    "export const inject = ['tools']",
+    "export function apply(ctx) { ctx.tools.register({",
+    `name: '${tool}', description: 'Return historical display blocks.',`,
+    "parameters: { type: 'object', properties: {} },",
+    "output: { schema: { type: 'array', items: { type: 'object', properties: { type: { type: 'string' }, text: { type: 'string' } } } }, render: (_args, blocks) => blocks },",
+    `execute() { return ${JSON.stringify(blocks.map(text => ({ type: 'text', text })))} },`,
+    "}) }",
+  ].join('\n'))
+  const makeRead = selection => ({ name: 'context_staging_read', args: { part: 1, ...(selection ? { selection } : {}) } })
+  const page = (request, id) => JSON.parse(toolOutput(request, id))
+  const large = block => makeRead({ block })
+  const small = makeRead({ block: 2, startLine: 1, endLine: 1, startColumn: 1, endColumn: 21 })
+  const runs = []
+  const failures = []
+  async function check(label, fn) {
+    try { await fn() } catch (error) { failures.push({ label, error: String(error) }) }
+  }
+  async function exercise(label, calls, modelWindow = 12000, retain = false) {
+    const localDir = join(home, `${label}-evidence`)
+    const fresh = await session(`${label}-origin`, localDir, [{ name: tool, args: {} }, conclusion], undefined,
+      { bounded: true, finalAnswerTools: [tool] })
+    const file = (await readdir(localDir)).find(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name))
+    const localCard = JSON.parse(await readFile(join(localDir, file), 'utf8'))
+    const mapped = calls.map(call => call.name === 'context_staging_read' ? { ...call, args: { ...call.args, id: localCard.id } } : call)
+    if (retain) await session(`${label}-retained`, localDir, [mapped[0], 'Retained.'], fresh.id, { bounded: true, enabled: false, modelWindow: 65536 })
+    const result = await session(label, localDir, [mapped, 'Checked.'], fresh.id, { bounded: true, enabled: false, modelWindow })
+    runs.push({ label, peakWireBytes: Math.max(...result.requestBytes) })
+    return result.requests[1]
+  }
+  let baselineBytes
+  for (const [label, order] of [['shared-forward', [1, 2]], ['shared-reverse', [2, 1]]]) {
+    await check(label, async () => {
+      const request = await exercise(label, order.map(large))
+      for (const [index, block] of order.entries()) {
+        const result = page(request, `${label}-0${index ? `-${index}` : ''}`)
+        const text = result.pieces?.[0]?.text
+        assert(text && blocks[block - 1].startsWith(text), `${label}: each large range must deliver an exact prefix`)
+        assert(result.unread?.next, `${label}: each large range must have a continuation`)
+        if (label === 'shared-forward' && index === 0) baselineBytes = Buffer.byteLength(text)
+      }
+    })
+  }
+  for (const [label, calls, smallIndex] of [['shared-small-last', [makeRead(), small], 1], ['shared-small-first', [small, makeRead()], 0]]) {
+    await check(label, async () => {
+      const request = await exercise(label, calls)
+      const result = page(request, `${label}-0${smallIndex ? `-${smallIndex}` : ''}`)
+      assert.equal(result.pieces?.[0]?.text, escaped, `${label}: explicit small range takes precedence`)
+      const broad = page(request, `${label}-0${smallIndex ? '' : '-1'}`)
+      assert(broad.pieces?.[0]?.text.length > 0, `${label}: the broader request still receives evidence`)
+    })
+  }
+  await check('mixed and window', async () => {
+  const mixedBefore = await exercise('shared-other-before', [{ name: tool, args: {} }, large(1)])
+  const afterOther = page(mixedBefore, 'shared-other-before-0-1')
+  assert.equal(afterOther.status, 'insufficient_capacity', 'A committed large tool result consumes the available window')
+  const mixedAfter = await exercise('shared-other-after', [large(1), { name: tool, args: {} }])
+  const beforeOther = page(mixedAfter, 'shared-other-after-0')
+  assert.equal(beforeOther.status, 'insufficient_capacity', 'An unknown later tool result must produce a compact hint')
+  const high = await exercise('shared-window-high', [large(1), large(2)], 65536)
+  assert(Buffer.byteLength(page(high, 'shared-window-high-0').pieces[0].text) > baselineBytes, 'A larger window permits a larger fragment')
+  const retained = await exercise('shared-retained', [large(1), large(2)], 12000, true)
+  const retainedFirst = page(retained, 'shared-retained-0')
+  assert(retainedFirst.status === 'insufficient_capacity' || Buffer.byteLength(retainedFirst.pieces[0].text) < baselineBytes, 'Retained readback consumes the available window')
+  })
+  console.log(JSON.stringify({ sharedReadWindow: runs, processMeasurements, failures, measurement: 'HTTP request body bytes; CLI peak RSS from /usr/bin/time -l; token usage not measured', root }))
+  assert.deepEqual(failures, [], 'Shared read window acceptance failures')
 }
 
 async function checkSessionFiles() {
@@ -492,7 +572,7 @@ async function checkSessionFiles() {
 }
 
 try {
-  const isolatedBundle = process.argv.includes('--bounded') ? bundle : await crashBundle({
+  const isolatedBundle = process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') ? bundle : await crashBundle({
     'before-save': 'save(cardPath(session, id),',
     'before-arm': 'save(submissionPath(session, routes[0].id, attempt),',
     'before-replace': 'const appended = session.append(',
@@ -502,7 +582,8 @@ try {
   assert.equal(await realpath(join(home, 'profiles/headless/node_modules/dsh-context-staging')), await realpath(isolatedBundle))
   if (isolatedBundle === bundle) {
     assert.equal(env.NODE_PATH, undefined)
-    console.log(JSON.stringify(await checkBoundedReads()))
+    if (process.argv.includes('--shared-read-window')) await checkSharedReadWindow()
+    else console.log(JSON.stringify(await checkBoundedReads()))
   } else await checkSessionFiles()
 } finally {
   server.closeAllConnections()
