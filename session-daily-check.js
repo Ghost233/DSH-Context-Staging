@@ -1,3 +1,5 @@
+export const localCheckDay = date => [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-')
+
 export function scheduleDailyCheck({ check, onError = () => {}, now = () => new Date(), schedule = setTimeout, cancel = clearTimeout }) {
   const controller = new AbortController()
   let timer
@@ -5,7 +7,7 @@ export function scheduleDailyCheck({ check, onError = () => {}, now = () => new 
   const tick = () => {
     if (controller.signal.aborted) return
     const sampled = now()
-    const day = [sampled.getFullYear(), String(sampled.getMonth() + 1).padStart(2, '0'), String(sampled.getDate()).padStart(2, '0')].join('-')
+    const day = localCheckDay(sampled)
     const next = new Date(sampled.getFullYear(), sampled.getMonth(), sampled.getDate() + 1)
     timer = schedule(tick, next.getTime() - sampled.getTime())
     timer?.unref?.()
