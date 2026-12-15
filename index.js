@@ -906,6 +906,7 @@ function resolveBackfillConfig(config) {
 function observeAnswer(turn, event, config, finalAnswerTools, ctx) {
   if (!turn || turn.ended || turn.ineligible || !finalAnswerTools.size ||
     (config.finalAnswerKeepFirst && turn.id === 1)) return
+  const files = config.storageMode === 'files'
   const { type, data, surfaceOp } = event
   const reject = reason => {
     turn.ineligible = true
@@ -915,16 +916,25 @@ function observeAnswer(turn, event, config, finalAnswerTools, ctx) {
   if (type === 'compaction/start' || (type === 'agent/inbox/spliced' && turn.calls)) return reject('interrupted or native compaction')
   if (type === 'tool/ptc-dispatch' && turn.calls) {
     const call = turn.calls.get(data.parentCallId)
+    if (files) {
+      const root = turn.calls.get(data.rootCallId)
+      if (!root?.ptc) return
+      if (root !== call || root.dispatch || data.isError !== false || data.error || !finalAnswerTools.has(data.name)) root.unverified = true
+      else root.dispatch = { name: data.name, subCallId: data.subCallId }
+      return
+    }
     if (!call?.ptc || call.dispatch || data.isError || !finalAnswerTools.has(data.name) ||
       data.content?.length !== 1 || !isText(data.content[0])) return reject('unverified PTC dispatch')
     call.dispatch = data
     return
   }
   if (!surfaceOp) return
+  // A host replacement can shadow one result without invalidating its siblings.
+  if (files && surfaceOp.op === 'replace') return
   if (!turn.calls && type !== 'assistant/message') return
   const { message, interrupted, step } = data
   if (surfaceOp !== 'append' || interrupted || data.error || message?.isError || data.turn !== turn.id || turn.reply) return reject('interrupted, failed or unowned event')
-  turn.observed ??= []
+  if (!files) turn.observed ??= []
   if (type === 'assistant/message') {
     if (message?.role !== 'assistant' || turn.calls?.size) return reject('assistant message or call ownership cannot be verified')
     const blocks = message.content.filter(block => block.type !== 'reasoning')
@@ -938,24 +948,37 @@ function observeAnswer(turn, event, config, finalAnswerTools, ctx) {
         (!config.finalAnswerBatch && (turn.calls || calls.length !== 1))) return reject('unsupported assistant content or call group')
       turn.calls = new Map()
       for (const block of calls) {
-        const ptc = config.storageMode !== 'files' && config.finalAnswerBatch && block.name === 'run_code'
+        const ptc = config.finalAnswerBatch && block.name === 'run_code'
         if (typeof block.id !== 'string' || turn.calls.has(block.id) ||
-          (!ptc && !finalAnswerTools.has(block.name))) return reject('unsupported or duplicate call')
-        turn.calls.set(block.id, { name: block.name, step, ptc,
-          readArguments: config.storageMode === 'files' && block.name === 'read' ? block.arguments : undefined })
+          (!files && !ptc && !finalAnswerTools.has(block.name))) return reject('unsupported or duplicate call')
+        turn.calls.set(block.id, { name: block.name, step, ptc, ...(files ? { owner: event } : {}),
+          readArguments: files && block.name === 'read' ? block.arguments : undefined })
       }
     }
   } else if (type === 'tool/result') {
     const id = message.source?.callId
     const call = turn.calls.get(id)
-    if (!call || step !== call.step || message.role !== 'tool' || !message.content.length || !message.content.every(isText)) return reject('result ownership or content cannot be verified')
+    if (!call || step !== call.step || message.role !== 'tool') return reject('result ownership cannot be verified')
+    if (files) {
+      turn.calls.delete(id)
+      const bound = call.ptcDisplay && call.ptcDisplay === digest(JSON.stringify(message.content))
+      const name = call.ptc && (call.unverified || !bound) ? undefined : call.dispatch?.name ?? call.name
+      if (!finalAnswerTools.has(name) || !message.content.length || !message.content.every(isText)) {
+        ctx.logger?.debug?.('Context staging kept an unverified or ineligible tool result')
+        return
+      }
+      turn.sources ??= []
+      turn.sources.push({ event, name, owner: call.owner, readArguments: call.readArguments, displayDigest: messageDigest(message) })
+      return
+    }
+    if (!message.content.length || !message.content.every(isText)) return reject('result content cannot be verified')
     if (call.ptc && (!call.dispatch || message.content.length !== 1 ||
       message.content[0].text !== call.dispatch.content[0].text + '\n')) return reject('PTC result does not match dispatch')
     turn.calls.delete(id)
     turn.sources ??= []
     turn.sources.push({ event, name: call.dispatch?.name ?? call.name, readArguments: call.readArguments })
   } else return reject('unexpected surface event')
-  turn.observed.push({ event, displayDigest: messageDigest(message) })
+  if (!files) turn.observed.push({ event, displayDigest: messageDigest(message) })
 }
 
 

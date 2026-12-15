@@ -14,6 +14,8 @@ const historyEntryText = 'Session history is available. Use context_staging_brow
 const isHistoryEntry = message => message?.role === 'user' && message.source?.kind === 'context-staging' &&
   message.source.entry === 'history' && message.content?.some(block => block.type === 'text' && block.text === historyEntryText)
 const maxPageBytes = 8192
+const ptcTruncation = 'Program completed. Output was truncated; read current state for missing information without repeating completed actions.'
+const spillGap = '\n\n[...]\n\n'
 const readToolName = 'context_staging_read'
 const browseToolName = 'context_staging_browse'
 const selectionFields = ['block', 'startLine', 'endLine', 'startColumn', 'endColumn', 'maxBytes']
@@ -21,6 +23,15 @@ const asText = text => [{ type: 'text', text }]
 const pageOutput = page => asText(JSON.stringify(page))
 const capacityNotice = () => pageOutput({ status: 'insufficient_capacity', delivery: 'none',
   hint: 'Retry separately when the context has room, or narrow the request.' })
+
+function ptcDisplayMatches(original, blocks) {
+  if (JSON.stringify(original) === JSON.stringify(blocks)) return true
+  if (blocks.length !== 1 || blocks[0].type !== 'text') return false
+  const text = original.map(block => block.text).join('')
+  const [preview, head, tail, omitted] = blocks[0].text.match(/^([\s\S]*?)\n\n\[\.\.\.\]\n\n([\s\S]*?)\n\n\(Omitted (\d+) bytes\. Full formatted result stored at: [^\r\n]+\)$/) ?? []
+  return Boolean(preview && text.startsWith(head) && text.endsWith(tail) &&
+    Buffer.byteLength(text) - Buffer.byteLength(head) - Buffer.byteLength(tail) === Number(omitted))
+}
 
 function validateSelection(selection = {}) {
   if (!selection || typeof selection !== 'object' || Array.isArray(selection) ||
@@ -703,7 +714,9 @@ export function applyFiles(ctx, config, helpers) {
     return { routes, pending: unconfirmed ? [] : pending }
   }
   function replacementFor(message, event, name, id, part, total, source) {
-    const keep = extractDisplay(event.seq, message.content, retainByTool.get(name) ?? [])
+    const ranges = retainByTool.get(name)
+    if (!ranges) return
+    const keep = extractDisplay(event.seq, message.content, ranges)
     if (!keep) return
     const text = shortenedOutput(message.content, keep, id, part, total) + `\n[Source ${JSON.stringify(source)}, observation ${event.seq}]`
     return { ...message, content: [{ type: 'text', text }] }
@@ -823,7 +836,38 @@ export function applyFiles(ctx, config, helpers) {
   }
   ctx.effect(() => () => { active = false })
   ctx.on('session/disposed', session => states.delete(session))
+  // Observe the normalized output before host Spill. A sub-dispatch log alone
+  // cannot prove what the program inspected or what the model received.
+  ctx.on('tools/post-execute', (exec, result, next) => {
+    const call = states.get(exec.agent?.session)?.turn?.calls?.get(exec.rootCallId)
+    if (!call?.ptc || call.unverified || result.isError) return next()
+    if (exec.parent && approved.has(exec.name) && retainByTool.has(exec.name)) {
+      const [block] = result.content
+      if (result.content.length === 1 && block.type === 'text') {
+        call.ptcSource = { id: exec.callId, parent: exec.parent.token, text: block.text }
+      }
+    } else if (!exec.parent) {
+      const source = call.ptcSource
+      delete call.ptcSource
+      const [block, notice] = result.content
+      if (source && source.id === call.dispatch?.subCallId && source.parent === exec.token && block?.type === 'text') {
+        const text = block.text.endsWith('\n') ? block.text.slice(0, -1) : block.text
+        const exact = result.content.length === 1 && (block.text === source.text || text === source.text)
+        const truncated = result.content.length === 2 && notice.type === 'text' && notice.text === ptcTruncation &&
+          text.length > 0 && source.text.startsWith(text)
+        if (exact || truncated) call.ptcOutput = result.content
+      }
+    }
+    return next()
+  }, { prepend: true })
   ctx.on('tools/result', (exec, result) => {
+    if (!exec.parent && exec.name === 'run_code') {
+      const call = states.get(exec.agent?.session)?.turn?.calls?.get(exec.callId)
+      if (call?.ptcOutput && !result.isError && ptcDisplayMatches(call.ptcOutput, result.content)) {
+        call.ptcDisplay = hash(JSON.stringify(result.content))
+      }
+      if (call) delete call.ptcOutput
+    }
     if (exec.parent || !result.additionalContexts?.length) return
     const batch = states.get(exec.agent?.session)?.readBatch
     if (!batch?.pending.has(exec.callId)) return
@@ -845,6 +889,8 @@ export function applyFiles(ctx, config, helpers) {
   // An overflow retry rebuilds the request inside the same admitted step.
   // Observe the native recovery decision even when its listener owns the retry.
   ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
+    const turn = states.get(agent.session)?.turn
+    if (turn && turn.signal === signal) turn.ineligible = true
     if (failure.code !== 'CONTEXT_WINDOW_EXCEEDED') return next()
     const { session } = agent
     const generation = session.surface.replaceGeneration
@@ -914,14 +960,22 @@ export function applyFiles(ctx, config, helpers) {
       if (type === 'step/end') turn.closedStep = data.step
     }
     if (settings.enabled && settings.autoStage) observeAnswer(state.turn, event, config, approved, ctx)
+    else state.turn = undefined
     if (event.type === 'turn/end' && state.turn?.id === event.data.turn) state.turn.ended = true
   })
   ctx.on('llm/stream', (request, next) => {
     const session = request.sessionId && ctx.sessions.get(request.sessionId)
     const turn = session && states.get(session)?.turn
     const outstanding = turn?.unserved
-    if (outstanding?.size && !turn.keepReads && !turn.ended && request.signal &&
-        request.signal === turn.signal && !request.signal.aborted) {
+    if (turn && !turn.ended && request.signal && request.signal === turn.signal && !request.signal.aborted) {
+      if (!turn.ineligible && turn.sources?.some(source => !source.delivered)) {
+        const messages = new Map(request.messages.filter(message => message.role === 'tool').map(message => [message.source?.callId, message]))
+        for (const source of turn.sources) {
+          const callId = source.event.data.message.source.callId
+          if (messageDigest(messages.get(callId)) === source.displayDigest) source.delivered = true
+        }
+      }
+      if (!outstanding?.size || turn.keepReads) return next()
       for (let index = request.messages.length - 1; index >= 0 && outstanding.size; index--) {
         const message = request.messages[index]
         const expected = outstanding.get(message.id)
@@ -949,24 +1003,31 @@ export function applyFiles(ctx, config, helpers) {
     if (!settings.enabled || !settings.autoStage || !pending || pending.id !== turn || !pending.reply || pending.ineligible || !pending.sources?.length) return
     const userSeq = state.userSeq, seq = session.seq, generation = session.surface.contentGeneration
     const current = () => active && states.get(session) === state && state.turn === pending && !pending.ended && !pending.ineligible && !signal?.aborted && !state.compacting && state.userSeq === userSeq && !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length && settingsFor(session).enabled && settingsFor(session).autoStage && session.seq === seq && Number.isSafeInteger(generation) && session.surface.contentGeneration === generation
-    const valid = () => current() && matchesSurface(session, pending.observed)
+    const live = event => matchesSurface(session, [{ event, displayDigest: messageDigest(event.data.message) }])
     try {
-      if (!valid()) return
+      if (!current() || !live(pending.reply)) return
       const id = `cs-file-${randomUUID()}`
       const outputs = []
       for (const [index, call] of pending.sources.entries()) {
-        const { event, name } = call
-        if (readRoute(session, event.seq)) return
+        const { event, name, displayDigest } = call
+        if (!call.delivered || !live(call.owner) || !matchesSurface(session, [call])) {
+          ctx.logger?.debug?.('Context staging kept a result without a verified live display')
+          continue
+        }
         const message = session.deriveEventMessage(event)
         if (!message || message.role !== 'tool' || !message.content?.length || message.content.some(block => block.type !== 'text')) return
         const part = index + 1
         const { source, sourceKind } = sourceName(call, part)
         const total = pending.sources.length
         const replacement = replacementFor(message, event, name, id, part, total, source)
-        if (!replacement) return
+        if (!replacement) {
+          ctx.logger?.debug?.('Context staging kept a result without valid declared retention ranges')
+          continue
+        }
+        if (readRoute(session, event.seq)) continue
         const before = ctx.tokenMeter.estimateMessage(message)
-        if (ctx.tokenMeter.estimateMessage(replacement) >= before) continue
-        const displayDigest = messageDigest(message)
+        const after = ctx.tokenMeter.estimateMessage(replacement)
+        if (!isObservation(before) || !isObservation(after) || after >= before) continue
         const point = matchesPoint(await readPoint(session, event.seq), displayDigest)
         if (!current()) return
         const bytes = Buffer.from(JSON.stringify(message.content))
@@ -986,6 +1047,7 @@ export function applyFiles(ctx, config, helpers) {
         outputs.push({ event, replacement, before, result, copyBytes: point ? undefined : bytes })
       }
       if (!outputs.length) return
+      const valid = () => current() && outputs.every(({ event, result }) => matchesSurface(session, [{ event, displayDigest: result.messageDigest }]))
       const results = outputs.map(output => output.result)
       save(cardPath(session, id), { version: 2, id, sessionId: session.id, results })
       const routes = results.map((result, index) => routeFor(session, id, result, index))

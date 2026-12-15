@@ -66,7 +66,7 @@ async function crashBundle(group) {
 }
 
 function fakeResponse(response, step, requests, checkExpiry, readArgs, reopened = false) {
-  const id = JSON.stringify(requests.at(-1).messages).match(/Saved output (cs-[a-f0-9-]+)/)?.[1] ?? 'baseline'
+  const id = requests[2] && result(requests[2], 'context_staging_stage', undefined, 'fixture-call-1')?.match(/Saved output (cs-[a-f0-9-]+)/)?.[1] || 'baseline'
   const name = reopened ? readArgs && 'context_staging_read'
     : ['staging_fixture', 'context_staging_stage', 'context_staging_read'][step]
       ?? (checkExpiry ? ['read', 'context_staging_read', undefined, 'context_staging_read', 'context_staging_read',
@@ -239,7 +239,8 @@ async function run(group, enabled, failSave = false) {
       assert(sessionId, 'Expected an isolated Session ID')
       // Seed a legacy-format control using only the preview captured in the first request.
       const preview = result(requests[1], 'staging_fixture')
-      const id = result(requests[2], 'context_staging_stage')?.match(/Saved output (cs-[a-f0-9-]+)/)?.[1]
+      const id = result(requests[2], 'context_staging_stage', undefined, 'fixture-call-1')?.match(/Saved output (cs-[a-f0-9-]+)/)?.[1]
+      assert(id, 'Expected the original stage ID')
       {
         using connection = new DatabaseSync(database)
         const row = connection.prepare('SELECT source_seq, content, card FROM snapshots WHERE session_id = ? AND id = ?').get(sessionId, id)
@@ -290,9 +291,9 @@ if (crash) {
   process.exit(0)
 }
 for (const group of ['spill', disabledGroup, 'no-budget', 'no-backend', 'spill-failure', 'stage-failure']) groups[group] = await run(group, group !== disabledGroup, group === 'stage-failure')
-function result(request, name, view) {
+function result(request, name, view, callId) {
   const ids = new Set(request.messages.flatMap(m => m.tool_calls ?? []).filter(c =>
-    c.function.name === name && (view === undefined || JSON.parse(c.function.arguments).view === view)).map(c => c.id))
+    c.function.name === name && (callId === undefined || c.id === callId) && (view === undefined || JSON.parse(c.function.arguments).view === view)).map(c => c.id))
   return request.messages.findLast(m => m.role === 'tool' && ids.has(m.tool_call_id))?.content
 }
 for (const [group, requests] of Object.entries(groups)) {
@@ -314,18 +315,18 @@ for (const [group, requests] of Object.entries(groups)) {
     assert.equal(initial.replace(spillLocator(initial), '<isolated locator>'), enabled.replace(spillLocator(enabled), '<isolated locator>'))
   } else {
     assert(after?.startsWith(card), `${group}: staging card missing`)
-    assert.equal(result(requests[3], 'context_staging_read'), initial, `${group}: readback differs from observed result`)
+    assert.equal(result(requests[3], 'context_staging_read', undefined, 'fixture-call-2'), initial, `${group}: readback differs from observed result`)
   }
   if (group === 'spill') {
     assert(!initial.includes(visible) && initial.includes('Omitted '), 'Initial Spill preview must omit the middle marker')
     const retrieved = result(requests[4], 'read')
     assert(retrieved?.includes(visible), 'explicit host read did not retrieve Spill original')
     assert(retrieved?.includes(truncation), 'Spill original did not preserve fixture truncation notice')
-    assert.equal(result(requests[5], 'context_staging_read'), initial, 'stage ID must recover the exact preview after Spill expiry')
-    assert.equal(result(requests[7], 'context_staging_read'), initial, 'Session reference must survive expiry and restart')
-    assert.equal(result(requests[8], 'context_staging_read'), initial, 'Legacy SQLite snapshot must survive expiry and restart')
+    assert.equal(result(requests[5], 'context_staging_read', undefined, 'fixture-call-4'), initial, 'stage ID must recover the exact preview after Spill expiry')
+    assert.equal(result(requests[7], 'context_staging_read', undefined, 'fixture-call-6'), initial, 'Session reference must survive expiry and restart')
+    assert.equal(result(requests[8], 'context_staging_read', undefined, 'fixture-call-7'), initial, 'Legacy SQLite snapshot must survive expiry and restart')
     if (ranged) {
-      const excerpt = result(requests[9], 'context_staging_read')
+      const excerpt = result(requests[9], 'context_staging_read', undefined, 'fixture-call-8')
       assert.match(excerpt, /Partial readback.*\nSession event \d+, displayed block 1, lines 1–2 of \d+; SHA-256 [a-f0-9]{64}/)
       assert(excerpt.includes('record 0 temperature stable checksum 0\nrecord 1 temperature stable checksum 127\n'))
       assert(!excerpt.includes(visible), 'Ranged read must not recover the omitted middle')
@@ -334,7 +335,7 @@ for (const [group, requests] of Object.entries(groups)) {
       assert(excerpt.includes('Output was truncated by the fixture.  \n'))
       const originalNotice = initial.slice(initial.lastIndexOf('\n\n(Omitted ') + 2)
       assert(originalNotice.startsWith('(Omitted ') && excerpt.endsWith(originalNotice), 'Ranged read must reproduce the original Spill notice')
-      const review = JSON.parse(result(requests[10], 'context_staging_review'))
+      const review = JSON.parse(result(requests[10], 'context_staging_review', undefined, 'fixture-call-9'))
       assert.equal(review.status, 'unverified')
       assert.match(review.message, /historical conclusion is unchanged/i)
       assert(!review.correctionId)

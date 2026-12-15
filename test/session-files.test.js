@@ -6,7 +6,7 @@ import { registerHooks, syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import test from 'node:test'
 
-const config = { storageMode: 'files', finalAnswerTools: ['fixture'], enabled: true, autoStage: true }
+const config = { storageMode: 'files', finalAnswerTools: ['fixture'], finalAnswerRetain: { fixture: [] }, enabled: true, autoStage: true }
 const displayed = [
   { type: 'text', text: `first block\r\n${'visible text '.repeat(80)}🌱  \r\n` },
   { type: 'text', text: '第二块   \n' },
@@ -124,7 +124,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
       sessions: { get: () => session, flush: async () => session.flush ? session.flush() : flushed },
       tokenMeter: { measure: () => ({ totalTokens: 2048 }), estimateMessage: message => JSON.stringify(message.content).length },
     }
-    apply(ctx, { ...options, ...(named ? { finalAnswerTools: ['read'] } : {}), ...overrides })
+    apply(ctx, { ...options, ...(named ? { finalAnswerTools: ['read'], finalAnswerRetain: { read: [] } } : {}), ...overrides })
     listeners.get('session/created')?.(session)
     const agent = { session, inbox: { nextStep: [], nextTurn: [] } }
     const controller = new AbortController()
@@ -177,8 +177,15 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
         const handler = listeners.get('agent/request-error') ?? ((_payload, proceed) => proceed())
         return handler({ agent, signal, failure: { code } }, next)
       },
-      async publish() {
+      async publish({ delivered = true, beforeReply } = {}) {
         for (const event of mountedEvents) {
+          if (event === mountedEvents.at(-1)) {
+            await this.enter([], 'enter', { turn: 1, step: 2 })
+            const messages = mountedEvents.filter(item => item.type === 'tool/result').map(item => item.data.message)
+            const sent = typeof delivered === 'function' ? delivered(messages) : delivered ? messages : []
+            await listeners.get('llm/stream')({ sessionId: session.id, signal, messages: sent }, () => ({}))
+            await beforeReply?.(session, (type, data, surfaceOp) => listeners.get('session/event')(session, { type, data, surfaceOp, seq: session.seq++ }))
+          }
           session.seq = event.seq + 1
           if (event.surfaceOp) { session.surface.nodes.push(event.seq); session.surface.contentGeneration++ }
           listeners.get('session/event')(session, event)
@@ -994,6 +1001,10 @@ test('an interrupted submission preserves its evidence and requires explicit ret
   }
   const [card] = (await readdir(join(root, 'cards'))).filter(name => name.endsWith('.json'))
   const id = card.match(/(cs-file-.*)\.json$/)[1]
+  const undeclared = mount(first.session, { finalAnswerRetain: {} })
+  assert.equal((await undeclared.retry(id)).status, 'unknown')
+  assert.equal(undeclared.session.replacements.length, 0)
+  assert.deepEqual(await undeclared.read(id), displayed)
   const reopened = mount(first.session)
   assert.deepEqual(await reopened.read(id), displayed)
   const [pending] = await reopened.read({ observation: 3 })
@@ -1189,4 +1200,61 @@ test('a short result left in place does not renumber later retained results', as
   assert.match(first.session.replacements[0].content[0].text, /2\/2/)
   await assert.rejects(() => first.read({ id, part: 1 }), /Unknown evidence part/i)
   assert.deepEqual(await first.read({ id, part: 2 }), [{ type: 'text', text: 'second result '.repeat(80) }])
+})
+
+test('file staging requires exact delivery and an explicit retention declaration', async t => {
+  const { mount } = await fixture(t)
+  for (const [label, overrides, delivered] of [
+    ['undeclared ranges', { finalAnswerRetain: {} }, true],
+    ['unserved result', {}, false],
+    ['different result on wire', {}, ([message]) => [{ ...message, content: [{ type: 'text', text: 'Host preview' }] }]],
+    ['globally disabled', { enabled: false }, true],
+    ['workspace disabled', { workspaceOverrides: { '/fixture-workspace': { enabled: false } } }, true],
+  ]) {
+    const owner = mount(undefined, overrides, { id: label })
+    owner.session.header = { cwd: '/fixture-workspace' }
+    assert.equal(await owner.publish({ delivered }), undefined, label)
+    assert.deepEqual(owner.session.surface.nodes, [2, 3, 4])
+  }
+  const authorized = mount(undefined, {}, { id: 'explicitly no retained ranges' })
+  assert.deepEqual(await authorized.read(await authorized.publish()), displayed)
+})
+
+test('host commit takes precedence and a pruned sibling stays in place', async t => {
+  const { mount } = await fixture(t, { multiple: true })
+  const config = { finalAnswerBatch: true }
+  const busy = mount(undefined, config, { id: 'host-committing' })
+  assert.equal(await busy.publish({ beforeReply(_session, emit) { emit('compaction/start', {}) } }), undefined)
+  assert.deepEqual(busy.session.surface.nodes, [2, 3, 4, 5])
+
+  const owner = mount(undefined, config, { id: 'host-pruned-one' })
+  const id = await owner.publish({ beforeReply(session, emit) {
+    emit('compaction/prune', { shadowedSeqs: [3] })
+    session.surface.nodes[1] = 0
+    session.surface.contentGeneration++
+    emit('tool/result', {}, { op: 'replace', startSeq: 3, endSeq: 3 })
+  } })
+  assert(id)
+  assert.equal(owner.session.surface.nodes[1], 0)
+  assert.equal(owner.session.replacements.length, 1)
+  assert(owner.session.replacements[0].content[0].text.includes(`${id} 2/2`))
+  await assert.rejects(() => owner.read({ id, part: 1 }), /Unknown evidence part/i)
+})
+
+test('modest delivered results can share one card with exact retained ranges', async t => {
+  const { mount } = await fixture(t, { multiple: 3 })
+  const retained = [{ block: 1, startLine: 1, endLine: 1 }]
+  const owner = mount(undefined, { finalAnswerBatch: true, finalAnswerRetain: { fixture: retained } })
+  const id = await owner.publish()
+  assert(id)
+  assert.equal(owner.session.replacements.length, 1, 'Whole-line retention can consume the result’s entire savings')
+  assert(owner.session.replacements[0].content[0].text.startsWith(displayed[0].text.slice(0, 13)))
+  assert.deepEqual(await owner.read({ id, part: 1 }), displayed)
+  const together = mount(undefined, { finalAnswerBatch: true }, { id: 'modest-results' })
+  const batch = await together.publish()
+  assert(batch)
+  assert.equal(together.session.replacements.length, 3)
+  for (const [index, replacement] of together.session.replacements.entries()) {
+    assert(replacement.content[0].text.includes(`${batch} ${index + 1}/3`))
+  }
 })
