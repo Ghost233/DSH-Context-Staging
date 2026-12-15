@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { constants, closeSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync, realpathSync, renameSync, unlinkSync, lstatSync, readdirSync, watch } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { setImmediate as yieldToHost } from 'node:timers/promises'
-import { scheduleDailyCheck } from './session-daily-check.js'
+import { localCheckDay, scheduleDailyCheck } from './session-daily-check.js'
 
 const hash = value => createHash('sha256').update(value).digest('hex')
 const digestPattern = /^[a-f0-9]{64}$/
@@ -666,7 +666,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     } catch { return { status: 'uncertain', reason: 'host_unavailable' } }
   }
 
-  // Internal adapter only: production has no authoritative deletion receipt source.
+  // The internal adapter is mounted only by fixtures. Production has no authoritative release proof.
   // An adapter must hold an exclusive storage lease through every revalidation and unlink.
   function captureReleaseTargets(key, names, owner) {
     const files = []
@@ -698,31 +698,23 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     return { files, parents, rootNames }
   }
 
-  async function releaseWithReceipt(key, sessionId, checkedAt, current, targets, observation, persistence, signal) {
-    if (!deletionEvidence || !sessionId) return
+  const notFound = observation => observation.status === 'uncertain' && observation.reason === 'not_found'
+
+  async function releaseEvidence(key, sessionId, current, targets, persistence, signal, evidence, verify) {
     let bytes = 0
     try {
-      if (observation.status !== 'uncertain' || observation.reason !== 'not_found') return { status: 'retained', reason: 'host_contradiction', bytes }
-      const receipt = await deletionEvidence.receipt(sessionId)
-      if (!receipt) return
-      if (receipt.sessionId !== sessionId || typeof receipt.scope !== 'string' || !receipt.scope ||
-          !Number.isFinite(Date.parse(receipt.deletedAt)) || Date.parse(receipt.deletedAt) >= Date.parse(checkedAt)) {
-        return { status: 'retained', reason: 'invalid_receipt', bytes: 0 }
-      }
       if (!current()) return { status: 'retained', reason: 'storage_changed', bytes: 0 }
-      return (await deletionEvidence.withReleaseLease(sessionId, receipt, async valid => {
+      return (await deletionEvidence.withReleaseLease(sessionId, evidence, async valid => {
         if (typeof valid !== 'function' || valid() !== true) return { status: 'retained', reason: 'lease_unavailable', bytes }
         if (!targets) return { status: 'retained', reason: 'unverified_entry', bytes }
         const { files, parents } = targets
         let first = true
         for (const file of files) {
-          const proof = await deletionEvidence.revalidate(sessionId, receipt)
+          const verified = await verify()
           const host = await observeSession(persistence, sessionId, signal)
           const archived = archiveSet()
           if (!current() || valid() !== true || !archived || archived.has(sessionId) || ctx.sessions.get(sessionId) ||
-              host.status !== 'uncertain' || host.reason !== 'not_found' ||
-              proof?.scope !== receipt.scope || proof.deleted !== true || proof.healthy !== true ||
-              proof.inUse !== false || proof.archived !== false || proof.restoring !== false) {
+              !notFound(host) || !verified) {
             return { status: 'retained', reason: 'revalidation_failed', bytes }
           }
           const currentNames = readdirSync(evidenceDir).filter(name => name.startsWith(`${key}-`) && !dailyCheckFile.test(name.slice(65, -5)))
@@ -754,6 +746,67 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     } catch { return { status: 'retained', reason: 'verification_failed', bytes } }
   }
 
+  async function releaseWithReceipt(key, sessionId, checkedAt, current, targets, observation, persistence, signal) {
+    if (!deletionEvidence?.receipt || !sessionId) return
+    try {
+      if (!notFound(observation)) return { status: 'retained', reason: 'host_contradiction', bytes: 0 }
+      const receipt = await deletionEvidence.receipt(sessionId)
+      if (!receipt) return
+      if (receipt.sessionId !== sessionId || typeof receipt.scope !== 'string' || !receipt.scope ||
+          !Number.isFinite(Date.parse(receipt.deletedAt)) || Date.parse(receipt.deletedAt) >= Date.parse(checkedAt)) {
+        return { status: 'retained', reason: 'invalid_receipt', bytes: 0 }
+      }
+      return releaseEvidence(key, sessionId, current, targets, persistence, signal, receipt, async () => {
+        const proof = await deletionEvidence.revalidate(sessionId, receipt)
+        return proof?.scope === receipt.scope && proof.deleted === true && proof.healthy === true &&
+          proof.inUse === false && proof.archived === false && proof.restoring === false
+      })
+    } catch { return { status: 'retained', reason: 'verification_failed', bytes: 0 } }
+  }
+
+  // Internal only. The scope identifies a healthy backend incarnation across mounts.
+  // It must change when a store is swapped or recovers from an unobserved outage.
+  async function absentScope(sessionId, signal) {
+    try {
+      const proof = await deletionEvidence.absence(sessionId, signal)
+      if (proof?.sessionId === sessionId && typeof proof.scope === 'string' && proof.scope &&
+          proof.healthy === true && proof.recordAbsent === true && proof.carrierAbsent === true &&
+          proof.inUse === false && proof.archived === false && proof.restoring === false) return proof.scope
+    } catch { /* Inaccessible or inconsistent storage cannot establish absence. */ }
+  }
+
+  async function confirmAbsence(item, previousDay, identity, day, current, persistence, signal) {
+    const { key, sessionId, startedAt, observedAt, scope, targets } = item
+    const fileIdentity = hash(targets.files.map(({ path, revision }) => `${path}\0${revision}`).sort().join('\0'))
+    const timestamp = value => {
+      const millis = typeof value === 'string' ? Date.parse(value) : NaN
+      return Number.isFinite(millis) && new Date(millis).toISOString() === value ? millis : NaN
+    }
+    function readAbsence(date) {
+      if (!date) return
+      try {
+        const record = readOptional(join(evidenceDir, `${key}-daily-check-${date}.json`))
+        if (record?.sessionId !== sessionId || !notFound(record) || record.archived !== false || record.release !== undefined) return
+        const proof = record.absence
+        if (proof?.identity !== identity || proof.scope !== scope || proof.fileIdentity !== fileIdentity) return
+        const checked = timestamp(record.checkedAt)
+        const observed = timestamp(proof.observedAt)
+        if (checked <= observed && localCheckDay(new Date(checked)) === date && localCheckDay(new Date(observed)) === date) return proof
+      } catch { /* An unreadable result cannot establish an earlier observation. */ }
+    }
+    const earlier = readAbsence(previousDay)
+    const first = timestamp(earlier?.firstAt)
+    const last = timestamp(earlier?.observedAt)
+    // A short interval can carry a timestamp forward. Confirm its original audit record as well.
+    const origin = first < last ? readAbsence(localCheckDay(new Date(first))) : earlier
+    const continued = first <= last && last < startedAt && origin?.firstAt === earlier?.firstAt && origin?.observedAt === earlier?.firstAt
+    if (!continued || startedAt - first < 24 * 60 * 60 * 1000) {
+      return { absence: { scope, identity, fileIdentity, firstAt: continued ? earlier.firstAt : observedAt, observedAt } }
+    }
+    return { release: await releaseEvidence(key, sessionId, () => current() && localCheckDay(new Date()) === day,
+      targets, persistence, signal, { sessionId, scope }, async () => await absentScope(sessionId, signal) === scope) }
+  }
+
   async function checkSessions(persistence, { day, checkedAt, signal }) {
     // The Web profile initializes its archive registry asynchronously. Headless has no registry.
     await ctx.get?.('loader')?.await?.()
@@ -767,6 +820,15 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     claimDirectory(claims)
     checkedDir(claims)
     syncDirectory(evidenceDir)
+    const checkAbsence = typeof deletionEvidence?.absence === 'function'
+    // The slow path needs the whole round before any owner can qualify.
+    if (checkAbsence && !claimDirectory(join(claims, 'absence'))) return
+    if (checkAbsence) syncDirectory(claims)
+    const previousDay = checkAbsence && readdirSync(evidenceDir).filter(name => /^\.daily-check-\d{4}-\d{2}-\d{2}$/.test(name))
+      .map(name => name.slice(-10)).filter(date => date < day).sort().at(-1)
+    const samples = []
+    const saveCheck = ({ path, sessionId, archived, observation }, result) =>
+      save(path, { checkedAt, sessionId, archived, ...observation, ...result }, { exclusive: true })
     const batchSize = 8
     for (let offset = 0; offset < owners.length; offset += batchSize) {
       if (!current()) return
@@ -782,13 +844,37 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         syncDirectory(claims)
         let targets
         if (deletionEvidence && sessionId) { try { targets = captureReleaseTargets(key, names, owner) } catch { /* Retain unverifiable files. */ } }
+        const started = checkAbsence && new Date()
         const observation = await observeSession(persistence, sessionId, signal)
         if (!current()) return
         const release = await releaseWithReceipt(key, sessionId, checkedAt, current, targets, observation, persistence, signal)
         if (!current()) return
-        save(path, { checkedAt, sessionId, archived: sessionId && archived ? archived.has(sessionId) : null, ...observation, ...(release ? { release } : {}) }, { exclusive: true })
+        const item = { key, path, sessionId, archived: sessionId && archived ? archived.has(sessionId) : null, observation, targets, started, release }
+        if (checkAbsence) samples.push(item)
+        if (!checkAbsence || release) saveCheck(item, release && { release })
       }))
       await yieldToHost()
+    }
+    if (!checkAbsence) return
+    // More than one uncertain lookup in the same round can indicate a storage-wide fault.
+    const uncertain = samples.filter(item => item.observation.status === 'uncertain' && item.release?.status !== 'released')
+    const single = samples.length === owners.length && uncertain.length === 1 ? uncertain[0] : undefined
+    for (const item of samples) {
+      if (!current()) return
+      if (item.release) continue
+      const { sessionId, targets, observation, started } = item
+      let result
+      if (item === single && targets && notFound(observation) && item.archived === false &&
+          archiveSet()?.has(sessionId) === false && !ctx.sessions.get(sessionId)) {
+        const scope = await absentScope(sessionId, signal)
+        const sampled = new Date()
+        if (scope && localCheckDay(started) === day && localCheckDay(sampled) === day && sampled >= started && Date.parse(checkedAt) <= started) {
+          result = await confirmAbsence({ ...item, scope, startedAt: started.getTime(), observedAt: sampled.toISOString() },
+            previousDay, identity, day, current, persistence, signal)
+        }
+      }
+      if (!current()) return
+      saveCheck(item, result)
     }
   }
   function claimDirectory(path) {

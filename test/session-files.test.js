@@ -8,6 +8,249 @@ import test from 'node:test'
 import { setImmediate as nextTick, setTimeout as delay } from 'node:timers/promises'
 
 const config = { storageMode: 'files', finalAnswerTools: ['fixture'], finalAnswerRetain: { fixture: [] }, enabled: true, autoStage: true }
+
+async function absenceFixture(t, ids = ['missing-session']) {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 0, 1, 12).getTime() })
+  const cards = await mkdtemp(join(import.meta.dirname, '.acceptance-session-files-fixture-'))
+  t.after(() => rm(cards, { recursive: true, force: true }))
+  const key = id => createHash('sha256').update(id).digest('hex')
+  const anchor = id => join(cards, `${key(id)}-cs-file-11111111-1111-4111-8111-111111111111.json`)
+  const dailyRecord = (id, day) => join(cards, `${key(id)}-daily-check-2026-01-${String(day).padStart(2, '0')}.json`)
+  for (const id of ids) await writeFile(anchor(id), JSON.stringify({ sessionId: id }))
+  const state = { archive: [], stat: async () => undefined, live: () => undefined, probe: async sessionId => ({
+    sessionId, scope: 'fixture-storage', healthy: true, recordAbsent: true, carrierAbsent: true,
+    inUse: false, archived: false, restoring: false,
+  }) }
+  const observations = []
+  const warnings = []
+  const { applyFiles } = await import('../session-files.js')
+  const stop = []
+  t.after(() => stop.forEach(fn => fn()))
+  function mount() {
+    const ctx = { sessions: { get: id => state.live(id) }, get: name => name === 'workspaceRegistry' ? { archivedSessionIds: state.archive } : undefined,
+      on() {}, effect() {}, tools: { register() {} }, logger: { warn(...args) { warnings.push(args) } }, inject(services, callback) {
+        if (services.includes('sessionPersistence')) callback({ sessionPersistence: { stat: (...args) => state.stat(...args) }, effect(fn) { stop.push(fn()) } })
+      } }
+    applyFiles(ctx, { ...config, evidenceDir: cards }, { resolveSettings: () => () => ({}), answerSettings: () => ({ finalAnswerTools: [], retainByTool: {} }) }, {
+      absence: async sessionId => { observations.push(sessionId); return state.probe(sessionId) },
+      receipt: state.receipt, revalidate: state.revalidate,
+      withReleaseLease: async (_id, _evidence, run) => run(() => true),
+    })
+  }
+  async function check(day, hour = 12, minute = 0, mounts = 1, expected = ids) {
+    t.mock.timers.setTime(new Date(2026, 0, day, hour, minute).getTime())
+    for (let index = 0; index < mounts; index++) mount()
+    const records = expected.map(id => dailyRecord(id, day))
+    for (let attempt = 0; attempt < 200 && records.some(path => !fs.existsSync(path)); attempt++) await nextTick()
+    assert.deepEqual(warnings, [])
+    stop.splice(0).forEach(fn => fn())
+    return Promise.all(records.map(async path => JSON.parse(await readFile(path, 'utf8'))))
+  }
+  return { cards, anchor, check, dailyRecord, mount, state, observations }
+}
+
+test('delayed absence holds at 23h59 and releases on a later independent day', async t => {
+  const id = 'missing-session'
+  const { anchor, check, observations } = await absenceFixture(t)
+  const bytes = (await stat(anchor(id))).size
+  await check(1, 12, 0, 2)
+  assert.equal(observations.length, 1)
+  await check(2, 11, 59, 2)
+  assert.equal(observations.length, 2)
+  assert(fs.existsSync(anchor(id)))
+  const [later] = await check(3)
+  assert.deepEqual(later.release, { status: 'released', bytes })
+  assert(!fs.existsSync(anchor(id)))
+})
+
+test('delayed absence revalidates after exactly 24 hours with no receipt', async t => {
+  const id = 'missing-session'
+  const { anchor, check, observations } = await absenceFixture(t)
+  await check(1)
+  const [next] = await check(2)
+  assert.equal(next.release.status, 'released')
+  assert.deepEqual(observations, [id, id, id])
+  assert(!fs.existsSync(anchor(id)))
+})
+
+for (const [label, contradict] of [
+  ['active', record => { record.status = 'active' }],
+  ['archived', record => { record.archived = true }],
+  ['host failure', record => { record.reason = 'host_unavailable' }],
+  ['release outcome', record => { record.release = { status: 'retained', reason: 'revalidation_failed', bytes: 0 } }],
+  ['wrong check day', record => { record.checkedAt = new Date(2025, 11, 31, 12).toISOString() }],
+  ['check after observation', record => { record.checkedAt = new Date(2026, 0, 1, 12, 1).toISOString() }],
+  ['unparseable observation', record => { record.absence.observedAt = 'invalid' }],
+  ['missing first observation', record => { record.absence.firstAt = new Date(2025, 11, 31, 12).toISOString() }],
+]) test(`delayed absence ignores contradictory history with ${label}`, async t => {
+  const id = 'missing-session'
+  const { anchor, check, dailyRecord } = await absenceFixture(t)
+  const [first] = await check(1)
+  contradict(first)
+  await writeFile(dailyRecord(id, 1), JSON.stringify(first))
+  const [next] = await check(2)
+  assert.equal(next.release, undefined)
+  assert(fs.existsSync(anchor(id)))
+  const [confirmed] = await check(3)
+  assert.equal(confirmed.release.status, 'released')
+})
+
+test('delayed absence requires 24 hours between independent observations', async t => {
+  const id = 'missing-session'
+  const { anchor, check, state, observations } = await absenceFixture(t)
+  const probe = state.probe
+  state.probe = async id => {
+    if (observations.length === 2) t.mock.timers.setTime(new Date(2026, 0, 2, 12).getTime())
+    return probe(id)
+  }
+  await check(1)
+  await check(2, 11, 59)
+  assert(fs.existsSync(anchor(id)))
+})
+
+test('delayed absence rechecks the original audit when a short interval carries it forward', async t => {
+  const id = 'missing-session'
+  const { anchor, check, dailyRecord } = await absenceFixture(t)
+  const [first] = await check(1)
+  const [early] = await check(2, 11, 59)
+  assert.equal(early.absence.firstAt, first.absence.firstAt)
+  first.archived = true
+  await writeFile(dailyRecord(id, 1), JSON.stringify(first))
+  await check(3)
+  assert(fs.existsSync(anchor(id)))
+  const [confirmed] = await check(4)
+  assert.equal(confirmed.release.status, 'released')
+})
+
+test('authoritative receipt release does not await a delayed absence probe', async t => {
+  const { anchor, mount, state } = await absenceFixture(t, ['deleted', 'unknown'])
+  const pending = Promise.withResolvers()
+  const entered = Promise.withResolvers()
+  state.probe = async id => { if (id === 'unknown') { entered.resolve(); await pending.promise } }
+  state.receipt = async sessionId => sessionId === 'deleted' ? { sessionId, scope: 'fixture', deletedAt: new Date(2025, 11, 31).toISOString() } : undefined
+  state.revalidate = async () => {
+    return { scope: 'fixture', deleted: true, healthy: true, inUse: false, archived: false, restoring: false }
+  }
+  mount()
+  try {
+    assert.equal(await Promise.race([entered.promise.then(() => true), delay(1000, false)]), true)
+    assert(!fs.existsSync(anchor('deleted')) && fs.existsSync(anchor('unknown')))
+  } finally { pending.resolve() }
+})
+
+for (const [label, change] of [
+  ['record present', state => { state.stat = async id => ({ header: { id } }) }],
+  ['carrier present', state => { const probe = state.probe; state.probe = async id => ({ ...await probe(id), carrierAbsent: false }) }],
+  ['record not independently absent', state => { const probe = state.probe; state.probe = async id => ({ ...await probe(id), recordAbsent: false }) }],
+  ['backend switch', state => { const probe = state.probe; state.probe = async id => ({ ...await probe(id), scope: 'other-backend' }) }],
+  ['invalid header', state => { state.stat = async () => ({ header: { id: 'wrong-session' } }) }],
+  ['service failure', state => { state.stat = async () => { throw new Error('offline') } }],
+  ['unhealthy storage', state => { const probe = state.probe; state.probe = async id => ({ ...await probe(id), healthy: false }) }],
+  ['permission denied', state => { state.probe = async () => { throw Object.assign(new Error('unreadable'), { code: 'EACCES' }) } }],
+  ['archive', state => { state.archive = ['missing-session'] }],
+  ['active instance', state => { state.live = id => ({ id }) }],
+]) test(`delayed absence starts over after ${label}`, async t => {
+  const id = 'missing-session'
+  const { anchor, check, state } = await absenceFixture(t)
+  await check(1)
+  const baseline = { ...state }
+  change(state)
+  await check(2)
+  Object.assign(state, baseline)
+  await check(3)
+  assert(fs.existsSync(anchor(id)))
+  const [next] = await check(4)
+  assert.equal(next.release.status, 'released')
+})
+
+test('delayed absence protects the whole round on concurrent concentrated loss', async t => {
+  const ids = ['one', 'two']
+  const { anchor, check, state } = await absenceFixture(t, ids)
+  const oneMissing = async id => id === 'one' ? undefined : { header: { id } }
+  state.stat = oneMissing
+  await check(1, 12, 0, 2)
+  state.stat = async () => undefined
+  await check(2, 12, 0, 2)
+  state.stat = oneMissing
+  await check(3, 12, 0, 2)
+  assert(ids.every(id => fs.existsSync(anchor(id))))
+  await check(4)
+  assert(!fs.existsSync(anchor('one')) && fs.existsSync(anchor('two')))
+})
+
+test('delayed absence starts over if plugin evidence is rebuilt between checks', async t => {
+  const id = 'missing-session'
+  const { anchor, check } = await absenceFixture(t)
+  await check(1)
+  await writeFile(anchor(id), JSON.stringify({ sessionId: id, restored: true }))
+  await check(2)
+  assert.equal(JSON.parse(await readFile(anchor(id), 'utf8')).restored, true)
+  const [next] = await check(3)
+  assert.equal(next.release.status, 'released')
+})
+
+test('delayed absence leaves an interrupted round out of the confirmation chain', async t => {
+  const id = 'missing-session'
+  const { cards, anchor, check, observations } = await absenceFixture(t)
+  await check(1)
+  const claim = join(cards, '.daily-check-2026-01-02', createHash('sha256').update(id).digest('hex'))
+  await mkdir(claim, { recursive: true })
+  const [next] = await check(3)
+  assert.equal(next.release, undefined)
+  assert.equal(observations.length, 2)
+  assert(fs.existsSync(anchor(id)))
+})
+
+test('delayed absence blocks an incomplete cohort even when the observed candidate qualifies', async t => {
+  const { cards, anchor, check, state } = await absenceFixture(t, ['one', 'two'])
+  state.stat = async id => id === 'one' ? undefined : { header: { id } }
+  await check(1)
+  await mkdir(join(cards, '.daily-check-2026-01-02', createHash('sha256').update('two').digest('hex')), { recursive: true })
+  const [next] = await check(2, 12, 0, 2, ['one'])
+  assert.equal(next.release, undefined)
+  assert(fs.existsSync(anchor('one')))
+  await check(3)
+  assert(fs.existsSync(anchor('one')))
+})
+
+test('delayed absence retains material if recovery begins under lease', async t => {
+  const id = 'missing-session'
+  const { anchor, check, state, observations } = await absenceFixture(t)
+  const probe = state.probe
+  state.probe = async id => ({ ...await probe(id), restoring: observations.length >= 3 })
+  await check(1)
+  const [next] = await check(2)
+  assert.deepEqual(next.release, { status: 'retained', reason: 'revalidation_failed', bytes: 0 })
+  assert(fs.existsSync(anchor(id)))
+  state.probe = probe
+  await check(3)
+  assert(fs.existsSync(anchor(id)))
+})
+
+test('delayed absence accounts for partial failure and confirms again before retry', async t => {
+  const id = 'missing-session'
+  const { cards, anchor, check } = await absenceFixture(t)
+  const copy = join(cards, `${createHash('sha256').update(id).digest('hex')}-copy-${'a'.repeat(64)}.json`)
+  await writeFile(copy, 'valid contents')
+  const saved = (await stat(anchor(id))).size
+  await check(1)
+  const originalUnlink = fs.unlinkSync
+  try {
+    fs.unlinkSync = path => {
+      if (path === anchor(id)) throw Object.assign(new Error('fixture failure'), { code: 'EACCES' })
+      return originalUnlink(path)
+    }
+    syncBuiltinESMExports()
+    const [next] = await check(2)
+    assert.deepEqual(next.release, { status: 'retained', reason: 'unlink_failed', bytes: 14 })
+  } finally { fs.unlinkSync = originalUnlink; syncBuiltinESMExports() }
+  assert(!fs.existsSync(copy) && fs.existsSync(anchor(id)))
+  await check(3)
+  assert(fs.existsSync(anchor(id)))
+  const [retry] = await check(4)
+  assert.deepEqual(retry.release, { status: 'released', bytes: saved })
+})
+
 test('a prior authoritative deletion receipt is independently revalidated during the next daily check', async t => {
   const root = await mkdtemp(join(import.meta.dirname, '.acceptance-session-files-fixture-'))
   t.after(() => rm(root, { recursive: true, force: true }))
