@@ -456,11 +456,13 @@ function legacyCardText(card, id) {
   return conclusion.join('\n').trim()
 }
 
-function cardText(id, conclusion, carry, childIds) {
+function cardText(id, conclusion, carry, childIds, directory = false) {
   return [
     `Context staging card ${id}`, conclusion,
     ...(carry.length ? ['Keep:', ...carry.map(fact => `- ${fact}`)] : []),
-    ...(childIds ? [`Child cards: ${childIds.join(', ')}. Read individually with context_staging_read.`]
+    ...(childIds ? [directory
+      ? `Child cards: ${childIds.join(', ')}. Read individually with context_staging_read.`
+      : `Child cards: ${childIds.length}. List IDs with context_staging_read (view: card).`]
       : ['Read original with context_staging_read.']),
   ].join('\n')
 }
@@ -492,7 +494,8 @@ function retainedCardExcerpts(id, saved, card) {
     return
   }
   if (Array.isArray(excerpts) && excerpts.every(pair => Array.isArray(pair) && pair.length === 2 &&
-    pair.every(part => typeof part === 'string')) && cardWithExcerpts(base, excerpts) === card) return excerpts
+    pair.every(part => typeof part === 'string')) && (cardWithExcerpts(base, excerpts) === card ||
+      (saved.children && cardWithExcerpts(cardText(id, saved.conclusion, saved.carry, saved.children, true), excerpts) === card))) return excerpts
 }
 
 function replaceAt(seq) {
@@ -1694,7 +1697,7 @@ export function apply(ctx, config = {}) {
     if (!state) {
       state = {
         candidates: new Set(), readSeq: -1, firstSeq, archivedAttempts: new Map(),
-        pendingPhases: new Set(), pendingSources: new Map(), pendingTokens: 0,
+        pendingPhases: new Set(), pendingSources: new Map(), pendingTokens: 0, receipts: [],
       }
       sessions.set(session, state)
     }
@@ -3072,7 +3075,10 @@ export function apply(ctx, config = {}) {
         ctx.logger?.warn('Context staging phase replacement failed', error)
         return { status: 'skipped', reason: 'The Session rejected the phase replacement', skipped, savedIds }
       }
-      for (const pending of batch) removePhase(state, pending)
+      for (const pending of batch) {
+        if (pending.registration) state.receipts.push(pending.registration)
+        removePhase(state, pending)
+      }
       return { status: 'committed', committed: batch.flatMap(pending => pending.committed), skipped, estimatedSaved }
     } finally {
       state.committing = false
@@ -3351,6 +3357,95 @@ export function apply(ctx, config = {}) {
   }
 
 
+  // Only collapse a complete call/result pair. A nested dispatch alone is log-only,
+  // and a run_code program can also print unrelated evidence or run other tools.
+  function observeManagement(state, event) {
+    const { type, data, surfaceOp } = event
+    if (type === 'assistant/message' && surfaceOp === 'append') {
+      state.management = undefined
+      const blocks = data.message?.content
+      const call = blocks?.length === 1 && blocks[0]
+      if (!data.interrupted && call?.type === 'tool-call' && typeof call.id === 'string' &&
+        ['run_code', 'context_staging_stage', 'context_staging_phase', 'context_staging_merge'].includes(call.name)) {
+        state.management = { event, call, dispatches: 0 }
+      }
+      return
+    }
+    const group = state.management
+    if (!group) return
+    const { call, event: start } = group
+    if (type === 'tool/ptc-dispatch' && data.parentCallId === call.id) {
+      group.dispatches++
+      if (data.name?.startsWith('context_staging_')) group.dispatch = data
+      return
+    }
+    if (type !== 'tool/result' || surfaceOp !== 'append') return
+    state.management = undefined
+    const message = data.message
+    if (data.error || message.role !== 'tool' || message.isError || message.source?.callId !== call.id || data.turn !== start.data.turn ||
+      data.step !== start.data.step || message.content.length !== 1 || !isText(message.content[0])) return
+    const text = message.content[0].text.trim()
+    const nested = call.name === 'run_code'
+    const sub = group.dispatch
+    if (nested && (group.dispatches !== 1 || !sub || sub.isError || sub.content?.length !== 1 || !isText(sub.content[0]))) return
+    const name = nested ? sub.name : call.name
+    if (!['context_staging_stage', 'context_staging_phase', 'context_staging_merge'].includes(name)) return
+    const rendered = nested ? sub.content[0].text : text
+    const entries = [start, event].map(e => ({ event: e, displayDigest: messageDigest(e.data.message) }))
+    let ids, merge = false
+    if (name === 'context_staging_stage') {
+      const id = /^Saved output (cs-[a-f0-9-]+)\.$/.exec(rendered)?.[1]
+      if (!id || (text !== rendered && text !== id && text !== JSON.stringify({ id }))) return
+      ids = [id]
+    } else {
+      if (!rendered.startsWith('{')) return
+      let receipt
+      try { receipt = JSON.parse(rendered) } catch { return }
+      if (receipt.skipped?.length !== 0) return
+      if (name === 'context_staging_merge') {
+        if (!receipt.id || !receipt.children?.length) return
+        ids = [receipt.id]
+        merge = true
+      } else if (receipt.status === 'registered') {
+        if (text !== rendered) return
+        const candidate = state.pendingSources.get(receipt.pending?.[0]?.startSeq)
+        if (candidate) candidate.registration = { entries, ids: [candidate.id] }
+        return
+      } else if (receipt.status === 'committed' && receipt.committed?.length) {
+        ids = [...new Set(receipt.committed.map(item => item.id))]
+      } else return
+      if (text !== rendered && !(ids.length === 1 && text === ids[0])) return
+    }
+    // Only the parent card can immediately stand in for the merge receipt.
+    state.receipts.push({ entries, ids, merge })
+  }
+
+  function compactManagement(session, state) {
+    if (!state.receipts.length) return
+    const receipts = state.receipts
+    state.receipts = []
+    if (!database) return
+    const confirmed = database.prepare(`SELECT 1 FROM snapshots AS c WHERE session_id = ? AND id = ? AND ${submittedOnly('c')}`)
+    const updates = []
+    for (const item of receipts) {
+      const { entries, ids, merge } = item
+      if (!merge && state.readSeq <= entries[1].event.seq) {
+        state.receipts.push(item)
+        continue
+      }
+      if (!matchesSurface(session, entries) || !ids.every(id => confirmed.get(session.id, id))) continue
+      const seqs = entries.map(e => e.event.seq)
+      const [startSeq, endSeq] = seqs
+      const text = merge ? `Merged ${ids[0]}.` : 'Staged.'
+      const message = { role: 'user', id: `cs-receipt-${randomUUID()}`, source: { kind: 'context-staging' }, content: [{ type: 'text', text }] }
+      const shadowedTokenCount = entries.reduce((sum, e) => sum + ctx.tokenMeter.estimateMessage(e.event.data.message), 0)
+      if (shadowedTokenCount <= ctx.tokenMeter.estimateMessage(message)) continue
+      updates.push(['compaction/prune', { shadowedRange: { start: startSeq, end: endSeq }, shadowedSeqs: seqs, shadowedTokenCount }],
+        ['user/message', message, { surfaceOp: { op: 'replace', startSeq, endSeq }, sourceEventSeqs: seqs }])
+    }
+    if (updates.length) session.append(updates)
+  }
+
   ctx.on('agent/pre-step', async (payload, next) => {
     const { agent, signal, modelSelection, messages = [], turn } = payload
     const { session } = agent
@@ -3361,6 +3456,11 @@ export function apply(ctx, config = {}) {
     // Basic compaction runs its pressure/pruning logic before invoking next().
     let decision = await next()
     if (decision.kind !== 'enter' || check()) return decision
+    if (settings.enabled && !state.committing && !state.nativeCompleted) {
+      try { compactManagement(session, state) } catch (error) {
+        ctx.logger?.warn('Context staging could not shorten management receipts', error)
+      }
+    }
     const recovery = recoveries.get(session)
     if (recovery) {
       const retained = await recovery
@@ -3451,7 +3551,11 @@ export function apply(ctx, config = {}) {
     if (Number.isFinite(event.time)) state.lastUsed = Math.max(state.lastUsed ?? 0, event.time)
     else state.lastUsed ??= Date.now()
     activity.set(session.id, state.lastUsed)
+    observeManagement(state, event)
     if (event.type === 'compaction/start') {
+      state.receipts.length = 0
+      state.management = undefined
+      for (const pending of state.pendingPhases) pending.registration = undefined
       state.nativeCompaction = { id: event.data.compactionId, replaced: false }
     } else if (event.type === 'compaction/end' && state.nativeCompaction && state.nativeCompaction.id === event.data.compactionId) {
       if (!event.data.error && state.nativeCompaction.replaced) {
@@ -3466,6 +3570,8 @@ export function apply(ctx, config = {}) {
     if ((event.type === 'user/message' && event.surfaceOp === 'append') ||
       (event.type === 'agent/inbox/spliced' && event.data.inserted?.length)) {
       state.userSeq = event.seq
+      state.management = undefined
+      state.receipts.length = 0
       if (state.turn) state.turn.recorded = undefined
     }
     const turn = state.turn
@@ -4652,7 +4758,9 @@ export function apply(ctx, config = {}) {
         ? 'Replacement was not submitted. Saved evidence remains available.'
         : 'Replacement outcome is unknown. Saved evidence remains available.' }]
       if (view === 'card' || (saved.children && selection === undefined)) {
-        return withCorrection(withStatus([{ type: 'text', text: row.card }]))
+        const excerpts = saved.children && retainedCardExcerpts(id, saved, row.card)
+        const text = excerpts ? cardWithExcerpts(cardText(id, saved.conclusion, saved.carry, saved.children, true), excerpts) : row.card
+        return withCorrection(withStatus([{ type: 'text', text }]))
       }
       if (selection !== undefined) {
         const source = archivedResult(row, saved, selection?.sourceSeq)

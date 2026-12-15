@@ -1,3 +1,4 @@
+import { savedIds } from './saved-ids.js'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -34,7 +35,6 @@ if (real) {
 const toolMessages = request => request.messages.filter(message => message.role === 'tool')
 const probeReports = request => toolMessages(request).filter(message => typeof message.content === 'string' && message.content.startsWith(prefix))
   .map(message => JSON.parse(message.content.slice(prefix.length)))
-const savedIds = request => toolMessages(request).map(message => /^Saved output (cs-[a-f0-9-]+)\.$/.exec(message.content)?.[1]).filter(Boolean)
 function result(request, name) {
   const ids = new Set(request.messages.flatMap(message => message.tool_calls ?? []).filter(call => call.function.name === name).map(call => call.id))
   const content = request.messages.findLast(message => message.role === 'tool' && ids.has(message.tool_call_id))?.content

@@ -1450,6 +1450,44 @@ test('model reasoning in an otherwise complete PTC group is recoverable', async 
   assert((await read(receipt.committed[0].id)).some(block => block.text.includes('reasoning-probe')))
 })
 
+test('completed management pairs leave the surface together without swallowing mixed work or changing the journal', async t => {
+  for (const variant of ['pure', 'id-only', 'mixed', 'extra', 'error', 'interrupted', 'user', 'changed', 'parallel', 'stopped', 'removed', 'uncertain']) {
+    const h = phaseFixture(t)
+    const { session, call, result, append, log, preStep, readCard } = h
+    const startSeq = call('source')
+    const endSeq = result(startSeq, 'source')
+    const a = call('manage', ...(variant === 'parallel' ? ['other'] : []))
+    const args = { action: 'submit', startSeq, endSeq, conclusion: 'Verified the original.', retainSeqs: [] }
+    if (variant === 'uncertain') h.services.sessions.flush = async () => false
+    const receipt = await h.phase(args)
+    const id = receipt.committed[0].id
+    const data = { rootCallId: 'manage', parentCallId: 'manage', subCallId: 'nested', name: 'context_staging_phase', arguments: args, isError: false, content: [{ type: 'text', text: JSON.stringify(receipt) }] }
+    if (variant === 'mixed') append('tool/ptc-dispatch', { ...data, name: 'read', subCallId: 'different' }, {})
+    append('tool/ptc-dispatch', data, {})
+    if (variant === 'user') append('user/message', { role: 'user', content: [{ type: 'text', text: 'Keep this' }] })
+    const printed = variant === 'id-only' ? id : JSON.stringify(receipt)
+    const b = result(a, 'manage', variant === 'error', [{ type: 'text', text: printed + (variant === 'extra' ? '\nimportant' : '\n') }])
+    const original = JSON.stringify(log)
+    await preStep()
+    assert(session.surface.nodes.includes(b), 'first response keeps the receipt')
+    await preStep()
+    assert(session.surface.nodes.includes(b), 'a retry without a new assistant step must keep the receipt')
+    if (variant === 'interrupted') h.observe({ type: 'agent/inbox/spliced', seq: 100, data: { inserted: [{}] } })
+    if (variant === 'changed') {
+      const derive = session.deriveEventMessage
+      session.deriveEventMessage = e => e.seq === b ? { ...derive(e), content: [{ type: 'text', text: 'changed' }] } : derive(e)
+    }
+    if (variant === 'removed') session.surface.nodes.splice(session.surface.nodes.indexOf(b), 1)
+    call('next')
+    await preStep(undefined, { signal: variant === 'stopped' ? AbortSignal.abort() : new AbortController().signal })
+    const kept = !['pure', 'id-only'].includes(variant)
+    assert.equal(session.surface.nodes.includes(a), kept, variant)
+    assert.equal(session.surface.nodes.includes(b), kept && variant !== 'removed', variant)
+    assert.equal(JSON.stringify(log.slice(0, b + 1)), original)
+    assert.match((await readCard(id))[0].text, /Verified the original/)
+  }
+})
+
 test('a rejected batch preserves both sides of a user message and can be resubmitted', async t => {
   const { session, append, call, result, phase, log } = phaseFixture(t)
   const first = call('before')
@@ -1663,6 +1701,25 @@ function batchPhase(harness, name, netTokens) {
   return { startSeq, endSeq, submit: (options = {}) => phase({ ...options, action: 'submit', startSeq, endSeq, conclusion, retainSeqs: [] }) }
 }
 
+test('parent surfaces omit the child directory but explicit readback preserves it across reopen', async t => {
+  const h = phaseFixture(t)
+  const childIds = []
+  for (const label of ['one', 'two', 'three']) {
+    const phase = batchPhase(h, label, 500)
+    const receipt = await h.phase({ action: 'submit', startSeq: phase.startSeq, endSeq: phase.endSeq,
+      conclusion: `${label} findings. `.repeat(12), retainSeqs: [] })
+    childIds.push(receipt.committed[0].id)
+  }
+  const parent = await h.merge({ action: 'submit', childIds, conclusion: 'Combined findings.' })
+  const text = h.log.at(-1).data.content[0].text
+  assert.match(text, /Child cards: 3/)
+  for (const id of childIds) assert(!text.includes(id))
+  h.reopen(true)
+  const full = (await h.readCard(parent.id))[0].text
+  assert(full.includes(childIds.join(', ')))
+  assert.match(full, /Combined findings/)
+})
+
 test('a recorded phase waits for batch savings and keeps its excerpts and task metadata', async t => {
   const harness = phaseFixture(t, { batchMinTokens: 2000, batchMaxTokens: 2000 })
   const { session, append, call, result, phase, merge, log } = harness
@@ -1767,7 +1824,10 @@ test('a batch preserves excerpt costs and every phase position for parent merges
   const grandparent = await merge({ action: 'submit', childIds: [parent.id, next.committed[0].id], conclusion: 'The evidence agrees.' })
   const current = log.at(-1).data.content[0].text
   assert.equal(current.split(exact).length, 2)
-  assert.equal((await readCard(grandparent.id))[0].text, current)
+  const expanded = (await readCard(grandparent.id))[0].text
+  assert.equal(expanded.split(exact).length, 2)
+  assert(expanded.includes(grandparent.children.join(', ')))
+  assert(!current.includes(parent.id))
 })
 
 test('legacy phase excerpts can be inherited but legacy parents with uncertain retention remain live', async t => {

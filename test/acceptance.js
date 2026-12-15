@@ -1,3 +1,4 @@
+import { savedIds } from './saved-ids.js'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -80,8 +81,6 @@ const truncation = 'Output was truncated'
 const digest = value => createHash('sha256').update(value).digest('hex')
 const reportPrefix = 'STAGING-REFERENCE '
 const dedupFindings = ['First task confirmed stable records.', 'Second task found consistent temperatures.']
-const savedIds = request => request.messages.filter(message => message.role === 'tool')
-  .map(message => /^Saved output (cs-[a-f0-9-]+)\.$/.exec(message.content)?.[1]).filter(Boolean)
 const inspectProgram = 'const item = await tools.staging_fixture({}); inspect(item.visible);'
 const stageProgram = "var stagingId = null; try { const result = await tools.context_staging_stage({ conclusion: 'The fixture contains temperature records.' }); stagingId = result.id; inspect(result); } catch (e) { inspect(e.message); }"
 const readProgram = 'if (stagingId) inspect(await tools.context_staging_read({ id: stagingId })); else inspect("baseline");'
@@ -206,7 +205,9 @@ async function waitForBackfill(predicate, label, timeoutMs = 60000) {
 
 async function fakeResponse(response, step, requests, probe, summary, programs, workspaceRun) {
   const code = [inspectProgram, stageProgram, readProgram][step]
-  const id = JSON.stringify(requests.at(-1).messages).match(/Saved output (cs-[a-f0-9-]+)/)?.[1] ?? 'baseline'
+  // A canceled replacement can still name its recoverable snapshot in the error.
+  const id = savedIds(requests.at(-1)).at(-1) ??
+    JSON.stringify(requests.at(-1).messages).match(/Saved output (cs-[a-f0-9-]+)/)?.[1] ?? 'baseline'
   let name = native ? ['staging_fixture', 'context_staging_stage', 'context_staging_read'][step] : code && 'run_code'
   let args = native ? [{}, { conclusion: 'The fixture contains temperature records.' }, { id }][step] : { code, description: 'Run context staging acceptance step' }
   if (safeCancel) {
@@ -242,9 +243,7 @@ async function fakeResponse(response, step, requests, probe, summary, programs, 
   if (search) {
     const latest = requests.at(-1)
     const toolResults = latest.messages.filter(message => message.role === 'tool').map(message => message.content)
-    const savedIds = toolResults.filter(content => typeof content === 'string' && content.startsWith('Saved output '))
-      .map(content => content.match(/Saved output (cs-[^.\s]+)/)?.[1]).filter(Boolean)
-    const [firstId, secondId] = savedIds
+    const [firstId, secondId] = [...new Set(requests.flatMap(savedIds))]
     const currentSeq = toolResults.filter(content => typeof content === 'string' && /^\d+$/.test(content)).at(-1)
     const searchLong = suffix => `${suffix}。`.repeat(30)
     name = ['staging_fixture', 'context_staging_stage', 'staging_fixture', 'context_staging_stage', 'context_staging_merge',
@@ -569,7 +568,7 @@ async function run(group, enabled, failSave = false, options = {}) {
       assert(sessionId, 'First run did not publish a Session ID')
       let resumePrompt = autoStage ? 'Respond only DONE. Do not execute tools.' : 'Probe the original reference.'
       if (mergeCards) {
-        const receipt = mergeReceipt(requests.at(-1))
+        const receipt = mergeReceipt(requests.at(-1), requests.at(-2))
         assert(receipt?.id, 'The first run must publish a committed parent card')
         const [child] = receipt.children
         resumePrograms = [
@@ -772,8 +771,9 @@ if (search) {
   const seen = (step, tool) => resultFor(on.requests[step], tool, call => call.id === `fixture-call-${step - 1}-0`)?.content
   const firstId = seen(2, 'context_staging_stage').match(/Saved output (cs-[a-f0-9-]+)/)[1]
   const secondId = seen(4, 'context_staging_stage').match(/Saved output (cs-[a-f0-9-]+)/)[1]
-  const parent = JSON.parse(seen(5, 'context_staging_merge'))
+  const parent = mergeReceipt(on.requests[5], on.requests[4])
   assert.deepEqual(parent.children, [firstId, secondId])
+  if (!verifyDir) assert(!seen(5, 'context_staging_merge'))
   const review = JSON.parse(seen(8, 'context_staging_review'))
   assert.equal(review.status, 'corrected')
   const corrected = review.correctionId
@@ -1065,27 +1065,33 @@ function verifyBatch() {
   console.log(JSON.stringify({ batch, mode: real ? 'gmd/summarymodel' : 'scripted loopback responder', off: totals(off, control), on: totals(on, staged) }))
 }
 
-function mergeReceipt(request) {
-  for (const message of request?.messages ?? []) {
-    if (message.role !== 'tool' || typeof message.content !== 'string') continue
-    const line = message.content.split('\n').find(text => text.startsWith('{"id":"cs-') && text.includes('"children"'))
+function postedCards(request) {
+  return request.messages.filter(m => m.role === 'user' || m.role === 'tool')
+    .flatMap(m => typeof m.content === 'string' ? [m.content] : m.content.map(block => block.text))
+    .map(text => text?.match(/^Context staging card (cs-[a-f0-9-]+)\n/)?.[1]).filter(Boolean)
+}
+
+function mergeReceipt(request, previous) {
+  const last = request?.messages.at(-1)
+  const id = last?.role === 'user' && last.content?.[0]?.text?.match(/^Merged (cs-[a-f0-9-]+)\.$/)?.[1]
+  if (id) {
+    assert.deepEqual(postedCards(request), [id])
+    return { id, children: postedCards(previous) }
+  }
+  // Archived acceptance traces still carry the full tool receipt.
+  if (last?.role === 'tool' && typeof last.content === 'string') {
+    const line = last.content.split('\n').find(text => text.startsWith('{"id":"cs-') && text.includes('"children"'))
     if (line) return JSON.parse(line)
   }
 }
 
-function mergeReceipts(request) {
-  return (request?.messages ?? []).filter(message => message.role === 'tool' && typeof message.content === 'string')
-    .flatMap(message => message.content.split('\n').filter(text => text.startsWith('{"id":"cs-') && text.includes('"children"')))
-    .map(text => JSON.parse(text))
-}
-
 function verifyDrilldown() {
-  const parentRequest = on.requests.findIndex(request => mergeReceipts(request).length === 1)
-  const rootRequest = on.requests.findIndex(request => mergeReceipts(request).length === 2)
-  assert(parentRequest > 2 && rootRequest > parentRequest, 'Expected both the child merge and the root merge on outbound requests')
-  const [parent] = mergeReceipts(on.requests[parentRequest])
-  const [previousParent, root] = mergeReceipts(on.requests[rootRequest])
-  assert.equal(previousParent.id, parent.id)
+  const receipts = on.requests.map((request, i) => mergeReceipt(request, on.requests[i - 1]))
+  const parentRequest = receipts.findIndex(Boolean)
+  const rootRequest = receipts.findLastIndex(Boolean)
+  assert(parentRequest > 2 && rootRequest > parentRequest, 'Expected both parent replacements on outbound requests')
+  const parent = receipts[parentRequest]
+  const root = receipts[rootRequest]
   assert.equal(parent.children.length, 2)
   assert.equal(root.children.length, 2)
   assert.equal(root.children[0], parent.id)
@@ -1130,7 +1136,10 @@ function verifyDrilldown() {
     }
   }
   for (const fact of [...preservedFacts, 'Unverified: drilldown C remaining check.']) assert(afterRoot.includes(fact))
-  for (const id of [parent.id, childC]) assert(afterRoot.includes(id))
+  if (!verifyDir) {
+    assert(rootCards[0].includes('Child cards: 2.'))
+    for (const id of [parent.id, childC]) assert(!rootCards[0].includes(id))
+  }
   for (const request of on.requests) {
     assert(!JSON.stringify(request).includes(hidden))
     const callIds = new Set(toolCalls(request).map(call => call.id))
@@ -1142,11 +1151,11 @@ function verifyDrilldown() {
 }
 
 function verifyMerge() {
-  const committed = on.requests.findIndex(request => mergeReceipt(request))
+  const committed = on.requests.findIndex((request, i) => mergeReceipt(request, on.requests[i - 1]))
   assert(committed >= 2, 'Expected a merge receipt on the actual next request')
-  const receipt = mergeReceipt(on.requests[committed])
+  const receipt = mergeReceipt(on.requests[committed], on.requests[committed - 1])
   assert.equal(receipt.children.length, 2)
-  assert.deepEqual(receipt.skipped, [])
+  if (!verifyDir) assert(!toolCalls(on.requests[committed]).some(call => callsTool(call, 'context_staging_merge') && call.function.arguments.includes('submit')))
   const before = body(on, committed - 1)
   const after = body(on, committed)
   for (const suffix of ['A', 'B']) {
@@ -1157,7 +1166,7 @@ function verifyMerge() {
   const parentHeader = `Context staging card ${receipt.id}`
   assert.equal(after.split(parentHeader).length - 1, 1)
   for (const fact of preservedFacts) assert(after.includes(fact))
-  for (const child of receipt.children) assert(after.includes(child))
+  if (!verifyDir) assert(after.includes('Child cards: 2.'))
   const firstReopened = on.requests.findIndex((_request, index) => body(on, index).includes('Run exactly these three separate run_code calls'))
   assert(firstReopened > committed && body(on, firstReopened).includes(parentHeader))
   assert(!body(on, firstReopened).includes(childSeed('A').repeat(14)))
@@ -1370,7 +1379,8 @@ if (workspaceLifecycle) {
   const reads = toolCalls(disabled).filter(call => call.function.name === 'context_staging_read' && JSON.parse(call.function.arguments).id === id)
   assert(reads.length >= 2, 'The same ID must be read before and after disabling compression')
   assert.equal(toolMessages(disabled).find(message => message.tool_call_id === reads.at(-1).id)?.content, before.content)
-  assert.equal(stageResults(reopened).filter(text => text?.includes('Saved output')).length, 1)
+  assert.deepEqual(savedIds(reopened), [id])
+  if (!verifyDir) assert(!stageResults(reopened).some(text => text?.startsWith('Saved output cs-')))
   console.log(JSON.stringify({ workspaceLifecycle, mode: real ? 'gmd/summarymodel' : 'scripted loopback responder', sameSession: true,
     displayDigest: digest(before.content), disabledReadMatches: true, reopenedHistorySkipped: true }))
 }
