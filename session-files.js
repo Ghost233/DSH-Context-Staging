@@ -290,6 +290,15 @@ export function applyFiles(ctx, config, helpers) {
       if (error.code !== 'ENOENT') throw error
     }
   }
+  function loadConclusion(session, id) {
+    const match = typeof id === 'string' && /^conclusion-(0|[1-9]\d*)-([a-f0-9]{64})$/.exec(id)
+    if (!match || match[2] !== keyFor(session)) throw new Error('Invalid conclusion link')
+    const seq = Number(match[1])
+    if (!isObservation(seq)) throw new Error('Invalid conclusion')
+    const stored = readOptional(conclusionPath(session, seq))
+    if (stored?.sessionId !== session.id || stored.card?.kind !== 'conclusion' || stored.card.answer?.seq !== seq) throw new Error('Conclusion missing or unavailable')
+    return stored.card
+  }
   function loadMerge(session, id) {
     if (!mergeIdPattern.test(id)) throw new Error('Invalid merge ID')
     const stored = readOptional(mergePath(session, id))
@@ -1088,6 +1097,15 @@ export function applyFiles(ctx, config, helpers) {
           if (!await ctx.sessions.flush(session)) throw new Error('Session flush failed')
           const [end] = await session.readEvents(event.seq, event.seq + 1)
           const [answer] = await session.readEvents(candidate.card.answer.seq, candidate.card.answer.seq + 1)
+          if (candidate.card.correction) {
+            const { seq, digest } = candidate.selection.previousAnswer
+            const [previous] = await session.readEvents(seq, seq + 1)
+            const target = loadConclusion(session, candidate.card.correction.corrects)
+            if (previous?.seq !== seq || previous.type !== 'assistant/message' ||
+                messageDigest(previous.data.message) !== digest || target.answer.digest !== digest) {
+              throw new Error('Original conclusion receipt changed')
+            }
+          }
           if (!active || states.get(session) !== state || state.turn !== pending || pending.selection !== candidate.selection ||
               state.userSeq !== candidate.card.requirement || candidate.signal?.aborted ||
               session.surface.contentGeneration !== generation || end?.seq !== event.seq || end.type !== 'turn/end' || end.data.turn !== pending.id ||
@@ -1155,7 +1173,8 @@ export function applyFiles(ctx, config, helpers) {
           const trace = pending.trace.filter(item => item.seq > selection.requirement)
           pending.conclusion = { selection, signal, card: { kind: 'conclusion',
             requirement: selection.requirement, entry: trace[0].seq, trace, citations: selection.citations,
-            openItems: selection.openItems, answer: { seq: pending.answer.seq, digest: messageDigest(pending.answer.data.message) } } }
+            openItems: selection.openItems, answer: { seq: pending.answer.seq, digest: messageDigest(pending.answer.data.message) },
+            ...(selection.correction ? { correction: selection.correction } : {}) } }
         }
       } catch (error) { ctx.logger?.warn('Context staging could not verify the conclusion', error) }
     }
@@ -1239,16 +1258,20 @@ export function applyFiles(ctx, config, helpers) {
   }
   ctx.tools.register({
     name: phaseToolName,
-    description: 'After investigating, call by itself to select delivered historical evidence for the final conclusion. Select again if you continue investigating or are interrupted.',
+    description: 'After investigating, call by itself to select delivered historical evidence for the final conclusion. For a confirmed correction, also give the earlier conclusion ID and explain the change using those citations. Select again if you continue investigating or are interrupted.',
     parameters: { type: 'object', additionalProperties: false, required: ['action', 'citations'], properties: {
       action: { type: 'string', enum: ['record'] },
       citations: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id', 'part', 'observation', 'version'], properties: {
         id: { type: 'string' }, part: { type: 'integer', minimum: 1 }, observation: { type: 'integer', minimum: 0 }, version: { type: 'string' },
         selection: { type: 'object', additionalProperties: false, properties: { block: { type: 'integer', minimum: 1 }, startLine: { type: 'integer', minimum: 1 }, endLine: { type: 'integer', minimum: 1 }, startColumn: { type: 'integer', minimum: 1 }, endColumn: { type: 'integer', minimum: 1 } } },
       } } }, openItems: { type: 'array', items: { type: 'string' } },
+      correction: { type: 'object', additionalProperties: false, required: ['corrects', 'change'], properties: {
+        corrects: { type: 'string', description: 'Published conclusion ID from this session. Browse conclusions/<id> to inspect it.' },
+        change: { type: 'string', description: 'What changed and why, based on the selected citations. Give the new conclusion in the final reply.' },
+      } },
     } },
     output: { schema: { type: 'object' }, render: (_args, result) => asText(JSON.stringify(result)) },
-    async execute({ action, citations, openItems = [] }, { agent, signal, callId }) {
+    async execute({ action, citations, openItems = [], correction }, { agent, signal, callId }) {
       const session = agent?.session, state = session && states.get(session), turn = state?.turn
       const requirement = state?.userSeq
       const skip = reason => ({ status: 'skipped', reason })
@@ -1259,6 +1282,13 @@ export function applyFiles(ctx, config, helpers) {
       turn.registrationCall = undefined
       turn.selection = registration
       try {
+        let previousAnswer
+        if (correction !== undefined) {
+          if (typeof correction?.change !== 'string' || !correction.change.trim()) return skip('explain what changed and why')
+          try { previousAnswer = loadConclusion(session, correction.corrects).answer }
+          catch { return skip('original conclusion unavailable in this session') }
+          if (previousAnswer.seq >= requirement || !digestPattern.test(previousAnswer.digest)) return skip('original conclusion must precede this request')
+        }
         for (const citation of citations) {
           if (!citation || !idPattern.test(citation.id) || !isPart(citation.part) || !isObservation(citation.observation) || !digestPattern.test(citation.version)) return skip('invalid citation')
           const result = load(session, citation.id).find(item => item.part === citation.part && item.seq === citation.observation && item.digest === citation.version)
@@ -1285,6 +1315,10 @@ export function applyFiles(ctx, config, helpers) {
         }
         if (state.turn !== turn || turn.ended || turn.selection !== registration || state.userSeq !== requirement || signal?.aborted) return skip('investigation changed')
         turn.selection = { requirement, citations: structuredClone(citations), openItems: [...openItems] }
+        if (previousAnswer) {
+          turn.selection.correction = { corrects: correction.corrects, change: correction.change }
+          turn.selection.previousAnswer = previousAnswer
+        }
         return { status: 'registered' }
       } catch { return skip('citation unavailable') } finally {
         if (turn.selection === registration) turn.selection = undefined
@@ -1310,13 +1344,7 @@ export function applyFiles(ctx, config, helpers) {
       if (!validMergeConclusion(conclusion)) throw new Error(`Provide a non-empty merge conclusion of at most ${maxMergeConclusionBytes} UTF-8 bytes when JSON encoded`)
       verifyMergeLinks(childIds, id => {
         if (mergeIdPattern.test(id)) return loadMerge(session, id)
-        const match = /^conclusion-(0|[1-9]\d*)-([a-f0-9]{64})$/.exec(id)
-        if (!match || match[2] !== keyFor(session)) throw new Error('Invalid child link')
-        const number = Number(match[1])
-        if (!isObservation(number)) throw new Error('Invalid conclusion')
-        const stored = readOptional(conclusionPath(session, number))
-        if (stored?.sessionId !== session.id || stored.card?.kind !== 'conclusion' || stored.card.answer?.seq !== number) throw new Error('Conclusion missing or unavailable')
-        return stored.card
+        return loadConclusion(session, id)
       })
       if (!stable()) throw new Error('Session changed before merge')
       const id = `merge-${randomUUID()}`

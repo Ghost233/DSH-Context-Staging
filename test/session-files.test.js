@@ -404,6 +404,70 @@ test('publishes only selected delivered leaf ranges after completion and keeps o
   assert.equal(JSON.parse(evidence[0].text).pieces[0].text, 'first block\r\n')
 })
 
+test('file corrections require a prior same-session conclusion, delivered evidence and normal completion', async t => {
+  const { mount, ranges } = await fixture(t)
+  const owner = mount()
+  const id = await owner.publish()
+  const [leaf] = owner.browse({ snapshot: owner.browse().snapshot, parent: 'recent' }).entries
+  const selection = { block: 1, startLine: 1, endLine: 1 }
+  const citations = [{ id, part: 1, observation: leaf.observation, version: leaf.version, selection }]
+  const read = ['read', { id, part: 1, selection }]
+  const record = correction => ['phase', { action: 'record', citations, correction }]
+  const cards = studio => studio.browse({ snapshot: studio.browse().snapshot, parent: 'conclusions' }).entries
+
+  const prior = owner.investigation()
+  await prior.start()
+  await prior.toolStep([read])
+  await prior.toolStep([record()])
+  const oldAnswer = await prior.finish('Original finding.')
+  const [oldCard] = cards(owner)
+  const correction = { corrects: oldCard.id, change: 'The historical display clarifies the finding.' }
+  const foreignKey = createHash('sha256').update('different-session').digest('hex')
+  const cases = [
+    { label: 'cross-session target', correction: { ...correction, corrects: `conclusion-${oldAnswer}-${foreignKey}` } },
+    { label: 'missing target', correction: { ...correction, corrects: oldCard.id.replace(`-${oldAnswer}-`, '-0-') } },
+    { label: 'missing explanation', correction: { ...correction, change: '  ' } },
+    { label: 'undelivered range', delivered: false },
+    { label: 'cancelled turn', outcome: 'cancelled' },
+    { label: 'output limit', incomplete: true },
+    { label: 'continued investigation', continued: true },
+    { label: 'original answer unavailable', missing: true },
+  ]
+  for (const options of cases) {
+    const update = owner.investigation()
+    await update.start()
+    await update.toolStep([read])
+    const outcome = await update.toolStep([record(options.correction ?? correction)], { delivered: options.delivered })
+    assert.equal(outcome[0].status, options.correction || options.delivered === false ? 'skipped' : 'registered', options.label)
+    assert.deepEqual(cards(owner), [oldCard], options.label)
+    if (options.incomplete) await update.incomplete('max-tokens')
+    if (options.continued) await update.toolStep([read])
+    const readEvents = owner.session.readEvents
+    if (options.missing) owner.session.readEvents = function (start, end) {
+      return start === oldAnswer ? [] : readEvents.call(this, start, end)
+    }
+    await update.finish(options.label, { outcome: options.outcome })
+    owner.session.readEvents = readEvents
+    assert.deepEqual(cards(owner), [oldCard], options.label)
+  }
+
+  const update = owner.investigation()
+  const requirement = await update.start()
+  await update.toolStep([read])
+  assert.deepEqual(await update.toolStep([record(correction)]), [{ status: 'registered' }])
+  assert.deepEqual(cards(owner), [oldCard])
+  const newAnswer = await update.finish('Updated finding.')
+  const before = ranges.length
+  const [newCard, unchanged] = cards(mount(owner.session))
+  assert.equal(ranges.length, before)
+  assert.deepEqual(unchanged, oldCard)
+  assert.deepEqual(newCard.correction, correction)
+  assert.deepEqual(newCard.citations, citations)
+  assert.equal(newCard.requirement, requirement)
+  assert.equal(newCard.answer.seq, newAnswer)
+  assert(oldAnswer < requirement)
+})
+
 test('file merges preserve nested conclusions and their exact evidence', async t => {
   const { mount, root: workspace } = await fixture(t)
   const owner = mount()
