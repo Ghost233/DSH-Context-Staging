@@ -161,6 +161,24 @@ context_staging_phase({
 
 仅当本轮有一个独立调用、对应的成功文本结果和明确正常停止的最终文本答复时，插件才在宿主关闭本轮前复用这份答复。保留原生工具调用和完整答复，长结果原位换成带来源工具名与卡号的短引用。不会额外请求模型写摘要，也不复制推理块到卡片。按卡号可取回答复或原始展示。多次调用、来源变化、用户插话、输出超限或中断时保留当前材料。插件不判断答复内容是否正确，也不保证模型会按要求使用工具。
 
+### 连续和并行的只读查询
+
+默认 `finalAnswerBatch` 关闭，原来的单次只读归档行为不变。要把同一轮的多个已授权结果关联到同一份答复，可以在插件配置中显式启用。示例只用于来源固定的合成工单查询。
+
+```yaml
+finalAnswerTools: [ticket_trace, ticket_schema]
+finalAnswerBatch: true
+finalAnswerRetain:
+  ticket_schema:
+    - { block: 1, startLine: 2, endLine: 4 }
+```
+
+每次查询的名称和参数留在原位。前面几个结果保留归档引用，最后一个结果显示卡号及指定的逐字证据。仅把已经送达的最终正文作为模型结论，不把它标为独立验证过的事实。总收益扣掉全部引用及保留原文后必须为正。每次按 ID 读到的多来源证据均带事件号；按行回读用对应的 `selection.sourceSeq`。
+
+自动批次只接受明确名单中的成功、成组、完整文本查询。对 `run_code`，每次只允许一个已批准的内层工具，外层必须只逐字打印单块结果。额外工具、交错的用户输入、未配对、失败、混合说明或来源变化将保留整个自动批次。对需要跨越用户消息、保留某些调用或手动指定不同阶段的任务，仍使用显式 `context_staging_phase` 的 `ranges`、`retainSeqs`、`carry` 和 `retain`。
+
+`finalAnswerRetain` 按工具名配置既有的展示块和行号，适用于该工具每份结果。坐标按展示文本从 1 开始，省略两个行号则保留整块。坐标越界不执行本批替换。保留片段连同 SHA-256 和原坐标传给父卡，重开后仍可定位。只为结构稳定的工具使用固定坐标。未配置范围时，不会自动猜测所有必须保留的数字。
+
 ### 完整回读后的处理
 
 开启 `autoStage` 时，独立的原生 `context_staging_read` 完整证据回读会保留到本轮答复结束。单次 `run_code` 只调用该工具且逐字打印完整单块证据时也适用。正常结束后，插件核对原卡、内容摘要和可恢复来源，再将完整调用及回执一起替换为带卡号的简短引用。部分行、卡片目录、纠正、未确认卡片、混合工具调用和已经失效的证据保留不动。原始事件不改写，可以再次按 ID 查阅。原生保存回执和这些回读结果不会被自动当成下一份待归档业务结果。
@@ -304,8 +322,11 @@ node test/acceptance.js --merge-cards --real
 node test/acceptance.js --drilldown-cards
 node test/acceptance.js --nested-retain
 node test/answer-acceptance.js
+node test/answer-acceptance.js --multi
+node test/answer-acceptance.js --long
 # 可选：在已启动的本机 GMD 上计量固定答复下的整份请求，逐个仅生成 1 Token
 node test/answer-acceptance.js --measure
+node test/answer-acceptance.js --long --measure
 node test/acceptance.js --retain-lines
 node test/acceptance.js --retain-lines --real
 node test/spill-acceptance.js --ranged

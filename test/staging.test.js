@@ -1528,6 +1528,60 @@ test('a designated native result reuses the final answer once and preserves its 
   }
 })
 
+test('approved multi-tool turns keep the calls, one reply and exact evidence through reopen and merge', async t => {
+  for (const variant of ['serial', 'parallel', 'ptc', 'mixed', 'unlisted', 'unpaired', 'failed', 'interrupted', 'bad-range', 'stale', 'not-opted-in']) {
+    const h = phaseFixture(t, { finalAnswerTools: ['ledger', 'stock'], finalAnswerBatch: variant !== 'not-opted-in',
+      finalAnswerRetain: { ledger: [{ block: 1, startLine: variant === 'bad-range' ? 99 : 1, endLine: variant === 'bad-range' ? 99 : 1 }] } })
+    const { append, result, session, log } = h
+    append('turn/start', { turn: 1 }, {})
+    const tool = (id, name) => ({ type: 'tool-call', name: variant === 'ptc' ? 'run_code' : name, id, arguments: '{}' })
+    const ask = (...content) => append('assistant/message', { turn: 1, step: session.seq, message: { role: 'assistant', content } })
+    const first = tool('first', 'ledger'), second = tool('second', variant === 'unlisted' ? 'write' : 'stock')
+    const a = variant === 'parallel' ? ask(first, second) : ask(first)
+    const respond = (step, id, name, text) => {
+      const content = [{ type: 'text', text }]
+      if (variant === 'ptc') append('tool/ptc-dispatch', { parentCallId: id, name, content, isError: false }, {})
+      return result(step, id, variant === 'failed' && id === 'second', [{ type: 'text', text: text + (variant === 'ptc' ? '\n' : '') }])
+    }
+    const line = '  outstanding: 71.00  \r\n'
+    const b = respond(a, 'first', 'ledger', line + 'old raw '.repeat(300))
+    if (variant === 'interrupted') append('user/message', { role: 'user', content: [{ type: 'text', text: 'Correction.' }] })
+    const c = variant === 'parallel' ? a : variant === 'mixed' ? ask({ type: 'text', text: 'Keep this note' }, second) : ask(second)
+    const d = variant === 'unpaired' ? null : respond(c, 'second', 'stock', 'stock raw '.repeat(300))
+    const answer = 'Verified the current stock; the invoice is outstanding.'
+    const final = append('assistant/message', { turn: 1, stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: 'stop' } } }],
+      message: { role: 'assistant', content: [{ type: 'text', text: answer }] } })
+    const stopping = h.turnStopping(1, new AbortController().signal)
+    if (variant === 'stale') session.surface.nodes.splice(session.surface.nodes.indexOf(b), 1)
+    await stopping
+    append('turn/end', { turn: 1, reason: { kind: 'completed' } }, {})
+    if (!['serial', 'parallel', 'ptc'].includes(variant)) {
+      if (variant !== 'stale') assert(session.surface.nodes.includes(b), variant)
+      if (d !== null) assert(session.surface.nodes.includes(d), variant)
+      continue
+    }
+    assert(!session.surface.nodes.includes(b) && !session.surface.nodes.includes(d), variant)
+    for (const seq of [a, c, final]) assert(session.surface.nodes.includes(seq))
+    const refs = session.surface.nodes.map(seq => log[seq]).filter(e => e.surfaceOp?.op === 'replace')
+    assert.deepEqual(refs.map(e => e.data.message.source.callId), ['first', 'second'])
+    const text = refs[1].data.message.content[0].text
+    assert(text.includes(line) && !text.includes(answer) && !text.includes('stock raw'))
+    const id = text.match(/^Context staging card (cs-[a-f0-9-]+)/)[1]
+    h.reopen(true)
+    assert((await h.readCard(id))[0].text.includes(answer))
+    for (const seq of [b, d]) assert.equal((await h.read(id, session, { sourceSeq: seq, block: 1 })).at(-1).text, log[seq].data.message.content[0].text)
+    const list = (await h.cards('?sessionId=' + session.id)).body.cards
+    assert.equal(list.length, 1)
+    assert.deepEqual(list[0].entries.map(item => item.seq), [b, d])
+    assert(list[0].benefit.saved > 0)
+    const extra = batchPhase(h, 'extra', 4500)
+    const next = await h.phase({ action: 'submit', startSeq: extra.startSeq, endSeq: extra.endSeq, retainSeqs: [], conclusion: 'Complete. '.repeat(80) })
+    assert.equal(next.status, 'committed', JSON.stringify(next))
+    const parent = await h.merge({ action: 'submit', childIds: [id, next.committed[0].id], conclusion: 'Final.' })
+    assert((await h.readCard(parent.id))[0].text.includes(line))
+  }
+})
+
 test('an answer that resembles card markup stays searchable and cannot create a correction link', async t => {
   const h = phaseFixture(t, { finalAnswerTools: ['ledger'] })
   const { session, append, result } = h

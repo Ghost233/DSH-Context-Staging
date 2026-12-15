@@ -15,6 +15,8 @@ const { cli, node } = hostCli()
 const patch = join(root, 'patch.yml')
 const bundle = resolve(import.meta.dirname, '..')
 const model = 'isolated-answer'
+const long = process.argv.includes('--long')
+const multi = long || process.argv.includes('--multi')
 const reply = 'The verified temperature is stable. Calibration remains unverified.'
 const requests = []
 const inputs = []
@@ -53,10 +55,30 @@ async function measure(inputs, original, cardId) {
     assert.equal(model, identity)
     return usage.prompt_tokens
   }
+  if (long) {
+    const rows = []
+    const restored = new Map()
+    for (const [i, request] of inputs.entries()) {
+      const raw = structuredClone(request)
+      for (const msg of raw.messages.filter(m => m.role === 'tool')) {
+        if (!restored.has(msg.tool_call_id)) restored.set(msg.tool_call_id, msg.content)
+        msg.content = restored.get(msg.tool_call_id)
+      }
+      const baseline = { ...raw, tools: raw.tools.filter(t => !t.function.name.startsWith('context_staging_')) }
+      const baseTokens = await tokens(baseline)
+      const stagedTokens = await tokens(request)
+      rows.push({ i, baseTokens, stagedTokens, netSavings: baseTokens - stagedTokens })
+      await writeFile(join(root, 'series.json'), JSON.stringify({ model: identity, rows }))
+      console.log(JSON.stringify(rows.at(-1)))
+    }
+    assert.equal(restored.size, 20)
+    return
+  }
   const withCard = inputs[2]
   const withoutCard = structuredClone(withCard)
-  const source = withoutCard.messages.find(m => m.role === 'tool' && m.content.startsWith(`Context staging card ${cardId}`))
-  source.content = original
+  for (const source of withoutCard.messages.filter(m => m.role === 'tool' && m.content.includes(cardId))) {
+    source.content = original.find(m => m.tool_call_id === source.tool_call_id).content
+  }
   const baseline = { ...withoutCard, tools: withoutCard.tools.filter(t => !t.function.name.startsWith('context_staging_')) }
   assert.equal(withoutCard.tools.length - baseline.tools.length, 7)
   const afterRead = inputs[4]
@@ -83,16 +105,31 @@ const server = createServer(async (req, res) => {
     const { messages } = input
     const i = requests.length
     requests.push(messages)
-    if (i === 2) {
+    if (!long && i === 2) {
       const card = messages.flatMap(m => m.role === 'tool' ? [{ text: m.content }] : []).find(b => b.text?.startsWith('Context staging card '))
       cardId = card?.text.split('\n')[0].split(' ').at(-1)
       assert(cardId, 'Expected a durable reference at reopen')
       assert.equal(JSON.stringify(messages).split(reply).length, 2)
       assert(messages.some(m => m.tool_calls?.some(c => c.function.name === 'staging_fixture')))
+      if (multi) {
+        assert.equal(messages.filter(m => m.role === 'tool' && m.content.includes(cardId)).length, 2)
+        assert(card.text.includes('SHA-256') && card.text.includes('record 0 temperature stable'))
+        assert(!JSON.stringify(messages).includes('02e98a7dd4b06f2c'))
+      }
     }
-    const tool = i === 0 ? 'staging_fixture' : i === 2 ? 'context_staging_read' : undefined
+    if (long && i % 2 === 0) {
+      const tools = messages.filter(m => m.role === 'tool')
+      assert.equal(tools.length, i)
+      assert.equal(tools.filter(m => m.content.startsWith('Context staging card ')).length, i / 2)
+      assert(!tools.some(m => m.content.includes('02e98a7dd4b06f2c')))
+      assert.equal(tools.filter(m => m.content.includes('SHA-256')).length, i / 2)
+    }
+    const tool = long ? (i < 20 && i % 2 === 0 ? 'staging_fixture' : undefined)
+      : i === 0 ? 'staging_fixture' : i === 2 ? 'context_staging_read' : undefined
     const delta = tool ? { role: 'assistant', tool_calls: [{ index: 0, id: `fixture-${i}`, type: 'function',
-      function: { name: tool, arguments: JSON.stringify(i ? { id: cardId } : {}) } }] } : { role: 'assistant', content: i === 1 ? reply : 'Done.' }
+      function: { name: tool, arguments: JSON.stringify(tool === 'context_staging_read' ? { id: cardId } : {}) } }] } : { role: 'assistant', content: i === 1 ? reply : 'Done.' }
+    if (multi && tool === 'staging_fixture') delta.tool_calls.push({ index: 1, id: `second-${i}`, type: 'function',
+      function: { name: long ? 'staging_fixture' : 'staging_plain_fixture', arguments: '{}' } })
     const chunk = (delta, finish_reason) => 'data: ' + JSON.stringify({ id: `request-${i}`, object: 'chat.completion.chunk', model,
       created: 0, choices: [{ index: 0, delta, finish_reason }] }) + '\n\n'
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
@@ -109,20 +146,33 @@ try {
     { id: 'tool-registry-native', disabled: false },
     { id: 'agent-default-model', config: { provider: 'local', model } },
     { id: 'llm-pi-ai', config: { providers: { local: { api: 'openai-completions', baseURL, headers: { Authorization: 'Bearer isolated' }, models: [{ id: model, contextWindow: 65536, maxTokens: 512 }] } } } },
-    { insert: [{ id: 'staging-fixture', name: join(import.meta.dirname, 'fixture.js'), config: {} }] },
-    { id: 'context-staging', config: { snapshotPath: join(home, 'snapshots.sqlite'), finalAnswerTools: ['staging_fixture'] } },
+    { insert: [{ id: 'staging-fixture', name: join(import.meta.dirname, 'fixture.js'), config: { phase: multi } }] },
+    { id: 'context-staging', config: { snapshotPath: join(home, 'snapshots.sqlite'), finalAnswerTools: ['staging_fixture', 'staging_plain_fixture'],
+      ...(multi && { finalAnswerBatch: true, finalAnswerRetain: { staging_fixture: [{ block: 1, startLine: 1, endLine: 1 }] } }) } },
   ]))
-  await turn('Inspect the temperature data.')
-  assert.equal(requests.length, 2)
-  const original = requests[1].at(-1).content
-  assert(original.includes('02e98a7dd4b06f2c'))
-  await turn('Check the historical evidence.')
-  assert.equal(requests[3].at(-1).content, original)
-  await turn('Continue from the conclusion.')
-  assert.equal(requests.length, 5)
-  assert(!JSON.stringify(requests[4]).includes('02e98a7dd4b06f2c'))
-  assert(JSON.stringify(requests[4]).includes(cardId))
-  assert(requests[4].every(m => !m.tool_calls?.some(c => c.function.name === 'context_staging_read')))
-  console.log(JSON.stringify({ requests: requests.length, exactReadback: true, reopened: 2 }))
-  if (process.argv.includes('--measure')) await measure(inputs, original, cardId)
+  if (long) {
+    for (let round = 1; round <= 10; round++) await turn(`Inspect temperature and calibration for batch ${round}.`)
+    await turn('Review the ten batch conclusions.')
+    assert.equal(requests.length, 21)
+    console.log(JSON.stringify({ root, rounds: 10, results: 20 }))
+    if (process.argv.includes('--measure')) await measure(inputs)
+  } else {
+    await turn('Inspect the temperature data.')
+    assert.equal(requests.length, 2)
+    const original = requests[1].filter(m => m.role === 'tool')
+    assert.equal(original.length, multi ? 2 : 1)
+    assert(original[0].content.includes('02e98a7dd4b06f2c'))
+    await turn('Check the historical evidence.')
+    const recovered = requests[3].at(-1).content
+    if (multi) {
+      for (const source of original) assert(recovered.includes(source.content))
+    } else assert.equal(recovered, original[0].content)
+    await turn('Continue from the conclusion.')
+    assert.equal(requests.length, 5)
+    assert(!JSON.stringify(requests[4]).includes('02e98a7dd4b06f2c'))
+    assert(JSON.stringify(requests[4]).includes(cardId))
+    assert(requests[4].every(m => !m.tool_calls?.some(c => c.function.name === 'context_staging_read')))
+    console.log(JSON.stringify({ requests: requests.length, exactReadback: true, reopened: 2 }))
+    if (process.argv.includes('--measure')) await measure(inputs, original, cardId)
+  }
 } finally { server.closeAllConnections(); server.close() }

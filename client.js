@@ -504,7 +504,7 @@ window.__ModuleLoader__.load({
       notifyCards(state, id)
     }
     function extractCardId(text) {
-      const match = /^(?:Context staging card |PTC evidence archived with )(cs-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(String(text || ''))
+      const match = /^(?:Context staging card |(?:PTC|Tool) evidence archived with )(cs-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(String(text || ''))
       return match ? match[1] : null
     }
     function parseReplacement(event) {
