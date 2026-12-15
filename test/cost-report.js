@@ -16,3 +16,18 @@ export function summarize(groups) {
     ['turn', delta(sum(b.requests), sum(c.requests))],
   ])
 }
+
+export function quality({ requests, readRequests }) {
+  const rows = [...requests, ...readRequests]
+  if (!rows.length || rows.some(row => typeof row.correct !== 'boolean')) return null
+  return {
+    requests: rows.length,
+    matches: rows.filter(row => row.correct).length,
+    final: requests.at(-1)?.correct ?? null,
+    reopenedFinal: readRequests.at(-1)?.correct ?? null,
+    empty: rows.filter(row => row.firstTextMs === null).length,
+    truncated: rows.every(row => row.finishReason != null) ? rows.filter(row => row.finishReason === 'length').length : null,
+    uncached: rows.every(row => Number.isInteger(row.inputTokens) && Number.isInteger(row.cachedInputTokens))
+      ? rows.reduce((sum, row) => sum + row.inputTokens - row.cachedInputTokens, 0) : null,
+  }
+}
