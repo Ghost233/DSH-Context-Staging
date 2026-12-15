@@ -3,7 +3,7 @@ import { existsSync, mkdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { performance } from 'node:perf_hooks'
 import { dirname, isAbsolute } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { applyFiles } from './session-files.js'
 import { setImmediate as yieldToHost } from 'node:timers/promises'
 
 export const inject = ['sessions', 'tools', 'tokenMeter']
@@ -902,11 +902,63 @@ function resolveBackfillConfig(config) {
   return { backfillBatchSize, backfillConcurrency }
 }
 
-export function apply(ctx, config = {}) {
-  const { snapshotPath, toolSet = 'full' } = config
-  // Keep the registered tool definitions fixed for this plugin mount.
-  if (toolSet !== 'full' && toolSet !== 'minimal') throw new Error('Context staging toolSet must be full or minimal')
-  const settingsFor = resolveSettings(config)
+// Only explicitly designated tools. Observe the current turn in order, never scan history.
+function observeAnswer(turn, event, config, finalAnswerTools, ctx) {
+  if (!turn || turn.ended || turn.ineligible || !finalAnswerTools.size ||
+    (config.finalAnswerKeepFirst && turn.id === 1)) return
+  const { type, data, surfaceOp } = event
+  const reject = reason => {
+    turn.ineligible = true
+    ctx.logger?.debug?.(`Context staging kept the original answer evidence: ${reason}`)
+    turn.calls = turn.sources = turn.reply = turn.observed = undefined
+  }
+  if (type === 'compaction/start' || (type === 'agent/inbox/spliced' && turn.calls)) return reject('interrupted or native compaction')
+  if (type === 'tool/ptc-dispatch' && turn.calls) {
+    const call = turn.calls.get(data.parentCallId)
+    if (!call?.ptc || call.dispatch || data.isError || !finalAnswerTools.has(data.name) ||
+      data.content?.length !== 1 || !isText(data.content[0])) return reject('unverified PTC dispatch')
+    call.dispatch = data
+    return
+  }
+  if (!surfaceOp) return
+  if (!turn.calls && type !== 'assistant/message') return
+  const { message, interrupted, step } = data
+  if (surfaceOp !== 'append' || interrupted || data.error || message?.isError || data.turn !== turn.id || turn.reply) return reject('interrupted, failed or unowned event')
+  turn.observed ??= []
+  if (type === 'assistant/message') {
+    if (message?.role !== 'assistant' || turn.calls?.size) return reject('assistant message or call ownership cannot be verified')
+    const blocks = message.content.filter(block => block.type !== 'reasoning')
+    const finish = data.stream?.at(-1)?.chunk
+    if (turn.sources?.length && blocks.length === 1 && isText(blocks[0]) && blocks[0].text.trim() &&
+      finish?.type === 'finish' && finish.reason?.kind === 'stop') {
+      turn.reply = event
+    } else {
+      const calls = blocks.filter(block => block.type === 'tool-call')
+      if (!calls.length || blocks.some(block => block.type !== 'tool-call' && !isText(block)) ||
+        (!config.finalAnswerBatch && (turn.calls || calls.length !== 1))) return reject('unsupported assistant content or call group')
+      turn.calls = new Map()
+      for (const block of calls) {
+        const ptc = config.finalAnswerBatch && block.name === 'run_code'
+        if (typeof block.id !== 'string' || turn.calls.has(block.id) ||
+          (!ptc && !finalAnswerTools.has(block.name))) return reject('unsupported or duplicate call')
+        turn.calls.set(block.id, { name: block.name, step, ptc })
+      }
+    }
+  } else if (type === 'tool/result') {
+    const id = message.source?.callId
+    const call = turn.calls.get(id)
+    if (!call || step !== call.step || message.role !== 'tool' || !message.content.length || !message.content.every(isText)) return reject('result ownership or content cannot be verified')
+    if (call.ptc && (!call.dispatch || message.content.length !== 1 ||
+      message.content[0].text !== call.dispatch.content[0].text + '\n')) return reject('PTC result does not match dispatch')
+    turn.calls.delete(id)
+    turn.sources ??= []
+    turn.sources.push({ event, name: call.dispatch?.name ?? call.name })
+  } else return reject('unexpected surface event')
+  turn.observed.push({ event, displayDigest: messageDigest(message) })
+}
+
+
+function answerSettings(config) {
   const names = config.finalAnswerTools ?? []
   if (!Array.isArray(names) || names.some(name => typeof name !== 'string' || !name.trim() ||
     name !== name.trim() || /[\r\n]/.test(name) || name === 'run_code' || name.startsWith('context_staging_'))) {
@@ -927,6 +979,16 @@ export function apply(ctx, config = {}) {
       throw new Error('finalAnswerRetain requires approved tool names and valid displayed ranges')
     }
   }
+  return { finalAnswerTools, retainByTool }
+}
+
+export function apply(ctx, config = {}) {
+  if (config.storageMode === 'files') return applyFiles(ctx, config, { resolveSettings, answerSettings, observeAnswer, matchesSurface, replaceAt, shortenedOutput, extractDisplay, messageDigest })
+  const { snapshotPath, toolSet = 'full' } = config
+  // Keep the registered tool definitions fixed for this plugin mount.
+  if (toolSet !== 'full' && toolSet !== 'minimal') throw new Error('Context staging toolSet must be full or minimal')
+  const settingsFor = resolveSettings(config)
+  const { finalAnswerTools, retainByTool } = answerSettings(config)
   const { backfillBatchSize, backfillConcurrency } = resolveBackfillConfig(config)
   const embedding = resolveEmbeddingConfig(config)
   let active = true
@@ -1668,6 +1730,7 @@ export function apply(ctx, config = {}) {
       throw new Error('Configure an absolute context staging snapshotPath')
     }
     mkdirSync(dirname(snapshotPath), { recursive: true, mode: 0o700 })
+    const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite')
     const connection = new DatabaseSync(snapshotPath, { allowExtension: true })
     try {
       connection.function('staging_fold', { deterministic: true, directOnly: true }, value => String(value ?? '').normalize('NFKC').toLowerCase())
@@ -3975,61 +4038,6 @@ export function apply(ctx, config = {}) {
     return decision
   })
 
-  // Only explicitly designated tools. Observe the current turn in order, never scan history.
-  function observeAnswer(turn, event) {
-    if (!turn || turn.ended || turn.ineligible || !finalAnswerTools.size ||
-      (config.finalAnswerKeepFirst && turn.id === 1)) return
-    const { type, data, surfaceOp } = event
-    const reject = reason => {
-      turn.ineligible = true
-      ctx.logger?.debug?.(`Context staging kept the original answer evidence: ${reason}`)
-      turn.calls = turn.sources = turn.reply = turn.observed = undefined
-    }
-    if (type === 'compaction/start' || (type === 'agent/inbox/spliced' && turn.calls)) return reject('interrupted or native compaction')
-    if (type === 'tool/ptc-dispatch' && turn.calls) {
-      const call = turn.calls.get(data.parentCallId)
-      if (!call?.ptc || call.dispatch || data.isError || !finalAnswerTools.has(data.name) ||
-        data.content?.length !== 1 || !isText(data.content[0])) return reject('unverified PTC dispatch')
-      call.dispatch = data
-      return
-    }
-    if (!surfaceOp) return
-    if (!turn.calls && type !== 'assistant/message') return
-    const { message, interrupted, step } = data
-    if (surfaceOp !== 'append' || interrupted || data.error || message?.isError || data.turn !== turn.id || turn.reply) return reject('interrupted, failed or unowned event')
-    turn.observed ??= []
-    if (type === 'assistant/message') {
-      if (message?.role !== 'assistant' || turn.calls?.size) return reject('assistant message or call ownership cannot be verified')
-      const blocks = message.content.filter(block => block.type !== 'reasoning')
-      const finish = data.stream?.at(-1)?.chunk
-      if (turn.sources?.length && blocks.length === 1 && isText(blocks[0]) && blocks[0].text.trim() &&
-        finish?.type === 'finish' && finish.reason?.kind === 'stop') {
-        turn.reply = event
-      } else {
-        const calls = blocks.filter(block => block.type === 'tool-call')
-        if (!calls.length || blocks.some(block => block.type !== 'tool-call' && !isText(block)) ||
-          (!config.finalAnswerBatch && (turn.calls || calls.length !== 1))) return reject('unsupported assistant content or call group')
-        turn.calls = new Map()
-        for (const block of calls) {
-          const ptc = config.finalAnswerBatch && block.name === 'run_code'
-          if (typeof block.id !== 'string' || turn.calls.has(block.id) ||
-            (!ptc && !finalAnswerTools.has(block.name))) return reject('unsupported or duplicate call')
-          turn.calls.set(block.id, { name: block.name, step, ptc })
-        }
-      }
-    } else if (type === 'tool/result') {
-      const id = message.source?.callId
-      const call = turn.calls.get(id)
-      if (!call || step !== call.step || message.role !== 'tool' || !message.content.length || !message.content.every(isText)) return reject('result ownership or content cannot be verified')
-      if (call.ptc && (!call.dispatch || message.content.length !== 1 ||
-        message.content[0].text !== call.dispatch.content[0].text + '\n')) return reject('PTC result does not match dispatch')
-      turn.calls.delete(id)
-      turn.sources ??= []
-      turn.sources.push({ event, name: call.dispatch?.name ?? call.name })
-    } else return reject('unexpected surface event')
-    turn.observed.push({ event, displayDigest: messageDigest(message) })
-  }
-
   // Only completed, approved turns can leave a cursor. It holds event coordinates and
   // a digest, never tool arguments, tool output or assistant text.
   function answerCursor(observed, sources) {
@@ -4123,7 +4131,7 @@ export function apply(ctx, config = {}) {
     if (Number.isFinite(event.time)) state.lastUsed = Math.max(state.lastUsed ?? 0, event.time)
     else state.lastUsed ??= Date.now()
     activity.set(session.id, state.lastUsed)
-    observeAnswer(state.turn, event)
+    observeAnswer(state.turn, event, config, finalAnswerTools, ctx)
     const group = state.management
     observeManagement(session, state, event)
     if (event.type === 'compaction/start') {

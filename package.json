@@ -4,10 +4,10 @@
   "private": true,
   "type": "module",
   "engines": { "dsh": "0.3.0-rc.1 || 0.3.0-rc.2" },
-  "scripts": { "test": "node --test test/staging.test.js test/client.test.js test/drilldown.test.js test/panel.test.js test/cost-benchmark.test.js test/lifecycle-settings.test.js test/tool-set.test.js test/stats.test.js" },
+  "scripts": { "test": "node --test test/staging.test.js test/client.test.js test/drilldown.test.js test/panel.test.js test/cost-benchmark.test.js test/lifecycle-settings.test.js test/tool-set.test.js test/stats.test.js test/session-files.test.js" },
   "exports": { ".": "./index.js", "./client": "./client.js", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg" },
   "optionalDependencies": { "sqlite-vec": "0.1.9" },
-  "files": ["index.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg"],
+  "files": ["index.js", "session-files.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg"],
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": { "platform": "web", "immediately": true, "inject": ["@deepseek-ai/dsh-client-ui-settings-general", "@deepseek-ai/dsh-client-ui-conversation", "@deepseek-ai/dsh-client-ui-chat"] }
