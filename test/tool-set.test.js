@@ -8,8 +8,14 @@ import { apply } from '../index.js'
 import { hostCli, isolatedEnv, model, runCommand } from './ui-harness.js'
 
 const names = suffixes => suffixes.map(name => 'context_staging_' + name)
-const full = names(['stage', 'phase', 'merge', 'review', 'search', 'backfill', 'read'])
-const minimal = names(['phase', 'search', 'read'])
+const full = names(['stage', 'phase', 'merge', 'review', 'read'])
+
+test('file mode exposes one fixed history tool set regardless of obsolete toolSet', () => {
+  const expected = names(['phase', 'merge', 'retry', 'browse', 'read']).sort()
+  for (const toolSet of [undefined, 'full', 'minimal']) {
+    assert.deepEqual(mount({ storageMode: 'files', evidenceDir: resolve(import.meta.dirname, 'fixture-evidence'), toolSet }).registered.sort(), expected)
+  }
+})
 
 function mount(config, t) {
   const tools = new Map()
@@ -45,25 +51,23 @@ function mount(config, t) {
 test('the plugin mount fixes the tool list independently of workspace behavior overrides', () => {
   assert.deepEqual(mount({}).registered, full)
   assert.deepEqual(mount({ toolSet: 'full', enabled: false }).registered, full)
-  assert.deepEqual(mount({ toolSet: 'minimal', workspaceOverrides: { '/fixture': { enabled: false } } }).registered, minimal)
-  assert.throws(() => mount({ toolSet: 'invalid' }), /toolSet/)
-  assert.throws(() => mount({ toolSet: null }), /toolSet/)
-  assert.throws(() => mount({ workspaceOverrides: { '/fixture': { toolSet: 'minimal' } } }), /workspace override/)
+  assert.deepEqual(mount({ toolSet: 'minimal', workspaceOverrides: { '/fixture': { enabled: false } } }).registered, full)
+  assert.deepEqual(mount({ workspaceOverrides: { '/fixture': { toolSet: 'minimal' } } }).registered, full)
 })
 
-test('the settings API reports the active tool set and rejects live or workspace changes', async () => {
-  assert.equal((await mount({}).settings('GET')).body.toolSet, 'full')
+test('the settings API omits tool set and rejects live or workspace changes', async () => {
+  assert.equal((await mount({}).settings('GET')).body.toolSet, undefined)
   const app = mount({ toolSet: 'minimal' })
-  assert.equal((await app.settings('GET')).body.toolSet, 'minimal')
+  assert.equal((await app.settings('GET')).body.toolSet, undefined)
   for (const scope of [{}, { workspace: '/fixture' }]) {
     const response = await app.settings('PUT', { ...scope, values: { toolSet: 'full' } })
     assert.deepEqual(response, { status: 400, body: { error: 'settings-invalid' } })
   }
   assert.equal(app.writes(), 0)
-  assert.deepEqual(app.registered, minimal)
+  assert.deepEqual(app.registered, full)
 })
 
-test('minimal tools commit a phase, find its card and restore original evidence', async t => {
+test('fixed tools commit a phase and restore evidence using the receipt ID', async t => {
   const root = await mkdtemp(join(import.meta.dirname, '.tool-set-session-'))
   const { tools, listeners } = mount({ toolSet: 'minimal', autoRecall: false,
     batchMinTokens: 1, batchMaxTokens: 1, snapshotPath: join(root, 'snapshots.sqlite') }, t)
@@ -110,13 +114,11 @@ test('minimal tools commit a phase, find its card and restore original evidence'
   const [{ id, startSeq, endSeq }] = receipt.committed
   assert.deepEqual([startSeq, endSeq], [start, end])
   assert(!session.surface.nodes.includes(end), 'The source was replaced on the active surface')
-  const search = await execute('search', { query: 'temperature readings' })
-  assert.equal(search.results[0]?.id, id)
   const recovered = await execute('read', { id, view: 'evidence' })
   assert(recovered.some(block => block.text === original), 'Readback preserves the original block byte for byte')
 })
 
-test('installed DSH advertises stable native sets and a minimal PTC SDK in an isolated profile', {
+test('installed DSH advertises fixed native and PTC tools in an isolated profile', {
   skip: !process.env.DSH_INSTALL_DIR && 'Set DSH_INSTALL_DIR to run isolated host acceptance',
 }, async t => {
   const root = await mkdtemp(join(import.meta.dirname, '.tool-set-'))
@@ -158,7 +160,6 @@ test('installed DSH advertises stable native sets and a minimal PTC SDK in an is
   await once(server, 'listening')
   const patch = join(root, 'profile.yml')
   const baseURL = `http://127.0.0.1:${server.address().port}/v1`
-  const toolResult = (wire, step) => wire.messages.find(message => message.role === 'tool' && message.tool_call_id === `step-${step}`)?.content
   async function run(toolSet, schedule, expected, ptc = false) {
     requests = []
     steps = schedule
@@ -176,20 +177,20 @@ test('installed DSH advertises stable native sets and a minimal PTC SDK in an is
     if (failure) throw failure
     assert.equal(result.code, 0, result.stderr || result.stdout)
     assert.equal(requests.length, schedule.length + 1, result.stderr || result.stdout)
-    const listed = requests.map(({ tools }) => tools.map(tool => tool.function.name).filter(name => ptc || name.startsWith('context_staging_')))
-    assert.deepEqual(listed[0].slice().sort(), expected.slice().sort())
-    for (const list of listed) assert.deepEqual(list, listed[0])
+    const registered = ({ tools }) => tools.filter(tool => ptc || tool.function.name.startsWith('context_staging_'))
+    const first = registered(requests[0])
+    assert.deepEqual(first.map(tool => tool.function.name).sort(), expected.slice().sort())
+    for (const request of requests) assert.deepEqual(registered(request), first)
     return requests.at(-1)
   }
 
   try {
-    const defaultRequest = await run(undefined, [() => ['context_staging_backfill', {}]], full)
-    assert.equal(JSON.parse(toolResult(defaultRequest, 0)).status, 'disabled')
-    const minimalRequest = await run('minimal', [() => ['context_staging_search', { query: 'empty fixture' }]], minimal)
-    assert.equal(JSON.parse(toolResult(minimalRequest, 0)).total, 0)
+    await run(undefined, [() => ['context_staging_phase', { action: 'mark' }]], full)
+    await run('minimal', [() => ['context_staging_phase', { action: 'mark' }]], full)
     const ptcRequest = await run('minimal', [], ['run_code'], true)
     const prompt = JSON.stringify(ptcRequest.messages.filter(message => ['system', 'developer'].includes(message.role)))
-    for (const name of full) assert.equal(prompt.includes(name), minimal.includes(name), name)
+    for (const name of full) assert(prompt.includes(name), name)
+    for (const name of names(['search', 'backfill'])) assert(!prompt.includes(name), name)
   } finally {
     await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
   }

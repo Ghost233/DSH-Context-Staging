@@ -9,14 +9,12 @@ window.__ModuleLoader__.load({
     const settingsEndpoint = '/api/context-staging/settings'
     const settingsGroups = {
       compressionSettings: ['enabled', 'autoStage', 'batchRatio', 'batchMinTokens', 'batchMaxTokens', 'nativePressureRatio'],
-      searchSettings: ['searchPageSize', 'searchTokenBudget'],
-      embeddingSettings: ['embeddingBaseUrl', 'embeddingModel', 'embeddingTimeoutMs', 'backfillBatchSize', 'backfillConcurrency'],
     }
-    const fields = ['cardBytes', 'snapshotBytes', 'indexBytes', 'vectorBytes']
+    const fields = ['cardBytes', 'snapshotBytes']
     const dictionaries = {
       en: {
         title: 'Context staging storage', refresh: 'Refresh', total: 'Total', session: 'Session ID', usage: 'Usage', action: 'Action',
-        cardBytes: 'Cards and references', snapshotBytes: 'Display snapshots', indexBytes: 'Search index', vectorBytes: 'Vectors',
+        cardBytes: 'Cards and references', snapshotBytes: 'Display snapshots',
         empty: 'No saved context staging data.', loading: 'Loading storage usage…', deleting: 'Deleting session plugin data…', loadError: 'Could not load storage usage.',
         deleteError: 'Could not complete the deletion request. Refresh to check storage usage.', deleted: 'Session plugin data deleted.',
         remove: 'Delete plugin data', evidence: 'Release display snapshots', card: 'Delete a card', cardId: 'Saved card ID',
@@ -28,7 +26,7 @@ window.__ModuleLoader__.load({
         cardWarning: 'This card and its recovery references will become unavailable. Parent cards and snapshots used by other cards are retained.',
         warning: 'Saved cards and snapshots for this session will no longer be recoverable through Context Staging. DSH history and Spill files are retained.',
         description: 'Counts saved plugin content in bytes. Freed SQLite space can be reused by the plugin.',
-        quotaTitle: 'Space limit and automatic release', quotaDescription: 'Only plugin cards, snapshots, indexes and vectors count toward this soft limit. DSH history and Spill files are never scanned or changed.',
+        quotaTitle: 'Space limit and automatic release', quotaDescription: 'Only plugin cards and snapshots count toward this soft limit. DSH history and Spill files are never scanned or changed.',
         quotaLimit: 'Soft limit (MiB)', warningLow: 'Lower warning (%)', warningHigh: 'Upper warning (%)', reclaimAt: 'Auto reclaim at (%)', reclaimTarget: 'Reclaim target (%)',
         saveSettings: 'Save limits', settingsSaved: 'Space limits saved.', settingsError: 'Could not save space settings. Check the values and try again.', restoreDefaults: 'Restore defaults', defaultsRestored: 'Default space settings restored.',
         usageSummary: 'Plugin storage', percentOfLimit: '% of soft limit', warningLowText: 'Plugin storage crossed the lower warning line. Increase the limit or release old session data below.', warningHighText: 'Plugin storage crossed the upper warning line. Increase the limit or release old session data below.',
@@ -39,19 +37,17 @@ window.__ModuleLoader__.load({
         stageTitle: 'Release order and categories', archivedEvidence: 'Archived sessions: release display snapshots', archivedCards: 'Archived sessions: delete remaining plugin data', inactiveEvidence: 'Inactive sessions (least recently used): release display snapshots',
         stageHint: 'Running sessions are always protected. Use the arrows to change category order.', enabled: 'Enabled', moveUp: 'Move up', moveDown: 'Move down', orderSaved: 'Release order saved.',
         saving: 'Saving space settings…', quotaLoadError: 'Could not load space settings.',
-        runtimeSettings: 'Compression and search settings',
+        runtimeSettings: 'Compression settings',
         settingsScope: 'Settings scope',
         globalSettings: 'Global defaults',
         compressionSettings: 'Compression',
-        searchSettings: 'Search',
-        embeddingSettings: 'Local embeddings',
         saveRuntimeSettings: 'Save preferences',
         runtimeSaved: 'Preferences saved.',
         runtimeReadOnly: 'This profile provides read-only settings.',
         toolSetFull: 'Model tools: Full profile set', toolSetMinimal: 'Model tools: Minimal profile set',
         toolSetUnavailable: 'Model tool set unavailable',
         runtimeLoadError: 'Could not load preferences.',
-        runtimeInvalid: 'Check the values, including ranges and the local embedding address.',
+        runtimeInvalid: 'Check the values and ranges.',
         runtimeRejected: 'Could not save preferences in this profile.',
         useWorkspaceValue: 'Override global value',
         disabled: 'Disabled',
@@ -61,13 +57,6 @@ window.__ModuleLoader__.load({
         batchMinTokens: 'Minimum batch threshold (tokens)',
         batchMaxTokens: 'Maximum batch threshold (tokens)',
         nativePressureRatio: 'Early check (native threshold fraction)',
-        searchPageSize: 'Search results per page',
-        searchTokenBudget: 'Search token budget',
-        embeddingBaseUrl: 'Loopback service URL',
-        embeddingModel: 'Embedding model',
-        embeddingTimeoutMs: 'Embedding timeout (ms)',
-        backfillBatchSize: 'Embedding backfill batch size',
-        backfillConcurrency: 'Concurrent embedding requests',
         checkOrphans: 'Check for orphaned data',
         checkingOrphans: 'Checking stored sessions…',
         noOrphans: 'No orphaned data confirmed.',
@@ -80,7 +69,7 @@ window.__ModuleLoader__.load({
       },
       zh: {
         title: '上下文暂存占用', refresh: '刷新', total: '总占用', session: '会话 ID', usage: '占用明细', action: '操作',
-        cardBytes: '卡片与引用', snapshotBytes: '展示快照', indexBytes: '搜索索引', vectorBytes: '向量',
+        cardBytes: '卡片与引用', snapshotBytes: '展示快照',
         empty: '暂无已保存的上下文暂存数据。', loading: '正在读取存储占用…', deleting: '正在删除该会话的插件数据…', loadError: '无法读取存储占用。',
         deleteError: '无法完成删除请求，请刷新以核对存储占用。', deleted: '已删除该会话的插件数据。',
         remove: '删除插件数据', evidence: '释放展示快照', card: '删除单张卡片', cardId: '已保存的卡片 ID',
@@ -92,7 +81,7 @@ window.__ModuleLoader__.load({
         cardWarning: '这张卡片及其恢复引用将无法回读。父卡片和其他卡片依赖的快照继续保留。',
         warning: '该会话保存的卡片和快照将无法通过上下文暂存回读。DSH 会话历史与 Spill 文件继续保留。',
         description: '以字节计量已保存的插件内容。释放的 SQLite 空间可供插件复用。',
-        quotaTitle: '空间上限与自动释放', quotaDescription: '仅插件自己的卡片、快照、索引和向量计入此软上限。不会扫描或改动 DSH 会话历史与 Spill 文件。',
+        quotaTitle: '空间上限与自动释放', quotaDescription: '仅插件自己的卡片和快照计入此软上限。不会扫描或改动 DSH 会话历史与 Spill 文件。',
         quotaLimit: '容量上限（MiB）', warningLow: '下限提醒（%）', warningHigh: '上限提醒（%）', reclaimAt: '自动回收水位（%）', reclaimTarget: '回收目标（%）',
         saveSettings: '保存额度设置', settingsSaved: '已保存空间设置。', settingsError: '无法保存空间设置，请检查数值后重试。', restoreDefaults: '恢复默认', defaultsRestored: '已恢复默认空间设置。',
         usageSummary: '插件存储占用', percentOfLimit: '% 软上限', warningLowText: '插件存储已跨过下限提醒水位。可以增大额度，或在下方手动释放旧会话的插件数据。', warningHighText: '插件存储已跨过上限提醒水位。可以增大额度，或在下方手动释放旧会话的插件数据。',
@@ -103,19 +92,17 @@ window.__ModuleLoader__.load({
         stageTitle: '释放顺序与类别', archivedEvidence: '最早归档：释放展示原文', archivedCards: '最早归档：清除剩余插件资料', inactiveEvidence: '最久未用且非归档：释放展示原文',
         stageHint: '运行中的会话始终受保护。可用上下按钮调整类别顺序。', enabled: '启用', moveUp: '上移', moveDown: '下移', orderSaved: '已保存释放顺序。',
         saving: '正在保存空间设置…', quotaLoadError: '无法读取空间设置。',
-        runtimeSettings: '压缩与搜索设置',
+        runtimeSettings: '压缩设置',
         settingsScope: '设置范围',
         globalSettings: '全局默认值',
         compressionSettings: '压缩',
-        searchSettings: '搜索',
-        embeddingSettings: '本地嵌入',
         saveRuntimeSettings: '保存偏好',
         runtimeSaved: '已保存偏好。',
         runtimeReadOnly: '此配置仅支持读取设置。',
         toolSetFull: '模型工具：完整档', toolSetMinimal: '模型工具：精简档',
         toolSetUnavailable: '模型工具档位不可用',
         runtimeLoadError: '无法读取偏好。',
-        runtimeInvalid: '请检查设置值、参数范围与本地嵌入地址。',
+        runtimeInvalid: '请检查设置值与参数范围。',
         runtimeRejected: '无法保存到此配置。',
         useWorkspaceValue: '覆盖全局值',
         disabled: '停用',
@@ -125,13 +112,6 @@ window.__ModuleLoader__.load({
         batchMinTokens: '最低批量门槛（Token）',
         batchMaxTokens: '最高批量门槛（Token）',
         nativePressureRatio: '提前检查（占原生阈值比例）',
-        searchPageSize: '每页搜索结果数',
-        searchTokenBudget: '搜索 Token 预算',
-        embeddingBaseUrl: '回环服务地址',
-        embeddingModel: '嵌入模型',
-        embeddingTimeoutMs: '嵌入超时（毫秒）',
-        backfillBatchSize: '向量补齐批量',
-        backfillConcurrency: '嵌入请求并发数',
         checkOrphans: '核对孤立资料',
         checkingOrphans: '正在核对持久会话…',
         noOrphans: '未确认有孤立资料。',
@@ -207,17 +187,13 @@ window.__ModuleLoader__.load({
         openPanel: 'Open in sidebar',
         panelUnavailable: 'The sidebar panel is unavailable. The card and native chat remain usable.',
         panelTitle: 'Context staging',
-        panelDescription: 'Search cards in this session and read archived evidence without adding to the model request.',
-        panelSearchLabel: 'Search this session',
-        panelSearchPlaceholder: 'ID, title, keyword, task or carry',
-        panelKindFilter: 'Card type', panelTaskFilter: 'Task', panelAll: 'All',
+        panelDescription: 'Browse cards in this session and read archived evidence without adding to the model request.',
         panelRefresh: 'Refresh', panelRetry: 'Retry',
-        panelResultCount: 'Showing {count} of {total} cards',
+        panelResultCount: '{count} cards',
         panelCardsList: 'Saved cards in this session',
-        panelSearchLoading: 'Searching cards…',
+        panelCardsLoading: 'Loading cards…',
         panelLoadError: 'Context staging cards are unavailable in the sidebar. Native chat remains usable.',
-        panelEmpty: 'No saved cards in this session.', panelNoMatches: 'No cards match these filters.',
-        panelSelectedHidden: 'The selected card is outside the current filter results; its details remain below.',
+        panelEmpty: 'No saved cards in this session.',
         panelLoadingCard: 'Loading the selected card…',
         panelCardDetails: 'Card details', panelTask: 'Task', panelRange: 'Session events',
         panelDecision: 'Conclusion', panelChildren: 'Child cards', panelOpenParent: 'Open parent card',
@@ -280,17 +256,13 @@ window.__ModuleLoader__.load({
         openPanel: '在侧栏查看',
         panelUnavailable: '侧栏面板不可用，卡片与原生聊天仍可使用。',
         panelTitle: '上下文暂存',
-        panelDescription: '在当前会话搜索卡片并查看历史证据，不增加模型请求内容。',
-        panelSearchLabel: '搜索当前会话',
-        panelSearchPlaceholder: 'ID、标题、关键词、任务或保留事项',
-        panelKindFilter: '卡片类型', panelTaskFilter: '任务', panelAll: '全部',
+        panelDescription: '浏览当前会话卡片并查看历史证据，不增加模型请求内容。',
         panelRefresh: '刷新', panelRetry: '重试',
-        panelResultCount: '显示 {count} / {total} 张卡片',
+        panelResultCount: '共 {count} 张卡片',
         panelCardsList: '当前会话已保存卡片',
-        panelSearchLoading: '正在搜索卡片…',
-        panelLoadError: '侧栏暂时无法读取卡片索引，原生聊天仍可继续。',
-        panelEmpty: '当前会话没有已保存的卡片。', panelNoMatches: '没有匹配这些条件的卡片。',
-        panelSelectedHidden: '当前筛选结果未包含已选卡片，下方仍显示其详情。',
+        panelCardsLoading: '正在读取卡片…',
+        panelLoadError: '侧栏暂时无法读取卡片，原生聊天仍可继续。',
+        panelEmpty: '当前会话没有已保存的卡片。',
         panelLoadingCard: '正在读取已选卡片…',
         panelCardDetails: '卡片详情', panelTask: '任务', panelRange: '会话事件',
         panelDecision: '结论', panelChildren: '子卡片', panelOpenParent: '打开父卡片',
@@ -779,7 +751,7 @@ window.__ModuleLoader__.load({
       .dsh-cs-panel { display: flex; flex-direction: column; gap: 10px; padding: 12px; box-sizing: border-box; min-width: 0; height: 100%; max-height: 100%; min-height: 0; overflow-y: auto; font-size: 13px; line-height: 1.45; color: var(--dsw-alias-label-primary, #1f2430); }
           .dsh-cs-panel *, .dsh-cs-panel *::before, .dsh-cs-panel *::after { box-sizing: border-box; }
           .cs-panel-box { background: var(--dsw-alias-bg-layer-1, #ffffff); border: 1px solid var(--dsw-alias-border-l2, #d7dce5); border-radius: 12px; box-shadow: 3px 3px 0 var(--dsw-alias-border-l2, #d7dce5); padding: 10px 12px; min-width: 0; }
-          .cs-panel-search { border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b6ef5) 38%, var(--dsw-alias-border-l2, #d7dce5)); }
+          .cs-panel-overview { border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b6ef5) 38%, var(--dsw-alias-border-l2, #d7dce5)); }
           .cs-panel-detail { border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b6ef5) 24%, var(--dsw-alias-border-l2, #d7dce5)); }
           .cs-panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
           .cs-panel-title { margin: 0; font-size: 15px; font-weight: 700; }
@@ -802,8 +774,6 @@ window.__ModuleLoader__.load({
           .cs-panel-label { font-size: 11px; font-weight: 600; color: var(--dsw-alias-label-secondary, #596273); }
           .cs-panel-input { width: 100%; min-width: 0; font: inherit; font-size: 12px; color: inherit; background: var(--dsw-alias-bg-layer-1, #ffffff); border: 1px solid var(--dsw-alias-border-l2, #cfd6e3); border-radius: 8px; padding: 6px 8px; line-height: 1.4; }
           .cs-panel-input:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary, #3b6ef5); outline-offset: 1px; }
-          .cs-panel-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
-          .cs-panel-filters select { height: 32px; padding-top: 3px; padding-bottom: 3px; }
           .cs-panel-btn { font: inherit; font-size: 12px; color: var(--dsw-alias-label-primary, #1f2430); background: var(--dsw-alias-bg-layer-2, #f5f7fb); cursor: pointer; border: 1px solid var(--dsw-alias-border-l2, #cfd6e3); border-radius: 8px; padding: 4px 9px; line-height: 1.45; box-shadow: 1.5px 1.5px 0 var(--dsw-alias-border-l2, #d7dce5); }
           .cs-panel-btn:hover { border-color: var(--dsw-alias-state-business-primary, #3b6ef5); }
           .cs-panel-btn:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary, #3b6ef5); outline-offset: 1px; }
@@ -902,20 +872,12 @@ window.__ModuleLoader__.load({
           const navCardId = navParams && typeof navParams.cardId === 'string' && navParams.cardId ? navParams.cardId : null
           const navRevision = tabInfo && tabInfo.tab && tabInfo.tab.navigation ? tabInfo.tab.navigation.revision : 0
           const idPrefix = useId()
-          const searchId = idPrefix + '-search'
-          const kindId = idPrefix + '-kind'
-          const taskId = idPrefix + '-task'
           const sourceId = idPrefix + '-source'
           const startId = idPrefix + '-start'
           const linesId = idPrefix + '-lines'
           const [sessionCards, setSessionCards] = useState({ sessionId: null, status: 'loading', cards: [], error: null })
           const [selectedId, setSelectedId] = useState(null)
-          const [query, setQuery] = useState('')
-          const [kind, setKind] = useState('all')
-          const [task, setTask] = useState('all')
-          const [searchState, setSearchState] = useState({ sessionId: null, key: null, status: 'idle', cards: [], error: null })
           const [refreshNonce, setRefreshNonce] = useState(0)
-          const [searchNonce, setSearchNonce] = useState(0)
           const [evidenceNonce, setEvidenceNonce] = useState(0)
           const [request, setRequest] = useState({ sourceSeq: null, block: 1, startLine: 1, lines: 80 })
           const [draftStart, setDraftStart] = useState('1')
@@ -943,11 +905,8 @@ window.__ModuleLoader__.load({
               })
             return () => controller.abort()
           }, [statsOpen, sessionId, statsNonce])
-          const hasFilters = query.trim() !== '' || kind !== 'all' || task !== 'all'
-          const searchKey = [sessionId, query.trim(), kind, task].join('\u0000')
           const refresh = () => {
             setRefreshNonce(value => value + 1)
-            setSearchNonce(value => value + 1)
             setEvidenceNonce(value => value + 1)
             setRangeNotice(null)
           }
@@ -961,16 +920,12 @@ window.__ModuleLoader__.load({
           }
           useEffect(() => {
             setSelectedId(null)
-            setQuery('')
-            setKind('all')
-            setTask('all')
             setRequest({ sourceSeq: null, block: 1, startLine: 1, lines: 80 })
             setDraftStart('1')
             setDraftLines('80')
             setRangeNotice(null)
             setEvidence({ key: null, status: 'idle', data: null, code: null })
             setSessionCards({ sessionId: null, status: 'loading', cards: [], error: null })
-            setSearchState({ sessionId: null, key: null, status: 'idle', cards: [], error: null })
           }, [sessionId])
           useEffect(() => {
             if (!sessionId) { setSessionCards({ sessionId: null, status: 'error', cards: [], error: 'session' }); return }
@@ -993,34 +948,8 @@ window.__ModuleLoader__.load({
             return () => controller.abort()
           }, [sessionId, refreshNonce])
           useEffect(() => {
-            if (!sessionId || !hasFilters) { setSearchState({ sessionId, key: searchKey, status: 'idle', cards: [], error: null }); return }
-            const controller = new AbortController()
-            const timer = setTimeout(async () => {
-              setSearchState({ sessionId, key: searchKey, status: 'loading', cards: [], error: null })
-              try {
-                const params = new URLSearchParams({ sessionId })
-                const text = query.trim()
-                if (text) params.set('q', text)
-                if (kind !== 'all') params.set('kind', kind)
-                if (task !== 'all') params.set('task', task)
-                const response = await fetch(`${cardsEndpoint}?${params}`, { cache: 'no-store', signal: controller.signal })
-                if (!response.ok) throw new Error(`HTTP ${response.status}`)
-                const body = await response.json()
-                if (!Array.isArray(body?.cards)) throw new Error('Invalid card response')
-                if (!controller.signal.aborted) setSearchState({ sessionId, key: searchKey, status: 'ready', cards: body.cards, error: null })
-              } catch (error) {
-                if (!controller.signal.aborted) setSearchState({ sessionId, key: searchKey, status: 'error', cards: [], error: error?.message || 'request failed' })
-              }
-            }, query.trim() ? 180 : 0)
-            return () => { clearTimeout(timer); controller.abort() }
-          }, [sessionId, query, kind, task, hasFilters, searchKey, searchNonce])
-          useEffect(() => {
             if (!navCardId) return
-            setQuery('')
-            setKind('all')
-            setTask('all')
             selectCard(navCardId)
-            setSearchNonce(value => value + 1)
           }, [navCardId, navRevision, sessionId])
           useEffect(() => {
             if (sessionCards.sessionId !== sessionId || sessionCards.status !== 'ready' || selectedId || !sessionCards.cards.length) return
@@ -1028,8 +957,6 @@ window.__ModuleLoader__.load({
           }, [sessionCards, selectedId, sessionId])
           const currentSessionCards = sessionCards.sessionId === sessionId
             ? sessionCards : { status: 'loading', cards: [], error: null }
-          const currentSearch = searchState.sessionId === sessionId && searchState.key === searchKey
-            ? searchState : { status: hasFilters ? 'loading' : 'idle', cards: [], error: null }
           const knownCards = currentSessionCards.cards
           const selectedCard = selectedId ? knownCards.find(card => card.id === selectedId) || null : null
           const entries = selectedCard && Array.isArray(selectedCard.entries) ? selectedCard.entries : []
@@ -1064,12 +991,6 @@ window.__ModuleLoader__.load({
           }, [sessionId, selectedCard?.id, selectedCard?.kind, evidencePossible, evidenceSourceSeq, request.block, request.startLine, request.lines, evidenceNonce, evidenceKey])
           const currentEvidence = evidence.key === evidenceKey ? evidence
             : (evidencePossible ? { status: 'loading', data: null, code: null } : { status: 'idle', data: null, code: null })
-          const results = hasFilters
-            ? (currentSearch.status === 'ready' ? currentSearch.cards : [])
-            : (currentSessionCards.cards || [])
-          const tasks = [...new Set(knownCards.map(card => card.task).filter(task => typeof task === 'string' && task))].sort()
-          if (task !== 'all' && !tasks.includes(task)) tasks.push(task)
-          const selectedHidden = hasFilters && currentSearch.status === 'ready' && selectedId && selectedCard && !currentSearch.cards.some(card => card.id === selectedId)
           const parentCard = selectedCard ? knownCards.find(card => Array.isArray(card.children) && card.children.includes(selectedCard.id)) || null : null
           function rangeText(card) {
             const ranges = Array.isArray(card.ranges) ? card.ranges : []
@@ -1196,26 +1117,12 @@ window.__ModuleLoader__.load({
           }
           return h('div', { className: 'dsh-cs-panel', 'data-context-staging-panel': '' },
             h('style', null, panelStyles),
-            h('section', { className: 'cs-panel-box cs-panel-search', 'aria-label': tr('panelTitle') },
+            h('section', { className: 'cs-panel-box cs-panel-overview', 'aria-label': tr('panelTitle') },
               h('div', { className: 'cs-panel-head' },
                 h('div', null,
                   h('h2', { className: 'cs-panel-title' }, tr('panelTitle')),
                   h('p', { className: 'cs-panel-desc' }, tr('panelDescription'))),
                 h('button', { type: 'button', className: 'cs-panel-btn', onClick: refresh }, tr('panelRefresh'))),
-              h('div', { className: 'cs-panel-field cs-panel-field-wide' },
-                h('label', { htmlFor: searchId, className: 'cs-panel-label' }, tr('panelSearchLabel')),
-                h('input', { id: searchId, type: 'search', className: 'cs-panel-input', value: query, placeholder: tr('panelSearchPlaceholder'), autoComplete: 'off', onChange: event => setQuery(event.target.value) })),
-              h('div', { className: 'cs-panel-filters' },
-                h('div', { className: 'cs-panel-field' },
-                  h('label', { htmlFor: kindId, className: 'cs-panel-label' }, tr('panelKindFilter')),
-                  h('select', { id: kindId, className: 'cs-panel-input', value: kind, onChange: event => setKind(event.target.value) },
-                    h('option', { value: 'all' }, tr('panelAll')),
-                    ...['output', 'phase', 'parent'].map(item => h('option', { key: item, value: item }, tr(`kind.${item}`))))),
-                h('div', { className: 'cs-panel-field' },
-                  h('label', { htmlFor: taskId, className: 'cs-panel-label' }, tr('panelTaskFilter')),
-                  h('select', { id: taskId, className: 'cs-panel-input', value: task, onChange: event => setTask(event.target.value) },
-                    h('option', { value: 'all' }, tr('panelAll')),
-                    ...tasks.map(item => h('option', { key: item, value: item }, item))))),
               h('p', { className: 'cs-panel-hint' }, tr('panelReadOnlyHint'))),
             h('details', { className: 'cs-panel-box cs-panel-stats', onToggle: event => {
               setStatsOpen(event.currentTarget.open)
@@ -1229,19 +1136,14 @@ window.__ModuleLoader__.load({
                   visibleStats.error ? h('p', { role: 'alert' }, tr('statsError')) : sessionStatsContent(visibleStats.stats, tr)) : null),
             h('section', { className: 'cs-panel-box cs-panel-listbox', 'aria-label': tr('panelCardsList') },
               h('div', { className: 'cs-panel-listhead' },
-                h('span', { className: 'cs-panel-count' }, tr('panelResultCount', { count: results.length, total: knownCards.length })),
-                hasFilters && currentSearch.status === 'loading' ? h('span', { className: 'cs-panel-status', role: 'status' }, tr('panelSearchLoading')) : null),
+                h('span', { className: 'cs-panel-count' }, tr('panelResultCount', { count: knownCards.length }))),
               currentSessionCards.status === 'error'
                 ? h('div', { className: 'cs-panel-alert', role: 'alert' }, h('p', null, tr('panelLoadError')), h('button', { type: 'button', className: 'cs-panel-btn', onClick: refresh }, tr('panelRetry')))
-                : hasFilters && currentSearch.status === 'error'
-                  ? h('div', { className: 'cs-panel-alert', role: 'alert' }, h('p', null, tr('panelLoadError')), h('button', { type: 'button', className: 'cs-panel-btn', onClick: () => setSearchNonce(value => value + 1) }, tr('panelRetry')))
-                  : hasFilters && (currentSearch.status === 'loading' || currentSearch.status === 'idle')
-                    ? h('p', { className: 'cs-panel-status', role: 'status' }, tr('panelSearchLoading'))
-                    : !hasFilters && currentSessionCards.status === 'loading' && !knownCards.length
-                      ? h('p', { className: 'cs-panel-status', role: 'status' }, tr('panelSearchLoading'))
-                      : results.length === 0
-                        ? h('p', { className: 'cs-panel-status' }, hasFilters ? tr('panelNoMatches') : tr('panelEmpty'))
-                        : h('ul', { className: 'cs-panel-list' }, ...results.map(card => h('li', { key: card.id },
+                : currentSessionCards.status === 'loading' && !knownCards.length
+                  ? h('p', { className: 'cs-panel-status', role: 'status' }, tr('panelCardsLoading'))
+                  : knownCards.length === 0
+                    ? h('p', { className: 'cs-panel-status' }, tr('panelEmpty'))
+                    : h('ul', { className: 'cs-panel-list' }, ...knownCards.map(card => h('li', { key: card.id },
                             h('button', { type: 'button', className: `cs-panel-listitem${card.id === selectedId ? ' is-selected' : ''}`, 'aria-pressed': card.id === selectedId, onClick: () => selectCard(card.id) },
                               h('span', { className: 'cs-panel-list-row' },
                                 h('span', { className: `cs-panel-kind cs-panel-kind-${card.kind}` }, tr(`kind.${card.kind}`)),
@@ -1249,7 +1151,6 @@ window.__ModuleLoader__.load({
                               h('code', { className: 'cs-panel-listid' }, card.id),
                               h('span', { className: 'cs-panel-snippet' }, shortConclusion(card.conclusion) || tr('noConclusion')),
                               h('span', { className: 'cs-panel-meta' }, rangeText(card) ? tr('panelRange') + ': ' + rangeText(card) : ''))))),
-            selectedHidden ? h('p', { className: 'cs-panel-status', role: 'status' }, tr('panelSelectedHidden')) : null,
             h('section', { className: 'cs-panel-box cs-panel-detail', 'aria-label': tr('panelCardDetails') }, detailContent)))
         }
 
@@ -1346,7 +1247,7 @@ window.__ModuleLoader__.load({
               setDraft(scopeValues(report, path))
             } }, h('option', { value: '' }, t('globalSettings')),
             ...report.workspaces.map(({ path, title }) => h('option', { key: path, value: path }, title === path ? title : `${title} · ${path}`)))),
-          ...Object.entries(settingsGroups).filter(([group]) => !scope || group !== 'embeddingSettings').map(([group, keys]) =>
+          ...Object.entries(settingsGroups).map(([group, keys]) =>
             h('fieldset', { key: group }, h('legend', null, t(group)), h('div', { className: 'quota-grid settings-grid' }, ...keys.map(setting)))),
           report.canSave ? h('button', { type: 'submit', disabled: saving || !Object.keys(changed).length }, t('saveRuntimeSettings')) :
             h('p', { role: 'status' }, t('runtimeReadOnly'))))

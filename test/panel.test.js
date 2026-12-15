@@ -195,6 +195,24 @@ function evidenceBody(cardId, seq, text, block = 1) {
   }
 }
 
+test('sidebar browses session cards without search or filter controls', async () => {
+  const card = makeCard('browse-card', 7)
+  const client = createPanelClient(async url => ({ ok: true, json: async () =>
+    url.includes('/evidence?') ? evidenceBody(card.id, 7, 'saved evidence') : { cards: [card] } }))
+  const render = () => client.runtime.render(client.panelView, { sessionId: 'session-A', t: client.t }, 'panel')
+  render()
+  await microtasks()
+  let view = render()
+  view = render()
+  await microtasks()
+  view = render()
+  assert.match(textOf(view), /browse-card/)
+  assert.match(textOf(view), /saved evidence/)
+  assert.equal(findElements(view, node => node.type === 'input' && node.props.type === 'search').length, 0)
+  assert.doesNotMatch(textOf(view), /搜索当前会话|卡片类型|本地嵌入/)
+  assert.ok(client.requests.every(({ url }) => !/[?&](q|kind|task)=/.test(url)))
+})
+
 test('statistics load only on disclosure and never show stale session data', async () => {
   const pending = []
   const client = createPanelClient(url => {
@@ -280,7 +298,7 @@ test('PanelView never renders cards or evidence from a previous session after sw
     return request.promise
   })
   let tree = client.runtime.render(client.panelView, { sessionId: 'session-A', t: client.t, useTabInfo: () => null }, 'panel')
-  assert.match(textOf(tree), /正在搜索卡片/)
+  assert.match(textOf(tree), /正在读取卡片/)
   assert.equal(pending.length, 1)
   assert.match(pending[0].url, /^\/api\/context-staging\/cards\?sessionId=session-A$/)
 
@@ -310,7 +328,7 @@ test('PanelView never renders cards or evidence from a previous session after sw
   tree = client.runtime.render(client.panelView, { sessionId: 'session-B', t: client.t, useTabInfo: () => null }, 'panel')
   const duringSwitch = textOf(tree)
   assert.doesNotMatch(duringSwitch, /card-a1|card-a2|A-one-secret-evidence|Conclusion for card-a/)
-  assert.match(duringSwitch, /正在搜索卡片|正在读取已选卡片/)
+  assert.match(duringSwitch, /正在读取卡片|正在读取已选卡片/)
   assert.equal(client.requests[2].signal.aborted, true)
   assert.equal(pending.length, 4)
   assert.match(pending[3].url, /^\/api\/context-staging\/cards\?sessionId=session-B$/)

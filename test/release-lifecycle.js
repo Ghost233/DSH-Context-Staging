@@ -25,7 +25,7 @@ const sha256 = value => createHash('sha256').update(value).digest('hex')
 
 async function copyCandidate(source, destination) {
   await mkdir(join(destination, 'locale'), { recursive: true })
-  for (const name of ['package.json', 'index.js', 'client.js', 'cordis.patch.yml', 'icon.svg', 'README.md']) {
+  for (const name of ['package.json', 'index.js', 'session-files.js', 'client.js', 'cordis.patch.yml', 'icon.svg', 'README.md']) {
     if (existsSync(join(source, name))) await cp(join(source, name), join(destination, name))
   }
   for (const name of await readdir(join(source, 'locale'))) {
@@ -49,7 +49,7 @@ assert.notEqual(oldBundle.indexSha256, newBundle.indexSha256, 'Previous candidat
 assert(newBundle.hasClient && newBundle.exports.includes('./client'))
 const oldIndexText = await readFile(join(previousBundle, 'index.js'), 'utf8')
 assert(!oldIndexText.includes("name: 'context_staging_search'"), 'Previous candidate must predate search/review/recall')
-assert(newBundle.indexBytes > oldBundle.indexBytes)
+assert(newBundle.indexBytes > 0)
 
 const home = join(root, 'home')
 const cwd = join(root, 'workspace')
@@ -278,18 +278,15 @@ try {
     ...baseOverlay(),
     { id: 'context-staging', config: { enabled: true, autoStage: false, snapshotPath } },
   ])
-  const upgradeRun = await runScenario('upgrade-reopen', upgradedPatch, ['--session-id', oldRun.sessionId, 'Search and read the card saved before upgrade.'], [
-    { tool: 'context_staging_search', args: { query: 'temperature records' } },
+  const upgradeRun = await runScenario('upgrade-reopen', upgradedPatch, ['--session-id', oldRun.sessionId, 'Read the card saved before upgrade.'], [
     () => ({ tool: 'context_staging_read', args: { id: oldCardId } }),
     'DONE',
   ])
   assert.equal(upgradeRun.sessionId, oldRun.sessionId)
   const upgradeTools = toolNames(upgradeRun.requests[0])
-  assert(upgradeTools.includes('context_staging_search') && upgradeTools.includes('context_staging_backfill'))
-  const searchRaw = resultFor(upgradeRun.requests[1], 'context_staging_search')
-  assert(searchRaw?.includes(oldCardId), 'Search after upgrade must find the previously saved card')
-  assert(searchRaw.includes('Old candidate staged the temperature records.') || searchRaw.includes('temperature records'))
-  assert.equal(resultFor(upgradeRun.requests[2], 'context_staging_read'), oldOriginal, 'Readback after upgrade must be verbatim')
+  assert(upgradeTools.includes('context_staging_read'))
+  assert(!upgradeTools.includes('context_staging_search') && !upgradeTools.includes('context_staging_backfill'))
+  assert.equal(resultFor(upgradeRun.requests[1], 'context_staging_read'), oldOriginal, 'Readback after upgrade must be verbatim')
 
   // 3. Trigger official Spill on the upgraded candidate and keep its assets as controls.
   const spillPatch = await writePatch('spill.yml', [
@@ -392,7 +389,7 @@ try {
     releaseCandidate: { dshVersion: manifest.version, node: process.version, expected: newBundle, previous: oldBundle },
     install: { code: installOld.code, profileBeforeUpgradeOk: profileOld.dsh.profile.bundles.includes(newBundle.name), linkedOld },
     oldRun: { code: oldRun.code, sessionId: oldRun.sessionId, cardId: oldCardId, requests: oldRun.requests.length, originalBytes: Buffer.byteLength(oldOriginal) },
-    upgrade: { code: upgrade.code, linkedNew, profileManifestUpdated: profileBeforeUpgrade !== profileAfterUpgradeRaw, sessionId: upgradeRun.sessionId, searchFoundOldCard: true, readbackExact: true, toolsAdded: ['context_staging_search', 'context_staging_backfill'] },
+    upgrade: { code: upgrade.code, linkedNew, profileManifestUpdated: profileBeforeUpgrade !== profileAfterUpgradeRaw, sessionId: upgradeRun.sessionId, readbackExact: true, retiredToolsAbsent: true },
     uninstall: { code: remove.code, bundleRemoved: true, nodeModulesLinkResidueAfterPnpmRemove: linkResidue, officialAssetsUnchanged: true, pluginDatabaseUnchanged: true, officialFiles: { spill: Object.keys(officialBefore.spill).length, sessions: Object.keys(officialBefore.sessions).length, projections: Object.keys(officialBefore.projections).length } },
     afterUninstall: {
       nativeSpill: { code: nativeSpillRun.code, sessionId: nativeSpillRun.sessionId, previewUnchanged: true, explicitReadBytes: Buffer.byteLength(nativeRead), pluginToolsAbsent: true },

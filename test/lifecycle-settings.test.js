@@ -75,7 +75,7 @@ function fixture(t, { config = {}, persisted = new Map() } = {}) {
       } finally { connection.close() }
     })
   }
-  return { request, seed, live, persisted, artifacts, services, listeners, tools, settings: () => settings, remount() { dispose(); mount() } }
+  return { request, seed, snapshotPath, live, persisted, artifacts, services, listeners, tools, settings: () => settings, remount() { dispose(); mount() } }
 }
 
 test('explicit orphan check protects unloaded history, archive, live and inaccessible sessions and rechecks a candidate', async t => {
@@ -124,11 +124,6 @@ test('reopening reclaims only proven unsubmitted rows and retains shared evidenc
   await seed(rows, connection => {
     connection.prepare('INSERT INTO snapshot_bodies (session_id, sha256, content) VALUES (?, ?, ?)')
       .run(sessionId, snapshotHash, JSON.stringify(evidence))
-    const index = connection.prepare(`
-      INSERT INTO card_index (session_id, id, kind, source, source_seq, title, conclusion, carry, search_text, tokens, refs)
-      VALUES (?, ?, 'stage', 'tool', 0, 'fixture', '', '[]', '', '', ?)
-    `)
-    for (const row of rows) index.run(sessionId, row.id, JSON.stringify(row.content.children ?? []))
   })
   remount()
   const reads = []
@@ -148,22 +143,71 @@ test('reopening reclaims only proven unsubmitted rows and retains shared evidenc
   assert.deepEqual(await read.execute({ id: 'owner', view: 'evidence' }, { agent: { session } }), evidence)
 })
 
-test('removed recall settings cannot be read or saved after loading an older configuration', async t => {
+test('legacy sidebar and cleanup leave retired tables intact without loading their module', async t => {
+  const { seed, snapshotPath, remount, request } = fixture(t)
+  await seed([{ sessionId: 'older' }, { sessionId: 'older', id: 'other' }], connection => {
+    connection.exec(`
+      CREATE TABLE card_index (id TEXT PRIMARY KEY, tokens TEXT NOT NULL);
+      INSERT INTO card_index VALUES ('saved', 'retired tokens');
+      CREATE VIRTUAL TABLE card_vectors USING fts5(payload);
+      INSERT INTO card_vectors VALUES ('retired payload');
+      ALTER TABLE storage_usage ADD COLUMN index_bytes INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE storage_usage ADD COLUMN vector_bytes INTEGER NOT NULL DEFAULT 0;
+      UPDATE storage_usage SET index_bytes = 2000000, vector_bytes = 3000000;
+    `)
+    // Model the old virtual table whose module is unavailable in this process.
+    connection.enableDefensive?.(false)
+    connection.exec(`
+      PRAGMA writable_schema = ON;
+      UPDATE sqlite_schema SET sql = 'CREATE VIRTUAL TABLE card_vectors USING vec0(embedding float[2])'
+        WHERE name = 'card_vectors';
+      PRAGMA writable_schema = OFF;
+    `)
+  })
+  remount()
+  const connection = new DatabaseSync(snapshotPath)
+  t.after(() => connection.close())
+  assert.throws(() => connection.prepare('SELECT * FROM card_vectors'), /no such module: vec0/)
+  const schema = () => connection.prepare("SELECT name, sql FROM sqlite_schema WHERE name IN ('card_index', 'card_vectors', 'storage_usage') ORDER BY name").all()
+  const before = schema()
+  const cards = () => request('cards', 'GET', undefined, '?sessionId=older')
+  assert.deepEqual((await cards()).body.cards.map(card => card.id), ['other', 'saved'])
+  assert.equal((await request('cards', 'GET', undefined, '?sessionId=older&q=retired')).status, 400)
+  const [usage] = (await request('storage')).body.sessions
+  assert.deepEqual(Object.keys(usage).sort(), ['cardBytes', 'sessionId', 'snapshotBytes'])
+  assert.equal((await request('storage', 'DELETE', undefined, '?sessionId=older&scope=card&cardId=saved',
+    { 'x-context-staging-confirm': 'delete-card' })).status, 200)
+  assert.deepEqual((await cards()).body.cards.map(card => card.id), ['other'])
+  assert.deepEqual(schema(), before)
+  assert.equal(connection.prepare('SELECT tokens FROM card_index WHERE id = ?').get('saved').tokens, 'retired tokens')
+  assert.equal(connection.prepare('SELECT index_bytes + vector_bytes AS total FROM storage_usage').get().total, 5_000_000)
+})
+
+test('retired recall and search settings are ignored at both configuration scopes without rewriting saved values', async t => {
   const retired = { autoRecall: true, recallSilent: true, recallTimeoutMs: 0, recallMaxResults: 3,
-    recallTokenBudget: 200, recallMinScore: 0.3, recallCooldownMs: 30000, recallFailureThreshold: 2 }
+    recallTokenBudget: 200, recallMinScore: 0.3, recallCooldownMs: 30000, recallFailureThreshold: 2,
+    toolSet: 'invalid-obsolete-mode', searchPageSize: 0, searchTokenBudget: 0,
+    embeddingBaseUrl: 'http://127.0.0.1:9/v1', embeddingModel: 'obsolete', embeddingTimeoutMs: 0,
+    sqliteVecPath: '/missing/vec0', backfillBatchSize: 0, backfillConcurrency: 0 }
   const workspace = '/fixture'
-  const { request, remount } = fixture(t, { config: { enabled: true, ...retired,
+  const { request, settings, remount } = fixture(t, { config: { enabled: true, ...retired,
     workspaceOverrides: { [workspace]: { enabled: false, ...retired } } } })
   const read = async () => (await request('settings')).body
   const initial = await read()
   for (const key of Object.keys(retired)) assert.equal(Object.hasOwn(initial.global, key), false)
   assert.deepEqual(initial.workspaces[0].overrides, { enabled: false })
   for (const where of [{}, { workspace }]) {
-    assert.equal((await request('settings', 'PUT', { ...where, values: { autoRecall: true } })).status, 400)
+    for (const [key, value] of Object.entries(retired)) {
+      assert.equal((await request('settings', 'PUT', { ...where, values: { [key]: value } })).status, 400, key)
+    }
   }
   assert.equal((await request('settings', 'PUT', { workspace, values: { autoStage: false } })).status, 200)
   remount()
   assert.deepEqual((await read()).workspaces[0].overrides, { enabled: false, autoStage: false })
+  for (const [key, value] of Object.entries(retired)) {
+    assert.equal(settings()[key], value)
+    assert.equal(settings().workspaceOverrides[workspace][key], value)
+  }
 })
 
 test('settings save global values and per-workspace inheritance through the config editor', async t => {
@@ -174,17 +218,16 @@ test('settings save global values and per-workspace inheritance through the conf
   assert.equal(initial.body.global.enabled, true)
   assert.equal(initial.body.global.batchMaxTokens, 8000)
   assert.deepEqual(initial.body.workspaces, [{ path: '/fixture', title: 'Fixture', overrides: { autoStage: false } }])
-  assert.equal((await put({ values: { enabled: false, batchMinTokens: 1200, searchPageSize: 7, embeddingBaseUrl: 'https://example.com/v1', embeddingModel: 'mock' } })).status, 400)
+  assert.equal((await put({ values: { enabled: false, batchMinTokens: 0 } })).status, 400)
   assert.equal(settings().enabled, true)
-  assert.equal((await put({ values: { enabled: false, batchMinTokens: 1200, searchPageSize: 7, embeddingBaseUrl: 'http://127.0.0.1:9/v1', embeddingModel: 'mock' } })).status, 200)
+  assert.equal((await put({ values: { enabled: false, batchMinTokens: 1200 } })).status, 200)
   remount()
   assert.equal((await get()).body.global.enabled, false)
-  assert.equal((await get()).body.global.embeddingModel, 'mock')
-  assert.equal((await put({ workspace: '/fixture', values: { embeddingModel: 'other' } })).status, 400)
+  assert.equal((await get()).body.global.batchMinTokens, 1200)
   assert.equal((await put({ workspace: '/fixture', values: { enabled: true, autoStage: null, batchMaxTokens: 1500 } })).status, 200)
   remount()
   assert.deepEqual((await get()).body.workspaces[0].overrides, { enabled: true, batchMaxTokens: 1500 })
-  assert.equal(settings().searchPageSize, 7)
+  assert.equal(settings().batchMinTokens, 1200)
   assert.equal(settings().autoStage, undefined)
 })
 
