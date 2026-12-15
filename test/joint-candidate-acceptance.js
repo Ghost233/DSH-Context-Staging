@@ -74,8 +74,16 @@ if (offlineMode) {
       const label = `pair-${pairs.length + 1}`
       const run = join(root, label)
       await mkdir(run, { mode: 0o700 })
-      const { arms } = await runAutonomous({ manifest, root: run, reverse, model, prepareTask: prepareJointTask, joint: true })
-      const verdict = summary(assessJointPair(arms, model))
+      let prompts
+      const prepareTask = async (cwd, material) => {
+        const task = await prepareJointTask(cwd, material)
+        const expected = Object.fromEntries(task.turns.map(({ label, prompt }) => [label, prompt]))
+        if (prompts) assert.deepEqual(expected, prompts, 'Paired user prompts differ')
+        prompts = expected
+        return task
+      }
+      const { arms } = await runAutonomous({ manifest, root: run, reverse, model, prepareTask, joint: true })
+      const verdict = summary(assessJointPair(arms, model, prompts))
       const priorPair = appendMode ? pairs[pairs.length - 4] : undefined
       if (priorPair && JSON.stringify(arms[0].files) !== JSON.stringify(priorPair.fixture.fileHashes)) {
         verdict.findings.push({ category: 'environment', check: 'workspace-fingerprints' })
@@ -96,7 +104,8 @@ if (offlineMode) {
   const findings = pairs.some(pair => pair.mixedReplacements > 0) ? [] : [{ category: 'uncovered', check: 'mixed-replacement-coverage' }]
   if (!appendMode) findings.push({ category: 'uncovered', check: 'second-authorized-model' })
   const passed = pairs.every(pair => pair.passed) && !findings.length
-  const final = { ...base, status: appendMode ? 'completed' : 'awaiting-second-model', passed, findings, pairs }
+  const final = { ...base, status: appendMode ? 'completed' : 'awaiting-second-model', passed, findings, pairs,
+    verdictScope: 'autonomous-only', equalEvidence: { status: 'separate-report-required' } }
   if (!appendMode) {
     const primary = join(root, 'primary-report.json')
     await save(primary, final)
