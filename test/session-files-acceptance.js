@@ -50,6 +50,21 @@ const env = {
   npm_config_store_dir: join(home, 'pnpm-store'),
 }
 
+async function directorySize(dir) {
+  let objects = 0, bytes = 0
+  async function visit(path) {
+    let entries
+    try { entries = await readdir(path, { withFileTypes: true }) } catch (error) { if (error.code === 'ENOENT') return; throw error }
+    for (const entry of entries) {
+      const child = join(path, entry.name)
+      if (entry.isDirectory()) await visit(child)
+      else if (entry.isFile() && /^directory-.*[.]json$/.test(entry.name)) { objects++; bytes += (await stat(child)).size }
+    }
+  }
+  await visit(dir)
+  return { objects, bytes }
+}
+
 let run, activeChild
 const nonChatRequests = []
 const processMeasurements = []
@@ -57,6 +72,10 @@ const server = createServer(async (request, response) => {
   try {
     if (request.url !== '/v1/chat/completions') nonChatRequests.push(request.url)
     assert.equal(request.url, '/v1/chat/completions')
+    if (run?.measureDirectory) {
+      run.directoryGrowth.push({ request: run.directoryGrowth.length + 1, ...await directorySize(run.measureDirectory) })
+      await writeFile(join(root, `${run.label}.directory-growth.json`), JSON.stringify(run.directoryGrowth, null, 2))
+    }
     const chunks = []
     for await (const chunk of request) chunks.push(chunk)
     const wire = Buffer.concat(chunks)
@@ -124,7 +143,7 @@ async function command(label, args, { fault, expectedSignal, expectedOutcome, fu
 
 async function session(label, dir, plan, sessionId, config = {}, spill = false, fault, compaction) {
   const { bounded = false, stopHost = false, fullDisk = false, expectedOutcome, modelWindow = 65536, userPrompt = `User instruction ${label}.`, ptc = false, finalAnswerTools = ['read'],
-    spillTokens, captureEvents = false, testFixture, toolProse = true,
+    spillTokens, captureEvents = false, testFixture, toolProse = true, measureDirectory,
     finalAnswerRetain = Object.fromEntries(finalAnswerTools.map(name => [name, []])), ...pluginConfig } = config
   const patch = join(root, `${label}.json`)
   const disabled = ['settings', 'llm-deepseek', 'llm-deepseek-account', 'session-title-llm', 'deepseek-auth',
@@ -153,7 +172,7 @@ async function session(label, dir, plan, sessionId, config = {}, spill = false, 
     { id: 'context-staging', config: { ...(dir ? { evidenceDir: dir, snapshotPath: legacy } : {}),
       enabled: true, autoStage: true, finalAnswerTools, finalAnswerRetain, ...pluginConfig } },
   ]))
-  run = { label, plan, toolProse, requests: [], requestBytes: [], step: 0, summaries: 0, overflow: compaction === 'overflow' }
+  run = { label, plan, toolProse, measureDirectory, directoryGrowth: [], requests: [], requestBytes: [], step: 0, summaries: 0, overflow: compaction === 'overflow' }
   let stdout
   try {
     stdout = await command(label, ['--profile', 'headless', '--patch', patch, '--json',
@@ -167,7 +186,7 @@ async function session(label, dir, plan, sessionId, config = {}, spill = false, 
   assert(identity, 'Host did not publish a session ID')
   if (sessionId) assert.equal(identity, sessionId)
   const events = captureEvents ? stdout.trim().split('\n').map(line => JSON.parse(line)) : undefined
-  return { id: identity, requests: run.requests, requestBytes: run.requestBytes, summaries: run.summaries, events }
+  return { id: identity, requests: run.requests, requestBytes: run.requestBytes, summaries: run.summaries, events, directoryGrowth: run.directoryGrowth }
 }
 
 const toolOutput = (request, label) => request.messages.find(message => message.role === 'tool' && message.tool_call_id === label)?.content
@@ -821,7 +840,9 @@ async function checkNavigationRetirement() {
         return leaves.map(leaf => ({ name: 'context_staging_read', args: { id: leaf.id, part: leaf.part, selection: { maxBytes: 100 } } }))
       },
       'Comparison remains unfinished.',
-    ], origin.id, { bounded: true, enabled, autoStage: false, modelWindow, userPrompt: prompt })
+    ], origin.id, { bounded: true, enabled, autoStage: false, modelWindow, userPrompt: prompt, measureDirectory: dir })
+    assert(result.directoryGrowth?.length >= 7, 'Record directory size before each request')
+    assert(result.directoryGrowth.some(row => row.objects > 0 && row.bytes > 0), 'Browsing must create measured directory objects')
     const before = toolOutput(result.requests[1], `${label}-0`)
     const after = toolOutput(result.requests[2], `${label}-0`)
     if (enabled) {
@@ -863,7 +884,7 @@ async function checkNavigationRetirement() {
       assert.equal(finalRequest.messages.filter(message => message.role === 'tool' && message.tool_call_id === id).length, 1,
         `Expected one paired result for ${id}`)
     }
-    runs.push({ mode, elapsedMs: Date.now() - started, requestBytes: result.requestBytes, comparedSha256: compared.map(sha256), locators: [inventory[9], inventory[8]] })
+    runs.push({ mode, elapsedMs: Date.now() - started, directoryGrowth: result.directoryGrowth, directoryGrowthPath: join(root, `${label}.directory-growth.json`), requestBytes: result.requestBytes, comparedSha256: compared.map(sha256), locators: [inventory[9], inventory[8]] })
     if (enabled) {
       const retired = [0, 2, 3].map(index => {
         const id = `${label}-${index}`
@@ -1390,7 +1411,13 @@ async function checkDefaultInstall() {
   assert.deepEqual(nonChatRequests, [], 'Retired embedding settings must not cause requests')
   const historical = { name: 'context_staging_read', args: { id: card.id, part: 1 } }
   const reopened = await session('default-reopen', undefined, [historical, 'History recovered.'], first.id, { ...oldSettings, enabled: false, snapshotPath: legacy })
-  assert.equal(toolOutput(reopened.requests[1], 'default-reopen-0'), toolOutput(first.requests[1], 'default-install-0'))
+  const original = toolOutput(first.requests[1], 'default-install-0')
+  const replaced = toolOutput(reopened.requests[0], 'default-install-0')
+  assert.match(replaced, /context_staging_read cs-file-/)
+  assert.notEqual(replaced, original)
+  assert(replaced.length < original.length)
+  assert(reopened.requests[0].messages.some(message => message.role === 'assistant' && message.content === 'I will inspect the evidence.' && message.tool_calls?.some(call => call.id === 'default-install-0')))
+  assert.equal(toolOutput(reopened.requests[1], 'default-reopen-0'), original)
   const browsed = await session('default-browse', undefined, [{ name: 'context_staging_browse', args: {} }, conclusion], first.id,
     { ...oldSettings, enabled: false })
   assert.match(toolOutput(browsed.requests[1], 'default-browse-0'), /"kind":"branch"|"entries"/)
