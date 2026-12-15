@@ -13,6 +13,7 @@ window.__ModuleLoader__.load({
     const fields = ['cardBytes', 'snapshotBytes']
     const dictionaries = {
       en: {
+        dockStorage: 'Session storage', dockUnknown: 'Unknown',
         title: 'Context staging storage', refresh: 'Refresh', total: 'Total', session: 'Session ID', usage: 'Usage', action: 'Action',
         cardBytes: 'Cards and references', snapshotBytes: 'Display snapshots',
         empty: 'No saved context staging data.', loading: 'Loading storage usage…', deleting: 'Deleting session plugin data…', loadError: 'Could not load storage usage.',
@@ -68,6 +69,7 @@ window.__ModuleLoader__.load({
         orphanChanged: 'The session could not be confirmed absent. Check again before deleting.',
       },
       zh: {
+        dockStorage: '会话存储', dockUnknown: '未知',
         title: '上下文暂存占用', refresh: '刷新', total: '总占用', session: '会话 ID', usage: '占用明细', action: '操作',
         cardBytes: '卡片与引用', snapshotBytes: '展示快照',
         empty: '暂无已保存的上下文暂存数据。', loading: '正在读取存储占用…', deleting: '正在删除该会话的插件数据…', loadError: '无法读取存储占用。',
@@ -1513,12 +1515,72 @@ window.__ModuleLoader__.load({
             h('table', null, h('thead', null, h('tr', null, ...headers)), h('tbody', null, ...rows)))))
     }
 
+    function SessionStorageDock({ sessionId, t }) {
+      const [reading, setReading] = useState(null)
+      useEffect(() => {
+        if (!sessionId) return
+        let active = true
+        let request, timer, legacy = false
+        const refresh = async (reconcile = false) => {
+          if (request || legacy) return
+          const controller = new AbortController()
+          request = controller
+          try {
+            const params = new URLSearchParams({ sessionId })
+            if (reconcile) params.set('refresh', '1')
+            const response = await fetch(`/api/context-staging/session-storage?${params}`, { cache: 'no-store', signal: controller.signal })
+            if (response.status === 404) {
+              legacy = true
+              clearInterval(timer)
+              if (active) setReading({ sessionId, hidden: true })
+              return
+            }
+            if (!response.ok) throw new Error('Storage unavailable')
+            const data = await response.json()
+            const bytes = Number.isSafeInteger(data?.bytes) && data.bytes >= 0 ? data.bytes : null
+            if (active) setReading({ sessionId, bytes })
+          } catch {
+            if (active) setReading({ sessionId, bytes: null })
+          } finally {
+            request = undefined
+          }
+        }
+        const visibility = () => {
+          if (document.visibilityState === 'hidden') {
+            clearInterval(timer)
+            timer = undefined
+          } else if (!legacy) {
+            refresh(true)
+            if (timer === undefined) timer = setInterval(() => refresh(), 4000)
+          }
+        }
+        const focus = () => { if (document.visibilityState !== 'hidden') refresh(true) }
+        setReading(null)
+        refresh(true)
+        visibility()
+        document.addEventListener('visibilitychange', visibility)
+        window.addEventListener('focus', focus)
+        return () => {
+          active = false
+          request?.abort()
+          clearInterval(timer)
+          document.removeEventListener('visibilitychange', visibility)
+          window.removeEventListener('focus', focus)
+        }
+      }, [sessionId])
+      if (!sessionId || !reading || reading.sessionId !== sessionId || reading.hidden) return null
+      const bytes = reading.bytes
+      const value = bytes === null ? t('dockUnknown') : bytes < 1024 ? bytes + ' B' : bytes < 1048576 ? (bytes / 1024).toFixed(1).replace(/\.0$/, '') + ' KiB' : (bytes / 1048576).toFixed(1).replace(/\.0$/, '') + ' MiB'
+      return h('span', { 'data-context-staging-storage': '', title: t('dockStorage') + ': ' + value, style: { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, t('dockStorage') + ' · ' + value)
+    }
+
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(locale, dictionaries))
         ctx.effect(() => ctx.locale.register(cardsLocale, cardDictionaries))
         ctx.slots.inject(slot, () => ctx.slots.register({ name: slot, id: 'context-staging-storage', order: 95, locale }, StorageRow))
+        ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({ name: 'conversation.composer.dock', id: 'context-staging-session-storage', order: 2, locale }, SessionStorageDock))
         ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({ name: 'conversation.chat.node', key: cardNodeKind, locale: cardsLocale }, CardView))
         ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({ name: 'conversation.chat.node', key: 'context-staging-recall', locale: cardsLocale }, RecallView))
         ctx.inject(['uiConversation'], scope => {
