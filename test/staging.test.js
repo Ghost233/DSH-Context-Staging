@@ -1527,6 +1527,60 @@ test('a designated native result reuses the final answer once and preserves its 
   }
 })
 
+test('rolling answer retention keeps the newest matching tool set through restart and ignores failed turns', async t => {
+  const h = phaseFixture(t, { finalAnswerTools: ['ledger', 'stock'], finalAnswerKeepLatest: true })
+  const { session, append, log } = h
+  async function query(turn, name, failed = false) {
+    append('turn/start', { turn }, {})
+    const step = session.seq
+    const id = name + turn
+    append('assistant/message', { turn, step, message: { role: 'assistant', content: [
+      { type: 'tool-call', id, name, arguments: JSON.stringify({ turn }) },
+    ] } })
+    const seq = append('tool/result', { turn, step, message: { role: 'tool', source: { callId: id }, isError: failed,
+      content: [{ type: 'text', text: `${name}-${turn}\n` + 'data '.repeat(500) }] } })
+    append('assistant/message', { turn, step: step + 1, stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: 'stop' } } }],
+      message: { role: 'assistant', content: [{ type: 'text', text: `Checked ${id}` }] } })
+    await h.turnStopping(turn, new AbortController().signal)
+    append('turn/end', { turn, reason: { kind: 'completed' } }, {})
+    assert(session.surface.nodes.includes(seq), 'current result must remain complete')
+    h.reopen(true)
+    await h.openSession()
+    return seq
+  }
+  const first = await query(1, 'ledger')
+  const other = await query(2, 'stock')
+  const failed = await query(3, 'ledger', true)
+  assert(session.surface.nodes.includes(first))
+  const second = await query(4, 'ledger')
+  assert(!session.surface.nodes.includes(first))
+  assert(session.surface.nodes.includes(other) && session.surface.nodes.includes(failed))
+  const preview = log.find(e => e.surfaceOp?.startSeq === first)
+  const id = preview.data.message.content[0].text.match(/context_staging_read (cs-[a-f0-9-]+)/)[1]
+  assert.deepEqual(await h.read(id), log[first].data.message.content)
+  assert((await h.readCard(id))[0].text.includes('Checked ledger1'))
+  log[second].data.message.content[0].text = 'Changed source'
+  await query(5, 'ledger')
+  assert(session.surface.nodes.includes(second))
+  await query(6, 'stock')
+  assert(!session.surface.nodes.includes(other))
+  const last = await query(7, 'ledger')
+  const database = new DatabaseSync(h.snapshotPath, { readOnly: true })
+  try {
+    const pointers = () => database.prepare('SELECT pointer FROM recent_answers WHERE session_id = ?').all(session.id)
+    assert.equal(pointers().length, 2)
+    assert.doesNotMatch(JSON.stringify(pointers()), /Checked ledger|data data/)
+    const cleared = await h.storage('DELETE', `?sessionId=${session.id}&scope=evidence`, { 'x-context-staging-confirm': 'delete-evidence' })
+    assert.equal(cleared.status, 200)
+    assert.deepEqual(pointers(), [])
+  } finally { database.close() }
+  const afterCleanup = await query(8, 'ledger')
+  assert(session.surface.nodes.includes(last), 'cleared candidates are not resubmitted')
+  h.reopen(true, { finalAnswerBatch: true, finalAnswerKeepFirst: true })
+  await query(9, 'ledger')
+  assert(session.surface.nodes.includes(afterCleanup), 'a change of eligibility rules must not reuse the earlier cursor')
+})
+
 test('keeping the first turn is opt-in and survives a restart without scanning prior tools', async t => {
   const h = phaseFixture(t, { finalAnswerTools: ['ledger'], finalAnswerKeepFirst: true })
   for (const turn of [1, 2]) {

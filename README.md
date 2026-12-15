@@ -187,6 +187,10 @@ finalAnswerRetain:
 
 可选 `finalAnswerKeepFirst: true` 只跳过宿主第 1 轮的最终答复自动归档，留下一轮完整查询供后续参考。默认关闭。会话重开不会重计轮号；首轮没有查询时也不延至下一轮。显式提交与宿主原生压缩不受此项限制。该策略会增加上下文占用，不能保证模型主动取证。
 
+可选 `finalAnswerKeepLatest: true` 按会话与本轮实际调用的只读工具名称集合保留最新一轮完整结果。调用顺序、参数和重复次数不区分类别。例如连续查询三批时，第 2 批完成才收起第 1 批，第 3 批完成才收起第 2 批。若下一轮未使用同组工具，最新一批仍保留原文。此项默认关闭。与 `finalAnswerKeepFirst` 同开时首轮独立跳过，不参与轮替。
+
+只在后续同组查询完成、宿主仍开放新轮次时替换旧结果。按会话记录原事件号、工具名与摘要，跨进程重开时按事件号复核授权、保留规则、原始展示与答复；失效或不再有净节省的材料保持原状。手动回读、显式阶段提交和官方压缩仍独立运行。最新完整结果尚无卡号，可直接在上下文中使用。
+
 自动批次只接受明确名单中的成功、成组、完整文本查询。对 `run_code`，每次只允许一个已批准的内层工具，外层必须只逐字打印单块结果。额外工具、交错的用户输入、未配对、失败、混合说明或来源变化将保留整个自动批次。对需要跨越用户消息、保留某些调用或手动指定不同阶段的任务，仍使用显式 `context_staging_phase` 的 `ranges`、`retainSeqs`、`carry` 和 `retain`。
 
 `finalAnswerRetain` 按工具名配置既有的展示块和行号，适用于该工具每份结果。坐标按展示文本从 1 开始，省略两个行号则保留整块。坐标越界不执行本批替换。保留片段连同 SHA-256 和原坐标传给父卡，重开后仍可定位。只为结构稳定的工具使用固定坐标。未配置范围时，不会自动猜测所有必须保留的数字。
@@ -339,6 +343,7 @@ node test/answer-acceptance.js
 node test/answer-acceptance.js --multi
 node test/stats-browser.js
 node test/answer-acceptance.js --long
+node test/answer-acceptance.js --rolling
 # 可选：在已启动的本机 GMD 上计量固定答复下的整份请求，逐个仅生成 1 Token
 node test/answer-acceptance.js --measure
 node test/answer-acceptance.js --long --measure

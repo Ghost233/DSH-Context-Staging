@@ -909,7 +909,7 @@ export function apply(ctx, config = {}) {
   const retention = config.finalAnswerRetain ?? {}
   if (typeof retention !== 'object' || Array.isArray(retention)) throw new Error('finalAnswerRetain must map tools to ranges')
   const retainByTool = new Map(Object.entries(retention))
-  for (const key of ['finalAnswerBatch', 'finalAnswerKeepFirst']) {
+  for (const key of ['finalAnswerBatch', 'finalAnswerKeepFirst', 'finalAnswerKeepLatest']) {
     if (config[key] !== undefined && typeof config[key] !== 'boolean') throw new Error(`${key} must be boolean`)
   }
   for (const [name, selections] of retainByTool) {
@@ -1692,6 +1692,10 @@ export function apply(ctx, config = {}) {
         CREATE TABLE IF NOT EXISTS session_meta (
           session_id TEXT PRIMARY KEY, last_used INTEGER NOT NULL DEFAULT 0, archived_at INTEGER
         ) STRICT, WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS recent_answers (
+          session_id TEXT NOT NULL, tool_group TEXT NOT NULL, pointer TEXT NOT NULL,
+          PRIMARY KEY (session_id, tool_group)
+        ) STRICT, WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS submissions (
           session_id TEXT NOT NULL, id TEXT NOT NULL,
           status TEXT NOT NULL CHECK (status IN ('pending', 'unsubmitted', 'unknown')),
@@ -1979,6 +1983,7 @@ export function apply(ctx, config = {}) {
           connection.prepare('DELETE FROM snapshot_bodies WHERE session_id = ?').run(sessionId)
         } else {
           deleteSearchRows(connection, sessionId)
+          connection.prepare('DELETE FROM recent_answers WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM snapshots WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM corrections WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM submissions WHERE session_id = ?').run(sessionId)
@@ -2127,6 +2132,7 @@ export function apply(ctx, config = {}) {
   }
 
   function clearEvidence(connection, sessionId) {
+    connection.prepare('DELETE FROM recent_answers WHERE session_id = ?').run(sessionId)
     const updates = []
     for (const row of connection.prepare('SELECT rowid, id, source_seq, content, card, created_at FROM snapshots WHERE session_id = ?').iterate(sessionId)) {
       // Inline snapshots from older versions and hash references share the
@@ -2196,6 +2202,7 @@ export function apply(ctx, config = {}) {
         if (scope === 'evidence') clearEvidence(connection, sessionId)
         else {
           deleteSearchRows(connection, sessionId)
+          connection.prepare('DELETE FROM recent_answers WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM snapshots WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM corrections WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM submissions WHERE session_id = ?').run(sessionId)
@@ -3976,15 +3983,69 @@ export function apply(ctx, config = {}) {
     turn.observed.push({ event, displayDigest: messageDigest(message) })
   }
 
+  // Only completed, approved turns can leave a cursor. It holds event coordinates and
+  // a digest, never tool arguments, tool output or assistant text.
+  function answerCursor(observed, sources) {
+    const tools = sources.map(source => source.name)
+    const group = [...new Set(tools)].sort()
+    const key = digest(JSON.stringify(group))
+    const seqs = observed.map(({ event }) => event.seq)
+    const hash = digest(JSON.stringify([config.finalAnswerBatch, config.finalAnswerKeepFirst,
+      group.map(name => retainByTool.get(name)), tools, observed.map(({ displayDigest }) => displayDigest)]))
+    return { key, value: JSON.stringify({ seqs, tools, hash }) }
+  }
+
+  async function previousAnswer(session, cursor, turn, check) {
+    const row = db().prepare('SELECT pointer FROM recent_answers WHERE session_id = ? AND tool_group = ?').get(session.id, cursor.key)
+    if (!row) return
+    const { seqs, tools } = JSON.parse(row.pointer)
+    if (!seqs.length || !tools.length || !tools.every(name => finalAnswerTools.has(name)) ||
+      seqs.at(-1) >= turn.observed[0].event.seq || !seqs.every(isSequence)) return
+    const observed = [], sources = []
+    for (const seq of seqs) {
+      if (check() || surfacePosition(session, session.surface.nodes, seq) < 0) return
+      const [event] = await session.readEvents(seq, seq + 1)
+      if (check() || event?.seq !== seq || event.surfaceOp !== 'append') return
+      const message = session.deriveEventMessage(event)
+      if (!message) return
+      const displayDigest = messageDigest(message)
+      if (message !== event.data.message && displayDigest !== messageDigest(event.data.message)) return
+      observed.push({ event, displayDigest })
+      if (event.type === 'tool/result') sources.push({ event, name: tools[sources.length] })
+    }
+    const prior = answerCursor(observed, sources)
+    if (prior.key !== cursor.key || prior.value !== row.pointer || !matchesSurface(session, observed)) return
+    return { observed, sources, reply: observed.at(-1).event }
+  }
+
+  function rememberAnswer(session, turn) {
+    const recent = turn.recent
+    try {
+      if (turn.signal?.aborted || !matchesSurface(session, recent.observed)) return
+      db().prepare(`INSERT INTO recent_answers (session_id, tool_group, pointer) VALUES (?, ?, ?) ON CONFLICT(session_id, tool_group)
+        DO UPDATE SET pointer = excluded.pointer`).run(session.id, recent.key, recent.value)
+    } catch (error) { ctx.logger?.warn('Could not remember recent tool results', error) }
+  }
+
   async function reuseAnswer(session, turn, current) {
-    const { observed, sources, reply, agent, signal } = turn
-    const conclusion = reply.data.message.content.find(isText).text
-    const guard = submissionGuard(session, sessions.get(session), signal, agent)
+    const { agent, signal } = turn
+    const state = sessions.get(session)
+    const guard = submissionGuard(session, state, signal, agent)
     const check = () => guard() || (!current() ? 'The turn changed before submission' : undefined)
-    if (check() || !matchesSurface(session, observed)) return
+    if (check() || !matchesSurface(session, turn.observed)) return
+    let target = turn
+    if (config.finalAnswerKeepLatest) {
+      if (isCompressionPaused()) return
+      const cursor = answerCursor(turn.observed, turn.sources)
+      turn.recent = { ...cursor, observed: turn.observed }
+      target = await previousAnswer(session, cursor, turn, check)
+      if (!target || check() || !matchesSurface(session, turn.observed)) return
+    }
+    const { observed, sources, reply } = target
+    const conclusion = reply.data.message.content.find(isText).text
     const outputs = sources.map(({ event, name }) => ({ event, name, message: event.data.message }))
     const answerTool = [...new Set(outputs.map(item => item.name))].join(', ')
-    return submitOutputs(session, sessions.get(session), outputs, { conclusion, answerTool }, check, observed)
+    return submitOutputs(session, state, outputs, { conclusion, answerTool, prior: target !== turn }, check, observed)
   }
 
   ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
@@ -4017,7 +4078,7 @@ export function apply(ctx, config = {}) {
     if (event.type === 'compaction/start') {
       state.receipts.length = 0
       state.management = undefined
-      if (state.turn) state.turn.readbacks = undefined
+      if (state.turn) state.turn.readbacks = state.turn.recent = undefined
       for (const pending of state.pendingPhases) pending.registration = undefined
       state.nativeCompaction = { id: event.data.compactionId, replaced: false }
     } else if (event.type === 'compaction/end' && state.nativeCompaction && state.nativeCompaction.id === event.data.compactionId) {
@@ -4037,6 +4098,7 @@ export function apply(ctx, config = {}) {
       state.receipts.length = 0
       if (state.turn) {
         state.turn.recorded = undefined
+        state.turn.recent = undefined
         state.turn.readbacks = undefined
         state.turn.answered = false
       }
@@ -4045,6 +4107,8 @@ export function apply(ctx, config = {}) {
     if (event.type === 'turn/end' && turn?.id === event.data.turn && !turn.ended) {
       const recorded = turn.recorded
       turn.ended = true
+      if (turn.recent && autoStage && event.data.reason.kind === 'completed') rememberAnswer(session, turn)
+      turn.recent = undefined
       turn.recorded = undefined
       turn.calls = turn.sources = turn.observed = turn.reply = undefined
       const retire = turn.answered && !recorded?.length && event.data.reason.kind === 'completed' &&
@@ -4151,11 +4215,11 @@ export function apply(ctx, config = {}) {
       [{ event, displayDigest: messageDigest(original) }])
   }
 
-  async function submitOutputs(session, state, outputs, { conclusion, task, carry = [], title, answerTool }, check, observed) {
+  async function submitOutputs(session, state, outputs, { conclusion, task, carry = [], title, answerTool, prior }, check, observed) {
     const generation = session.surface.contentGeneration
     const seq = outputs[0].event.seq
     const matches = () => matchesSurface(session, observed) && outputs.every(({ event }) =>
-      state.candidates.has(event.seq) && event.seq < state.readSeq && !state.pendingSources.has(event.seq))
+      (prior || state.candidates.has(event.seq)) && event.seq < state.readSeq && !state.pendingSources.has(event.seq))
     if (!matches() || check()) throw new Error('The requested evidence is no longer eligible')
     const excerpts = [], retained = []
     for (const { event, message, name } of outputs) {

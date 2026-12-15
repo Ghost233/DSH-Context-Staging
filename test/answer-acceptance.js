@@ -15,7 +15,8 @@ const { cli, node } = hostCli()
 const patch = join(root, 'patch.yml')
 const bundle = resolve(import.meta.dirname, '..')
 const model = 'isolated-answer'
-const long = process.argv.includes('--long')
+const rolling = process.argv.includes('--rolling')
+const long = rolling || process.argv.includes('--long')
 const multi = long || process.argv.includes('--multi')
 const reply = 'The verified temperature is stable. Calibration remains unverified.'
 const requests = []
@@ -122,9 +123,13 @@ const server = createServer(async (req, res) => {
     if (long && i % 2 === 0) {
       const tools = messages.filter(m => m.role === 'tool')
       assert.equal(tools.length, i)
-      assert.equal(tools.filter(m => m.content.endsWith(' 2/2]')).length, i / 2)
-      assert(!tools.some(m => m.content.includes('02e98a7dd4b06f2c')))
-      assert(tools.every(m => m.content.startsWith('record 0 temperature stable') && m.content.includes('context_staging_read cs-')))
+      const archived = rolling ? Math.max(0, i - 2) : i
+      assert.equal(tools.filter(m => m.content.endsWith(' 2/2]')).length, archived / 2)
+      for (const [index, m] of tools.entries()) {
+        assert(m.content.startsWith('record 0 temperature stable'))
+        assert.equal(m.content.includes('02e98a7dd4b06f2c'), index >= archived)
+        assert.equal(m.content.includes('context_staging_read cs-'), index < archived)
+      }
     }
     const tool = long ? (i < 20 && i % 2 === 0 ? 'staging_fixture' : undefined)
       : i === 0 ? 'staging_fixture' : i === 2 ? 'context_staging_read' : undefined
@@ -150,7 +155,7 @@ try {
     { id: 'llm-pi-ai', config: { providers: { local: { api: 'openai-completions', baseURL, headers: { Authorization: 'Bearer isolated' }, models: [{ id: model, contextWindow: 65536, maxTokens: 512 }] } } } },
     { insert: [{ id: 'staging-fixture', name: join(import.meta.dirname, 'fixture.js'), config: { phase: multi } }] },
     { id: 'context-staging', config: { snapshotPath: join(home, 'snapshots.sqlite'), finalAnswerTools: ['staging_fixture', 'staging_plain_fixture'],
-      ...(multi && { finalAnswerBatch: true, finalAnswerRetain: { staging_fixture: [{ block: 1, startLine: 1, endLine: 1 }] } }) } },
+      ...(multi && { finalAnswerBatch: true, finalAnswerKeepLatest: rolling, finalAnswerRetain: { staging_fixture: [{ block: 1, startLine: 1, endLine: 1 }] } }) } },
   ]))
   if (long) {
     for (let round = 1; round <= 10; round++) await turn(`Inspect temperature and calibration for batch ${round}.`)
