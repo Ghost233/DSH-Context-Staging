@@ -243,7 +243,7 @@ function displayPage(sessionKey, selected, content, selection, cursor, fits, { p
   }
 }
 
-export function applyFiles(ctx, config, helpers) {
+export function applyFiles(ctx, config, helpers, deletionEvidence) {
   const { resolveSettings, answerSettings, observeAnswer, matchesSurface, replaceAt, shortenedOutput, extractDisplay, messageDigest } = helpers
   if (!isAbsolute(config.evidenceDir ?? '')) throw new Error('An absolute evidenceDir is required for files mode')
   const evidenceDir = resolve(config.evidenceDir)
@@ -279,7 +279,6 @@ export function applyFiles(ctx, config, helpers) {
   const sequenceFile = /^(0|[1-9]\d*)\.json$/
   const indexDirectory = /^(source|version)-[a-f0-9]{64}$/
   const dailyCheckFile = /^daily-check-\d{4}-\d{2}-\d{2}$/
-  const ownerHeader = /^\{(?:"version":[12],"id":"cs-file-[a-f0-9-]+",)?"sessionId":("(?:[^"\\]|\\.)*")[,}]/
   let usageWatcher, evidenceIdentity, usageIdle
 
   function fileStat(path) {
@@ -297,6 +296,7 @@ export function applyFiles(ctx, config, helpers) {
   }
   const directoryRevision = info => info && `${info.dev}:${info.ino}:${info.ctimeNs}:${info.mtimeNs}`
   const directoryIdentity = info => info && `${info.dev}:${info.ino}`
+  const fileRevision = info => info && `${info.dev}:${info.ino}:${info.size}:${info.ctimeNs}:${info.mtimeNs}`
   const ownsUsageInode = (names, nlink) => BigInt(names) === nlink
 
   function usageEntry(key, path) {
@@ -587,6 +587,14 @@ export function applyFiles(ctx, config, helpers) {
 
   function dailyOwners() {
     const groups = new Map()
+    const emptyTree = (key, path) => {
+      if (usageEntry(key, path) !== 'directory') return false
+      const directory = join(evidenceDir, path)
+      const before = directoryStat(directory)
+      if (!before) return false
+      const empty = readdirSync(directory).every(name => emptyTree(key, join(path, name)))
+      return empty && directoryRevision(before) === directoryRevision(directoryStat(directory))
+    }
     for (const name of readdirSync(evidenceDir)) {
       const key = name.slice(0, 64)
       if (!digestPattern.test(key) || !usageEntry(key, name) || dailyCheckFile.test(name.slice(65, -5))) continue
@@ -594,32 +602,37 @@ export function applyFiles(ctx, config, helpers) {
       names.push(name)
       groups.set(key, names)
     }
+    for (const [key, names] of groups) {
+      if (names.length !== 1 || names[0] !== `${key}-observations`) continue
+      try { if (emptyTree(key, names[0])) groups.delete(key) } catch { /* Unknown directories remain candidates. */ }
+    }
     return groups
   }
 
-  function ownerId(key, names) {
-    function readOwner(path) {
+  function readOwner(path) {
       try {
         const file = join(evidenceDir, path)
         checkedDir(dirname(file))
         const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-        let match
+        let id
         try {
           if (!fstatSync(fd).isFile()) return
           // New records and older cards put identity in the header. Do not load the body.
           const header = Buffer.alloc(1024)
           const bytes = readSync(fd, header)
-          match = ownerHeader.exec(header.toString('utf8', 0, bytes))
+          const text = header.toString('utf8', 0, bytes)
+          const match = /^\{(?:"version":[12],"id":"cs-file-[a-f0-9-]+",)?"sessionId":("(?:[^"\\]|\\.)*")[,}]/.exec(text) ??
+            /^\{"id":"cs-file-[a-f0-9-]+","part":\d+,"observation":\d+,"source":"(?:[^"\\]|\\.)*","version":"(?:[^"\\]|\\.)*","sessionId":("(?:[^"\\]|\\.)*")[,}]/.exec(text)
+          if (match) id = JSON.parse(match[1])
         } finally { closeSync(fd) }
-        if (!match) return
-        const id = JSON.parse(match[1])
-        if (typeof id === 'string' && id && hash(id) === key) return id
+        if (typeof id === 'string' && id) return id
       } catch { /* Damaged or unavailable ownership metadata is inconclusive. */ }
-    }
+  }
+  function ownerId(key, names) {
     for (const name of names) {
       if (idPattern.test(name.slice(65, -5))) {
         const id = readOwner(name)
-        if (id) return id
+        if (id && hash(id) === key) return { id, path: name }
       }
     }
     const observations = `${key}-observations`
@@ -631,7 +644,7 @@ export function applyFiles(ctx, config, helpers) {
         const path = join(observations, name)
         if (usageEntry(key, path) !== 'file' || name.includes('-submit-')) continue
         const id = readOwner(path)
-        if (id) return id
+        if (id && hash(id) === key) return { id, path }
       }
     } catch { /* Do not derive an ID from the directory name. */ }
   }
@@ -651,6 +664,94 @@ export function applyFiles(ctx, config, helpers) {
       if (snapshot?.header?.id !== sessionId) return { status: 'uncertain', reason: 'invalid_header' }
       return { status: ctx.sessions.get(sessionId)?.id === sessionId ? 'active' : 'released' }
     } catch { return { status: 'uncertain', reason: 'host_unavailable' } }
+  }
+
+  // Internal adapter only: production has no authoritative deletion receipt source.
+  // An adapter must hold an exclusive storage lease through every revalidation and unlink.
+  function captureReleaseTargets(key, names, owner) {
+    const files = []
+    const parents = new Map()
+    const visit = path => {
+      const kind = usageEntry(key, path)
+      const full = join(evidenceDir, path)
+      const info = fileStat(full)
+      if (kind === 'directory' && info?.isDirectory()) {
+        checkedDir(full)
+        parents.set(path, directoryRevision(info))
+        for (const name of readdirSync(full)) visit(join(path, name))
+        if (parents.get(path) !== directoryRevision(directoryStat(full))) throw new Error('storage_changed')
+      } else if (kind === 'file' && info?.isFile() && info.nlink === 1n) {
+        const parts = path.split(sep)
+        const hasOwner = idPattern.test(path.slice(65, -5)) ||
+          (parts.length === 2 && parts[0] === `${key}-observations` && !parts[1].includes('-submit-'))
+        if (hasOwner && readOwner(path) !== owner.id) throw new Error('owner_unknown_or_mismatch')
+        files.push({ path, revision: fileRevision(info) })
+      } else throw new Error('unverified_entry')
+    }
+    for (const name of names) visit(name)
+    const anchor = files.find(file => file.path === owner.path)
+    if (!anchor) throw new Error('owner_anchor_missing')
+    files.splice(files.indexOf(anchor), 1)
+    files.push(anchor)
+    const rootNames = new Set(readdirSync(evidenceDir).filter(name => name.startsWith(`${key}-`) && !dailyCheckFile.test(name.slice(65, -5))))
+    if (rootNames.size !== names.length || names.some(name => !rootNames.has(name))) throw new Error('unverified_entry')
+    return { files, parents, rootNames }
+  }
+
+  async function releaseWithReceipt(key, sessionId, checkedAt, current, targets, observation, persistence, signal) {
+    if (!deletionEvidence || !sessionId) return
+    let bytes = 0
+    try {
+      if (observation.status !== 'uncertain' || observation.reason !== 'not_found') return { status: 'retained', reason: 'host_contradiction', bytes }
+      const receipt = await deletionEvidence.receipt(sessionId)
+      if (!receipt) return
+      if (receipt.sessionId !== sessionId || typeof receipt.scope !== 'string' || !receipt.scope ||
+          !Number.isFinite(Date.parse(receipt.deletedAt)) || Date.parse(receipt.deletedAt) >= Date.parse(checkedAt)) {
+        return { status: 'retained', reason: 'invalid_receipt', bytes: 0 }
+      }
+      if (!current()) return { status: 'retained', reason: 'storage_changed', bytes: 0 }
+      return (await deletionEvidence.withReleaseLease(sessionId, receipt, async valid => {
+        if (typeof valid !== 'function' || valid() !== true) return { status: 'retained', reason: 'lease_unavailable', bytes }
+        if (!targets) return { status: 'retained', reason: 'unverified_entry', bytes }
+        const { files, parents } = targets
+        let first = true
+        for (const file of files) {
+          const proof = await deletionEvidence.revalidate(sessionId, receipt)
+          const host = await observeSession(persistence, sessionId, signal)
+          const archived = archiveSet()
+          if (!current() || valid() !== true || !archived || archived.has(sessionId) || ctx.sessions.get(sessionId) ||
+              host.status !== 'uncertain' || host.reason !== 'not_found' ||
+              proof?.scope !== receipt.scope || proof.deleted !== true || proof.healthy !== true ||
+              proof.inUse !== false || proof.archived !== false || proof.restoring !== false) {
+            return { status: 'retained', reason: 'revalidation_failed', bytes }
+          }
+          const currentNames = readdirSync(evidenceDir).filter(name => name.startsWith(`${key}-`) && !dailyCheckFile.test(name.slice(65, -5)))
+          if (currentNames.length !== targets.rootNames.size || currentNames.some(name => !targets.rootNames.has(name))) return { status: 'retained', reason: 'storage_changed', bytes }
+          for (const [path, revision] of parents) {
+            if (directoryRevision(directoryStat(join(evidenceDir, path))) !== revision) return { status: 'retained', reason: 'storage_changed', bytes }
+          }
+          if (first) {
+            for (const target of files) {
+              const item = fileStat(join(evidenceDir, target.path))
+              if (!item?.isFile() || item.nlink !== 1n || fileRevision(item) !== target.revision) return { status: 'retained', reason: 'file_changed', bytes }
+            }
+            first = false
+          }
+          const info = fileStat(join(evidenceDir, file.path))
+          if (!info?.isFile() || info.nlink !== 1n || fileRevision(info) !== file.revision) {
+            return { status: 'retained', reason: 'file_changed', bytes }
+          }
+          if (!current() || valid() !== true) return { status: 'retained', reason: 'lease_unavailable', bytes }
+          try { unlinkSync(join(evidenceDir, file.path)) } catch { return { status: 'retained', reason: 'unlink_failed', bytes } }
+          bytes += Number(info.size)
+          markUsageChange(file.path)
+          if (!file.path.includes(sep)) targets.rootNames.delete(file.path)
+          const parent = relative(evidenceDir, dirname(join(evidenceDir, file.path)))
+          if (parents.has(parent)) parents.set(parent, directoryRevision(directoryStat(join(evidenceDir, parent))))
+        }
+        return { status: 'released', bytes }
+      })) ?? { status: 'retained', reason: 'lease_unavailable', bytes }
+    } catch { return { status: 'retained', reason: 'verification_failed', bytes } }
   }
 
   async function checkSessions(persistence, { day, checkedAt, signal }) {
@@ -674,13 +775,18 @@ export function applyFiles(ctx, config, helpers) {
         const path = join(evidenceDir, `${key}-daily-check-${day}.json`)
         const claim = join(claims, key)
         if (fileStat(path) || fileStat(claim)) return
-        const sessionId = ownerId(key, names)
+        const owner = ownerId(key, names)
+        const sessionId = owner?.id
         if (!current() || !claimDirectory(claim)) return
         // A durable claim with no result is interrupted and provides no absence evidence.
         syncDirectory(claims)
+        let targets
+        if (deletionEvidence && sessionId) { try { targets = captureReleaseTargets(key, names, owner) } catch { /* Retain unverifiable files. */ } }
         const observation = await observeSession(persistence, sessionId, signal)
         if (!current()) return
-        save(path, { checkedAt, sessionId, archived: sessionId && archived ? archived.has(sessionId) : null, ...observation }, { exclusive: true })
+        const release = await releaseWithReceipt(key, sessionId, checkedAt, current, targets, observation, persistence, signal)
+        if (!current()) return
+        save(path, { checkedAt, sessionId, archived: sessionId && archived ? archived.has(sessionId) : null, ...observation, ...(release ? { release } : {}) }, { exclusive: true })
       }))
       await yieldToHost()
     }

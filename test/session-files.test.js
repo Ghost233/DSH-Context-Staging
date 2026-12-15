@@ -8,6 +8,132 @@ import test from 'node:test'
 import { setImmediate as nextTick, setTimeout as delay } from 'node:timers/promises'
 
 const config = { storageMode: 'files', finalAnswerTools: ['fixture'], finalAnswerRetain: { fixture: [] }, enabled: true, autoStage: true }
+test('a prior authoritative deletion receipt is independently revalidated during the next daily check', async t => {
+  const root = await mkdtemp(join(import.meta.dirname, '.acceptance-session-files-fixture-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const cards = join(root, 'cards')
+  await mkdir(cards)
+  const id = 'deleted-session'
+  const key = createHash('sha256').update(id).digest('hex')
+  const path = join(cards, `${key}-cs-file-11111111-1111-4111-8111-111111111111.json`)
+  await writeFile(path, JSON.stringify({ sessionId: id }))
+  const routes = join(cards, `${key}-observations`)
+  await mkdir(routes)
+  const route = join(routes, '1.json')
+  await writeFile(route, JSON.stringify({ id: 'cs-file-11111111-1111-4111-8111-111111111111', part: 1, observation: 1, source: 'legacy', version: 'a'.repeat(64), sessionId: id, receiptOffset: 0 }))
+  const { applyFiles } = await import('../session-files.js')
+  const warnings = []
+  const persistence = { stat: async () => undefined }
+  const registry = { archivedSessionIds: [] }
+  const ctx = {
+    sessions: { get: () => undefined }, get: name => name === 'workspaceRegistry' ? registry : undefined,
+    on() {}, effect(fn) { t.after(fn()) }, tools: { register() {} }, inject(services, callback) {
+      if (services.includes('sessionPersistence')) callback({ sessionPersistence: persistence, effect(fn) { t.after(fn()) } })
+    }, logger: { warn(...args) { warnings.push(args) } },
+  }
+  applyFiles(ctx, { ...config, evidenceDir: cards }, { resolveSettings: () => () => ({}), answerSettings: () => ({ finalAnswerTools: [], retainByTool: {} }) }, {
+    receipt: async () => ({ sessionId: id, scope: 'host-fixture', deletedAt: new Date(Date.now() - 3600000).toISOString() }),
+    withReleaseLease: async (_id, _receipt, run) => run(() => true),
+    revalidate: async () => ({ scope: 'host-fixture', deleted: true, healthy: true, inUse: false, archived: false, restoring: false }),
+  })
+  for (let i = 0; i < 100 && !(await readdir(cards)).some(name => name.startsWith(`${key}-daily-check-`)); i++) await nextTick()
+  assert.deepEqual(warnings, [])
+  assert.equal(fs.existsSync(path), false)
+  assert.equal(fs.existsSync(route), false)
+})
+
+test('failed release retains its anchor and a new daily mount revalidates before retrying', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 0, 1, 12).getTime() })
+  const root = await mkdtemp(join(import.meta.dirname, '.acceptance-session-files-fixture-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const cards = join(root, 'cards')
+  await mkdir(cards)
+  const id = 'retry-session', key = createHash('sha256').update(id).digest('hex')
+  const anchor = join(cards, `${key}-cs-file-11111111-1111-4111-8111-111111111111.json`)
+  const first = join(cards, `${key}-copy-${'a'.repeat(64)}.json`)
+  const second = join(cards, `${key}-copy-${'b'.repeat(64)}.json`)
+  await writeFile(anchor, JSON.stringify({ sessionId: id }))
+  await writeFile(first, 'first')
+  await writeFile(second, 'other')
+  const { applyFiles } = await import('../session-files.js')
+  let receiptAvailable = true, validations = 0
+  const adapter = {
+    receipt: async () => receiptAvailable ? { sessionId: id, scope: 'fixture', deletedAt: new Date(2025, 11, 31, 12).toISOString() } : undefined,
+    withReleaseLease: async (_id, _receipt, run) => run(() => true),
+    revalidate: async () => { validations++; return { scope: 'fixture', deleted: true, healthy: true, inUse: false, archived: false, restoring: false } },
+  }
+  const mount = async day => {
+    let stop
+    const persistence = { stat: async () => undefined }
+    const ctx = { sessions: { get() {} }, get: name => name === 'workspaceRegistry' ? { archivedSessionIds: [] } : undefined,
+      on() {}, effect() {}, tools: { register() {} }, inject(services, callback) {
+        if (services.includes('sessionPersistence')) callback({ sessionPersistence: persistence, effect(fn) { stop = fn() } })
+      } }
+    applyFiles(ctx, { ...config, evidenceDir: cards }, { resolveSettings: () => () => ({}), answerSettings: () => ({ finalAnswerTools: [], retainByTool: {} }) }, adapter)
+    const result = join(cards, `${key}-daily-check-${day}.json`)
+    for (let i = 0; i < 100 && !fs.existsSync(result); i++) await nextTick()
+    assert(fs.existsSync(result))
+    stop()
+    return JSON.parse(await readFile(result, 'utf8'))
+  }
+  const originalUnlink = fs.unlinkSync
+  let copyUnlinks = 0, failedCopy
+  try {
+    fs.unlinkSync = path => {
+      if ((path === first || path === second) && ++copyUnlinks === 2) { failedCopy = path; throw Object.assign(new Error('fixture failure'), { code: 'EACCES' }) }
+      return originalUnlink(path)
+    }
+    syncBuiltinESMExports()
+    const day1 = await mount('2026-01-01')
+    assert.deepEqual(day1.release, { status: 'retained', reason: 'unlink_failed', bytes: 5 })
+    assert(fs.existsSync(anchor) && fs.existsSync(failedCopy))
+    assert.equal([first, second].filter(path => fs.existsSync(path)).length, 1)
+  } finally { fs.unlinkSync = originalUnlink; syncBuiltinESMExports() }
+  t.mock.timers.setTime(new Date(2026, 0, 2, 12).getTime())
+  receiptAvailable = false
+  const beforeRetry = validations
+  await mount('2026-01-02')
+  assert.equal(validations, beforeRetry)
+  assert(fs.existsSync(anchor) && fs.existsSync(failedCopy))
+  t.mock.timers.setTime(new Date(2026, 0, 3, 12).getTime())
+  receiptAvailable = true
+  const remaining = (await stat(anchor)).size + (await stat(failedCopy)).size
+  const day3 = await mount('2026-01-03')
+  assert.deepEqual(day3.release, { status: 'released', bytes: remaining })
+  assert(validations > beforeRetry)
+  assert(!fs.existsSync(anchor) && !fs.existsSync(failedCopy))
+})
+
+for (const scenario of ['replacement', 'lease loss', 'lease unavailable']) test(`a ${scenario} during release retains all files`, async t => {
+  const root = await mkdtemp(join(import.meta.dirname, '.acceptance-session-files-fixture-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const cards = join(root, 'cards'); await mkdir(cards)
+  const id = 'recreated-session', key = createHash('sha256').update(id).digest('hex')
+  const anchor = join(cards, `${key}-cs-file-11111111-1111-4111-8111-111111111111.json`)
+  const copy = join(cards, `${key}-copy-${'a'.repeat(64)}.json`)
+  await writeFile(anchor, JSON.stringify({ sessionId: id })); await writeFile(copy, 'copy')
+  const { applyFiles } = await import('../session-files.js')
+  const persistence = { stat: async () => undefined }
+  let stop, leaseValid = true
+  const ctx = { sessions: { get() {} }, get: name => name === 'workspaceRegistry' ? { archivedSessionIds: [] } : undefined, on() {}, effect() {}, tools: { register() {} },
+    inject(services, callback) { if (services.includes('sessionPersistence')) callback({ sessionPersistence: persistence, effect(fn) { stop = fn() } }) } }
+  applyFiles(ctx, { ...config, evidenceDir: cards }, { resolveSettings: () => () => ({}), answerSettings: () => ({ finalAnswerTools: [], retainByTool: {} }) }, {
+    receipt: async () => ({ sessionId: id, scope: 'fixture', deletedAt: new Date(Date.now() - 3600000).toISOString() }),
+    withReleaseLease: async (_id, _receipt, run) => {
+      if (scenario === 'replacement') { await unlink(anchor); await writeFile(anchor, JSON.stringify({ sessionId: id, replacement: true })) }
+      if (scenario === 'lease unavailable') return
+      return run(() => leaseValid)
+    },
+    revalidate: async () => { if (scenario === 'lease loss') leaseValid = false; return { scope: 'fixture', deleted: true, healthy: true, inUse: false, archived: false, restoring: false } },
+  })
+  t.after(() => stop?.())
+  for (let i = 0; i < 100 && !(await readdir(cards)).some(name => name.startsWith(`${key}-daily-check-`)); i++) await nextTick()
+  const record = (await readdir(cards)).find(name => name.startsWith(`${key}-daily-check-`))
+  assert(record)
+  if (scenario === 'lease unavailable') assert.equal(JSON.parse(await readFile(join(cards, record), 'utf8')).release.reason, 'lease_unavailable')
+  assert(fs.existsSync(copy))
+  assert.equal(JSON.parse(await readFile(anchor, 'utf8')).replacement, scenario === 'replacement' ? true : undefined)
+})
 test('daily check queries only known plugin owners and records uncertain results without removing evidence', async t => {
   const { root, mount, ranges } = await fixture(t)
   const cards = join(root, 'cards')
