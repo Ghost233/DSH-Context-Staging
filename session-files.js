@@ -186,7 +186,7 @@ function displayOutput(selected, selection, piece, next) {
     unread: { next }, sourceCoverage: 'unknown', delivery: 'prepared' })
 }
 
-function displayPage(sessionKey, selected, content, selection, cursor, fits) {
+function displayPage(sessionKey, selected, content, selection, cursor, fits, { pageBytes, retain } = {}) {
   const first = selection.block ?? 1
   const last = selection.block ?? content.length
   const checkpoint = (block, offset) => `${block}.${offset}.${hash(JSON.stringify([sessionKey, selected, selection, block, offset]))}`
@@ -205,15 +205,16 @@ function displayPage(sessionKey, selected, content, selection, cursor, fits) {
   }
   const begin = offset ?? start
   const fromPosition = displayPosition(text, lines, begin)
-  let bytes = selection.maxBytes ?? maxPageBytes
+  let bytes = pageBytes ?? selection.maxBytes ?? maxPageBytes
   while (bytes > 0) {
     const stop = pageEnd(text, begin, end, bytes)
     if (stop === begin && begin < end) break
     const next = stop < end ? checkpoint(block, stop) : block < last ? checkpoint(block + 1, 0) : null
     const reply = displayOutput(selected, selection, {
       block, start: fromPosition, end: displayPosition(text, lines, stop), text: text.slice(begin, stop),
-    }, next && { id: selected.id, part: selected.part, selection, cursor: next })
+    }, next && { id: selected.id, part: selected.part, selection, cursor: next, ...(retain ? { retain: true } : {}) })
     if (fits(reply)) return reply
+    if (pageBytes !== undefined) return
     bytes = Math.floor(bytes / 2)
   }
 }
@@ -241,6 +242,7 @@ export function applyFiles(ctx, config, helpers) {
   const candidatePath = (session, key, value) => join(routesPath(session), `${key}-${hash(value)}`)
   const snapshotPath = (session, id) => join(routesPath(session), `directory-${id}.json`)
   const copyPath = (session, digest) => join(evidenceDir, `${keyFor(session)}-copy-${digest}.json`)
+  const retirementPath = session => join(routesPath(session), 'completed-readbacks.json')
   const checkedDir = path => {
     if (realpathSync(path) !== path) throw new Error('Evidence directory must not contain symlinks')
     return path
@@ -286,6 +288,23 @@ export function applyFiles(ctx, config, helpers) {
   }
   const matchesPoint = (original, digest) =>
     messageDigest(original?.raw) === digest && messageDigest(original?.projected) === digest
+  async function restoreDisplay(session, result) {
+    const original = await readPoint(session, result.seq)
+    const message = result.messageDigest
+      ? [original?.projected, original?.raw].find(value => messageDigest(value) === result.messageDigest)
+      : original?.projected
+    let content = result.content ?? message?.content
+    if (!content && result.copy) {
+      try {
+        const bytes = readBytes(copyPath(session, result.digest))
+        if (hash(bytes) === result.digest) content = JSON.parse(bytes.toString('utf8'))
+      } catch (error) {
+        if (isAccessDenied(error)) throw error
+      }
+    }
+    if (!Array.isArray(content) || hash(JSON.stringify(content)) !== result.digest) throw new Error('Historical evidence is missing or unavailable')
+    return content
+  }
   function matchesLivePoint(session, result, original) {
     const message = original?.projected
     if (!message || messageDigest(message) !== result.messageDigest || !session.surface.nodes.includes(result.seq)) return false
@@ -601,22 +620,11 @@ export function applyFiles(ctx, config, helpers) {
       // Both pages must match the verified snapshot and their exact native displays.
       if (JSON.stringify(pageOutput(browseDirectory(session, reopen))) !== JSON.stringify(previous.result.data.message.content) ||
           JSON.stringify(pageOutput(browseDirectory(session, args))) !== JSON.stringify(current.result.data.message.content)) return
-      const observation = previous.result.seq
       const replacement = { ...previous.result.data.message, content: pageOutput({ retired: true, reopen }) }
       const before = ctx.tokenMeter.estimateMessage(previous.result.data.message)
       const after = ctx.tokenMeter.estimateMessage(replacement)
       if (!stable() || !isObservation(before) || !isObservation(after) || after >= before) return
-      const appended = session.append([
-        ['compaction/prune', { shadowedRange: { start: observation, end: observation }, shadowedSeqs: [observation], shadowedTokenCount: before }],
-        ['tool/result', { ...previous.result.data, message: replacement }, replaceAt(observation)],
-      ])
-      const receipt = Array.isArray(appended) ? appended[1] : undefined
-      const surface = session.surface
-      // Read allowances continue to measure the actual host surface. No estimated credit is carried forward.
-      if (!matchesReceipt(session, receipt, observation, messageDigest(replacement)) ||
-          surface.contentGeneration === generation || surface.nodes.includes(observation) || !surface.nodes.includes(receipt.seq)) {
-        ctx.logger?.warn('Context staging could not confirm navigation retirement')
-      }
+      replaceResults(session, [{ event: previous.result, replacement, before }], generation, 'navigation retirement')
     } catch (error) { ctx.logger?.warn('Context staging could not retire the previous directory page', error) }
   }
   function submission(session, id) {
@@ -712,19 +720,25 @@ export function applyFiles(ctx, config, helpers) {
       return await appendReplacement(session, outputs, routes, firstSeq, generation)
     } finally { activeSubmissions.delete(path) }
   }
-  async function appendReplacement(session, outputs, routes, firstSeq, generation) {
+  function replaceResults(session, outputs, generation, purpose) {
+    const firstSeq = session.seq + 1
     const appended = session.append(outputs.flatMap(({ event, replacement, before }) => [
       ['compaction/prune', { shadowedRange: { start: event.seq, end: event.seq }, shadowedSeqs: [event.seq], shadowedTokenCount: before }],
       ['tool/result', { ...event.data, message: replacement }, replaceAt(event.seq)],
     ]))
-    const surface = session.surface.nodes
-    const verified = routes.filter((route, index) => {
+    const { nodes, contentGeneration } = session.surface
+    const verified = outputs.map(({ event, replacement }, index) => {
       const result = Array.isArray(appended) ? appended[index * 2 + 1] : undefined
-      return result?.seq === firstSeq + route.receiptOffset && matchesReceipt(session, result, route.observation, route.replacementDigest) &&
-        surface.includes(result.seq) && !surface.includes(route.observation) &&
-        session.surface.contentGeneration !== generation
+      return result?.seq === firstSeq + index * 2 && matchesReceipt(session, result, event.seq, messageDigest(replacement)) &&
+        nodes.includes(result.seq) && !nodes.includes(event.seq) && contentGeneration !== generation
     })
-    if (verified.length !== outputs.length) ctx.logger?.warn('Context staging could not verify replacement; evidence retained')
+    if (verified.some(result => !result)) ctx.logger?.warn(`Context staging could not confirm ${purpose}; evidence retained`)
+    return verified
+  }
+  async function appendReplacement(session, outputs, routes, firstSeq, generation) {
+    if (session.seq + 1 !== firstSeq) return 'unknown'
+    const receipts = replaceResults(session, outputs, generation, 'replacement')
+    const verified = routes.filter((_route, index) => receipts[index])
     if (!verified.length || !await ctx.sessions.flush(session)) return 'unknown'
     const state = states.get(session)
     if (state) state.noHistory = false
@@ -740,6 +754,49 @@ export function applyFiles(ctx, config, helpers) {
     let state = states.get(session)
     if (!state) { state = {}; states.set(session, state) }
     return state
+  }
+  async function retireReadbacks({ agent, turn, step, signal }) {
+    const { session } = agent
+    if (step !== 1 || !settingsFor(session).enabled || !settingsFor(session).autoStage) return
+    const state = stateFor(session)
+    const seq = session.seq, generation = session.surface.contentGeneration
+    const current = () => active && states.get(session) === state && !state.compacting && !signal?.aborted &&
+      !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length && settingsFor(session).enabled &&
+      settingsFor(session).autoStage && session.seq === seq && Number.isSafeInteger(generation) &&
+      session.surface.contentGeneration === generation
+    if (!current()) return
+    try {
+      const pending = readOptional(retirementPath(session))
+      if (pending?.sessionId !== session.id || pending.turn + 1 !== turn || !isObservation(pending.endSeq) || !pending.reads?.length) return
+      if (!await ctx.sessions.flush(session) || !current()) return
+      const [end] = await session.readEvents(pending.endSeq, pending.endSeq + 1)
+      if (!current() || end?.seq !== pending.endSeq || end.type !== 'turn/end' ||
+          end.data.turn !== pending.turn || end.data.reason.kind !== 'completed') return
+      const outputs = []
+      for (const { seq: observation, digest, reopen, originDigest } of pending.reads) {
+        if (!isObservation(observation) || observation >= pending.endSeq || !digestPattern.test(digest)) return
+        const original = await readPoint(session, observation)
+        if (!current()) return
+        if (!matchesPoint(original, digest) || original.event.data.turn !== pending.turn ||
+            !matchesSurface(session, [{ event: original.event, displayDigest: digest }])) continue
+        const { event, projected: message } = original
+        const result = load(session, reopen.id).find(item => item.part === reopen.part)
+        if (!result) continue
+        const origin = locator(reopen.id, result)
+        if (hash(JSON.stringify(origin)) !== originDigest) continue
+        const content = await restoreDisplay(session, result)
+        if (!current()) return
+        const exact = reopen.pageBytes === undefined ? content : displayPage(keyFor(session), origin,
+          content, reopen.selection, reopen.cursor, () => true, { pageBytes: reopen.pageBytes })
+        if (messageDigest({ ...message, content: exact }) !== digest) continue
+        const replacement = { ...message, content: pageOutput({ retired: true, reopen }) }
+        const before = ctx.tokenMeter.estimateMessage(message)
+        const after = ctx.tokenMeter.estimateMessage(replacement)
+        if (isObservation(before) && isObservation(after) && before > after) outputs.push({ event, replacement, before })
+      }
+      if (!outputs.length || !current()) return
+      replaceResults(session, outputs, generation, 'readback retirement')
+    } catch (error) { ctx.logger?.warn('Context staging retained the historical readbacks', error) }
   }
   function hasProjectedEntry(session, state) {
     const generation = session.surface.contentGeneration
@@ -778,6 +835,9 @@ export function applyFiles(ctx, config, helpers) {
     const { agent, signal } = payload
     const decision = await next()
     if (decision.kind !== 'enter') return decision
+    const turn = states.get(agent.session)?.turn
+    if (turn && turn.id === payload.turn) turn.signal = signal
+    await retireReadbacks(payload)
     await retireNavigation(payload, decision.messages)
     const entry = await historyEntry(agent.session, signal, decision.messages)
     return entry ? { ...decision, messages: [...decision.messages, entry] } : decision
@@ -806,7 +866,18 @@ export function applyFiles(ctx, config, helpers) {
     if (event.type === 'assistant/message' && event.surfaceOp === 'append') state.readBatch = readBatch(event.data)
     const batch = state.readBatch
     if (batch && batch.turn === event.data.turn && batch.step === event.data.step) {
-      if (event.type === 'tool/result' && event.surfaceOp === 'append') batch.pending.delete(event.data.message.source.callId)
+      if (event.type === 'tool/result' && event.surfaceOp === 'append') {
+        const { message, interrupted, error } = event.data
+        const callId = message.source.callId
+        const prepared = batch.pending.get(callId)?.prepared
+        if (prepared && state.turn?.id === batch.turn && typeof message.id === 'string' && !interrupted && !error && message.isError === false &&
+            hash(JSON.stringify(message.content)) === prepared.display) {
+          state.turn.unserved ??= new Map()
+          state.turn.unserved.set(message.id, { seq: event.seq, digest: messageDigest(message),
+            reopen: prepared.reopen, originDigest: prepared.originDigest })
+        }
+        batch.pending.delete(callId)
+      }
       if (event.type === 'step/end') state.readBatch = undefined
     }
     if (event.type === 'user/message' && event.surfaceOp === 'append') {
@@ -825,12 +896,56 @@ export function applyFiles(ctx, config, helpers) {
     }
     const settings = settingsFor(session)
     if (event.type === 'turn/start') state.turn = settings.enabled && settings.autoStage ? { id: event.data.turn } : undefined
+    const turn = state.turn
+    if (turn) {
+      const { type, data, surfaceOp } = event
+      if (type === 'compaction/start' || type === 'assistant/attempt' ||
+          (type === 'agent/inbox/spliced' && data.inserted?.length && turn.step) ||
+          (type === 'user/message' && surfaceOp === 'append' && (turn.reads?.length || turn.unserved?.size)) ||
+          ((type === 'tool/result' || type === 'assistant/message') && surfaceOp === 'append' &&
+            (data.interrupted || data.error || data.message.isError))) turn.keepReads = true
+      if (type === 'step/start') turn.step = data.step
+      if (type === 'assistant/message' && surfaceOp === 'append') {
+        const blocks = data.message.content.filter(block => block.type !== 'reasoning')
+        const finish = data.stream?.at(-1)?.chunk
+        turn.readReply = blocks.length > 0 && blocks.every(block => block.type === 'text') &&
+          blocks.some(block => block.text.trim()) && finish?.type === 'finish' && finish.reason?.kind === 'stop' ? data.step : undefined
+      }
+      if (type === 'step/end') turn.closedStep = data.step
+    }
     if (settings.enabled && settings.autoStage) observeAnswer(state.turn, event, config, approved, ctx)
     if (event.type === 'turn/end' && state.turn?.id === event.data.turn) state.turn.ended = true
+  })
+  ctx.on('llm/stream', (request, next) => {
+    const session = request.sessionId && ctx.sessions.get(request.sessionId)
+    const turn = session && states.get(session)?.turn
+    const outstanding = turn?.unserved
+    if (outstanding?.size && !turn.keepReads && !turn.ended && request.signal &&
+        request.signal === turn.signal && !request.signal.aborted) {
+      for (let index = request.messages.length - 1; index >= 0 && outstanding.size; index--) {
+        const message = request.messages[index]
+        const expected = outstanding.get(message.id)
+        if (expected && message.role === 'tool' && messageDigest(message) === expected.digest) {
+          turn.reads ??= []
+          turn.reads.push(expected)
+          outstanding.delete(message.id)
+        }
+      }
+    }
+    return next()
   })
   ctx.on('agent/turn-stopping', async ({ agent, turn, signal }) => {
     const session = agent?.session, state = session && states.get(session), pending = state?.turn
     const settings = settingsFor(session)
+    if (settings.enabled && settings.autoStage && pending?.id === turn && !pending.keepReads && !pending.ended &&
+        !state.compacting && !signal?.aborted && !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length &&
+        pending.readReply !== undefined && pending.readReply === pending.closedStep && pending.reads?.length) {
+      // The stop hook can still be followed by steering or cancellation. The
+      // next admitted turn checks the exact completed event before replacing.
+      try { save(retirementPath(session), { sessionId: session.id, turn, endSeq: session.seq, reads: pending.reads }) } catch (error) {
+        ctx.logger?.warn('Context staging retained the historical readbacks', error)
+      }
+    }
     if (!settings.enabled || !settings.autoStage || !pending || pending.id !== turn || !pending.reply || pending.ineligible || !pending.sources?.length) return
     const userSeq = state.userSeq, seq = session.seq, generation = session.surface.contentGeneration
     const current = () => active && states.get(session) === state && state.turn === pending && !pending.ended && !pending.ineligible && !signal?.aborted && !state.compacting && state.userSeq === userSeq && !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length && settingsFor(session).enabled && settingsFor(session).autoStage && session.seq === seq && Number.isSafeInteger(generation) && session.surface.contentGeneration === generation
@@ -973,13 +1088,17 @@ export function applyFiles(ctx, config, helpers) {
         maxBytes: { type: 'integer', minimum: 1, maximum: maxPageBytes, description: 'Maximum UTF-8 text bytes per page, subject to host capacity.' },
       } },
       cursor: { type: 'string', description: 'Use the exact cursor and arguments from unread.next.' },
+      pageBytes: { type: 'integer', minimum: 1, maximum: maxPageBytes, description: 'Replay the exact page size from a retired result’s reopen arguments.' },
+      retain: { type: 'boolean', description: 'Keep this historical display in later requests when the user explicitly requires the original text.' },
     } },
     output: { schema: { type: 'array', items: { type: 'object', required: ['type', 'text'], properties: { type: { type: 'string', const: 'text' }, text: { type: 'string' } } } }, render: (_args, content) => content },
-    async execute({ id, part, source, version, observation, selection, cursor }, exec) {
+    async execute({ id, part, source, version, observation, selection, cursor, pageBytes, retain }, exec) {
       try {
         const session = exec.agent?.session
         if (!session) throw new Error('A session is required')
         const range = validateSelection(selection)
+        if (pageBytes !== undefined && (!isPart(pageBytes) || pageBytes > (range.maxBytes ?? maxPageBytes) ||
+            selection === undefined || id === undefined || !isPart(part))) throw new Error('Invalid replay page size')
         if (cursor !== undefined && (typeof cursor !== 'string' || !/^\d+\.\d+\.[a-f0-9]{64}$/.test(cursor) ||
             id === undefined || part === undefined || selection === undefined)) throw new Error('Invalid display continuation')
         if (part !== undefined && !isPart(part)) throw new Error('Unknown evidence part')
@@ -1028,24 +1147,18 @@ export function applyFiles(ctx, config, helpers) {
         const revision = session.seq
         const initialAllowance = allowanceNow(knownLocator)
         if (!(initialAllowance > 0)) return capacityNotice()
-        const original = await readPoint(session, result.seq)
-        const message = result.messageDigest
-          ? [original?.projected, original?.raw].find(value => messageDigest(value) === result.messageDigest)
-          : original?.projected
-        let content = result.content ?? message?.content
-        if (!content && result.copy) {
-          try {
-            const bytes = readBytes(copyPath(session, result.digest))
-            if (hash(bytes) === result.digest) content = JSON.parse(bytes.toString('utf8'))
-          } catch (error) {
-            if (isAccessDenied(error)) throw error
-          }
-        }
-        if (!Array.isArray(content) || hash(JSON.stringify(content)) !== result.digest) throw new Error('Historical evidence is missing or unavailable')
+        const content = await restoreDisplay(session, result)
         exec.signal?.throwIfAborted()
         const allowance = session.seq === revision ? initialAllowance : allowanceNow(knownLocator)
-        if (selection === undefined && content.reduce((total, block) => total + Buffer.byteLength(block.text), 0) <= maxPageBytes && fits(content, allowance)) return content
-        const page = displayPage(keyFor(session), selected, content, range, cursor, output => fits(output, allowance))
+        const reopen = { id: selected.id, part: selected.part }
+        const prepared = output => {
+          const sibling = states.get(session)?.readBatch?.pending.get(exec.callId)
+          if (sibling?.read && !retain) sibling.prepared = { reopen, originDigest: hash(JSON.stringify(selected)),
+            display: hash(JSON.stringify(output)) }
+          return output
+        }
+        if (selection === undefined && content.reduce((total, block) => total + Buffer.byteLength(block.text), 0) <= maxPageBytes && fits(content, allowance)) return prepared(content)
+        const page = displayPage(keyFor(session), selected, content, range, cursor, output => fits(output, allowance), { pageBytes, retain })
         if (!page) return capacityNotice()
         const path = copyPath(session, result.digest)
         if (!cachedReadback(path, result.digest)) {
@@ -1054,7 +1167,11 @@ export function applyFiles(ctx, config, helpers) {
             throw new Error('Could not prepare the read-only history copy')
           }
         }
-        return page
+        const [piece] = JSON.parse(page[0].text).pieces
+        const bytes = Buffer.byteLength(piece.text)
+        if (!bytes) return page
+        Object.assign(reopen, { selection: range, ...(cursor === undefined ? {} : { cursor }), pageBytes: bytes })
+        return prepared(page)
       } catch (error) {
         if (isAccessDenied(error)) throw new Error('Historical evidence access denied')
         throw error
