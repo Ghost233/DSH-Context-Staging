@@ -4,13 +4,11 @@ window.__ModuleLoader__.load({
     const { Fragment, createElement: h, useCallback, useEffect, useId, useRef, useState } = require('react')
     const slot = 'settings.general.group.data.item'
     const locale = 'context-staging.storage'
-   const endpoint = '/api/context-staging/storage'
     const sessionStorageEndpoint = '/api/context-staging/session-storage'
     const settingsEndpoint = '/api/context-staging/settings'
     const settingsGroups = {
-      compressionSettings: ['enabled', 'autoStage', 'batchRatio', 'batchMinTokens', 'batchMaxTokens', 'nativePressureRatio'],
+      compressionSettings: ['enabled', 'autoStage'],
     }
-    const fields = ['cardBytes', 'snapshotBytes']
     const dictionaries = {
       en: {
         dockStorage: 'Session storage', dockUnknown: 'Unknown',
@@ -21,19 +19,7 @@ window.__ModuleLoader__.load({
         storageConclusions: 'Conclusions and summaries', storageSnapshots: 'Required snapshots',
         storageCopies: 'Read-only temporary copies', storageMetadata: 'Metadata',
         storageIncomplete: 'Usage is incomplete. Amounts include only confirmed plugin files and classifications.',
-        title: 'Context staging storage', refresh: 'Refresh', total: 'Total', session: 'Session ID', usage: 'Usage', action: 'Action',
-        cardBytes: 'Cards and references', snapshotBytes: 'Display snapshots',
-        empty: 'No saved context staging data.', loading: 'Loading storage usage…', deleting: 'Deleting session plugin data…', loadError: 'Could not load storage usage.',
-        deleteError: 'Could not complete the deletion request. Refresh to check storage usage.', deleted: 'Session plugin data deleted.',
-        remove: 'Delete plugin data', evidence: 'Release display snapshots', card: 'Delete a card', cardId: 'Saved card ID',
-        cardIdHint: 'Copy the ID from the historical card or its parent card.',
-        cancel: 'Cancel', confirm: 'Confirm deletion', running: 'Cleanup is unavailable while the session is running.',
-        missingCard: 'This card is unavailable in the selected session.',
-        evidenceCleared: 'Display snapshots released. Cards remain available.', cardDeleted: 'Historical card deleted.',
-        evidenceWarning: 'Cards and verified DSH event references remain readable. Plugin-owned display snapshots will be unavailable.',
-        cardWarning: 'This card and its recovery references will become unavailable. Parent cards and snapshots used by other cards are retained.',
-        warning: 'Saved cards and snapshots for this session will no longer be recoverable through Context Staging. DSH history and Spill files are retained.',
-        description: 'Counts saved plugin content in bytes. Freed SQLite space can be reused by the plugin.',
+        loading: 'Loading storage usage…', loadError: 'Could not load storage usage.',
         runtimeSettings: 'Compression settings',
         settingsScope: 'Settings scope',
         globalSettings: 'Global defaults',
@@ -41,28 +27,13 @@ window.__ModuleLoader__.load({
         saveRuntimeSettings: 'Save preferences',
         runtimeSaved: 'Preferences saved.',
         runtimeReadOnly: 'This profile provides read-only settings.',
-        toolSetFull: 'Model tools: Full profile set', toolSetMinimal: 'Model tools: Minimal profile set',
-        toolSetUnavailable: 'Model tool set unavailable',
         runtimeLoadError: 'Could not load preferences.',
         runtimeInvalid: 'Check the values and ranges.',
         runtimeRejected: 'Could not save preferences in this profile.',
         useWorkspaceValue: 'Override global value',
-        disabled: 'Disabled',
+        enabled: 'Enabled', disabled: 'Disabled',
         enabledLabel: 'Enable compression',
         autoStage: 'Stage automatically',
-        batchRatio: 'Batch threshold (window fraction)',
-        batchMinTokens: 'Minimum batch threshold (tokens)',
-        batchMaxTokens: 'Maximum batch threshold (tokens)',
-        nativePressureRatio: 'Early check (native threshold fraction)',
-        checkOrphans: 'Check for orphaned data',
-        checkingOrphans: 'Checking stored sessions…',
-        noOrphans: 'No orphaned data confirmed.',
-        orphansFound: 'Orphaned plugin data found',
-        orphanUnknown: 'Sessions that could not be verified',
-        orphanCheckError: 'Could not check orphaned data.',
-        removeOrphan: 'Delete orphaned plugin data',
-        orphanWarning: 'DSH reports no stored session for this ID. Confirm permanent deletion of its plugin cards and snapshots.',
-        orphanChanged: 'The session could not be confirmed absent. Check again before deleting.',
       },
       zh: {
         dockStorage: '会话存储', dockUnknown: '未知',
@@ -73,19 +44,7 @@ window.__ModuleLoader__.load({
         storageConclusions: '结论与摘要', storageSnapshots: '必要快照',
         storageCopies: '只读临时副本', storageMetadata: '元数据',
         storageIncomplete: '用量明细不完整。已显示的数值仅计入可确认的插件文件和分类。',
-        title: '上下文暂存占用', refresh: '刷新', total: '总占用', session: '会话 ID', usage: '占用明细', action: '操作',
-        cardBytes: '卡片与引用', snapshotBytes: '展示快照',
-        empty: '暂无已保存的上下文暂存数据。', loading: '正在读取存储占用…', deleting: '正在删除该会话的插件数据…', loadError: '无法读取存储占用。',
-        deleteError: '无法完成删除请求，请刷新以核对存储占用。', deleted: '已删除该会话的插件数据。',
-        remove: '删除插件数据', evidence: '释放展示快照', card: '删除单张卡片', cardId: '已保存的卡片 ID',
-        cardIdHint: '从历史卡片或它的父卡片复制 ID。',
-        cancel: '取消', confirm: '确认删除', running: '会话运行期间无法清理。',
-        missingCard: '所选会话中找不到这张卡片。',
-        evidenceCleared: '已释放展示快照，卡片仍可回读。', cardDeleted: '已删除历史卡片。',
-        evidenceWarning: '卡片和已校验的 DSH 事件引用仍可回读。插件保存的展示快照将无法恢复。',
-        cardWarning: '这张卡片及其恢复引用将无法回读。父卡片和其他卡片依赖的快照继续保留。',
-        warning: '该会话保存的卡片和快照将无法通过上下文暂存回读。DSH 会话历史与 Spill 文件继续保留。',
-        description: '以字节计量已保存的插件内容。释放的 SQLite 空间可供插件复用。',
+        loading: '正在读取存储占用…', loadError: '无法读取存储占用。',
         runtimeSettings: '压缩设置',
         settingsScope: '设置范围',
         globalSettings: '全局默认值',
@@ -93,57 +52,26 @@ window.__ModuleLoader__.load({
         saveRuntimeSettings: '保存偏好',
         runtimeSaved: '已保存偏好。',
         runtimeReadOnly: '此配置仅支持读取设置。',
-        toolSetFull: '模型工具：完整档', toolSetMinimal: '模型工具：精简档',
-        toolSetUnavailable: '模型工具档位不可用',
         runtimeLoadError: '无法读取偏好。',
         runtimeInvalid: '请检查设置值与参数范围。',
         runtimeRejected: '无法保存到此配置。',
         useWorkspaceValue: '覆盖全局值',
-        disabled: '停用',
+        enabled: '启用', disabled: '停用',
         enabledLabel: '启用压缩',
         autoStage: '自动暂存',
-        batchRatio: '批量门槛（占窗口比例）',
-        batchMinTokens: '最低批量门槛（Token）',
-        batchMaxTokens: '最高批量门槛（Token）',
-        nativePressureRatio: '提前检查（占原生阈值比例）',
-        checkOrphans: '核对孤立资料',
-        checkingOrphans: '正在核对持久会话…',
-        noOrphans: '未确认有孤立资料。',
-        orphansFound: '发现孤立插件资料',
-        orphanUnknown: '无法核实的会话',
-        orphanCheckError: '无法核对孤立资料。',
-        removeOrphan: '删除孤立插件资料',
-        orphanWarning: 'DSH 查不到该 ID 对应的持久会话。确认后会永久删除其插件卡片和快照。',
-        orphanChanged: '无法确认会话缺失，请重新核对。',
       },
     }
     const styles = `
       .context-staging-storage { padding: 16px 0; border-bottom: 0.5px solid var(--dsw-alias-border-l2); font-size: 14px; }
-      .context-staging-storage h3 { margin: 0; font-size: 14px; font-weight: 600; }
-      .context-staging-storage h4 { margin: 12px 0 4px; font-size: 13px; font-weight: 600; }
-      .context-staging-storage p { margin: 6px 0; }
-      .context-staging-storage .storage-description { color: var(--dsw-alias-label-secondary); font-size: 12px; }
-      .context-staging-storage .storage-heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
-      .context-staging-storage .storage-table { overflow: auto; }
-      .context-staging-storage table { width: 100%; border-collapse: collapse; text-align: start; font-variant-numeric: tabular-nums; }
-      .context-staging-storage :is(th, td) { text-align: start; padding: 8px; vertical-align: top; border-block-end: 0.5px solid var(--dsw-alias-border-l2); }
-      .context-staging-storage th[scope=row] { word-break: break-word; white-space: normal; }
-      .context-staging-storage dl { margin: 4px 0 0; font-size: 12px; color: var(--dsw-alias-label-secondary); }
-      .context-staging-storage dl > div { display: flex; justify-content: space-between; gap: 8px; }
-      .context-staging-storage dd { margin: 0; white-space: nowrap; }
-      .context-staging-storage button { font: inherit; color: inherit; background: transparent; cursor: pointer; border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; padding: 4px 8px; }
-      .context-staging-storage button:disabled { opacity: .55; cursor: default; }
-      .context-staging-storage input { font: inherit; color: inherit; }
-      .context-staging-storage .storage-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-      .context-staging-storage .storage-card-id { display: grid; gap: 4px; margin-block: 8px; }
-      .context-staging-storage .storage-card-id input { max-width: 100%; }
-      .context-staging-storage .settings-panel { margin-top: 12px; padding-top: 12px; border-top: 0.5px solid var(--dsw-alias-border-l2); }
+      .context-staging-storage .settings-panel { margin: 0; }
       .context-staging-storage .settings-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; margin: 8px 0; }
       .context-staging-storage .settings-form-grid label { display: grid; gap: 3px; font-size: 12px; }
       .context-staging-storage .settings-form-grid input { width: 100%; box-sizing: border-box; border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; padding: 4px 6px; background: transparent; }
       .context-staging-storage .settings-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr)); }
       .context-staging-storage .settings-grid input[type=checkbox] { width: auto; margin-inline-end: 6px; }
       .context-staging-storage .settings-grid select { width: 100%; }
+      .context-staging-storage button { font: inherit; color: inherit; background: transparent; cursor: pointer; border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; padding: 4px 8px; }
+      .context-staging-storage button:disabled { opacity: .55; cursor: default; }
       .context-staging-storage fieldset { border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; min-width: 0; margin: 10px 0; }
       .context-staging-storage .settings-scope { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 8px; }
       .context-staging-storage .settings-scope select { max-width: 100%; }
@@ -182,7 +110,7 @@ window.__ModuleLoader__.load({
         panelCardDetails: 'Card details', panelTask: 'Task', panelRange: 'Session events',
         panelDecision: 'Conclusion', panelChildren: 'Child cards', panelOpenParent: 'Open parent card',
         panelConclusionNote: 'The conclusion comes from the model. Evidence verification checks the source and content of the excerpt. Use the evidence to assess the conclusion.',
-        statsCurrent: 'Last input {last} · pending savings estimate {pending} tokens',
+        statsCurrent: 'Last input {last} tokens',
         statsTitle: 'Observed session input', statsUnavailable: 'Unavailable', statsEmpty: 'No live requests or staging activity observed yet.',
         statsLoading: 'Loading session statistics…', statsError: 'Could not load session statistics.',
         statsScope: 'Live conversation requests in this open session, including failed attempts. Reopening the session starts a new observation window.',
@@ -191,7 +119,7 @@ window.__ModuleLoader__.load({
         statsInput: 'Total input', statsUncached: 'Uncached input', statsCached: 'Cached input',
         statsCacheRead: 'Cache reads', statsCacheWrite: 'Cache writes',
         statsEffects: 'Estimated changes to context', statsCompression: 'Card compression',
-        statsManagement: 'Receipt cleanup', statsReadback: 'Evidence readbacks folded', statsRecall: 'Recall clues added',
+        statsManagement: 'Receipt cleanup', statsReadback: 'Evidence readbacks folded',
         statsReadbackAdded: 'Read results added', statsEffectsNote: 'Read additions cover direct read results and verified standalone nested read results.',
         statsChanges: '{count} changes', statsRemoved: '{tokens} tokens reduced', statsAdded: '{tokens} tokens added',
         statsMeasured: '{measured}/{count} estimated',
@@ -251,7 +179,7 @@ window.__ModuleLoader__.load({
         panelCardDetails: '卡片详情', panelTask: '任务', panelRange: '会话事件',
         panelDecision: '结论', panelChildren: '子卡片', panelOpenParent: '打开父卡片',
         panelConclusionNote: '结论来自模型答复。证据校验覆盖摘录的来源和内容，结论是否准确需结合证据判断。',
-        statsCurrent: '最近一次输入 {last} · 待压缩预计可省 {pending} Token',
+        statsCurrent: '最近一次输入 {last} Token',
         statsTitle: '当前会话输入统计', statsUnavailable: '不可用', statsEmpty: '暂未观察到模型请求或插件操作。',
         statsLoading: '正在读取会话统计…', statsError: '暂时无法加载会话统计。',
         statsScope: '统计本次打开会话期间观察到的对话请求，含失败尝试。重新打开会话后重新观察。',
@@ -260,7 +188,7 @@ window.__ModuleLoader__.load({
         statsInput: '总输入', statsUncached: '未缓存输入', statsCached: '缓存输入',
         statsCacheRead: '缓存读取', statsCacheWrite: '缓存写入',
         statsEffects: '上下文变化估算', statsCompression: '卡片压缩',
-        statsManagement: '管理回执收起', statsReadback: '证据回读收起', statsRecall: '自动召回线索注入',
+        statsManagement: '管理回执收起', statsReadback: '证据回读收起',
         statsReadbackAdded: '回读结果新增', statsEffectsNote: '回读新增量涵盖原生回读工具结果及已核验的独立嵌套回读结果。',
         statsChanges: '{count} 次', statsRemoved: '减少 {tokens} token', statsAdded: '新增 {tokens} token',
         statsMeasured: '{measured}/{count} 次有估算值',
@@ -477,28 +405,19 @@ window.__ModuleLoader__.load({
       else state.details.add(id)
       notifyCards(state, id)
     }
-    function extractCardId(text) {
-      const match = /^(?:Context staging card |(?:PTC|Tool) evidence archived with )(cs-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(String(text || ''))
-      return match ? match[1] : null
-    }
     function parseReplacement(event) {
       const op = event?.surfaceOp
       if (!op || typeof op !== 'object' || op.op !== 'replace') return null
-      let text = ''
-      if (event.type === 'user/message') {
-        if (event.data?.source?.kind !== 'context-staging') return null
-        const content = event.data?.content
-        if (Array.isArray(content) && content[0]?.type === 'text') text = content[0].text
-      } else if (event.type === 'tool/result') {
-        const content = event.data?.message?.content
-        if (Array.isArray(content) && content[0]?.type === 'text') text = content[0].text
-        if (!text) return null
-      } else return null
-      const preview = event.type === 'tool/result' && /\[\.\.\. omitted; context_staging_read (cs-[a-f0-9-]{36}) (\d+)\/(\d+)\]$/.exec(text)
-      const cardId = preview ? preview[1] : extractCardId(text)
-      if (!cardId) return null
-      const full = preview ? preview[2] === preview[3] : text.startsWith(`Context staging card ${cardId}`)
-      const parent = !preview && full && text.includes('\nChild cards: ')
+      if (event.type !== 'tool/result') return null
+      const content = event.data?.message?.content
+      const text = Array.isArray(content) && content[0]?.type === 'text' ? content[0].text : ''
+      if (typeof text !== 'string') return null
+      const preview = /\[\.\.\. omitted; context_staging_read (cs-file-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}) ([1-9]\d*)\/([1-9]\d*)\]\n\[Source ("(?:[^"\\]|\\.)*"), observation (0|[1-9]\d*)\]$/.exec(text)
+      if (!preview || Number(preview[2]) > Number(preview[3]) || !Number.isSafeInteger(Number(preview[5]))) return null
+      try { if (typeof JSON.parse(preview[4]) !== 'string') return null } catch { return null }
+      const cardId = preview[1]
+      const full = preview[2] === preview[3]
+      const parent = false
       return {
         cardId, full, parent, replacement: event.seq,
         targetSeq: Number.isSafeInteger(op.startSeq) ? op.startSeq : event.seq,
@@ -803,11 +722,11 @@ window.__ModuleLoader__.load({
           const metricFields = [['input', 'statsInput'], ['uncached', 'statsUncached'], ['cached', 'statsCached'],
             ['cacheRead', 'statsCacheRead'], ['cacheWrite', 'statsCacheWrite']]
           const effects = [['compression', 'statsCompression'], ['management', 'statsManagement'],
-            ['readbackAdded', 'statsReadbackAdded', true], ['readback', 'statsReadback'], ['recall', 'statsRecall', true]]
+            ['readbackAdded', 'statsReadbackAdded', true], ['readback', 'statsReadback']]
           const trendMax = Math.max(1, ...stats.trend.map(point => point.input ?? 0))
           return h(Fragment, null,
             h('p', { className: 'cs-panel-status' }, tr('statsRequests', { requests: number(stats.requests), attempts: number(stats.attempts) })),
-            h('p', { className: 'cs-panel-status' }, tr('statsCurrent', { last: number(stats.trend.at(-1)?.input), pending: number(stats.pendingTokens) })),
+            h('p', { className: 'cs-panel-status' }, tr('statsCurrent', { last: number(stats.trend.at(-1)?.input) })),
             h('table', { 'aria-label': tr('statsTitle') },
               h('thead', null, h('tr', null, ...['statsTokens', 'statsAverage', 'statsPeak', 'statsSamples'].map(key =>
                 h('th', { key, scope: 'col' }, tr(key))))),
@@ -1211,7 +1130,6 @@ window.__ModuleLoader__.load({
         h('summary', { id: settingsTitle }, t('runtimeSettings')),
         (status || (open && !report)) && h('p', { role: 'status', ref: feedback, tabIndex: -1 }, t(status ?? 'loading')),
         report && h('form', { onSubmit: save, 'aria-labelledby': settingsTitle },
-          h('p', null, t(report.toolSet === 'full' ? 'toolSetFull' : report.toolSet === 'minimal' ? 'toolSetMinimal' : 'toolSetUnavailable')),
           h('label', { className: 'settings-scope' }, t('settingsScope'),
             h('select', { value: scope, disabled: saving, onChange: event => {
               const path = event.target.value
@@ -1226,154 +1144,10 @@ window.__ModuleLoader__.load({
             h('p', { role: 'status' }, t('runtimeReadOnly'))))
     }
 
-    function StorageRow({ t }) {
-      const [report, setReport] = useState(null)
-      const [pending, setPending] = useState('loading')
-      const [selected, setSelected] = useState(null)
-      const [cardId, setCardId] = useState('')
-      const [status, setStatus] = useState(null)
-      const [orphanReport, setOrphanReport] = useState(null)
-      const controller = useRef(null)
-      const focusTarget = useRef(null)
-      const refreshButton = useRef(null)
-      const warningId = useId()
-      const cardInputId = useId()
-      const cardIdHint = useId()
-      const focusOnMount = target => node => {
-        if (node && focusTarget.current === target) {
-          node.focus()
-          focusTarget.current = null
-        }
-      }
-      const request = useCallback(async selection => {
-        const deleting = selection !== undefined
-        controller.current?.abort()
-        const operation = new AbortController()
-        controller.current = operation
-        setPending(deleting ? 'deleting' : 'loading')
-        setStatus(null)
-        setOrphanReport(null)
-        try {
-          const response = await fetch(deleting ? `${endpoint}?${new URLSearchParams(selection)}` : endpoint, {
-            ...(deleting ? { method: 'DELETE', headers: { 'X-Context-Staging-Confirm': `delete-${selection.scope}` } } : {}),
-            signal: operation.signal,
-          })
-          if (operation.signal.aborted) return
-          if (deleting && response.status === 409) {
-            setStatus(selection.scope === 'orphan' ? 'orphanChanged' : 'running')
-            if (selection.scope !== 'orphan') setReport(current => ({ ...current, sessions: current.sessions.map(row =>
-              row.sessionId === selection.sessionId ? { ...row, running: true } : row) }))
-            focusTarget.current = 'refresh'
-            setSelected(null)
-            return
-          }
-          if (deleting && response.status === 404) {
-            focusTarget.current = 'cancel'
-            setStatus('missingCard')
-            return
-          }
-          if (!response.ok) throw new Error('Storage request failed')
-          const result = await response.json()
-          if (operation.signal.aborted) return
-          setReport(result)
-          if (deleting) {
-            focusTarget.current = 'refresh'
-            setSelected(null)
-            setStatus({ session: 'deleted', evidence: 'evidenceCleared', card: 'cardDeleted', orphan: 'deleted' }[selection.scope])
-          }
-        } catch {
-          if (!operation.signal.aborted) {
-            if (deleting) focusTarget.current = 'cancel'
-            setStatus(deleting ? 'deleteError' : 'loadError')
-          }
-        } finally {
-          if (!operation.signal.aborted) setPending(null)
-        }
-      }, [])
-      async function checkOrphans() {
-        controller.current?.abort()
-        const operation = new AbortController()
-        controller.current = operation
-        setSelected(null)
-        setStatus(null)
-        setOrphanReport(null)
-        setPending('checkingOrphans')
-        try {
-          const response = await fetch(`${endpoint}?check=orphaned`, { signal: operation.signal })
-          if (!response.ok) throw new Error('orphan-check')
-          const result = await response.json()
-          if (!operation.signal.aborted) setOrphanReport(result)
-        } catch {
-          if (!operation.signal.aborted) setStatus('orphanCheckError')
-        } finally {
-          if (!operation.signal.aborted) setPending(null)
-        }
-      }
-      useEffect(() => {
-        void request()
-        return () => controller.current?.abort()
-      }, [request])
-      useEffect(() => {
-        if (!pending && focusTarget.current === 'refresh') {
-          refreshButton.current?.focus()
-          focusTarget.current = null
-        }
-      }, [pending])
-      const format = new Intl.NumberFormat(undefined, { style: 'unit', unit: 'byte' })
-      const headers = ['session', 'usage', 'action'].map(key => h('th', { key, scope: 'col' }, t(key)))
-      const rows = report?.sessions.map(row => {
-        const breakdown = fields.map(key => h('div', { key }, h('dt', null, t(key)), h('dd', null, format.format(row[key]))))
-        const total = fields.reduce((sum, key) => sum + row[key], 0)
-        const actions = row.running ? h('p', null, t('running')) : selected?.sessionId === row.sessionId ? h('div', null,
-          h('p', { id: warningId }, t({ session: 'warning', evidence: 'evidenceWarning', card: 'cardWarning', orphan: 'orphanWarning' }[selected.scope])),
-          selected.scope === 'card' && h('div', { className: 'storage-card-id' },
-            h('label', { htmlFor: cardInputId }, t('cardId')),
-            h('input', { id: cardInputId, value: cardId, disabled: !!pending, onChange: event => setCardId(event.target.value),
-              ref: focusOnMount('cardId'), 'aria-describedby': `${warningId} ${cardIdHint}` }),
-            h('span', { id: cardIdHint, className: 'storage-description' }, t('cardIdHint'))),
-          h('div', { className: 'storage-confirm' },
-            h('button', { type: 'button', disabled: !!pending, ref: focusOnMount('cancel'), onClick: () => {
-              focusTarget.current = `${row.sessionId}:${selected.scope}`
-              setSelected(null)
-            } }, t('cancel')),
-            h('button', { type: 'button', disabled: !!pending || (selected.scope === 'card' && !cardId.trim()), 'aria-describedby': warningId,
-              onClick: () => void request({ ...selected, ...(selected.scope === 'card' && { cardId: cardId.trim() }) }) }, t('confirm')))) :
-          h('div', { className: 'storage-confirm' }, ...Object.entries({ evidence: 'evidence', card: 'card', session: 'remove',
-            ...(orphanReport?.orphans.includes(row.sessionId) && { orphan: 'removeOrphan' }),
-          }).map(([scope, key]) => h('button', {
-            key: scope, type: 'button', disabled: !!pending || (scope === 'evidence' && !row.snapshotBytes),
-            'aria-label': `${t(key)} ${row.sessionId}`, ref: focusOnMount(`${row.sessionId}:${scope}`),
-            onClick: () => {
-              focusTarget.current = scope === 'card' ? 'cardId' : 'cancel'
-              setCardId('')
-              setSelected({ sessionId: row.sessionId, scope })
-            },
-          }, t(key))))
-        return h('tr', { key: row.sessionId },
-          h('th', { scope: 'row' }, row.sessionId),
-          h('td', null, format.format(total), h('dl', null, ...breakdown)),
-          h('td', null, actions))
-      })
-      return h('section', { className: 'context-staging-storage', 'aria-label': t('title') },
+    function StorageSettings({ t }) {
+      return h('section', { className: 'context-staging-storage', 'aria-label': t('runtimeSettings') },
         h('style', null, styles),
-        h('div', { className: 'storage-heading' },
-          h('h3', null, t('title')),
-          h('button', { type: 'button', disabled: !!pending, ref: refreshButton, onClick: () => {
-            focusTarget.current = 'refresh'
-            setSelected(null)
-            void request()
-          } }, t('refresh'))),
-        h('p', { className: 'storage-description' }, t('description')),
-        h(BehaviorSettings, { t }),
-        report?.sessions.length > 0 && h('button', { type: 'button', disabled: !!pending, onClick: () => void checkOrphans() }, t('checkOrphans')),
-        orphanReport && h('p', { role: 'status' }, orphanReport.orphans.length ?
-          `${t('orphansFound')} (${orphanReport.orphans.length})` : t('noOrphans'),
-          orphanReport.unknown > 0 ? ` · ${t('orphanUnknown')} (${orphanReport.unknown})` : null),
-        h('p', { role: 'status' }, pending || status ? t(pending ?? status) : null),
-        report && h('p', null, `${t('total')} · ${format.format(report.totalBytes)}`),
-        rows && (rows.length === 0 ? h('p', null, t('empty')) :
-          h('div', { className: 'storage-table', role: 'region', tabIndex: 0, 'aria-label': t('usage') },
-            h('table', null, h('thead', null, h('tr', null, ...headers)), h('tbody', null, ...rows)))))
+        h(BehaviorSettings, { t }))
     }
 
     function validStorageBytes(value) {
@@ -1475,9 +1249,9 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (!sessionId) return
         let active = true
-        let request, timer, legacy = false
+        let request, timer, unavailable = false
         const refresh = async (reconcile = false) => {
-          if (request || legacy) return
+          if (request || unavailable) return
           const controller = new AbortController()
           request = controller
           try {
@@ -1485,7 +1259,7 @@ window.__ModuleLoader__.load({
             if (reconcile) params.set('refresh', '1')
             const response = await fetch(`${sessionStorageEndpoint}?${params}`, { cache: 'no-store', signal: controller.signal })
             if (response.status === 404) {
-              legacy = true
+              unavailable = true
               clearInterval(timer)
               if (active) setReading({ sessionId, hidden: true })
               return
@@ -1504,7 +1278,7 @@ window.__ModuleLoader__.load({
           if (document.visibilityState === 'hidden') {
             clearInterval(timer)
             timer = undefined
-          } else if (!legacy) {
+          } else if (!unavailable) {
             refresh(true)
             if (timer === undefined) timer = setInterval(() => refresh(), 4000)
           }
@@ -1543,7 +1317,7 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(locale, dictionaries))
         ctx.effect(() => ctx.locale.register(cardsLocale, cardDictionaries))
-        ctx.slots.inject(slot, () => ctx.slots.register({ name: slot, id: 'context-staging-storage', order: 95, locale }, StorageRow))
+        ctx.slots.inject(slot, () => ctx.slots.register({ name: slot, id: 'context-staging-storage', order: 95, locale }, StorageSettings))
         ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({ name: 'conversation.composer.dock', id: 'context-staging-session-storage', order: 2, locale }, SessionStorageDock))
         ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({ name: 'conversation.chat.node', key: cardNodeKind, locale: cardsLocale }, CardView))
         ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({ name: 'conversation.chat.node', key: 'context-staging-recall', locale: cardsLocale }, RecallView))

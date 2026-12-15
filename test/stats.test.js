@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { apply } from '../index.js'
@@ -7,7 +8,7 @@ import { apply } from '../index.js'
 const endpoint = '/api/context-staging/stats'
 
 function fixture(t, enabled = false) {
-  const directory = mkdtempSync(join(import.meta.dirname, '.staging-stats-'))
+  const directory = mkdtempSync(join(tmpdir(), 'cs-staging-stats-'))
   const listeners = new Map()
   const routes = new Map()
   const sessions = new Map()
@@ -20,10 +21,10 @@ function fixture(t, enabled = false) {
     inject(names, run) { if (names.every(name => ctx[name])) run(ctx) },
     sessions: { get: id => sessions.get(id), flush: async () => true },
     tools: { register(tool) { tools.set(tool.name, tool) } },
-    webServer: { register(route) { routes.set(route.path, route) } },
+    webServer: { register(route) { routes.set(route.path, route); return () => routes.delete(route.path) } },
     tokenMeter: { estimateMessage: message => JSON.stringify(message.content).length },
   }
-  apply(ctx, { enabled, snapshotPath: join(directory, 'stats.sqlite') })
+  apply(ctx, { enabled, evidenceDir: join(directory, 'evidence') })
   t.after(() => {
     for (const dispose of disposers.reverse()) dispose?.()
     rmSync(directory, { force: true, recursive: true })
@@ -112,67 +113,32 @@ test('stats are isolated to the live session and reclaimed on disposal, archive,
   assert.equal(request('?sessionId=busy-127').body.stats.requests, 1)
 })
 
-test('stats separate validated compression, receipt cleanup, readback and recall', async t => {
-  const { session, observe, request, tools } = fixture(t, true)
+test('stats count only successful paired native reads and ignore synthetic replacements', t => {
+  const { session, observe, request } = fixture(t, true)
   const s = session('active')
-  const source = { role: 'tool', source: { callId: 'read-log' }, content: [{ type: 'text', text: 'raw log '.repeat(120) }] }
-  const event = { seq: 1, type: 'tool/result', surfaceOp: 'append', data: { message: source } }
-  Object.assign(s, {
-    seq: 4, surface: { nodes: [1], contentGeneration: 0 },
-    async readEvents() { return [event] },
-    deriveEventMessage: value => value.data.message,
-    append(inputs) {
-      const start = this.seq
-      this.seq += inputs.length
-      this.surface.nodes = [this.seq - 1]
-      this.surface.contentGeneration++
-      inputs.forEach(([type, data, meta], i) => observe(this, { type, data, ...meta, seq: start + i }))
-    },
+  observe(s, message(1))
+  const content = [{ type: 'text', text: 'Selected lines.' }]
+  const result = (seq, callId, isError = false, step = 1) => observe(s, {
+    seq, type: 'tool/result', surfaceOp: 'append', data: { turn: 3, step,
+      message: { role: 'tool', source: { callId }, content, isError } },
   })
-  observe(s, event)
-  observe(s, message(2))
-  const { id } = await tools.get('context_staging_stage').execute({ conclusion: 'Short outcome.' },
-    { agent: { session: s }, signal: new AbortController().signal })
-  function replace(seq, text, plugin) {
-    const range = { start: seq - 3, end: seq - 2 }
-    observe(s, { seq: seq - 1, type: 'compaction/prune', data: { shadowedRange: range, shadowedTokenCount: 500 } })
-    observe(s, { seq, type: 'user/message', sourceEventSeqs: [],
-      surfaceOp: { op: 'replace', startSeq: range.start, endSeq: range.end },
-      data: { id: 'cs-receipt-test', role: 'user', source: { kind: plugin ? 'context-staging' : 'compact-checkpoint' },
-        content: [{ type: 'text', text }] } })
-  }
-  replace(9, 'Staged.', true)
-  replace(12, 'Evidence read: cs-one.', true)
-  replace(15, 'Staged.', false)
-  observe(s, { seq: 16, type: 'user/message', surfaceOp: 'append',
-    data: { id: 'cs-recall-test', source: { kind: 'context-staging', recall: { usedTokens: 24 } } } })
-  const directResult = [{ type: 'text', text: 'Selected lines.' }]
-  function result(seq, callId, content, isError = false) {
-    observe(s, { seq, type: 'tool/result', surfaceOp: 'append', data: { turn: 3, step: 1,
-      message: { role: 'tool', source: { callId }, content, isError } } })
-  }
-  observe(s, { seq: 17, type: 'tool/call', data: { turn: 3, step: 1, callId: 'direct', name: 'context_staging_read' } })
-  result(18, 'direct', directResult)
-  result(19, 'untracked', directResult)
-  observe(s, { seq: 20, type: 'tool/call', data: { turn: 3, step: 1, callId: 'failed', name: 'context_staging_read' } })
-  result(21, 'failed', directResult, true)
-  const call = { ...message(22), data: { turn: 3, step: 1,
-    message: { content: [{ type: 'tool-call', name: 'run_code', id: 'outer' }] } } }
-  observe(s, call)
-  const blocks = await tools.get('context_staging_read').execute({ id, view: 'evidence' },
-    { agent: { session: s }, callId: 'inner' })
-  observe(s, { seq: 23, type: 'tool/ptc-dispatch', data: { name: 'context_staging_read',
-    parentCallId: 'outer', subCallId: 'inner', content: blocks } })
-  const nestedResult = [{ type: 'text', text: blocks[0].text + '\n' }]
-  result(24, 'outer', nestedResult)
+  const call = (seq, callId) => observe(s, { seq, type: 'tool/call',
+    data: { turn: 3, step: 1, callId, name: 'context_staging_read' } })
+  call(2, 'success')
+  result(3, 'success')
+  result(4, 'untracked')
+  call(5, 'failed')
+  result(6, 'failed', true)
+  call(7, 'wrong-step')
+  result(8, 'wrong-step', false, 2)
+  observe(s, { seq: 9, type: 'compaction/prune', data: { shadowedRange: { start: 1, end: 2 }, shadowedTokenCount: 500 } })
+  observe(s, { seq: 10, type: 'user/message', surfaceOp: { op: 'replace', startSeq: 1, endSeq: 2 },
+    data: { id: 'cs-receipt-test', source: { kind: 'context-staging' }, content: [{ type: 'text', text: 'Staged.' }] } })
   const stats = request('?sessionId=active').body.stats
-  assert.equal(stats.compression.count, 1)
-  assert.equal(stats.compression.measured, 1)
-  assert.ok(stats.compression.estimatedTokens > 0)
-  assert.equal(stats.management.count, 1)
-  assert.equal(stats.readback.count, 1)
-  assert.deepEqual(stats.readbackAdded, { count: 2, measured: 2,
-    estimatedTokens: JSON.stringify(directResult).length + JSON.stringify(nestedResult).length })
-  assert.deepEqual(stats.recall, { count: 1, measured: 1, estimatedTokens: 24 })
-  assert.equal(stats.metrics.input.count, 0)
+  assert.deepEqual(stats.readbackAdded, { count: 1, measured: 1, estimatedTokens: JSON.stringify(content).length })
+  for (const key of ['compression', 'management', 'readback']) {
+    assert.deepEqual(stats[key], { count: 0, estimatedTokens: 0, measured: 0 }, key)
+  }
+  assert.equal(Object.hasOwn(stats, 'recall'), false)
+  assert.equal(stats.pendingTokens, 0)
 })

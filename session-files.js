@@ -572,6 +572,130 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     })
     return () => { stopUsageTracking(); unregister() }
   }))
+  ctx.inject?.(['webServer'], child => child.effect(() => child.webServer.register({
+    kind: 'exact', path: '/api/context-staging/stats', auth: 'required',
+    handler(req, res) {
+      const reply = (status, body) => {
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+        res.end(JSON.stringify(body))
+      }
+      if (req.method !== 'GET') return reply(405, { error: 'method' })
+      const ids = new URL(req.url, 'http://localhost').searchParams.getAll('sessionId')
+      if (ids.length !== 1 || !ids[0]) return reply(400, { error: 'session' })
+      const session = ctx.sessions.get(ids[0])
+      return reply(200, { stats: session ? statsSnapshot(session) : null })
+    },
+  })))
+
+  function webCards(session) {
+    const directory = captureDirectory(session)
+    const groups = new Map()
+    for (const route of directory.records) {
+      const group = groups.get(route.id) ?? []
+      group.push(route)
+      groups.set(route.id, group)
+    }
+    const cards = []
+    for (const [id, routes] of groups) {
+      let results
+      try { results = load(session, id) } catch { continue }
+      const entries = results.map(result => ({ seq: result.seq, type: 'tool/result' })).sort((a, b) => a.seq - b.seq)
+      cards.push({ id, kind: entries.length > 1 ? 'phase' : 'output', title: null, task: null, conclusion: null,
+        carry: [], children: [], entries, ranges: entries.map(({ seq }) => ({ startSeq: seq, endSeq: seq })),
+        benefit: null, childCount: 0, status: results.every(result => routes.some(route => route.confirmed && route.observation === result.seq && route.part === result.part && route.version === result.digest)) ? 'committed' : 'unknown' })
+    }
+    for (const card of [...directory.conclusions, ...(directory.merges ?? [])]) {
+      const observations = [...new Set((card.citations ?? []).map(item => item?.observation).filter(isObservation))]
+      const entries = observations.sort((a, b) => a - b).map(seq => ({ seq, type: 'tool/result' }))
+      const children = card.kind === 'merge' ? card.children : []
+      cards.push({ id: card.id, kind: card.kind === 'merge' ? 'parent' : 'phase', title: null, task: null,
+        conclusion: typeof card.conclusion === 'string' ? card.conclusion : null, carry: card.openItems ?? [], children, entries,
+        ranges: entries.map(({ seq }) => ({ startSeq: seq, endSeq: seq })), benefit: null, childCount: children.length, status: 'committed' })
+    }
+    return cards.sort((a, b) => (a.ranges[0]?.startSeq ?? 0) - (b.ranges[0]?.startSeq ?? 0) || a.id.localeCompare(b.id))
+  }
+
+  ctx.inject?.(['webServer'], child => child.effect(() => child.webServer.register({
+    kind: 'exact', path: '/api/context-staging/cards', auth: 'required',
+    handler(req, res) {
+      const reply = (status, body) => {
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+        res.end(JSON.stringify(body))
+      }
+      if (req.method !== 'GET') return reply(405, { error: 'method' })
+      const params = new URL(req.url, 'http://localhost').searchParams
+      const ids = params.getAll('sessionId')
+      if (ids.length !== 1 || !ids[0] || params.size !== 1) return reply(400, { error: 'session' })
+      try { return reply(200, { cards: webCards({ id: ids[0] }) }) }
+      catch (error) { ctx.logger?.warn('Context staging card request failed', error); return reply(500, { error: 'cards' }) }
+    },
+  })))
+
+  ctx.inject?.(['webServer'], child => child.effect(() => child.webServer.register({
+    kind: 'exact', path: '/api/context-staging/evidence', auth: 'required',
+    async handler(req, res) {
+      const reply = (status, body) => {
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+        res.end(JSON.stringify(body))
+      }
+      if (req.method !== 'GET') return reply(405, { error: 'method' })
+      const params = new URL(req.url, 'http://localhost').searchParams
+      const allowed = ['sessionId', 'id', 'sourceSeq', 'block', 'startLine', 'lines']
+      if ([...params.keys()].some(key => !allowed.includes(key)) || allowed.some(key => params.getAll(key).length > 1) ||
+          !params.get('sessionId') || !params.get('id')) return reply(400, { error: 'request' })
+      function integer(name, fallback, min, max = Number.MAX_SAFE_INTEGER) {
+        const raw = params.get(name)
+        if (raw === null) return fallback
+        if (!/^(?:0|[1-9]\d*)$/.test(raw)) return NaN
+        const value = Number(raw)
+        return Number.isSafeInteger(value) && value >= min && value <= max ? value : NaN
+      }
+      const requestedSource = integer('sourceSeq', undefined, 0)
+      const blockNumber = integer('block', 1, 1), startLine = integer('startLine', 1, 1), lineCount = integer('lines', 80, 1, 200)
+      if ([requestedSource, blockNumber, startLine, lineCount].some(Number.isNaN)) return reply(400, { error: 'request' })
+      const id = params.get('id'), sessionId = params.get('sessionId')
+      const live = ctx.sessions.get(sessionId)
+      const session = live?.id === sessionId ? live : { id: sessionId }
+      let citation
+      if (!idPattern.test(id)) {
+        try {
+          if (mergeIdPattern.test(id)) { loadMerge(session, id); return reply(404, { error: 'no-evidence' }) }
+          if (id.startsWith('conclusion-')) {
+            const card = loadConclusion(session, id)
+            citation = requestedSource === undefined ? card.citations?.[0] : card.citations?.find(item => item.observation === requestedSource)
+            if (!citation) return reply(404, { error: 'source-missing' })
+          }
+        } catch {}
+        if (!citation) return reply(404, { error: 'card-missing' })
+      }
+      let results
+      try { results = load(session, citation?.id ?? id) } catch (error) {
+        return reply(error.code === 'ENOENT' && !citation ? 404 : 410, { error: error.code === 'ENOENT' && !citation ? 'card-missing' : 'snapshot-missing' })
+      }
+      const result = citation ? results.find(item => item.seq === citation.observation && item.part === citation.part && item.digest === citation.version)
+        : requestedSource === undefined ? results[0] : results.find(item => item.seq === requestedSource)
+      if (!result) return reply(citation ? 410 : 404, { error: citation ? 'snapshot-missing' : 'source-missing' })
+      let display
+      try {
+        if (!live && !await ctx.get?.('sessionPersistence')?.stat?.(sessionId)) return reply(410, { error: 'reference-unavailable' })
+        display = await verifiedDisplay(session, result)
+      } catch (error) {
+        if (isAccessDenied(error)) return reply(410, { error: 'reference-unavailable' })
+        return reply(410, { error: result.copy || result.content ? 'snapshot-missing' : 'reference-unavailable' })
+      }
+      const { content: blocks, origin } = display
+      if (blockNumber > blocks.length) return reply(400, { error: 'block' })
+      const block = blocks[blockNumber - 1]
+      const lines = block.text.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g) ?? ['']
+      if (startLine > lines.length) return reply(400, { error: 'range', totalLines: lines.length })
+      const endLine = Math.min(lines.length, startLine + lineCount - 1)
+      const notice = /Full (?:formatted |sorted |grep )?result stored at: .*Use read with offset\/limit, or grep this path to search within it\./
+      return reply(200, { cardId: id, sourceSeq: result.seq, sourceType: 'tool/result',
+        origin, block: blockNumber,
+        totalBlocks: blocks.length, blockType: block.type, startLine, endLine, totalLines: lines.length,
+        text: lines.slice(startLine - 1, endLine).join(''), hasUnverifiedNotice: blocks.some(item => notice.test(item.text)) })
+    },
+  })))
 
   function readBytes(path, readOnly = false) {
     checkedDir(dirname(path))
@@ -935,22 +1059,29 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   }
   const matchesPoint = (original, digest) =>
     messageDigest(original?.raw) === digest && messageDigest(original?.projected) === digest
-  async function restoreDisplay(session, result) {
+  async function verifiedDisplay(session, result) {
     const original = await readPoint(session, result.seq)
     const message = result.messageDigest
       ? [original?.projected, original?.raw].find(value => messageDigest(value) === result.messageDigest)
       : original?.projected
     let content = result.content ?? message?.content
+    let origin = result.content ? 'display-snapshot' : 'session-reference'
     if (!content && result.copy) {
       try {
         const bytes = readBytes(copyPath(session, result.digest))
-        if (hash(bytes) === result.digest) content = JSON.parse(bytes.toString('utf8'))
+        if (hash(bytes) === result.digest) {
+          content = JSON.parse(bytes.toString('utf8'))
+          origin = 'display-snapshot'
+        }
       } catch (error) {
         if (isAccessDenied(error)) throw error
       }
     }
     if (!Array.isArray(content) || hash(JSON.stringify(content)) !== result.digest) throw new Error('Historical evidence is missing or unavailable')
-    return content
+    return { content, origin }
+  }
+  async function restoreDisplay(session, result) {
+    return (await verifiedDisplay(session, result)).content
   }
   function matchesLivePoint(session, result, original) {
     const message = original?.projected
@@ -1454,6 +1585,13 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         nodes.includes(result.seq) && !nodes.includes(event.seq) && contentGeneration !== generation
     })
     if (verified.some(result => !result)) ctx.logger?.warn(`Context staging could not confirm ${purpose}; evidence retained`)
+    const stats = verified.some(Boolean) ? statsFor(session, true) : undefined
+    if (stats) for (const [index, { replacement, before }] of outputs.entries()) {
+      if (!verified[index]) continue
+      const after = statsMessageTokens(replacement)
+      const effect = purpose === 'replacement' ? stats.compression : purpose === 'readback retirement' ? stats.readback : stats.management
+      recordStatsEffect(effect, after === null ? null : before - after)
+    }
     return verified
   }
   async function appendReplacement(session, outputs, routes, firstSeq, generation) {
@@ -1471,6 +1609,107 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     }
     return verified.length === routes.length ? 'committed' : 'unknown'
   }
+  // Session input statistics for the sidebar. Read only normalized host usage
+  // events, never history, and keep at most 128 live sessions.
+  const sessionStats = new Map()
+  const tokenCount = value => Number.isSafeInteger(value) && value >= 0 ? value : null
+  const statsMetric = () => ({ count: 0, sum: 0, peak: null })
+  const statsEffect = () => ({ count: 0, estimatedTokens: 0, measured: 0 })
+  function statsFor(session, create = false) {
+    const stats = sessionStats.get(session.id)
+    if (stats?.owner.deref() === session) return stats
+    if (!create || !active || ctx.sessions.get?.(session.id) !== session || archivedStats.has(session)) return
+    const record = { owner: new WeakRef(session), requests: 0, attempts: 0, metrics: {}, trend: [], readCalls: new Map(),
+      compression: statsEffect(), management: statsEffect(), readback: statsEffect(), readbackAdded: statsEffect() }
+    sessionStats.delete(session.id)
+    sessionStats.set(session.id, record)
+    if (sessionStats.size > 128) sessionStats.delete(sessionStats.keys().next().value)
+    return record
+  }
+  function clearStats(sessionId) { sessionStats.delete(sessionId) }
+  function modelInputUsage(data) {
+    let usage = data.usage
+    if (!usage && Array.isArray(data.stream)) {
+      for (let i = data.stream.length - 1; i >= 0; i--) {
+        const record = data.stream[i]
+        if (record?.type === 'chunk' && record.chunk?.type === 'usage') {
+          usage = record.chunk.usage
+          break
+        }
+      }
+    }
+    const uncached = tokenCount(usage?.inputTokens)
+    const cacheRead = tokenCount(usage?.cacheReadTokens)
+    const cacheWrite = tokenCount(usage?.cacheWriteTokens)
+    const total = tokenCount(usage?.totalTokens)
+    const output = tokenCount(usage?.outputTokens)
+    const splitCache = cacheRead !== null && cacheWrite !== null ? tokenCount(cacheRead + cacheWrite) : null
+    const reportedInput = total !== null && output !== null ? tokenCount(total - output) : null
+    const splitInput = uncached !== null && splitCache !== null ? tokenCount(uncached + splitCache) : null
+    const consistent = reportedInput === null || (splitInput === null || splitInput === reportedInput) &&
+      (uncached ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0) <= reportedInput
+    const input = consistent ? reportedInput ?? splitInput : null
+    const cached = consistent && input !== null && uncached !== null ? input - uncached : splitCache
+    return { input, uncached, cached, cacheRead, cacheWrite }
+  }
+  function recordStatsEffect(effect, estimate) {
+    effect.count++
+    if (Number.isSafeInteger(estimate)) {
+      effect.estimatedTokens += estimate
+      effect.measured++
+    }
+  }
+  function statsMessageTokens(message) {
+    try { return tokenCount(ctx.tokenMeter.estimateMessage(message)) } catch { return null }
+  }
+  function observeStats(session, event) {
+    if (!active || ctx.sessions.get?.(session.id) !== session || archivedStats.has(session)) return
+    const { seq, type, data, surfaceOp } = event
+    if (!Number.isSafeInteger(seq) || !data) return
+    const request = type === 'assistant/attempt' || (type === 'assistant/message' && surfaceOp === 'append')
+    let stats = statsFor(session)
+    const readCall = type === 'tool/call' && data.name === readToolName && typeof data.callId === 'string'
+    const resultCallId = type === 'tool/result' && surfaceOp === 'append' && data.message?.source?.callId
+    const readCallEvent = resultCallId && stats?.readCalls.get(resultCallId)
+    if (!request && !readCall && !readCallEvent) return
+    if (stats && seq <= stats.lastSeq) return
+    stats ??= statsFor(session, true)
+    sessionStats.delete(session.id)
+    sessionStats.set(session.id, stats)
+    if (sessionStats.size > 128) sessionStats.delete(sessionStats.keys().next().value)
+    stats.lastSeq = seq
+    if (request) {
+      const values = modelInputUsage(data)
+      stats.requests++
+      if (type === 'assistant/attempt') stats.attempts++
+      for (const [field, value] of Object.entries(values)) {
+        const metric = stats.metrics[field] ??= statsMetric()
+        if (value === null) continue
+        metric.count++
+        metric.sum += value
+        metric.peak = Math.max(metric.peak ?? 0, value)
+      }
+      stats.trend.push({ request: stats.requests, input: values.input })
+      if (stats.trend.length > 12) stats.trend.shift()
+    } else if (readCall) {
+      stats.readCalls.set(data.callId, { turn: data.turn, step: data.step })
+      if (stats.readCalls.size > 32) stats.readCalls.delete(stats.readCalls.keys().next().value)
+    } else if (readCallEvent) {
+      stats.readCalls.delete(resultCallId)
+      if (!data.error && !data.message.isError && data.turn === readCallEvent.turn && data.step === readCallEvent.step) {
+        recordStatsEffect(stats.readbackAdded, statsMessageTokens(data.message))
+      }
+    }
+  }
+  function statsSnapshot(session) {
+    const record = statsFor(session)
+    if (!record) return null
+    const { requests, attempts, metrics, trend, compression, management, readback, readbackAdded } = record
+    return { requests, attempts, pendingTokens: 0, metrics, trend, compression, management, readback, readbackAdded }
+  }
+  const archivedStats = new WeakSet()
+
+
   function stateFor(session) {
     let state = states.get(session)
     if (!state) { state = {}; states.set(session, state) }
@@ -1543,7 +1782,13 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     } catch (error) { ctx.logger?.warn('Context staging history availability check failed', error) }
   }
   ctx.effect(() => () => { active = false })
-  ctx.on('session/disposed', session => states.delete(session))
+  ctx.on('session/disposed', session => { states.delete(session); clearStats(session.id) })
+  ctx.on('workspace/session-archived', ({ sessionId }) => {
+    const session = ctx.sessions.get(sessionId)
+    if (session) archivedStats.add(session)
+    clearStats(sessionId)
+  })
+  ctx.on('workspace/session-unarchiving', ({ sessionId }) => archivedStats.delete(ctx.sessions.get(sessionId)))
   // Observe the normalized output before host Spill. A sub-dispatch log alone
   // cannot prove what the program inspected or what the model received.
   ctx.on('tools/post-execute', (exec, result, next) => {
@@ -1615,6 +1860,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   }, { prepend: true })
   ctx.on('session/event', async (session, event) => {
     if (!active) return
+    observeStats(session, event)
     const state = stateFor(session)
     observeNavigation(state, event)
     if (event.type === 'assistant/message' && event.surfaceOp === 'append') state.readBatch = readBatch(event.data)

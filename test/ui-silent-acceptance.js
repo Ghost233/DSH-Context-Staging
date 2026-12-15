@@ -36,7 +36,7 @@ async function verifyScenario(artifacts, evidence, group, silent) {
   try {
     await prepareWebHome({ sourceHome: join(source, 'home'), home, sessionId, workspacePath, bundle: worktreeRoot, artifactsRoot: run })
     responder = await startScriptedResponder({ reply: 'UNUSED-RECALL-RENDERING' })
-    const patchPath = await writePatch(home, `${group}.yml`, baseOverlayRows(responder.baseURL, join(home, 'storages', 'context-staging', 'snapshots.sqlite')))
+    const patchPath = await writePatch(home, `${group}.yml`, baseOverlayRows(responder.baseURL))
     server = await startWebServer({ home, workspacePath, patchPath, label: group, logDir: run, env: isolatedEnv(home) })
     opened = true
     const open = ab(browserSession, ['open', server.url], { ...browserOptions, timeout: 120000 })

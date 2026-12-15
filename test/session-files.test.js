@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { setImmediate as nextTick, setTimeout as delay } from 'node:timers/promises'
 
-const config = { storageMode: 'files', finalAnswerTools: ['fixture'], finalAnswerRetain: { fixture: [] }, enabled: true, autoStage: true }
+const config = { finalAnswerTools: ['fixture'], finalAnswerRetain: { fixture: [] }, enabled: true, autoStage: true }
 
 async function absenceFixture(t, ids = ['missing-session']) {
   t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 0, 1, 12).getTime() })
@@ -842,7 +842,17 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
     const controller = new AbortController()
     const { signal } = controller
     return {
-      session, tools, warnings, unmount, storageRoute: routes.get('/api/context-staging/session-storage'), stop: () => controller.abort(),
+      session, tools, warnings, unmount, storageRoute: routes.get('/api/context-staging/session-storage'),
+      settingsRoute: routes.get('/api/context-staging/settings'), stop: () => controller.abort(),
+      stats() {
+        const route = routes.get('/api/context-staging/stats')
+        let payload
+        route.handler({ method: 'GET', url: `${route.path}?${new URLSearchParams({ sessionId: id })}` }, {
+          writeHead(status) { assert.equal(status, 200) },
+          end(body) { payload = JSON.parse(body).stats },
+        })
+        return payload
+      },
       async enter(messages = [], kind = 'enter', boundary = {}) {
         const next = async () => ({ kind, messages })
         return (listeners.get('agent/pre-step') ?? ((_payload, proceed) => proceed()))({ agent, signal, ...boundary }, next)
@@ -1499,6 +1509,8 @@ test('retires served history only after a completed turn and replays the same pa
   const receipt = JSON.parse(reopened.session.replacements[0].content[0].text)
   assert.equal(receipt.retired, true)
   assert.equal(reopened.session.replacements[0].source.callId, 'historical-call')
+  assert.equal(reopened.stats().readback.count, 1)
+  assert(reopened.stats().readback.estimatedTokens > 0)
   assert.deepEqual(await reopened.read(receipt.reopen), original.data.message.content)
 })
 
@@ -1808,6 +1820,8 @@ test('an explicitly finished directory page is shortened after a successful nati
   assert.equal(run.session.replacements.length, 1)
   const [replacement] = run.session.replacements
   assert.equal(replacement.source.callId, 'browse-1')
+  assert.equal(run.stats().management.count, 1)
+  assert(run.stats().management.estimatedTokens > 0)
   const marker = JSON.parse(replacement.content[0].text)
   assert.equal(marker.retired, true)
   assert.deepEqual(run.browse(marker.reopen), root)
@@ -1909,6 +1923,63 @@ test('file mode opens without plugin SQLite and resolves only the addressed sess
   assert.deepEqual(ranges.slice(beforeReopen), [[3, 4]])
   reopened.session.missingSource = true
   await assert.rejects(() => reopened.read(id), /missing|unavailable|could not|cannot/i)
+})
+
+test('a default install writes only to the file evidence directory under the DSH home', async t => {
+  const { mount, root } = await fixture(t)
+  const home = join(root, 'dsh-home')
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  t.after(() => { if (previous === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previous })
+  const legacy = join(root, 'legacy.sqlite')
+  const owner = mount(undefined, { evidenceDir: undefined, snapshotPath: legacy })
+  const id = await owner.publish()
+  assert.match(id, /^cs-file-/)
+  const evidence = join(home, 'storages', 'context-staging', 'evidence')
+  assert.equal(owner.stats().compression.count, 1)
+  assert(owner.stats().compression.estimatedTokens > 0)
+  const files = await readdir(evidence)
+  assert.equal(files.filter(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name)).length, 1)
+  assert.equal(fs.existsSync(legacy), false, 'The retired snapshot path must not be created, read, or migrated')
+  assert.deepEqual(await mount(owner.session, { evidenceDir: undefined, snapshotPath: legacy }).read(id), displayed)
+})
+
+test('an explicit files configuration still wins over the DSH home default', async t => {
+  const { mount, root } = await fixture(t)
+  const home = join(root, 'other-home')
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  t.after(() => { if (previous === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previous })
+  const owner = mount(undefined, { storageMode: 'files' })
+  const id = await owner.publish()
+  assert.match(id, /^cs-file-/)
+  assert.equal(fs.existsSync(join(home, 'storages')), false, 'An explicit directory must not also write the default root')
+})
+
+test('the file runtime serves compression settings without a plugin database', async t => {
+  const { mount } = await fixture(t)
+  const owner = mount()
+  const route = owner.settingsRoute
+  assert(route, 'File mode must keep the compression settings form working')
+  assert.equal(route.auth, 'required')
+  const response = () => ({
+    status: undefined,
+    writeHead(status, headers) { Object.assign(this, { status, headers }) },
+    end(body) { this.body = JSON.parse(body) },
+  })
+  const get = response()
+  await route.handler({ method: 'GET', url: '/api/context-staging/settings' }, get)
+  assert.equal(get.status, 200)
+  assert.deepEqual(Object.keys(get.body.global).sort(), ['autoStage', 'enabled'])
+  assert.equal(get.body.global.enabled, true)
+  assert.equal(get.body.canSave, false, 'A profile without a config editor is read-only')
+  const put = response()
+  await route.handler({ method: 'PUT', url: '/api/context-staging/settings' }, put)
+  assert.equal(put.status, 503)
+  const rejected = response()
+  await route.handler({ method: 'DELETE', url: '/api/context-staging/settings' }, rejected)
+  assert.equal(rejected.status, 405)
+  assert.equal(rejected.headers['Cache-Control'], 'no-store')
 })
 
 test('selected display lines retain their exact line endings', async t => {

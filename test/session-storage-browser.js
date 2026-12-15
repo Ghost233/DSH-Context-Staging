@@ -2,14 +2,15 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, readdir, rename, stat, symlink, truncate, unlink, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { ab, abWait, baseOverlayRows, cleanupAbSession, hostCli, isolatedEnv, runCommand, sha256,
-  startScriptedResponder, startWebServer, writePatch, writeWorkspaceState } from './ui-harness.js'
+  defaultEvidenceDir, startScriptedResponder, startWebServer, writePatch, writeWorkspaceState } from './ui-harness.js'
 
 const cwd = resolve(import.meta.dirname, '..')
 const browser = `t9-ui-${process.pid}-session-storage`
 const artifacts = await mkdtemp(join(import.meta.dirname, '.acceptance-session-storage-'))
 const home = join(artifacts, 'home')
 const workspacePath = join(artifacts, 'workspace')
-const evidenceDir = join(home, 'session-files')
+// The default file storage location; no storageMode or evidenceDir override is set.
+const evidenceDir = defaultEvidenceDir(home)
 const options = { cwd }
 const report = { artifacts, browser, checks: [], cleanup: {} }
 await mkdir(workspacePath)
@@ -95,8 +96,7 @@ async function closeDialogWithEscape() {
 
 try {
   const legacy = join(home, 'old.sqlite')
-  const rows = baseOverlayRows(responder.baseURL, legacy)
-  Object.assign(rows.at(-1).config, { storageMode: 'files', evidenceDir })
+  const rows = baseOverlayRows(responder.baseURL)
   const patchPath = await writePatch(home, 'fixture.json', rows)
   const seedPatch = await writePatch(home, 'seed.json', rows.slice(0, -1))
   const ids = []
