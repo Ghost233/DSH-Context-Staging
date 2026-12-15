@@ -8,76 +8,6 @@ import { setImmediate as yieldToHost } from 'node:timers/promises'
 
 export const inject = ['sessions', 'tools', 'tokenMeter']
 
-const STORAGE_STAGE_KINDS = ['archived-evidence', 'archived-cards', 'inactive-evidence']
-const DEFAULT_STORAGE_POLICY = {
-  quotaBytes: 2 * 1024 ** 3,
-  warningLowRatio: 0.8,
-  warningHighRatio: 0.9,
-  reclaimRatio: 0.95,
-  reclaimTargetRatio: 0.8,
-  stages: STORAGE_STAGE_KINDS.map(kind => ({ kind, enabled: true })),
-}
-const POLICY_KEYS = ['quotaBytes', 'warningLowRatio', 'warningHighRatio', 'reclaimRatio', 'reclaimTargetRatio', 'stages']
-
-function clonePolicy(policy) {
-  return { ...policy, stages: policy.stages.map(stage => ({ ...stage })) }
-}
-
-function invalidStoragePolicy(message) {
-  const error = new Error(message)
-  error.code = 'INVALID_STORAGE_POLICY'
-  return error
-}
-
-function normalizeStages(stages) {
-  if (!Array.isArray(stages) || stages.length !== STORAGE_STAGE_KINDS.length) {
-    throw invalidStoragePolicy('Context staging reclaim stages must list each stage exactly once')
-  }
-  const seen = new Set()
-  return stages.map(stage => {
-    const kind = typeof stage === 'string' ? stage : stage?.kind
-    if (!STORAGE_STAGE_KINDS.includes(kind) || seen.has(kind)) {
-      throw invalidStoragePolicy('Context staging reclaim stages must list each stage exactly once')
-    }
-    seen.add(kind)
-    const enabled = typeof stage === 'string' ? true : stage.enabled
-    if (typeof enabled !== 'boolean') throw invalidStoragePolicy('Context staging reclaim stage enabled must be boolean')
-    return { kind, enabled }
-  })
-}
-
-function validateStoragePolicy(input) {
-  if (!input || typeof input !== 'object') throw invalidStoragePolicy('Invalid context staging storage policy')
-  if (!Number.isSafeInteger(input.quotaBytes) || input.quotaBytes < 1) {
-    throw invalidStoragePolicy('Invalid context staging storage quota')
-  }
-  for (const key of ['warningLowRatio', 'warningHighRatio', 'reclaimRatio', 'reclaimTargetRatio']) {
-    if (!Number.isFinite(input[key]) || input[key] <= 0 || input[key] > 1) {
-      throw invalidStoragePolicy('Invalid context staging storage watermark')
-    }
-  }
-  if (input.warningLowRatio >= input.warningHighRatio) throw invalidStoragePolicy('Invalid context staging storage warning watermarks')
-  if (input.reclaimTargetRatio >= input.reclaimRatio) throw invalidStoragePolicy('Invalid context staging storage reclaim watermarks')
-  return {
-    quotaBytes: input.quotaBytes,
-    warningLowRatio: input.warningLowRatio,
-    warningHighRatio: input.warningHighRatio,
-    reclaimRatio: input.reclaimRatio,
-    reclaimTargetRatio: input.reclaimTargetRatio,
-    stages: normalizeStages(input.stages),
-  }
-}
-
-function configuredStoragePolicy(options) {
-  const nested = options.storagePolicy && typeof options.storagePolicy === 'object' ? options.storagePolicy : {}
-  const flat = {}
-  for (const key of ['quotaBytes', 'warningLowRatio', 'warningHighRatio', 'reclaimRatio', 'reclaimTargetRatio']) {
-    if (options[key] !== undefined) flat[key] = options[key]
-  }
-  if (options.reclaimStages !== undefined) flat.stages = options.reclaimStages
-  return validateStoragePolicy({ ...clonePolicy(DEFAULT_STORAGE_POLICY), ...nested, ...flat })
-}
-
 const textBlock = {
   type: 'object', required: ['type', 'text'],
   properties: { type: { const: 'text', type: 'string' }, text: { type: 'string' } },
@@ -633,13 +563,9 @@ export function apply(ctx, config = {}) {
   let active = true
   let sessions = new WeakMap()
   const recoveries = new WeakMap()
-  const configDefaults = configuredStoragePolicy(config)
-  const activity = new Map()
-  const observedArchives = new Map()
+  const observedArchives = new Set()
   const sessionStats = new Map()
-  let archiveTicks = 0
-  let checkingStorage = false
- let database
+  let database
   function db() {
     if (database) return database
     if (typeof snapshotPath !== 'string' || !isAbsolute(snapshotPath)) {
@@ -665,18 +591,6 @@ export function apply(ctx, config = {}) {
           session_id TEXT NOT NULL, sha256 TEXT NOT NULL, content TEXT NOT NULL,
           PRIMARY KEY (session_id, sha256)
         ) STRICT, WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS storage_policy (
-          id INTEGER PRIMARY KEY CHECK (id = 1), overrides TEXT NOT NULL
-        ) STRICT;
-        CREATE TABLE IF NOT EXISTS storage_state (
-          key TEXT PRIMARY KEY, value TEXT NOT NULL
-        ) STRICT, WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS storage_notices (
-          id INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL
-        ) STRICT;
-        CREATE TABLE IF NOT EXISTS session_meta (
-          session_id TEXT PRIMARY KEY, last_used INTEGER NOT NULL DEFAULT 0, archived_at INTEGER
-        ) STRICT, WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS recent_answers (
           session_id TEXT NOT NULL, tool_group TEXT NOT NULL, pointer TEXT NOT NULL,
           PRIMARY KEY (session_id, tool_group)
@@ -697,12 +611,6 @@ export function apply(ctx, config = {}) {
         connection.exec('ALTER TABLE submissions ADD COLUMN preserve_evidence INTEGER NOT NULL DEFAULT 0')
       }
       initializeStorageUsage(connection)
-      for (const [sessionId, archivedAt] of observedArchives) {
-        connection.prepare(`
-          INSERT INTO session_meta (session_id, last_used, archived_at) VALUES (?, 0, ?)
-          ON CONFLICT (session_id) DO UPDATE SET archived_at = excluded.archived_at
-        `).run(sessionId, archivedAt)
-      }
     } catch (error) {
       connection.close()
       throw error
@@ -770,335 +678,6 @@ export function apply(ctx, config = {}) {
   function releaseSession(sessionId) {
     const session = ctx.sessions.get(sessionId)
     if (session) sessions.delete(session)
-  }
-
-  function retireActivity(sessionId) {
-    const lastUsed = activity.get(sessionId)
-    activity.delete(sessionId)
-    if (lastUsed === undefined || (!database && (!snapshotPath || !existsSync(snapshotPath)))) return
-    try {
-      db().prepare('UPDATE session_meta SET last_used = max(last_used, ?) WHERE session_id = ?').run(lastUsed, sessionId)
-    } catch (error) {
-      ctx.logger?.warn('Context staging activity could not be saved', error)
-    }
-  }
-
-  function agentsService() {
-    try {
-      const agents = ctx.get?.('agents')
-      if (agents) return agents
-    } catch {}
-    try {
-      return ctx.agents
-    } catch {
-      return undefined
-    }
-  }
-
-  function readState(connection, key) {
-    return connection.prepare('SELECT value FROM storage_state WHERE key = ?').get(key)?.value
-  }
-
-  function writeState(connection, key, value) {
-    connection.prepare(`
-      INSERT INTO storage_state (key, value) VALUES (?, ?)
-      ON CONFLICT (key) DO UPDATE SET value = excluded.value
-    `).run(key, value)
-  }
-
-  function touchSessionMeta(connection, sessionId, lastUsed) {
-    connection.prepare(`
-      INSERT INTO session_meta (session_id, last_used) VALUES (?, ?)
-      ON CONFLICT (session_id) DO UPDATE SET last_used = max(last_used, excluded.last_used)
-    `).run(sessionId, lastUsed)
-  }
-
-  function storedPolicyOverrides(connection) {
-    const row = connection.prepare('SELECT overrides FROM storage_policy WHERE id = 1').get()
-    if (!row) return {}
-    try {
-      const parsed = JSON.parse(row.overrides)
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
-    } catch (error) {
-      ctx.logger?.warn('Context staging stored storage policy could not be read', error)
-    }
-    return {}
-  }
-
-  function effectiveStoragePolicy(connection) {
-    const overrides = storedPolicyOverrides(connection)
-    return validateStoragePolicy({ ...clonePolicy(configDefaults), ...overrides })
-  }
-
-  function usageTotal(connection) {
-    return connection.prepare('SELECT coalesce(sum(card_bytes + snapshot_bytes), 0) AS total FROM storage_usage').get().total
-  }
-
-  function archivedOrder(connection) {
-    try {
-      const registry = ctx.get?.('workspaceRegistry')
-      if (Array.isArray(registry?.archivedSessionIds)) return [...registry.archivedSessionIds]
-    } catch (error) {
-      ctx.logger?.warn('Context staging could not read the workspace archive list', error)
-    }
-    return connection.prepare('SELECT session_id AS sessionId FROM session_meta WHERE archived_at IS NOT NULL ORDER BY archived_at, session_id')
-      .all().map(row => row.sessionId)
-  }
-
-  function nextArchiveTick() {
-    archiveTicks = Math.max(Date.now(), archiveTicks + 1)
-    return archiveTicks
-  }
-
-  function markArchived(sessionId) {
-    const tick = nextArchiveTick()
-    observedArchives.set(sessionId, tick)
-    try {
-      if (database || (snapshotPath && existsSync(snapshotPath))) {
-        db().prepare(`
-          INSERT INTO session_meta (session_id, last_used, archived_at) VALUES (?, 0, ?)
-          ON CONFLICT (session_id) DO UPDATE SET archived_at = excluded.archived_at
-        `).run(sessionId, tick)
-      }
-    } catch (error) {
-      ctx.logger?.warn('Context staging archive metadata could not be saved', error)
-    }
-  }
-
-  function unmarkArchived(sessionId) {
-    observedArchives.delete(sessionId)
-    try {
-      if (database || (snapshotPath && existsSync(snapshotPath))) {
-        db().prepare('UPDATE session_meta SET archived_at = NULL WHERE session_id = ?').run(sessionId)
-      }
-    } catch (error) {
-      ctx.logger?.warn('Context staging archive metadata could not be cleared', error)
-    }
-  }
-
-  function addStorageNotice(connection, time, kind, payload) {
-    const result = connection.prepare('INSERT INTO storage_notices (time, kind, data) VALUES (?, ?, ?)')
-      .run(time, kind, JSON.stringify(payload))
-    return { id: Number(result.lastInsertRowid), kind, time, ...payload }
-  }
-
-  function readStorageNotices(connection) {
-    return connection.prepare('SELECT id, time, kind, data FROM storage_notices ORDER BY id DESC LIMIT 50').all().reverse().map(row => ({
-      id: row.id, kind: row.kind, time: row.time, ...JSON.parse(row.data),
-    }))
-  }
-
-  function thresholdLevel(totalBytes, policy) {
-    const ratio = totalBytes / policy.quotaBytes
-    if (ratio >= policy.warningHighRatio) return 2
-    if (ratio >= policy.warningLowRatio) return 1
-    return 0
-  }
-
-  function storageStatus() {
-    let connection
-    if (database) connection = database
-    else if (snapshotPath && existsSync(snapshotPath)) connection = db()
-    const defaults = clonePolicy(configDefaults)
-    if (!connection) {
-      return {
-        policy: defaults, defaults,
-        usage: { totalBytes: 0, quotaBytes: defaults.quotaBytes, ratio: 0 },
-        level: 0, warning: null, overQuota: false, reclaimDue: false, paused: false,
-        notices: [], lastReclaim: null,
-      }
-    }
-    const policy = effectiveStoragePolicy(connection)
-    const totalBytes = usageTotal(connection)
-    const ratio = totalBytes / policy.quotaBytes
-    const level = thresholdLevel(totalBytes, policy)
-    let lastReclaim = null
-    const storedReclaim = readState(connection, 'lastReclaim')
-    if (storedReclaim) {
-      try { lastReclaim = JSON.parse(storedReclaim) } catch {}
-    }
-    return {
-      policy, defaults,
-      usage: { totalBytes, quotaBytes: policy.quotaBytes, ratio },
-      level,
-      warning: level === 2 ? 'warning-high' : level === 1 ? 'warning-low' : null,
-      overQuota: totalBytes > policy.quotaBytes,
-      reclaimDue: totalBytes >= policy.quotaBytes * policy.reclaimRatio,
-      paused: readState(connection, 'paused') === '1',
-      notices: readStorageNotices(connection),
-      lastReclaim,
-    }
-  }
-
-  function reclaimStage(connection, kind, { archived, archivedSet, targetBytes, lastUsed, total }) {
-    const agents = agentsService()
-    const rows = connection.prepare(`
-      SELECT session_id AS sessionId, card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes
-      FROM storage_usage
-    `).all()
-    const byId = new Map(rows.map(row => [row.sessionId, row]))
-    const actions = []
-    let remaining = total
-    const bytesOf = row => row ? row.cardBytes + row.snapshotBytes : 0
-    const released = (sessionId, freedBytes, beforeSession, afterSession) => {
-      if (freedBytes > 0) actions.push({ kind, sessionId, freedBytes, beforeBytes: beforeSession, afterBytes: afterSession })
-      remaining -= freedBytes
-    }
-    if (kind === 'archived-evidence' || kind === 'archived-cards') {
-      for (const sessionId of archived) {
-        if (remaining <= targetBytes) break
-        const row = byId.get(sessionId)
-        if (!row || bytesOf(row) <= 0) continue
-        if (isRunning(agents, sessionId)) continue
-        const before = bytesOf(row)
-        if (kind === 'archived-evidence') {
-          if (row.snapshotBytes <= 0) continue
-          clearEvidence(connection, sessionId)
-          connection.prepare('DELETE FROM snapshot_bodies WHERE session_id = ?').run(sessionId)
-        } else {
-          connection.prepare('DELETE FROM recent_answers WHERE session_id = ?').run(sessionId)
-          connection.prepare('DELETE FROM snapshots WHERE session_id = ?').run(sessionId)
-          connection.prepare('DELETE FROM corrections WHERE session_id = ?').run(sessionId)
-          connection.prepare('DELETE FROM submissions WHERE session_id = ?').run(sessionId)
-          connection.prepare('DELETE FROM snapshot_bodies WHERE session_id = ?').run(sessionId)
-          releaseSession(sessionId)
-          activity.delete(sessionId)
-        }
-        const afterRow = connection.prepare(`
-          SELECT card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes FROM storage_usage WHERE session_id = ?
-        `).get(sessionId)
-        const after = bytesOf(afterRow)
-        released(sessionId, before - after, before, after)
-      }
-    } else {
-      const candidates = rows
-        .filter(row => !archivedSet.has(row.sessionId) && row.snapshotBytes > 0 && !isRunning(agents, row.sessionId))
-        .sort((a, b) => (lastUsed.get(a.sessionId) ?? 0) - (lastUsed.get(b.sessionId) ?? 0) || a.sessionId.localeCompare(b.sessionId))
-      for (const row of candidates) {
-        if (remaining <= targetBytes) break
-        const current = connection.prepare(`
-          SELECT card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes FROM storage_usage WHERE session_id = ?
-        `).get(row.sessionId)
-        if (!current || current.snapshotBytes <= 0) continue
-        const before = bytesOf(current)
-        clearEvidence(connection, row.sessionId)
-        connection.prepare('DELETE FROM snapshot_bodies WHERE session_id = ?').run(row.sessionId)
-        const afterRow = connection.prepare(`
-          SELECT card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes FROM storage_usage WHERE session_id = ?
-        `).get(row.sessionId)
-        const after = bytesOf(afterRow)
-        released(row.sessionId, before - after, before, after)
-      }
-    }
-    return { total: remaining, actions }
-  }
-  function checkStorage({ reclaim = true } = {}) {
-    if (!active || checkingStorage) return
-    if (!database && (!snapshotPath || !existsSync(snapshotPath))) return
-    const connection = db()
-    checkingStorage = true
-    try {
-      connection.exec('BEGIN IMMEDIATE')
-      try {
-        const policy = effectiveStoragePolicy(connection)
-        let total = usageTotal(connection)
-        const now = Date.now()
-        const previousLevel = Number(readState(connection, 'alertLevel') ?? 0) || 0
-        let level = thresholdLevel(total, policy)
-        if (level > previousLevel) {
-          for (let crossed = previousLevel + 1; crossed <= level; crossed++) {
-            addStorageNotice(connection, now, crossed === 1 ? 'warning-low' : 'warning-high', {
-              totalBytes: total, quotaBytes: policy.quotaBytes, ratio: total / policy.quotaBytes,
-            })
-          }
-        }
-        let reclaimReport = null
-        if (reclaim && total >= policy.quotaBytes * policy.reclaimRatio) {
-          const beforeBytes = total
-          const targetBytes = policy.quotaBytes * policy.reclaimTargetRatio
-          const archived = archivedOrder(connection)
-          const archivedSet = new Set(archived)
-          const lastUsed = new Map(connection.prepare(`
-            SELECT usage.session_id AS sessionId, coalesce(meta.last_used, 0) AS lastUsed
-            FROM storage_usage AS usage LEFT JOIN session_meta AS meta USING (session_id)
-          `).all().map(row => [row.sessionId, Math.max(row.lastUsed, activity.get(row.sessionId) ?? 0)]))
-          const actions = []
-          for (const stage of policy.stages) {
-            if (!stage.enabled || total <= targetBytes) continue
-            const result = reclaimStage(connection, stage.kind, {
-              archived, archivedSet, targetBytes, lastUsed, total,
-            })
-            total = result.total
-            actions.push(...result.actions)
-          }
-          reclaimReport = {
-            time: now, beforeBytes, afterBytes: total, freedBytes: Math.max(0, beforeBytes - total),
-            quotaBytes: policy.quotaBytes, targetBytes, reachedTarget: total <= targetBytes, actions,
-          }
-          const active = readState(connection, 'reclaimActive') === '1'
-          if (reclaimReport.freedBytes > 0 || !active) {
-            addStorageNotice(connection, now, 'reclaim', reclaimReport)
-          }
-          writeState(connection, 'reclaimActive', '1')
-          writeState(connection, 'lastReclaim', JSON.stringify(reclaimReport))
-        } else {
-          writeState(connection, 'reclaimActive', '0')
-        }
-        const wasPaused = readState(connection, 'paused') === '1'
-        const paused = total > policy.quotaBytes
-        if (paused && !wasPaused) {
-          addStorageNotice(connection, now, 'paused', {
-            totalBytes: total, quotaBytes: policy.quotaBytes, ratio: total / policy.quotaBytes,
-          })
-        } else if (!paused && wasPaused) {
-          addStorageNotice(connection, now, 'resumed', {
-            totalBytes: total, quotaBytes: policy.quotaBytes, ratio: total / policy.quotaBytes,
-          })
-        }
-        writeState(connection, 'paused', paused ? '1' : '0')
-        const finalLevel = thresholdLevel(total, policy)
-        writeState(connection, 'alertLevel', String(finalLevel))
-        connection.exec('COMMIT')
-        return { totalBytes: total, policy, reclaim: reclaimReport }
-      } catch (error) {
-        connection.exec('ROLLBACK')
-        throw error
-      }
-    } finally {
-      checkingStorage = false
-    }
-  }
-
-  function runStorageCheck(options) {
-    if (!active) return
-    try {
-      return checkStorage(options)
-    } catch (error) {
-      ctx.logger?.warn('Context staging quota check failed', error)
-    }
-  }
-
-  const PAUSED_REASON = 'Context staging is paused: plugin storage exceeds its soft limit and no more eligible plugin data can be released. Existing cards remain readable and the host continues normally. Increase the storage limit or release plugin data to resume.'
-
-  function isCompressionPaused() {
-    if (!database && (!snapshotPath || !existsSync(snapshotPath))) return false
-    try {
-      let connection = db()
-      const stored = readState(connection, 'paused') === '1'
-      const total = usageTotal(connection)
-      const policy = effectiveStoragePolicy(connection)
-      const overQuota = total > policy.quotaBytes
-      if (stored === overQuota) return stored
-      // Reconcile a crash between the write and its check, or a changed default quota.
-      runStorageCheck()
-      connection = db()
-      return readState(connection, 'paused') === '1' ||
-        usageTotal(connection) > effectiveStoragePolicy(connection).quotaBytes
-    } catch (error) {
-      // Let the normal write path report storage failures.
-      ctx.logger?.warn('Context staging pause check failed', error)
-      return false
-    }
   }
 
   function clearEvidence(connection, sessionId) {
@@ -1173,7 +752,6 @@ export function apply(ctx, config = {}) {
           connection.prepare('DELETE FROM snapshots WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM corrections WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM submissions WHERE session_id = ?').run(sessionId)
-          connection.prepare('DELETE FROM session_meta WHERE session_id = ?').run(sessionId)
         }
         connection.prepare('DELETE FROM snapshot_bodies WHERE session_id = ?').run(sessionId)
       }
@@ -1186,10 +764,7 @@ export function apply(ctx, config = {}) {
     // retry cannot recreate cleaned records. Releasing display evidence only
     // marks persisted records, which a retry must preserve as released.
     if (scope !== 'evidence') releaseSession(sessionId)
-    if (scope === 'session') {
-      activity.delete(sessionId)
-      observedArchives.delete(sessionId)
-    }
+    if (scope === 'session') observedArchives.delete(sessionId)
     return deleted
   }
 
@@ -1201,15 +776,13 @@ export function apply(ctx, config = {}) {
   ctx.on('session/disposed', session => {
     sessions.delete(session)
     if (getSessionStats(session)) clearSessionStats(session.id)
-    retireActivity(session.id)
   })
   ctx.on('workspace/session-archived', ({ sessionId }) => {
     releaseSession(sessionId)
     clearSessionStats(sessionId)
-    retireActivity(sessionId)
-    markArchived(sessionId)
+    observedArchives.add(sessionId)
   })
-  ctx.on('workspace/session-unarchiving', ({ sessionId }) => { unmarkArchived(sessionId) })
+  ctx.on('workspace/session-unarchiving', ({ sessionId }) => { observedArchives.delete(sessionId) })
 
   async function readStorageSettingsBody(req) {
     let raw = ''
@@ -1340,8 +913,6 @@ export function apply(ctx, config = {}) {
               return reply(409, { error: 'orphan-status-changed' })
             }
             if (!deleteStorage(ids[0], scope === 'orphan' ? 'session' : scope, cards[0])) return reply(404, { error: 'card' })
-            if (scope === 'orphan') runStorageCheck({ reclaim: false })
-            else runStorageCheck()
           } else if (req.method !== 'GET') return reply(405, { error: 'method' })
           else if (params.get('check') === 'orphaned') {
             const orphans = []
@@ -1358,52 +929,6 @@ export function apply(ctx, config = {}) {
         } catch (error) {
           ctx.logger?.warn('Context staging storage request failed', error)
           return reply(500, { error: 'storage' })
-        }
-      },
-    }))
-    child.effect(() => child.webServer.register({
-      kind: 'exact', path: '/api/context-staging/storage/quota', auth: 'required',
-      async handler(req, res) {
-        const reply = (status, body) => {
-          res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
-          res.end(JSON.stringify(body))
-        }
-        try {
-          if (req.method === 'GET') return reply(200, storageStatus())
-          if (req.method !== 'PUT') return reply(405, { error: 'method' })
-          let body
-          try {
-            body = await readStorageSettingsBody(req)
-          } catch (error) {
-            return reply(400, { error: 'policy' })
-          }
-          let connection
-          try {
-            connection = db()
-            if (body.reset === true) {
-              if (Object.keys(body).length !== 1) return reply(400, { error: 'policy' })
-              connection.prepare('DELETE FROM storage_policy WHERE id = 1').run()
-            } else {
-              const keys = Object.keys(body)
-              if (!keys.length || keys.some(key => !POLICY_KEYS.includes(key))) return reply(400, { error: 'policy' })
-              const next = { ...storedPolicyOverrides(connection), ...body }
-              validateStoragePolicy({ ...clonePolicy(configDefaults), ...next })
-              connection.prepare(`
-                INSERT INTO storage_policy (id, overrides) VALUES (1, ?)
-                ON CONFLICT (id) DO UPDATE SET overrides = excluded.overrides
-              `).run(JSON.stringify(next))
-            }
-          } catch (error) {
-            if (error?.code === 'INVALID_STORAGE_POLICY') return reply(400, { error: 'policy' })
-            throw error
-          }
-          try { checkStorage() } catch (error) {
-            ctx.logger?.warn('Context staging quota check after settings change failed', error)
-          }
-          return reply(200, storageStatus())
-        } catch (error) {
-          ctx.logger?.warn('Context staging quota request failed', error)
-          return reply(500, { error: 'quota' })
         }
       },
     }))
@@ -1821,7 +1346,6 @@ export function apply(ctx, config = {}) {
           connection.prepare('INSERT INTO snapshots (rowid, session_id, id, source_seq, content, card, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
             .run(existing.rowid, session.id, id, seq, nextContent, existing.card, existing.created_at)
         }
-        touchSessionMeta(connection, session.id, sessions.get(session)?.lastUsed ?? Date.now())
         markPending()
         connection.exec('RELEASE save_card')
         return true
@@ -1830,7 +1354,6 @@ export function apply(ctx, config = {}) {
       const createdAt = Date.now()
       connection.prepare('INSERT INTO snapshots (session_id, id, source_seq, content, card, created_at) VALUES (?, ?, ?, ?, ?, ?)')
         .run(session.id, id, seq, JSON.stringify(record), card, createdAt)
-      touchSessionMeta(connection, session.id, sessions.get(session)?.lastUsed ?? Date.now())
       markPending()
       connection.exec('RELEASE save_card')
     } catch (error) {
@@ -1922,37 +1445,33 @@ export function apply(ctx, config = {}) {
   }
 
   async function finishSubmission(session, ids, check, replacements, reused = new Set()) {
-    try {
-      await yieldToHost()
-      let reason = check()
-      if (!reason) {
-        try {
-          const confirm = await verifySavedEvidence(session, ids, reused)
-          reason = check()
-          if (!reason) confirm()
-        } catch (error) {
-          ctx.logger?.warn('Context staging evidence verification failed', error)
-          reason = check() || 'Saved evidence is no longer recoverable. The original output remains in context.'
-        }
-      }
-      if (reason) {
-        cancelSaved(session, ids)
-        return { reason }
-      }
-      const seq = session.seq
-      const generation = session.surface.contentGeneration
+    await yieldToHost()
+    let reason = check()
+    if (!reason) {
       try {
-        session.append(replacements)
+        const confirm = await verifySavedEvidence(session, ids, reused)
+        reason = check()
+        if (!reason) confirm()
       } catch (error) {
-        const partial = session.seq !== seq || session.surface.contentGeneration !== generation
-        cancelSaved(session, ids, partial ? 'unknown' : 'unsubmitted')
-        return { error }
+        ctx.logger?.warn('Context staging evidence verification failed', error)
+        reason = check() || 'Saved evidence is no longer recoverable. The original output remains in context.'
       }
-      await settleAfterAppend(session, ids)
-      return {}
-    } finally {
-      runStorageCheck()
     }
+    if (reason) {
+      cancelSaved(session, ids)
+      return { reason }
+    }
+    const seq = session.seq
+    const generation = session.surface.contentGeneration
+    try {
+      session.append(replacements)
+    } catch (error) {
+      const partial = session.seq !== seq || session.surface.contentGeneration !== generation
+      cancelSaved(session, ids, partial ? 'unknown' : 'unsubmitted')
+      return { error }
+    }
+    await settleAfterAppend(session, ids)
+    return {}
   }
 
   async function recover(session) {
@@ -2146,10 +1665,6 @@ export function apply(ctx, config = {}) {
   async function commitBatch(session, state, skipped, check) {
     const batch = [...state.pendingPhases]
     const estimatedSaved = state.pendingTokens
-    if (isCompressionPaused()) {
-      for (const pending of batch) removePhase(state, pending)
-      return { status: 'skipped', reason: PAUSED_REASON, skipped }
-    }
     const seq = session.seq
     const generation = session.surface.contentGeneration
     const matches = () => batch.every(pending => state.pendingPhases.has(pending) &&
@@ -2550,7 +2065,6 @@ export function apply(ctx, config = {}) {
     if (check() || !matchesSurface(session, turn.observed)) return
     let target = turn
     if (config.finalAnswerKeepLatest) {
-      if (isCompressionPaused()) return
       const cursor = answerCursor(turn.observed, turn.sources)
       turn.recent = { ...cursor, observed: turn.observed }
       target = await previousAnswer(session, cursor, turn, check)
@@ -2588,9 +2102,6 @@ export function apply(ctx, config = {}) {
     const { enabled, autoStage } = settingsFor(session)
     if (!active || !enabled) return
     const state = observeSession(session, event.seq)
-    if (Number.isFinite(event.time)) state.lastUsed = Math.max(state.lastUsed ?? 0, event.time)
-    else state.lastUsed ??= Date.now()
-    activity.set(session.id, state.lastUsed)
     observeAnswer(state.turn, event, config, finalAnswerTools, ctx)
     const group = state.management
     observeManagement(session, state, event)
@@ -2708,7 +2219,6 @@ export function apply(ctx, config = {}) {
   async function stageOutput({ conclusion, sourceSeq, task, carry = [], title }, exec) {
     const session = exec.agent?.session
     if (!active || !settingsFor(session).enabled) throw new Error('Context staging is disabled')
-    if (isCompressionPaused()) throw new Error(PAUSED_REASON)
     if (typeof conclusion !== 'string' || !conclusion.trim()) throw new Error('A conclusion is required')
     const state = session && sessions.get(session)
     const check = submissionGuard(session, state, exec.signal, exec.agent)
@@ -2777,7 +2287,6 @@ export function apply(ctx, config = {}) {
       if (answerTool) return
       throw new Error('The card must use less context than the original output')
     }
-    if (isCompressionPaused()) throw new Error(PAUSED_REASON)
     const verify = () => checkBeforeAppend(session, check, nextSeq, generation, matches)
     const reason = verify()
     if (reason) throw new Error(reason)
@@ -2816,7 +2325,6 @@ export function apply(ctx, config = {}) {
       state.mark = session.seq
       return { status: 'registered', startSeq: state.mark }
     }
-    if (isCompressionPaused()) return { status: 'skipped', reason: PAUSED_REASON, skipped: [] }
     const recording = action === 'record'
     if (recording && (!state.turn || state.turn.ended ||
       (!explicit && (retainSeqs === undefined || startSeq === undefined || endSeq === undefined)))) {
@@ -3109,7 +2617,6 @@ export function apply(ctx, config = {}) {
       const check = submissionGuard(session, state, exec.signal, exec.agent)
       const initial = check()
       if (initial) throw new Error(initial)
-      if (isCompressionPaused()) throw new Error(PAUSED_REASON)
       if (!conclusion?.trim() || !Array.isArray(childIds) || childIds.length < 2 || new Set(childIds).size !== childIds.length) {
         throw new Error('Provide a conclusion and confirm at least two distinct card IDs')
       }
@@ -3171,7 +2678,6 @@ export function apply(ctx, config = {}) {
         return [event.type, data, replaceAt(event.seq)]
       })
       if (estimatedSaved <= 0) throw new Error('The parent must use less context than the selected cards')
-      if (isCompressionPaused()) throw new Error(PAUSED_REASON)
       const childCards = new Map(listCards(session.id, { ids: children }).map(card => [card.id, card]))
       const childRanges = selected.flatMap(({ id, saved, sourceSeq }) => childCards.get(id)?.ranges ?? (Array.isArray(saved.ranges) ? saved.ranges : [{ startSeq: sourceSeq, endSeq: sourceSeq }]))
       const childEntries = selected.flatMap(({ id, saved, sourceSeq }) => childCards.get(id)?.entries ?? (Array.isArray(saved.entries)
@@ -3286,7 +2792,6 @@ export function apply(ctx, config = {}) {
       const updated = `${correction.conclusion}\nCorrects ${id} (historical event ${historical.seq}, current event ${currentSeq}).\n${correction.change}\n${difference}`
       const corrected = correctionId => ({ id, status: 'corrected', correctionId, message: `Confirmed correction ${correctionId} for ${id}. ${difference}` })
       if (!active || !settingsFor(session).enabled) throw new Error('Context staging is disabled')
-      if (isCompressionPaused()) throw new Error(PAUSED_REASON)
       const connection = db()
       const latest = latestCorrection(session, id)
       if (latest?.source_seq === currentSeq && latest.card === cardText(latest.id, updated, [])) {
@@ -3306,7 +2811,6 @@ export function apply(ctx, config = {}) {
         connection.exec('ROLLBACK')
         throw error
       }
-      runStorageCheck()
       return corrected(correctionId)
     },
   })

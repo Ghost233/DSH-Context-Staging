@@ -103,38 +103,11 @@ DSH 重载插件行后，插件丢弃内存中的待处理阶段、累计收益�
 
 清理保留宿主会话、当前文件及官方 Spill 资料。展示快照缺失时，回读以缺失提示结束。释放的 SQLite 页可供插件复用。
 
-### 空间额度、跨水位提醒与自动释放
+### 存储占用与写入失败
 
-插件资料共用一个可调整的全局软上限，默认 2 GiB（2,147,483,648 字节），按当前管理的卡片与展示快照内容计量。首次写入先保存资料，再按实占检查，因此允许一次临时超额。
+会话输入框下方显示文件模式的当前会话资料占用。旧版额度和水位配置可继续加载，插件忽略这些字段。存储用量与模型 Token 预算分别计算。
 
-默认在占用跨过 80% 和 90% 时分别记录一次提醒，达到 95% 时按顺序自动释放，直到占用不高于 80%。每次越线只生成一条状态通知，重复检查或重启不会再次提示；占用回落到对应水位以下后再次越线才会重新提醒。设置变更（包括调小额度和恢复默认）同样触发检查。可通过插件配置或「通用设置 → 数据管理」调整以下参数：
-
-```js
-{
-  quotaBytes: 2 * 1024 ** 3, // 全局软上限
-  warningLowRatio: 0.8,      // 80% 提醒
-  warningHighRatio: 0.9,     // 90% 提醒
-  reclaimRatio: 0.95,        // 达到后自动释放
-  reclaimTargetRatio: 0.8,   // 回收到不高于该水位
-  reclaimStages: [           // 类别开关与顺序可调整
-    { kind: 'archived-evidence', enabled: true },
-    { kind: 'archived-cards', enabled: true },
-    { kind: 'inactive-evidence', enabled: true },
-  ],
-}
-```
-
-配置也可写在 `storagePolicy` 对象中。默认释放顺序：
-
-1. `archived-evidence`：按最早归档顺序释放展示原文，仍可浏览和读取卡片，回读原文会提示展示快照缺失。
-2. `archived-cards`：仍不足目标时，按最早归档顺序删除归档会话的卡片、引用和残留快照。
-3. `inactive-evidence`：仍不足目标时，按最久未使用顺序释放非归档、非运行会话的展示原文。
-
-每一类都可单独禁用，也可调整三类之间的先后顺序。所有运行中的会话在所有类别中始终受保护；归档会话顺序优先采用公开工作区服务的归档顺序，不可用时使用插件自己观察到的归档通知顺序。非归档会话的最近使用顺序由插件观察到的会话事件时间与自有资料写入维护，不扫描官方历史。释放展示原文后卡片仍可浏览和回读，但读取原文会提示展示快照缺失；删除全部插件资料后卡片回读提示卡片缺失，宿主会话保持可用。
-
-首次写入允许单次临时超额并保留已写入的卡片、快照和上下文替换。若自动释放后占用仍超过软上限（例如全部释放类别已关闭，或剩余资料都属于运行中的受保护会话），插件暂停后续新增压缩，并在插件存储提示中记录一次「已暂停新增压缩」。暂停期间 `context_staging_stage`、阶段提交/记录与合并提交会返回明确原因，压力触发的批量提交也保持原位；不会移除未成功写入的源材料。`context_staging_read`、已有卡片浏览、设置页读取与 DSH 原生展示、外置和读取继续工作。增大额度或释放插件资料使占用回到软上限以内后自动恢复，无需重启，并记录一次「已恢复新增压缩」；暂停状态保存在插件自己的 SQLite 中，跨重启保持。
-
-「通用设置 → 数据管理」显示当前占用与软上限、最近告警和自动释放结果，可修改额度、提醒水位、自动回收水位与目标、开关或排序释放类别以及恢复默认。设置页的 `/api/context-staging/storage/quota` 路由使用与存储占用相同的认证要求：GET 读取策略、水位、暂停状态（`paused`）、通知与最近回收报告，PUT 更新策略或传 `{ reset: true }` 恢复默认。
+归档、切换或重开会话会保留历史资料。磁盘空间不足等写入失败时，插件保留原展示，待后续成功保存证据后才提交对应替换。
 
 ### 聊天卡片与折叠
 
@@ -314,10 +287,8 @@ node test/acceptance.js --native --native-handoff --real
 node test/acceptance.js --native --session-reference
 node test/acceptance.js --native --dedup-snapshots
 node test/acceptance.js --native --manual-cleanup
-node test/quota-acceptance.js
-node test/quota-acceptance.js --real
-node test/quota-pause-acceptance.js
-node test/quota-pause-acceptance.js --real
+env -u NODE_PATH node test/session-files-acceptance.js --storage-retirement
+env -u NODE_PATH node test/session-storage-browser.js
 node test/acceptance.js --native --session-reference --history=10000
 node test/spill-acceptance.js
 node test/acceptance.js

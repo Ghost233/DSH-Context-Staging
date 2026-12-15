@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rename, stat, symlink, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, stat, symlink, truncate, unlink, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { ab, abWait, baseOverlayRows, cleanupAbSession, hostCli, isolatedEnv, runCommand, sha256,
   startScriptedResponder, startWebServer, writePatch, writeWorkspaceState } from './ui-harness.js'
@@ -105,6 +105,19 @@ try {
     if (next) { next.click(); return false; }
     return document.querySelector('[role=treeitem]') !== null;
   })()`, { ...options, label: 'workspace ready' })
+  await selectSession('Storage fixture alpha')
+  const quotaStatus = await abWait(browser, `fetch('/api/context-staging/storage/quota').then(response => ({ status: response.status }))`,
+    { ...options, label: 'retired settings route' })
+  assert.equal(quotaStatus.status, 404)
+  report.checks.push({ label: 'retired settings route', ...quotaStatus })
+  // A sparse file exercises logical size without consuming 2 GiB of physical storage.
+  await truncate(copy, 2 * 1024 ** 3 + 1)
+  await selectSession('Storage fixture beta')
+  await selectSession('Storage fixture alpha')
+  await inspectDock('alpha over former 2 GiB soft limit', '2048 MiB', 'alpha-over-former-limit')
+  assert.equal(await bytes(), 2 * 1024 ** 3 + 1 + (await stat(conclusion)).size)
+  await truncate(copy, 4)
+  await selectSession('Storage fixture beta')
   await selectSession('Storage fixture alpha')
   await inspectDock('alpha logical size', `${await bytes()} B`, 'alpha')
   await selectSession('Storage fixture beta')
