@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { access, cp, lstat, mkdir, mkdtemp, readFile, realpath, unlink, writeFile } from 'node:fs/promises'
+import { access, lstat, mkdir, mkdtemp, readFile, realpath, unlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { copyBundleFiles } from './bundle-copy.js'
 
 const verifyIndex = process.argv.indexOf('--verify')
 const ranged = process.argv.includes('--ranged')
@@ -40,7 +41,7 @@ if (real && !verifyDir) {
 async function crashBundle(group) {
   const target = join(root, group, 'crash-bundle')
   await mkdir(target, { recursive: true })
-  for (const file of ['package.json', 'cordis.patch.yml', 'locale', 'icon.svg']) await cp(join(bundle, file), join(target, file), { recursive: true })
+  await copyBundleFiles(bundle, target, 'index.js')
   const source = await readFile(join(bundle, 'index.js'), 'utf8')
   const saved = '      await yieldToHost()\n      let reason = check()'
   const [anchor, fault] = {

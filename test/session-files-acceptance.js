@@ -2,9 +2,10 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { cp, mkdir, mkdtemp, readFile, readdir, realpath, stat, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, stat, unlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { delimiter, dirname, join, resolve } from 'node:path'
+import { copyBundleFiles } from './bundle-copy.js'
 
 assert(process.env.DSH_INSTALL_DIR, 'Set DSH_INSTALL_DIR to the installed DSH CLI package')
 const cli = resolve(process.env.DSH_INSTALL_DIR, 'lib/bin.js')
@@ -541,9 +542,7 @@ async function checkNestedEvidenceMerge() {
 async function crashBundle(anchors) {
   const target = join(root, 'crash-bundle')
   await mkdir(target)
-  for (const file of ['package.json', 'cordis.patch.yml', 'locale', 'icon.svg', 'index.js', 'client.js']) {
-    await cp(join(bundle, file), join(target, file), { recursive: true })
-  }
+  await copyBundleFiles(bundle, target, 'session-files.js')
   let source = await readFile(join(bundle, 'session-files.js'), 'utf8')
   if (process.argv.includes('--storage-retirement')) {
     const write = 'writeFileSync(fd, bytes)'
@@ -932,7 +931,7 @@ async function checkSessionFiles() {
   const id = staged?.match(/context_staging_read (cs-file-[a-f0-9-]+) 1\/1/)?.[1]
   assert(id, 'The reopened request must contain the new-format card and result number')
   const files = await readdir(evidenceDir)
-  assert.equal(files.filter(name => name.endsWith('.json')).length, 1, 'A single result must produce a single evidence card')
+  assert.equal(files.filter(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name)).length, 1, 'A single result must produce a single evidence card')
   assert(!staged.includes(marker) && staged.length < original.length)
   assert(request.messages.some(message => message.role === 'assistant' && message.content === conclusion))
   assert(request.messages.some(message => message.role === 'assistant' && message.tool_calls?.some(call => call.id === 'initial-0')))
