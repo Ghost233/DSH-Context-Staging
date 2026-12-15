@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
-import { mkdir, mkdtemp, readdir, rm, symlink } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { registerHooks, syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -11,7 +12,7 @@ const displayed = [
   { type: 'text', text: '第二块   \n' },
 ]
 
-async function fixture(t, { projected = false } = {}) {
+async function fixture(t, { projected = false, multiple = false, flushed = true, shortFirst = false, named = false } = {}) {
   const root = await mkdtemp(join(import.meta.dirname, '.acceptance-session-files-fixture-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   let databaseResolutions = 0
@@ -26,7 +27,7 @@ async function fixture(t, { projected = false } = {}) {
   const { apply } = await import('../index.js')
   const options = { ...config, evidenceDir: join(root, 'cards'), snapshotPath: join(root, 'old.sqlite') }
   const ranges = []
-  const result = { role: 'tool', source: { callId: 'fixture-call' }, content: displayed, isError: false }
+  const result = { role: 'tool', source: { callId: 'fixture-call' }, content: shortFirst ? [{ type: 'text', text: 'short' }] : displayed, isError: false }
   const events = [
     { seq: 1, type: 'turn/start', data: { turn: 1 } },
     { seq: 2, type: 'assistant/message', surfaceOp: 'append', data: { turn: 1, step: 1, message: {
@@ -38,34 +39,64 @@ async function fixture(t, { projected = false } = {}) {
       stream: [{ chunk: { type: 'finish', reason: { kind: 'stop' } } }],
     } },
   ]
+  if (multiple) {
+    const resultCount = typeof multiple === 'number' ? multiple : 2
+    const reply = events.pop()
+    reply.seq += resultCount - 1
+    for (let part = 2; part <= resultCount; part++) {
+      const id = `fixture-call-${part}`
+      events[1].data.message.content.push({ type: 'tool-call', id, name: 'fixture', arguments: '{"title":"inferred name"}' })
+      events.push({ ...events[2], seq: part + 2, data: { ...events[2].data, message: {
+        ...result, source: { callId: id }, content: [{ type: 'text', text: 'second result '.repeat(80) }],
+      } } })
+    }
+    events.push(reply)
+  }
+  if (named) {
+    for (const call of events[1].data.message.content) {
+      call.name = 'read'
+      call.arguments = JSON.stringify({ file_path: join(root, 'observed.txt') })
+    }
+  }
   function mount(previous, overrides = {}) {
     const listeners = new Map()
     const tools = new Map()
     const warnings = []
     const id = 'fixture-session'
+    const receipts = previous?.receipts ?? new Map()
     const session = {
       id,
+      receipts,
       seq: previous?.seq ?? 0,
       surface: previous ? structuredClone(previous.surface) : { contentGeneration: 0, nodes: [] },
       async readEvents(start, end) {
         ranges.push([start, end])
-        assert.deepEqual([start, end], [3, 4], 'History reads must address only the original result event')
+        assert.equal(end, start + 1, 'History reads must address only the original result event')
+        if (receipts.has(start)) return [receipts.get(start)]
+        const event = events.find(event => event.seq === start && event.type === 'tool/result')
+        assert(event)
         if (this.missingSource) return []
-        if (!projected) return [events[2]]
+        if (!projected) return [event]
         return [{ ...events[2], data: { ...events[2].data, message: { ...result,
           content: [{ type: 'text', text: 'This text was never part of the host display.' }],
         } } }]
       },
+      replacements: [],
       deriveEventMessage: event => event.data.message,
       append(batch) {
-        const [type, data, options] = batch[1]
-        assert.equal(type, 'tool/result')
-        assert.deepEqual(options, { surfaceOp: { op: 'replace', startSeq: 3, endSeq: 3 }, sourceEventSeqs: [3] })
         const published = batch.map(([type, data, options], index) => ({ type, data, ...options, seq: this.seq + index }))
-        this.surface.nodes = [2, published.at(-1).seq, 4]
+        for (const { type, data, surfaceOp, sourceEventSeqs, seq } of published) {
+          if (type !== 'tool/result') continue
+          receipts.set(seq, { seq, type, data, surfaceOp, sourceEventSeqs })
+          const [source] = sourceEventSeqs
+          assert.deepEqual(surfaceOp, { op: 'replace', startSeq: source, endSeq: source })
+          const position = this.surface.nodes.indexOf(source)
+          assert(position >= 0)
+          this.surface.nodes[position] = seq
+          this.replacements.push(data.message)
+        }
         this.seq += batch.length
         this.surface.contentGeneration++
-        this.replacement = data.message
         return published
       },
     }
@@ -74,10 +105,10 @@ async function fixture(t, { projected = false } = {}) {
       logger: { warn(...args) { warnings.push(args) } },
       on(name, listener) { listeners.set(name, listener) },
       tools: { register(tool) { tools.set(tool.name, tool) } },
-      sessions: { get: () => session, flush: async () => true },
+      sessions: { get: () => session, flush: async () => flushed },
       tokenMeter: { estimateMessage: message => JSON.stringify(message.content).length },
     }
-    apply(ctx, { ...options, ...overrides })
+    apply(ctx, { ...options, ...(named ? { finalAnswerTools: ['read'] } : {}), ...overrides })
     listeners.get('session/created')?.(session)
     const agent = { session, inbox: { nextStep: [], nextTurn: [] } }
     const controller = new AbortController()
@@ -91,9 +122,12 @@ async function fixture(t, { projected = false } = {}) {
           listeners.get('session/event')(session, event)
         }
         await listeners.get('agent/turn-stopping')({ agent, signal, turn: 1 })
-        return session.replacement?.content[0].text.match(/context_staging_read (cs-file-[a-f0-9-]+) 1\/1/)?.[1]
+        return session.replacements[0]?.content[0].text.match(/context_staging_read (cs-file-[a-f0-9-]+) \d+\/\d+/)?.[1]
       },
-      read(id) { return tools.get('context_staging_read').execute({ id, part: 1 }, { agent, signal }) },
+      read(input) {
+        const args = typeof input === 'string' ? { id: input, part: 1 } : input
+        return tools.get('context_staging_read').execute(args, { agent, signal })
+      },
     }
   }
   return { mount, ranges, root }
@@ -192,4 +226,91 @@ test('first save keeps the original if the evidence directory cannot be made dur
     syncBuiltinESMExports()
   }
   assert(await mount(undefined, options).publish())
+})
+
+test('a file card preserves each result and unnamed observations use the approved tool name', async t => {
+  const { mount } = await fixture(t, { multiple: true })
+  const first = mount(undefined, { finalAnswerBatch: true })
+  const id = await first.publish()
+  assert(id)
+  const [one, two] = first.session.replacements.map(message => message.content[0].text)
+  assert.match(one, /fixture #1/)
+  assert.match(two, new RegExp(`context_staging_read ${id} 2/2`))
+  assert.match(two, /fixture #2/)
+  const reopened = mount(first.session, { enabled: false })
+  assert.deepEqual(await reopened.read({ id, part: 1 }), displayed)
+  const second = [{ type: 'text', text: 'second result '.repeat(80) }]
+  assert.deepEqual(await reopened.read({ id, part: 2 }), second)
+  assert.deepEqual(await reopened.read({ observation: 4 }), second)
+  assert.deepEqual(await reopened.read({ source: 'fixture #2' }), second)
+  await assert.rejects(() => reopened.read({ source: 'inferred name' }), /not found/i)
+})
+
+test('an unconfirmed submission is unavailable by source and observation', async t => {
+  const { mount } = await fixture(t, { flushed: false })
+  const first = mount()
+  const id = await first.publish()
+  assert(id)
+  const reopened = mount(first.session, { enabled: false })
+  await assert.rejects(() => reopened.read({ source: 'fixture #1' }), /not found/i)
+  await assert.rejects(() => reopened.read({ observation: 3 }), /not found/i)
+  assert.deepEqual(await reopened.read(id), displayed)
+})
+
+test('a durable replacement remains discoverable when final route confirmation cannot be written', async t => {
+  const { mount } = await fixture(t)
+  const first = mount()
+  const rename = fs.renameSync
+  fs.renameSync = (from, to) => {
+    if (first.session.replacements.length) throw new Error('Synthetic route confirmation failure')
+    return rename(from, to)
+  }
+  syncBuiltinESMExports()
+  try { assert(await first.publish()) } finally {
+    fs.renameSync = rename
+    syncBuiltinESMExports()
+  }
+  const reopened = mount(first.session, { enabled: false })
+  assert.deepEqual(await reopened.read({ observation: 3 }), displayed)
+  assert.deepEqual(await reopened.read({ source: 'fixture #1' }), displayed)
+})
+
+test('an unavailable receipt cannot silently drop a matching observation', async t => {
+  const { mount, root } = await fixture(t, { multiple: 3, named: true })
+  const first = mount(undefined, { finalAnswerBatch: true })
+  assert(await first.publish())
+  const key = createHash('sha256').update(first.session.id).digest('hex')
+  const routePath = join(root, 'cards', `${key}-observations`, '3.json')
+  const { confirmed, ...pending } = JSON.parse(await readFile(routePath, 'utf8'))
+  assert.equal(confirmed, true)
+  await writeFile(routePath, JSON.stringify(pending))
+  first.session.receipts.set(pending.replacementSeq, undefined)
+  const reopened = mount(first.session, { enabled: false })
+  await assert.rejects(() => reopened.read({ source: join(root, 'observed.txt') }), /Cannot confirm all matching observations/)
+})
+
+test('a single-result card saved by the first file format remains readable', async t => {
+  const { root, mount } = await fixture(t)
+  const reopened = mount(undefined, { enabled: false })
+  const id = 'cs-file-36aa0932-2690-4399-841d-416384b1a4f5'
+  const sessionId = reopened.session.id
+  const sha256 = value => createHash('sha256').update(value).digest('hex')
+  const directory = join(root, 'cards')
+  await mkdir(directory)
+  await writeFile(join(directory, `${sha256(sessionId)}-${id}.json`), JSON.stringify({
+    version: 1, id, sessionId, seq: 3, digest: sha256(JSON.stringify(displayed)), content: displayed,
+  }))
+  assert.deepEqual(await reopened.read(id), displayed)
+  assert.deepEqual(await reopened.read({ id }), displayed)
+})
+
+test('a short result left in place does not renumber later retained results', async t => {
+  const { mount } = await fixture(t, { multiple: true, shortFirst: true })
+  const first = mount(undefined, { finalAnswerBatch: true })
+  const id = await first.publish()
+  assert(id)
+  assert.equal(first.session.replacements.length, 1)
+  assert.match(first.session.replacements[0].content[0].text, /2\/2/)
+  await assert.rejects(() => first.read({ id, part: 1 }), /Unknown evidence part/i)
+  assert.deepEqual(await first.read({ id, part: 2 }), [{ type: 'text', text: 'second result '.repeat(80) }])
 })

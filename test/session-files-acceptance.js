@@ -45,9 +45,11 @@ const server = createServer(async (request, response) => {
     const step = run.requests.push(body) - 1
     const action = run.plan[step]
     assert(action, `Unexpected model request ${run.label}/${step}`)
+    const actions = Array.isArray(action) ? action : [action]
     const delta = typeof action === 'string' ? { role: 'assistant', content: action } : {
-      role: 'assistant', content: 'I will inspect the evidence.', tool_calls: [{ index: 0, id: `${run.label}-${step}`,
-        type: 'function', function: { name: action.name, arguments: JSON.stringify(action.args) } }],
+      role: 'assistant', content: 'I will inspect the evidence.', tool_calls: actions.map((call, index) => ({ index,
+        id: `${run.label}-${step}${index ? `-${index}` : ''}`,
+        type: 'function', function: { name: call.name, arguments: JSON.stringify(call.args) } })),
     }
     const send = (delta, finish_reason) => `data: ${JSON.stringify({ object: 'chat.completion.chunk',
       id: `${run.label}-${step}`, created: 0, model: 'fixture', choices: [{ index: 0, delta, finish_reason }] })}\n\n`
@@ -119,8 +121,7 @@ try {
   const id = staged?.match(/context_staging_read (cs-file-[a-f0-9-]+) 1\/1/)?.[1]
   assert(id, 'The reopened request must contain the new-format card and result number')
   const files = await readdir(evidenceDir)
-  assert.equal(files.length, 1, 'A single result must produce a single evidence file')
-  assert(files[0].endsWith('.json'))
+  assert.equal(files.filter(name => name.endsWith('.json')).length, 1, 'A single result must produce a single evidence card')
   assert(!staged.includes(marker) && staged.length < original.length)
   assert(request.messages.some(message => message.role === 'assistant' && message.content === conclusion))
   assert(request.messages.some(message => message.role === 'assistant' && message.tool_calls?.some(call => call.id === 'initial-0')))
@@ -149,9 +150,70 @@ try {
   assert.deepEqual(await readdir(evidenceDir), files)
   assert.deepEqual(await readFile(legacy), legacyStat)
   assert.deepEqual((await readdir(home)).filter(name => name.startsWith('old-snapshot.sqlite')), ['old-snapshot.sqlite'])
+
+  // Two observations of identical displayed content share a version, not an identity.
+  const observationDir = join(home, 'observation-evidence')
+  const batchConfig = { finalAnswerBatch: true }
+  const batch = await session('observations', observationDir, [[read, read], conclusion], undefined, batchConfig)
+  const displays = [toolOutput(batch.requests[1], 'observations-0'), toolOutput(batch.requests[1], 'observations-0-1')]
+  assert(displays.every(display => display?.includes(marker)), 'Both native reads must reach the model')
+  assert.equal(displays[0], displays[1])
+  const routeDirectory = join(observationDir, `${sha256(batch.id)}-observations`)
+  const firstRoutes = (await readdir(routeDirectory)).filter(name => /^\d+\.json$/.test(name))
+  assert.equal(firstRoutes.length, 2)
+  const pendingRoutePath = join(routeDirectory, firstRoutes.sort()[0])
+  const { confirmed, ...pendingRoute } = JSON.parse(await readFile(pendingRoutePath, 'utf8'))
+  assert.equal(confirmed, true)
+  // Recreate the durable state immediately before the confirmation write.
+  await writeFile(pendingRoutePath, JSON.stringify(pendingRoute))
+  const revisedMaterial = material.replace(marker, '新版展示-94b2-🌿')
+  await writeFile(input, revisedMaterial)
+  const revised = await session('revised', observationDir, [read, conclusion], batch.id, batchConfig)
+  const revisedDisplay = toolOutput(revised.requests[1], 'revised-0')
+  assert(revisedDisplay?.includes('新版展示-94b2-🌿'))
+  const partial = await session('partial-display', observationDir, [{ ...read, args: { ...read.args, offset: 1, limit: 40 } }, conclusion], batch.id, batchConfig)
+  const partialDisplay = toolOutput(partial.requests[1], 'partial-display-0')
+  assert(partialDisplay?.includes('humidity 0') && !partialDisplay.includes('新版展示-94b2-🌿'))
+  const query = args => ({ name: 'context_staging_read', args })
+  const discover = await session('discover', observationDir, [query({ source: input }), 'Candidates received.'], batch.id, batchConfig)
+  const discoveryOutput = toolOutput(discover.requests[1], 'discover-0')
+  assert(discoveryOutput?.startsWith('{'), `Expected candidate JSON, got: ${discoveryOutput}`)
+  const candidates = JSON.parse(discoveryOutput).candidates
+  assert.equal(candidates.length, 4, 'All observations must remain distinct after a new version and partial read')
+  assert(candidates.every(candidate => candidate.source === input && /^cs-file-[a-f0-9-]+$/.test(candidate.id) &&
+    Number.isInteger(candidate.part) && /^[a-f0-9]{64}$/.test(candidate.version) && Number.isInteger(candidate.observation)))
+  assert.equal(new Set(candidates.map(candidate => candidate.observation)).size, 4)
+  const versions = [...new Set(candidates.map(candidate => candidate.version))]
+  assert.equal(versions.length, 3)
+  const oldVersion = versions.find(version => candidates.filter(candidate => candidate.version === version).length === 2)
+  assert(oldVersion, 'Identical observations must retain their shared version')
+  const oldCandidates = candidates.filter(candidate => candidate.version === oldVersion)
+  assert.equal(oldCandidates[0].id, oldCandidates[1].id)
+  assert.deepEqual(oldCandidates.map(candidate => candidate.part), [1, 2])
+  const oldLookup = await session('old-ambiguous', observationDir, [query({ source: input, version: oldVersion }), 'Candidates received.'], batch.id, batchConfig)
+  const byObservation = items => [...items].sort((a, b) => a.observation - b.observation)
+  assert.deepEqual(byObservation(JSON.parse(toolOutput(oldLookup.requests[1], 'old-ambiguous-0')).candidates), byObservation(oldCandidates))
+  for (const [index, candidate] of candidates.entries()) {
+    const expected = [displays[0], displays[1], revisedDisplay, partialDisplay][index]
+    for (const [method, args] of Object.entries({ observation: { observation: candidate.observation },
+      qualified: { source: input, version: candidate.version, observation: candidate.observation },
+      card: { id: candidate.id, part: candidate.part } })) {
+      const label = `restore-${index}-${method}`
+      const result = await session(label, observationDir, [query(args), 'Restored.'], batch.id, batchConfig)
+      assert.equal(toolOutput(result.requests[1], `${label}-0`), expected, `${label} must restore the exact historical display`)
+    }
+  }
+  const stranger = await session('observation-foreign', observationDir, [query({ observation: candidates[0].observation }), 'Rejected.'], undefined, batchConfig)
+  assert.notEqual(stranger.id, batch.id)
+  assert.match(toolOutput(stranger.requests[1], 'observation-foreign-0'), /unknown|not found|error/i)
+  assert(!toolOutput(stranger.requests[1], 'observation-foreign-0').includes(marker))
+  const missing = await session('observation-missing', observationDir, [query({ source: join(cwd, 'missing.txt') }), 'Rejected.'], batch.id, batchConfig)
+  assert.match(toolOutput(missing.requests[1], 'observation-missing-0'), /unknown|not found|error/i)
+  assert.equal(env.NODE_PATH, undefined)
   console.log(JSON.stringify({ hostVersion: JSON.parse(await readFile(resolve(dirname(cli), '../package.json'), 'utf8')).version,
     sessionId: first.id, cardId: id, part: 1, originalBytes: Buffer.byteLength(original), stagedBytes: Buffer.byteLength(staged),
-    originalSha256: sha256(original), readbackSha256: sha256(recovered), legacySha256: sha256(legacyStat), root }))
+    originalSha256: sha256(original), readbackSha256: sha256(recovered), legacySha256: sha256(legacyStat),
+    observations: candidates.map((candidate, index) => ({ ...candidate, wireSha256: sha256([displays[0], displays[1], revisedDisplay, partialDisplay][index]) })), root }))
 } finally {
   server.closeAllConnections()
   await new Promise(resolve => server.close(resolve))
