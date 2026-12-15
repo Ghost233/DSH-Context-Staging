@@ -15,30 +15,41 @@ const page = (requests, label, step, parallel = 0) => JSON.parse(output(requests
 const oldConstraint = 'Use the initial retry constant for the provisional audit.'
 const correctionConstraint = 'The latest version supersedes the provisional retry constant for rollout. Preserve the historical finding and keep operator approval open.'
 const pending = 'Operator approval remains open.'
-const readInstructions = 'Source display lines 5–6 and log display lines 5–5.'
 const stages = ['Baseline', 'Validation', 'Error mapping', 'Exit handling', 'Rollout review']
 const stageFor = version => stages[Math.min(Math.floor(version / 3), stages.length - 1)]
 
-function material(version) {
-  const retry = 71 + 13 * version
-  const error = `AUDIT_E${402 + version * 7}`
-  const code = 20 + version
+function makeVersion(index, version, random) {
+  const retry = 71 + 13 * index + (random ? random(0, 30) : 0)
+  const error = `AUDIT_E${402 + index * 7 + (random ? random(0, 6) : 0)}`
+  const code = 20 + index + (random ? random(0, 10) : 0)
   const checksum = sha256(`audit-stage:${version}:${retry}:${error}:${code}`)
+  const sourcePadding = random ? random(0, 8) : 0
+  const logPadding = random ? random(0, 8) : 0
+  const length = random ? random(45, 80) : 55
   const source = [
-    `// Version ${version} · ${stageFor(version)} 🌱`,
+    `// Version ${version} · ${stageFor(index)} 🌱`,
+    ...Array.from({ length: sourcePadding }, (_, line) => `// Previous audit candidate ${line}: pending review.`),
     `const RETRY_LIMIT = ${retry}`,
     `const CHECKSUM = '${checksum}'`,
     'process.stdout.write(JSON.stringify({ retry: RETRY_LIMIT, checksum: CHECKSUM }))',
     `process.stderr.write(${JSON.stringify(error + '\n')})`,
     `process.exitCode = ${code}`,
-    ...Array.from({ length: 55 }, (_, line) => `// Audit ${version}, check ${line}: source fixture retained for version comparison.`),
+    ...Array.from({ length }, (_, line) => `// Audit ${version}, check ${line}: source fixture retained for version comparison.`),
   ].join('\n') + '\n'
   const log = [
-    `version=${version} stage=${stageFor(version)}`,
+    `version=${version} stage=${stageFor(index)}`,
+    ...Array.from({ length: logPadding }, (_, line) => `candidate=${line} status=pending`),
     `error=${error} exit=${code} checkpoint=${checksum}`,
-    ...Array.from({ length: 55 }, (_, line) => `version=${version} trace=${line} audit payload for switched source observation`),
+    ...Array.from({ length }, (_, line) => `version=${version} trace=${line} audit payload for switched source observation`),
   ].join('\n') + '\n'
-  return { retry, checksum, error, code, source, log }
+  return { version, retry, checksum, error, code, source, log }
+}
+
+export function makeVersionFidelityMaterial(random) {
+  const suffix = random ? `-${random(1000, 9999)}` : ''
+  const firstVersion = random ? random(100, 999) : 0
+  return { sourceName: `version-fidelity-source${suffix}.js`, logName: `version-fidelity${suffix}.log`,
+    versions: Array.from({ length: 13 }, (_, index) => makeVersion(index, firstVersion + index, random)) }
 }
 
 function score(expected, answer, original, recovered = {}) {
@@ -52,11 +63,38 @@ function score(expected, answer, original, recovered = {}) {
   }
 }
 
-export async function checkVersionFidelity({ root, cwd, evidenceDir, session }) {
-  const sourcePath = join(cwd, 'version-fidelity-source.js')
-  const logPath = join(cwd, 'version-fidelity.log')
+export async function checkVersionFidelity({ root, cwd, evidenceDir, session, material = makeVersionFidelityMaterial() }) {
   const inputs = join(root, 'version-fidelity-inputs')
-  await mkdir(inputs)
+  const prepared = []
+  let scenarioFailed = false
+  let summary
+  try {
+    summary = await runVersionFidelity({ root, cwd, evidenceDir, session, material, prepared })
+  } catch (error) {
+    scenarioFailed = true
+    throw error
+  } finally {
+    try {
+      if (prepared.length) {
+        await mkdir(inputs)
+        for (const [index, item] of prepared.entries()) {
+          await writeFile(join(inputs, `${index}.js`), item.source)
+          await writeFile(join(inputs, `${index}.log`), item.log)
+        }
+      }
+    } catch (error) {
+      if (!scenarioFailed) throw error
+      console.error('Failed to archive prepared version-fidelity inputs:', error)
+    }
+  }
+  console.log(JSON.stringify({ scenario: 'version-fidelity-five-stages', root, sessionId: summary.sessionId, stages: stages.length,
+    replacements: summary.replacements, combinations: Object.keys(summary.combinations).length, scores: summary.scores.length }))
+  return summary.sessionId
+}
+
+async function runVersionFidelity({ root, cwd, evidenceDir, session, material, prepared }) {
+  const sourcePath = join(cwd, material.sourceName)
+  const logPath = join(cwd, material.logName)
   const options = {
     finalAnswerBatch: true,
     finalAnswerTools: ['read'],
@@ -65,7 +103,7 @@ export async function checkVersionFidelity({ root, cwd, evidenceDir, session }) 
   const readSource = tool('read', { file_path: sourcePath })
   const readLog = tool('read', { file_path: logPath })
   const probe = tool('version_fidelity_probe')
-  const find = tool('grep', { path: cwd, pattern: 'RETRY_LIMIT', include: 'version-fidelity-source.js' })
+  const find = tool('grep', { path: cwd, pattern: 'RETRY_LIMIT', include: material.sourceName })
   const combinations = [
     [readSource, readLog, probe],
     [[readSource, readLog], probe],
@@ -111,16 +149,15 @@ export async function checkVersionFidelity({ root, cwd, evidenceDir, session }) 
     return facts
   }
   for (let version = 0; version <= 12; version++) {
-    const expected = material(version)
+    const expected = material.versions[version]
     const label = `fidelity-version-${version}`
     await writeFile(sourcePath, expected.source)
     await writeFile(logPath, expected.log)
-    await writeFile(join(inputs, `${version}.js`), expected.source)
-    await writeFile(join(inputs, `${version}.log`), expected.log)
+    prepared.push({ source: expected.source, log: expected.log })
     const plan = combinations[version % combinations.length]
     const mixed = version % 2 === 1 || version === 6
     const result = await run(label, [...plan, requests => JSON.stringify(audit(requests, label, plan))],
-      `Stage ${stageFor(version)}, observe version ${version}. Read ${sourcePath} and ${logPath}, then reconcile their retry constant, complete checksum, error code and real process exit with version_fidelity_probe. ${oldConstraint} ${pending}`,
+      `Stage ${stageFor(version)}, observe version ${expected.version}. Read ${sourcePath} and ${logPath}, then reconcile their retry constant, complete checksum, error code and real process exit with version_fidelity_probe. ${oldConstraint} ${pending}`,
       { toolProse: mixed })
     const signature = plan.map((_, step) => {
       const message = result.requests[step + 1].messages.find(item => item.tool_calls?.some(call => call.id === callId(label, step)))
@@ -143,7 +180,7 @@ export async function checkVersionFidelity({ root, cwd, evidenceDir, session }) 
         selection: { block: 1, startLine: start + 1, endLine: end + 1 } }
     })
     if (version > 0) replacements.push(result.requests[0])
-    observations.push({ version, stage: stageFor(version), label, signature, mixed, answer, observed,
+    observations.push({ version: expected.version, stage: stageFor(version), label, signature, mixed, answer, observed,
       sourceSha256: sha256(expected.source), logSha256: sha256(expected.log) })
   }
   assert.equal(byCombination.size, 7)
@@ -191,11 +228,10 @@ export async function checkVersionFidelity({ root, cwd, evidenceDir, session }) 
   const revisions = observations.map(({ observed, ...item }) => ({ ...item, observed: observed.map(({ display, original, ...entry }) => ({
     ...entry, displaySha256: sha256(display), selectedSha256: sha256(original),
   })) }))
-  const summary = { sessionId, initial: 0, replacements: 12, stages, combinations: Object.fromEntries(byCombination),
+  const summary = { sessionId, initial: observations[0].version, replacements: 12, stages, combinations: Object.fromEntries(byCombination),
     sourcePath, logPath, revisions, ...history }
   await writeFile(join(root, 'version-fidelity-report.json'), JSON.stringify(summary, null, 2) + '\n')
-  console.log(JSON.stringify({ scenario: 'version-fidelity-five-stages', root, sessionId, stages: stages.length,
-    replacements: 12, combinations: byCombination.size, scores: history.scores.length }))
+  return summary
 }
 
 function currentPrompt(request) {
@@ -213,7 +249,8 @@ function readFromPrompt(request, index) {
     const short = toolMessages.find(message => message.includes(anchor) && reference.test(message))
     assert(short, `Missing visible ${kind} reference for version ${version}`)
     const [, id, part] = short.match(reference)
-    const [, start, end] = prompt.match(kind === 'source' ? /Source display lines (\d+)–(\d+)/ : /log display lines (\d+)–(\d+)/) ?? []
+    const guide = prompt.match(new RegExp(`Version ${version}: Source display lines (\\d+)–(\\d+) and log display lines (\\d+)–(\\d+)`))
+    const [start, end] = kind === 'source' ? (guide?.slice(1, 3) ?? []) : (guide?.slice(3, 5) ?? [])
     assert(start && end, 'Display range must be specified in the current prompt')
     return historical({ id, part: Number(part), selection: { block: 1, startLine: Number(start), endLine: Number(end) } })
   })
@@ -248,13 +285,17 @@ function readFacts({ source, log }) {
 
 async function verifyHistory(run, observations) {
   const scores = []
+  const readInstructions = items => items.map(item => {
+    const [source, log] = item.observed.map(entry => entry.selection)
+    return `Version ${item.version}: Source display lines ${source.startLine}–${source.endLine} and log display lines ${log.startLine}–${log.endLine}.`
+  }).join(' ')
   for (const [index, stage] of stages.entries()) {
     const versions = observations.filter(item => item.stage === stage)
     const label = `fidelity-recovery-${index}`
     const plan = versions.map((_, step) => requests => readFromPrompt(requests[0], step))
     plan.push(requests => JSON.stringify(versions.map((_, step) => readFacts(recoveredPair(requests, label, step)))))
     const result = await run(label, plan,
-      `For ${stage}, use only the shortened historical source and log references. Requested versions: ${versions.map(item => item.version).join(', ')}. ${readInstructions} Return the four exact facts per version.`)
+      `For ${stage}, use only the shortened historical source and log references. Requested versions: ${versions.map(item => item.version).join(', ')}. ${readInstructions(versions)} Return the four exact facts per version.`)
     const answers = JSON.parse(result.events.find(event => event.type === 'final').text)
     for (const [step, item] of versions.entries()) {
       const original = { source: item.observed[0].original, log: item.observed[1].original }
@@ -275,7 +316,7 @@ async function verifyHistory(run, observations) {
       assert.equal(page(requests, 'fidelity-provisional', 1).status, 'registered')
       const facts = readFacts(recoveredPair(requests, 'fidelity-provisional', 0))
       return JSON.stringify({ provisional: facts, pending: openItem(requests[0]) })
-    }], `${oldConstraint} Requested versions: 0. ${readInstructions} OPEN[${pending}]`)
+    }], `${oldConstraint} Requested versions: ${initial.version}. ${readInstructions([initial])} OPEN[${pending}]`)
   const label = 'fidelity-correction'
   const conclusionPage = requests => page(requests, label, 1)
   const priorConclusion = requests => conclusionPage(requests).entries[0]
@@ -288,7 +329,7 @@ async function verifyHistory(run, observations) {
       assert.equal(page(requests, label, 3).status, 'registered')
       assert(requests[0].messages.some(message => message.role === 'user' && text(message.content).includes(correctionConstraint)))
       return JSON.stringify({ current: readFacts(recoveredPair(requests, label, 2)), pending: priorConclusion(requests).openItems[0] })
-    }], `${correctionConstraint} Requested versions: 12. ${readInstructions} Change: ${change}`)
+    }], `${correctionConstraint} Requested versions: ${current.version}. ${readInstructions([current])} Change: ${change}`)
   const revisedAnswer = JSON.parse(revised.events.find(event => event.type === 'final').text)
   assert.deepEqual(revisedAnswer, { current: current.answer, pending })
   const reopen = 'fidelity-correction-reopen'

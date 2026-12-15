@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -7,12 +7,17 @@ import { mkdir, mkdtemp, readFile, readdir, realpath, stat, unlink, writeFile } 
 import { createServer } from 'node:http'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { copyBundleFiles } from './bundle-copy.js'
+import { parsePairedManifest, verifyPairedRequest } from './paired-variants.js'
 
 assert(process.env.DSH_INSTALL_DIR, 'Set DSH_INSTALL_DIR to the installed DSH CLI package')
 const cli = resolve(process.env.DSH_INSTALL_DIR, 'lib/bin.js')
 const node = process.env.DSH_NODE_EXECUTABLE || process.execPath
 const bundle = resolve(import.meta.dirname, '..')
-const root = await mkdtemp(join(import.meta.dirname, '.acceptance-session-files-'))
+const pairedIndex = process.argv.indexOf('--paired-arm')
+const pairedRoot = pairedIndex === -1 ? undefined : process.argv[pairedIndex + 1]
+if (pairedIndex !== -1) assert(pairedRoot, 'Missing paired arm directory')
+const pairedManifest = pairedRoot ? parsePairedManifest(readFileSync(0, 'utf8')) : undefined
+const root = pairedRoot ?? await mkdtemp(join(import.meta.dirname, '.acceptance-session-files-'))
 const home = join(root, 'home')
 const cwd = join(root, 'workspace')
 await mkdir(home)
@@ -51,6 +56,7 @@ const server = createServer(async (request, response) => {
     const body = JSON.parse(wire)
     run.requestBytes.push(wire.length)
     run.requests.push(body)
+    if (pairedManifest) verifyPairedRequest(wire.toString('utf8'), pairedManifest)
     const summary = JSON.stringify(body.messages.at(-1)?.content).includes('Output only the checkpoint text')
     if (!summary && run.overflow) {
       run.overflow = false
@@ -1376,6 +1382,7 @@ try {
   const fixedTools = process.argv.includes('--fixed-tools')
   const longSession = process.argv.includes('--long-session-31')
   const versionFidelity = process.argv.includes('--version-fidelity-five-stages')
+  if (pairedManifest) assert(longSession !== versionFidelity, 'A paired arm runs exactly one fixture scenario')
   const isolatedBundle = versionFidelity || longSession || process.argv.includes('--default-install') || fixedTools || hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || conclusionCorrection || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
     'before-save': 'save(cardPath(session, id),',
     'before-arm': 'save(submissionPath(session, routes[0].id, attempt),',
@@ -1386,22 +1393,17 @@ try {
   assert.equal(await realpath(join(home, 'profiles/headless/node_modules/dsh-context-staging')), await realpath(isolatedBundle))
   if (isolatedBundle === bundle) {
     assert.equal(env.NODE_PATH, undefined)
-    if (longSession) {
-      const { checkLongSession } = await import('./long-session-31.js')
-      await checkLongSession({ root, cwd, evidenceDir, session(label, dir, plan, id, config) {
+    if (longSession || versionFidelity) {
+      const [scenario, check] = longSession
+        ? ['long-session-31', (await import('./long-session-31.js')).checkLongSession]
+        : ['version-fidelity-five-stages', (await import('./version-fidelity-five-stages.js')).checkVersionFidelity]
+      const sessionId = await check({ root, cwd, evidenceDir, material: pairedManifest?.scenarios[scenario], session(label, dir, plan, id, config) {
         return session(label, dir, plan, id, { ...config, captureEvents: true })
       } })
       assert.deepEqual(nonChatRequests, [])
       assert.deepEqual(await readFile(legacy), legacyStat)
-      console.log('long-session-31 completed')
-    } else if (versionFidelity) {
-      const { checkVersionFidelity } = await import('./version-fidelity-five-stages.js')
-      await checkVersionFidelity({ root, cwd, evidenceDir, session(label, dir, plan, id, config) {
-        return session(label, dir, plan, id, { ...config, captureEvents: true })
-      } })
-      assert.deepEqual(nonChatRequests, [])
-      assert.deepEqual(await readFile(legacy), legacyStat)
-      console.log('version-fidelity-five-stages completed')
+      if (pairedManifest) await writeFile(join(root, 'paired-arm.json'), JSON.stringify({ root, sessionId, materialSha256: pairedManifest.sha256 }))
+      console.log(`${scenario} completed`)
     } else if (process.argv.includes('--default-install')) await checkDefaultInstall()
     else if (fixedTools) await checkFixedTools()
     else if (hostPruneSpill) {
