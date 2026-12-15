@@ -220,6 +220,71 @@ try {
   const oldCandidates = candidates.filter(candidate => candidate.version === oldVersion)
   assert.equal(oldCandidates[0].id, oldCandidates[1].id)
   assert.deepEqual(oldCandidates.map(candidate => candidate.part), [1, 2])
+
+  // Exercise the public directory through real host requests, including reopen.
+  const browse = args => ({ name: 'context_staging_browse', args })
+  async function directory(label, args) {
+    const result = await session(label, observationDir, [browse(args), 'Directory received.'], batch.id, batchConfig)
+    assert(result.requests[0].tools.some(tool => tool.function.name === 'context_staging_browse'))
+    return JSON.parse(toolOutput(result.requests[1], `${label}-0`))
+  }
+  const rootPage = await directory('browse-root', {})
+  assert.equal(typeof rootPage.snapshot, 'string')
+  assert.deepEqual(rootPage.entries.map(entry => [entry.kind, entry.path]),
+    [['branch', 'tasks'], ['branch', 'versions'], ['branch', 'recent']])
+  const snapshot = rootPage.snapshot
+  const recentPage = await directory('browse-recent-first', { snapshot, parent: 'recent', limit: 2 })
+  assert.equal(recentPage.entries.length, 2)
+  assert(recentPage.next, 'A bounded directory must expose its continuation')
+  assert.equal(typeof recentPage.next.cursor, 'string')
+  assert.equal(recentPage.next.parent, 'recent')
+  assert.equal(recentPage.next.snapshot, snapshot)
+  const recentTail = await directory('browse-recent-next', recentPage.next)
+  const crossed = await session('browse-cross-parent', observationDir,
+    [browse({ ...recentPage.next, parent: 'versions' }), 'Rejected.'], batch.id, batchConfig)
+  assert.match(toolOutput(crossed.requests[1], 'browse-cross-parent-0'), /invalid|cursor|error/i)
+  const recent = [...recentPage.entries, ...recentTail.entries]
+  assert.equal(recent.length, candidates.length)
+  assert.deepEqual(recent.map(entry => entry.observation),
+    candidates.map(candidate => candidate.observation).sort((a, b) => b - a))
+  for (const entry of recent) {
+    const candidate = candidates.find(item => item.observation === entry.observation)
+    assert(candidate)
+    for (const key of ['id', 'part', 'source', 'version']) assert.equal(entry[key], candidate[key])
+    assert.equal(entry.kind, 'observation')
+    assert.equal(entry.versionKind, 'display-digest')
+    assert(['pending', 'readable', 'unconfirmed'].includes(entry.status))
+    assert(entry.range && (entry.range.displayBlocks === null || Number.isInteger(entry.range.displayBlocks)))
+    assert(Array.isArray(entry.gaps) && entry.gaps.every(gap => typeof gap === 'string'))
+  }
+  for (const branch of ['tasks', 'versions']) {
+    const groups = await directory(`browse-${branch}`, { snapshot, parent: branch })
+    assert(groups.entries.length > 0)
+    const leaves = []
+    for (const [index, group] of groups.entries.entries()) {
+      assert.equal(group.kind, 'branch')
+      assert(group.path.startsWith(`${branch}/`))
+      const page = await directory(`browse-${branch}-${index}`, { snapshot, parent: group.path })
+      leaves.push(...page.entries)
+    }
+    assert.deepEqual(leaves.map(entry => entry.observation).sort((a, b) => a - b),
+      candidates.map(candidate => candidate.observation).sort((a, b) => a - b))
+  }
+  // Official event-backed displays are pending until retrieved via the read tool.
+  const leaf = recent[0]
+  assert.equal(leaf.status, 'pending')
+  assert(leaf.gaps.includes('source_extent_unknown'))
+  const leafRead = await session('browse-leaf-read', observationDir, [query({ id: leaf.id, part: leaf.part }), 'Read.'], batch.id, batchConfig)
+  const leafIndex = candidates.findIndex(candidate => candidate.observation === leaf.observation)
+  assert.equal(toolOutput(leafRead.requests[1], 'browse-leaf-read-0'), [displays[0], displays[1], revisedDisplay, partialDisplay][leafIndex])
+  await session('browse-new-observation', observationDir, [read, conclusion], batch.id, batchConfig)
+  const oldSnapshot = await directory('browse-old-snapshot', { snapshot, parent: 'recent' })
+  assert.deepEqual(oldSnapshot.entries.map(entry => entry.observation), recent.map(entry => entry.observation))
+  const newRoot = await directory('browse-new-root', {})
+  const newRecent = await directory('browse-new-recent', { snapshot: newRoot.snapshot, parent: 'recent' })
+  assert.equal(newRecent.entries.length, recent.length + 1)
+  assert(newRecent.entries[0].observation > recent[0].observation)
+
   const oldLookup = await session('old-ambiguous', observationDir, [query({ source: input, version: oldVersion }), 'Candidates received.'], batch.id, batchConfig)
   const byObservation = items => [...items].sort((a, b) => a.observation - b.observation)
   assert.deepEqual(byObservation(JSON.parse(toolOutput(oldLookup.requests[1], 'old-ambiguous-0')).candidates), byObservation(oldCandidates))
