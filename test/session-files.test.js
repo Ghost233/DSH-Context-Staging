@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises'
 import { registerHooks, syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -70,6 +70,8 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
       seq: previous?.seq ?? 0,
       surface: previous ? structuredClone(previous.surface) : { contentGeneration: 0, replaceGeneration: 0, nodes: [] },
       messages: previous ? structuredClone(previous.messages) : [],
+      requestContext() { return { provider: 'fixture', model: 'fixture', contextWindow: 32_768 } },
+      requestHeader() { return { config: { provider: 'fixture', model: 'fixture', maxTokens: 1024 } } },
       deriveMessages() { return this.messages },
       async readEvents(start, end) {
         ranges.push([start, end])
@@ -117,7 +119,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
       on(name, listener) { listeners.set(name, listener) },
       tools: { register(tool) { tools.set(tool.name, tool) } },
       sessions: { get: () => session, flush: async () => session.flush ? session.flush() : flushed },
-      tokenMeter: { estimateMessage: message => JSON.stringify(message.content).length },
+      tokenMeter: { measure: () => ({ totalTokens: 2048 }), estimateMessage: message => JSON.stringify(message.content).length },
     }
     apply(ctx, { ...options, ...(named ? { finalAnswerTools: ['read'] } : {}), ...overrides })
     listeners.get('session/created')?.(session)
@@ -399,8 +401,85 @@ test('file mode opens without plugin SQLite and resolves only the addressed sess
   await assert.rejects(() => reopened.read(id), /missing|unavailable|could not|cannot/i)
 })
 
+test('selected display lines retain their exact line endings', async t => {
+  const { mount } = await fixture(t)
+  const first = mount()
+  const id = await first.publish()
+  const [page] = await first.read({ id, part: 1, selection: { block: 1, startLine: 1, endLine: 1, maxBytes: 4096 } })
+  const result = JSON.parse(page.text)
+  assert.equal(result.pieces[0].text, 'first block\r\n')
+  assert.equal(result.origin.sourceCoordinates, 'unknown')
+  const selection = { block: 1, startLine: 2, endLine: 2, startColumn: 1041, endColumn: 1042 }
+  const [segment] = await first.read({ id, part: 1, selection })
+  assert.deepEqual(JSON.parse(segment.text).pieces, [{ block: 1, start: { line: 2, column: 1041 },
+    end: { line: 2, column: 1042 }, text: '🌱' }])
+  await assert.rejects(() => first.read({ id, part: 1, selection: { ...selection, endColumn: 1050 } }), /column.*range/i)
+})
+
+test('display continuations bind the observation and reconstruct every block through copy invalidation', async t => {
+  const { mount, root } = await fixture(t, { multiple: true })
+  const owner = mount(undefined, { finalAnswerBatch: true })
+  const id = await owner.publish()
+  assert(id)
+  const dir = join(root, 'cards')
+  const copies = async () => (await readdir(dir)).filter(name => name.includes('-copy-'))
+  const page = async (reader, args) => JSON.parse((await reader.read(args))[0].text)
+  const selection = { maxBytes: 17 }
+  assert.deepEqual(await copies(), [])
+  const initial = await page(owner, { id, part: 1, selection })
+  assert.equal(initial.delivery, 'prepared')
+  assert.equal(initial.sourceCoverage, 'unknown')
+  const [name] = await copies()
+  const file = join(dir, name)
+  const initialStat = await stat(file)
+  assert.equal(initialStat.mode & 0o222, 0)
+  assert.deepEqual(await page(owner, { id, part: 1, selection }), initial)
+  assert.equal((await stat(file)).ino, initialStat.ino)
+  const next = initial.unread.next
+  await assert.rejects(() => owner.read({ ...next, part: 2 }), /continuation/i)
+  await assert.rejects(() => owner.read({ ...next, selection: { maxBytes: 16 } }), /continuation/i)
+  const other = mount(undefined, {}, { id: 'another-session' })
+  await assert.rejects(() => other.read(next), /not found/i)
+  await unlink(file)
+  await symlink(join(root, 'outside-the-copy'), file)
+  await assert.rejects(() => owner.read(next), /unavailable/i)
+  await unlink(file)
+  const reopened = mount(owner.session, { enabled: false })
+  const recovered = displayed.map(() => '')
+  let current = initial, count = 0
+  while (true) {
+    assert(++count < 100, 'The continuation must keep making progress')
+    for (const piece of current.pieces) {
+      assert(Buffer.byteLength(piece.text) <= selection.maxBytes)
+      assert(piece.text.isWellFormed(), 'A page must not split a surrogate pair')
+      recovered[piece.block - 1] += piece.text
+    }
+    if (!current.unread.next) break
+    current = await page(reopened, current.unread.next)
+  }
+  assert.deepEqual(recovered, displayed.map(block => block.text))
+  assert.equal((await stat(file)).mode & 0o222, 0)
+  reopened.session.readEvents = async () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }) }
+  await assert.rejects(() => reopened.read(next), /access denied/i)
+})
+
+test('host capacity failure omits evidence and does not create an access copy', async t => {
+  const { mount, root } = await fixture(t)
+  const owner = mount()
+  const id = await owner.publish()
+  for (const contextWindow of [undefined, 3074]) {
+    owner.session.requestContext = () => ({ provider: 'fixture', model: 'fixture', contextWindow })
+    for (const args of [{ id }, { id, selection: { block: 1 } }]) {
+      const blocks = await owner.read(args)
+      assert.equal(JSON.parse(blocks[0].text).status, 'insufficient_capacity')
+      assert.doesNotMatch(blocks[0].text, /visible text/)
+    }
+  }
+  assert(!(await readdir(join(root, 'cards'))).some(name => name.includes('-copy-')))
+})
+
 test('when the host original cannot prove the exact display, files retain only the authorized blocks', async t => {
-  const { mount, ranges } = await fixture(t, { projected: true })
+  const { mount, ranges, root } = await fixture(t, { projected: true })
   const first = mount()
   const id = await first.publish()
   assert(id)
@@ -409,6 +488,13 @@ test('when the host original cannot prove the exact display, files retain only t
   const checked = ranges.length
   assert.deepEqual(await reopened.read(id), displayed)
   assert.deepEqual(ranges.slice(checked), [[3, 4]])
+  const dir = join(root, 'cards')
+  const before = (await readdir(dir)).sort()
+  const [copy] = before.filter(name => name.includes('-copy-'))
+  assert(copy)
+  assert.equal(JSON.parse((await reopened.read({ id, selection: { block: 2 } }))[0].text).pieces[0].text, displayed[1].text)
+  assert.deepEqual((await readdir(dir)).sort(), before, 'Paged reads reuse the necessary copy filename')
+  assert.equal((await stat(join(dir, copy))).mode & 0o222, 0)
 })
 
 test('source access denial never creates or reveals a fallback', async t => {
