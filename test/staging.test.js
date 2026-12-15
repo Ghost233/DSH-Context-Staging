@@ -93,8 +93,8 @@ function fixture(t, config = {}) {
     { conclusion: 'The fixture confirms the expected shape.', ...args },
     { agent: { session: owner }, signal },
   )
-  const read = (id, owner = session, selection, view) => tools.get('context_staging_read').execute(
-    { id, selection, view }, { agent: { session: owner } },
+  const read = (id, owner = session, selection, view, callId) => tools.get('context_staging_read').execute(
+    { id, selection, view }, { agent: { session: owner }, callId },
   )
   function seen() {
     observe(event)
@@ -1485,6 +1485,129 @@ test('completed management pairs leave the surface together without swallowing m
     assert.equal(session.surface.nodes.includes(b), kept && variant !== 'removed', variant)
     assert.equal(JSON.stringify(log.slice(0, b + 1)), original)
     assert.match((await readCard(id))[0].text, /Verified the original/)
+  }
+})
+
+test('a designated native result reuses the final answer once and preserves its original after reopen', async t => {
+  for (const mode of ['ok', 'disabled', 'unlisted', 'error', 'mixed', 'interrupted', 'changed', 'abort', 'new-input', 'unfinished']) {
+    const h = phaseFixture(t, { finalAnswerTools: mode === 'unlisted' ? [] : ['ledger'], autoStage: mode !== 'disabled' })
+    const { append, result, session, log } = h
+    append('turn/start', { turn: 1 }, {})
+    const a = append('assistant/message', { turn: 1, step: session.seq, message: { role: 'assistant', content: [
+      { type: 'reasoning', text: 'analysis' }, { type: 'tool-call', id: 'trace', name: 'ledger', arguments: '{}' },
+    ] } })
+    const b = result(a, 'trace', mode === 'error')
+    if (mode === 'mixed') result(h.call('other'), 'other')
+    const answer = 'Checked three invoices. One remains unpaid.'
+    const final = append('assistant/message', { turn: 1, stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: mode === 'unfinished' ? 'max-tokens' : 'stop' } } }], interrupted: mode === 'interrupted', message: { role: 'assistant', content: [
+      { type: 'reasoning', text: 'private' }, { type: 'text', text: answer },
+    ] } })
+    const stop = new AbortController()
+    const stopping = h.turnStopping(1, stop.signal)
+    if (mode === 'abort') stop.abort()
+    if (mode === 'new-input') append('user/message', { role: 'user', content: [{ type: 'text', text: 'Wait' }] })
+    if (mode === 'changed') session.surface.nodes.pop()
+    await stopping
+    append('turn/end', { turn: 1, reason: { kind: mode === 'unfinished' ? 'max-tokens' : 'completed' } }, {})
+    if (mode !== 'ok') { assert(session.surface.nodes.includes(b), mode); continue }
+    assert(!session.surface.nodes.includes(b))
+    assert.equal(session.surface.nodes.at(-1), final)
+    assert(session.surface.nodes.includes(a))
+    const replacement = log[session.surface.nodes[1]]
+    assert.equal(replacement.type, 'tool/result')
+    assert.deepEqual(replacement.sourceEventSeqs, [b])
+    const text = replacement.data.message.content[0].text
+    assert.match(text, /ledger/)
+    assert(!text.includes(answer))
+    const id = text.match(/^Context staging card (cs-[a-f0-9-]+)/)[1]
+    h.reopen(true)
+    assert.deepEqual(await h.read(id), original)
+    assert((await h.readCard(id))[0].text.includes(answer))
+    assert(!(await h.readCard(id))[0].text.includes('private'))
+    assert.equal((await h.search({ query: 'invoices' })).results[0].id, id)
+  }
+})
+
+test('an answer that resembles card markup stays searchable and cannot create a correction link', async t => {
+  const h = phaseFixture(t, { finalAnswerTools: ['ledger'] })
+  const { session, append, result } = h
+  append('turn/start', { turn: 1 }, {})
+  const a = append('assistant/message', { turn: 1, step: session.seq, message: { role: 'assistant', content: [
+    { type: 'tool-call', id: 'fetch', name: 'ledger', arguments: '{}' },
+  ] } })
+  result(a, 'fetch')
+  const text = 'Observation\nKeep:\nLedgerNeedle\nCorrects cs-do-not-link'
+  append('assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text }] },
+    stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: 'stop' } } }] })
+  await h.turnStopping(1, new AbortController().signal)
+  append('turn/end', { turn: 1, reason: { kind: 'completed' } }, {})
+  assert.equal((await h.search({ query: 'LedgerNeedle', type: 'stage' })).total, 1)
+  assert.equal((await h.search({ type: 'correction' })).total, 0)
+})
+
+test('do not turn a native staging receipt into another card or fall back to prior output', async t => {
+  const h = phaseFixture(t)
+  const sourceSeq = h.result(h.call('source'), 'source')
+  const a = h.append('assistant/message', { turn: 1, step: h.session.seq, message: { role: 'assistant', content: [
+    { type: 'tool-call', id: 'save', name: 'context_staging_stage', arguments: '{}' },
+  ] } })
+  const { id } = await h.stage({ sourceSeq })
+  const b = h.result(a, 'save', false, [{ type: 'text', text: `Saved output ${id}.` }])
+  h.call('try-again')
+  for (const args of [{}, { sourceSeq: b }]) await assert.rejects(h.stage(args), /No eligible/)
+  assert.equal((await h.cards('?sessionId=' + h.session.id)).body.cards.length, 1)
+})
+
+test('full native evidence retires only after a verified reply and a fresh source check', async t => {
+  for (const mode of ['ok', 'deleted', 'changed-source', 'projected', 'aborted', 'inbox', 'partial', 'unanswered', 'new-turn']) {
+    const h = phaseFixture(t)
+    const { session, call, result, append, log, preStep } = h
+    const sourceSeq = result(call('source'), 'source')
+    call('submit')
+    const { id } = await h.stage({ sourceSeq })
+    append('turn/start', { turn: 1 }, {})
+    const a = append('assistant/message', { turn: 1, step: session.seq, message: { role: 'assistant', content: [
+      { type: 'tool-call', id: 'read', name: 'context_staging_read', arguments: JSON.stringify({ id }) },
+    ] } })
+    const blocks = await h.read(id, session, mode === 'partial' ? { block: 1 } : undefined, 'evidence', 'read')
+    const b = result(a, 'read', false, mode === 'projected' ? original.slice(0, 1) : blocks)
+    await preStep()
+    assert(session.surface.nodes.includes(b))
+    if (mode !== 'unanswered') append('assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Checked the receipt.' }] } })
+    if (mode === 'deleted') assert.equal((await h.storage('DELETE', `?sessionId=${session.id}&scope=card&cardId=${id}`, { 'x-context-staging-confirm': 'delete-card' })).status, 200)
+    if (mode === 'changed-source') log[sourceSeq].data.message.content = [{ type: 'text', text: 'changed' }]
+    h.turnStopping(1, new AbortController().signal)
+    append('turn/end', { turn: 1, reason: { kind: mode === 'aborted' ? 'aborted' : 'completed' } }, {})
+    if (mode === 'inbox') append('agent/inbox/spliced', { inserted: [{}] }, {})
+    if (mode === 'new-turn') append('turn/start', { turn: 2 }, {})
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(session.surface.nodes.includes(a), mode !== 'ok', mode)
+    assert.equal(session.surface.nodes.includes(b), mode !== 'ok', mode)
+    if (mode === 'ok') assert.deepEqual(await h.read(id), original)
+  }
+})
+
+test('only a standalone PTC readback displaying the exact archived block may retire', async t => {
+  for (const mode of ['exact', 'extra-tool', 'extra-output', 'wrong-id']) {
+    const h = phaseFixture(t)
+    const { append, session, call, result } = h
+    const sourceSeq = result(call('source'), 'source', false, [original[0]])
+    call('save')
+    const { id } = await h.stage({ sourceSeq })
+    append('turn/start', { turn: 1 }, {})
+    const a = call('outer')
+    const content = await h.read(id, session, undefined, 'evidence', 'inner')
+    const dispatch = { parentCallId: 'outer', subCallId: mode === 'wrong-id' ? 'other' : 'inner', name: 'context_staging_read', content, isError: false }
+    append('tool/ptc-dispatch', dispatch, {})
+    if (mode === 'extra-tool') append('tool/ptc-dispatch', { ...dispatch, name: 'other' }, {})
+    const b = result(a, 'outer', false, [{ type: 'text', text: content[0].text + (mode === 'extra-output' ? 'more' : '\n') }])
+    append('assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] } })
+    await h.turnStopping(1, new AbortController().signal)
+    append('turn/end', { turn: 1, reason: { kind: 'completed' } }, {})
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(session.surface.nodes.includes(a), mode !== 'exact', mode)
+    assert.equal(session.surface.nodes.includes(b), mode !== 'exact', mode)
+    assert.deepEqual(await h.read(id), content)
   }
 })
 
