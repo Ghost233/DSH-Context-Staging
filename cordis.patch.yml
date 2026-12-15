@@ -3,6 +3,5 @@
       name: dsh-context-staging
       config:
         enabled: true
-        autoRecall: true
         autoStage: true
         snapshotPath: !!js dshHomePath('storages') + '/context-staging/snapshots.sqlite'

@@ -1192,20 +1192,20 @@ async function projectHostMessages(session, log) {
   return projectToolUpdates(hostSession.deriveMessages()).messages
 }
 
-test('compression and recall independently inherit the workspace settings', () => {
-  const settingsFor = resolveSettings({ enabled: true, autoRecall: false, workspaceOverrides: {
-    '/compression-off': { enabled: false },
-    '/recall-on': { autoRecall: true },
-    '/recall-only': { enabled: false, autoRecall: true },
+test('old global and workspace recall fields are ignored while compression settings still inherit', () => {
+  const settingsFor = resolveSettings({ enabled: true, autoRecall: 'retired', workspaceOverrides: {
+    '/compression-off': { enabled: false, autoRecall: true },
+    '/manual-only': { autoStage: false, recallTimeoutMs: 0 },
   } })
-  const switches = cwd => {
-    const { enabled, autoRecall } = settingsFor({ header: { cwd } })
-    return [enabled, autoRecall]
+  const settings = cwd => settingsFor({ header: { cwd } })
+  assert.equal(settings().enabled, true)
+  assert.equal(settings('/compression-off').enabled, false)
+  assert.equal(settings('/manual-only').autoStage, false)
+  for (const cwd of [undefined, '/compression-off', '/manual-only']) {
+    assert.equal(Object.hasOwn(settings(cwd), 'autoRecall'), false)
+    assert.equal(Object.hasOwn(settings(cwd), 'recallTimeoutMs'), false)
   }
-  assert.deepEqual(switches(undefined), [true, false])
-  assert.deepEqual(switches('/compression-off'), [false, false])
-  assert.deepEqual(switches('/recall-on'), [true, true])
-  assert.deepEqual(switches('/recall-only'), [false, true])
+  assert.throws(() => resolveSettings({ workspaceOverrides: { '/invalid': { autoStag: false } } }), /workspace override/)
 })
 
 test('workspace compression can override disabled global compression and inherits the remaining thresholds', async t => {
@@ -1255,11 +1255,11 @@ test('disabling workspace compression drops queued savings and reopening skips d
   assert.deepEqual(await read(id), expected)
 })
 
-test('auto recall does not enable compression tools while compression is disabled', async t => {
+test('an old recall setting does not enable compression tools', async t => {
   const harness = phaseFixture(t, { enabled: false, autoRecall: true, batchMinTokens: 1, batchMaxTokens: 1 })
   const { session, preStep } = harness
   await preStep()
-  const pending = batchPhase(harness, 'disabled-recall', 2000)
+  const pending = batchPhase(harness, 'disabled-compression', 2000)
   const receipt = await pending.submit()
   assert.equal(receipt.status, 'skipped')
   assert.match(receipt.reason, /No enabled session history/i)
@@ -6046,9 +6046,7 @@ test('a vector-only write crossing the reclaim watermark releases archived cards
   assert.equal(activeFound.results[0].id, id)
 })
 
-// ---- Auto recall (#23) ----
-
-function recallHarness(t, config = {}) {
+function cardFixture(t, config = {}) {
   const harness = phaseFixture(t, { batchMinTokens: 1, batchMaxTokens: 1, ...config })
   async function card(name, conclusion, task) {
     const sourceSeq = harness.result(harness.call(name), name)
@@ -6056,629 +6054,70 @@ function recallHarness(t, config = {}) {
     const { id } = await harness.stage({ sourceSeq, conclusion, task })
     return id
   }
-  const message = (text, id = 'recall-user', source = { kind: 'user' }) => ({
-    id, role: 'user', source, content: [{ type: 'text', text }],
-  })
-  let sequence = 0
-  const step = (textOrMessages, payload = {}) => {
-    const messages = Array.isArray(textOrMessages) ? textOrMessages : [message(textOrMessages, payload.id ?? 'recall-user-' + (++sequence), payload.source)]
-    return harness.preStep(async () => ({ kind: 'enter', messages }), {
-      messages, turn: payload.turn ?? 1, step: payload.step ?? 1, ...(payload.signal ? { signal: payload.signal } : {}),
-    })
-  }
-  return { ...harness, card, message, step }
+  return { ...harness, card }
 }
 
-test('auto recall injects only compact high-relevance clues for meaningful current-session messages', async t => {
-  const h = recallHarness(t, { recallTimeoutMs: 100, recallMaxResults: 3, recallTokenBudget: 200 })
+test('matching questions do not query card indexes or inject hints, and cards remain readable', async t => {
+  const cwd = '/recall-workspace'
+  const h = cardFixture(t, { autoRecall: true, workspaceOverrides: { [cwd]: { autoRecall: true } } })
+  h.session.header = { cwd }
   const sensor = await h.card('sensor', '温度传感器校准记录确认基线稳定可靠。', '温度传感器校准')
-  const drift = await h.card('drift', '温度记录显示传感器读数漂移已经修复。', '温度排查')
-  const deploy = await h.card('deploy', '部署流水线使用紫色大象配置。', '部署')
-  assert(sensor && drift && deploy)
-  const readsBefore = h.log.length
-  const result = await h.step('再次帮我排查温度传感器校准的问题', { turn: 1 })
-  assert.equal(result.kind, 'enter')
-  assert.equal(result.messages.length, 2)
-  const hint = result.messages[1]
-  assert.equal(hint.role, 'user')
-  assert.equal(hint.source.kind, 'context-staging')
-  assert.equal(hint.source.recall.collapsed, true)
-  assert.equal(hint.source.recall.silent, false)
-  assert(hint.source.recall.count >= 1 && hint.source.recall.count <= 3)
-  assert.equal(hint.source.recall.count, hint.source.recall.clues.length)
-  assert.equal(hint.source.recall.usedTokens, h.meter.estimateMessage(hint))
-  const text = hint.content[0].text
-  assert.match(text, /Context Staging recall \(\d+ clues?, \d+ tokens; cards only, not opened\):/)
-  assert(text.includes(sensor))
-  assert(!text.includes('unique-visible-marker'))
-  assert(!text.includes('fixture-display'))
-  assert(hint.source.recall.usedTokens <= 200)
-  assert.equal(h.log.length, readsBefore, 'recall must not read original evidence')
-
-  for (const [index, ack] of ['继续', '好的，谢谢！', 'ok', '同意，继续', '嗯嗯', 'thanks!'].entries()) {
-    const skipped = await h.step([h.message(ack, 'ack-' + index)], { turn: 10 + index })
-    assert.equal(skipped.messages.length, 1, ack + ' should be skipped')
+  const question = {
+    id: 'matching-question', role: 'user', source: { kind: 'user' },
+    content: [{ type: 'text', text: '再次帮我排查温度传感器校准的问题' }],
   }
-  const injected = await h.step([h.message('温度传感器校准', 'injected', { kind: 'context-staging' })], { turn: 20 })
-  assert.equal(injected.messages.length, 1)
-  const empty = await h.preStep()
-  assert.equal(empty.messages.length, 0)
-  const irrelevant = await h.step('今天天气不错我们去公园散步喝咖啡', { turn: 21 })
-  assert.equal(irrelevant.messages.length, 1)
-  const weak = await h.step('请帮我检查咖啡机的清洗步骤和温度', { turn: 22 })
-  assert.equal(weak.messages.length, 1)
-  const foreign = { ...h.session, id: 'other-session' }
-  const foreignResult = await h.preStep(async () => ({ kind: 'enter', messages: [h.message('温度传感器校准', 'foreign-user')] }), {
-    agent: { session: foreign }, messages: [h.message('温度传感器校准', 'foreign-user')], turn: 23, step: 1,
-  })
-  assert.equal(foreignResult.messages.length, 1)
+  const queries = []
+  const prepare = DatabaseSync.prototype.prepare
+  DatabaseSync.prototype.prepare = function (sql) {
+    if (/\b(?:card_fts|card_index|card_vectors|recall_health)\b/.test(sql)) queries.push(sql)
+    return prepare.call(this, sql)
+  }
+  try {
+    const result = await h.preStep(async () => ({ kind: 'enter', messages: [question] }),
+      { messages: [question], turn: 1, step: 1 })
+    assert.deepEqual(result.messages, [question])
+    assert.deepEqual(queries, [])
+  } finally {
+    DatabaseSync.prototype.prepare = prepare
+  }
+  assert.match((await h.read(sensor))[0].text, /unique-visible-marker/)
 })
 
-test('recall and keyword search rank a matching task ahead of an incidental mention', async t => {
-  const h = recallHarness(t, { recallTokenBudget: 400 })
+test('keyword search ranks a matching task ahead of an incidental mention', async t => {
+  const h = cardFixture(t)
   const taskCard = await h.card('task-anchored', 'Use the verified reference procedure.', 'Atlas Calibration')
   const incidental = await h.card('incidental', 'Atlas Calibration appears in this unrelated report.', 'Quarterly inventory')
-  const recalled = (await h.step('Atlas Calibration')).messages[1]
-  assert.deepEqual(recalled.source.recall.clues.map(clue => clue.id), [taskCard, incidental])
-  assert.match(recalled.content[0].text, /same task/i)
   const searched = await h.search({ query: 'Atlas Calibration', maxTokens: 10000 })
   assert.deepEqual(searched.results.map(item => item.id), [taskCard, incidental])
 })
 
-test('auto recall emits one inherited clue across a nested parent chain', async t => {
-  const h = recallHarness(t, { recallMaxResults: 5, recallTokenBudget: 1000 })
-  const carry = ['Restart marker persists after a warm reload.']
-  const source = async (name, notes = []) => {
-    const startSeq = h.call(name)
-    const endSeq = h.result(startSeq, name)
-    h.call('submit-' + name)
-    const receipt = await h.phase({ action: 'submit', startSeq, endSeq, conclusion: `${name} findings.`, retainSeqs: [], carry: notes })
-    assert.equal(receipt.status, 'committed')
-    return receipt.committed[0].id
-  }
-  const child = await source('Child', carry)
-  const sibling = await source('Sibling')
-  const other = await source('Other')
-  const parent = await h.merge({ action: 'submit', childIds: [child, sibling], conclusion: 'Parent findings.' })
-  await h.merge({ action: 'submit', childIds: [parent.id, other], conclusion: 'Root findings.' })
-  const hint = (await h.step('restart marker')).messages[1]
-  assert.deepEqual(hint.source.recall.clues.length, 1)
-  assert.match(hint.content[0].text, /persists after a warm reload/)
-})
-
-test('a historical keyword recalls the latest confirmed correction before stale evidence', async t => {
-  const h = recallHarness(t, { recallTokenBudget: 600 })
+test('keyword search ranks the latest confirmed correction before stale evidence', async t => {
+  const h = cardFixture(t)
   const historical = await h.card('historical', 'Atlas valve threshold was 80.', 'Atlas valve')
-  assert.equal((await h.step('threshold', { turn: 1 })).messages[1].source.recall.clues[0].id, historical)
   const currentSeq = h.result(h.call('current'), 'current', false, [{ type: 'text', text: 'New verified measurement 96.' }])
   h.call('confirm-current')
   const corrected = await h.review({ id: historical, currentSeq, correction: { conclusion: 'Use the verified value 96.', change: 'Atlas valve was measured again.' } })
-  const hint = (await h.step('threshold', { turn: 2 })).messages[1]
-  assert.deepEqual(hint.source.recall.clues.map(clue => clue.id), [corrected.correctionId])
-  assert.match(hint.content[0].text, /confirmed correction/i)
-  assert.match(hint.content[0].text, /Use the verified value 96/)
-  assert.doesNotMatch(hint.content[0].text, /threshold was 80/)
   const searched = await h.search({ query: 'Atlas valve', maxTokens: 10000 })
   assert.deepEqual(searched.results.map(item => item.id), [corrected.correctionId, historical])
   assert.equal(searched.results[1].correctionId, corrected.correctionId)
 })
 
-test('auto recall skips a recently injected clue across turns and can recall it again after a gap', async t => {
-  const h = recallHarness(t, { recallTokenBudget: 400 })
-  const id = await h.card('prior', 'Atlas Calibration succeeded.', 'Atlas Calibration')
-  const ask = turn => h.step('Atlas Calibration', { turn })
-  assert.equal((await ask(1)).messages[1].source.recall.clues[0].id, id)
-  assert.equal((await ask(2)).messages.length, 1)
-  assert.equal((await ask(3)).messages.length, 1)
-  assert.equal((await ask(4)).messages[1].source.recall.clues[0].id, id)
-})
-
-test('auto recall skips duplicate clues within one turn and applies count and token budgets', async t => {
-  const h = recallHarness(t, { recallTimeoutMs: 100, recallMaxResults: 2, recallTokenBudget: 320 })
-  for (let index = 0; index < 5; index++) {
-    await h.card('item-' + index, '温度传感器校准记录第' + index + '份，确认基线稳定且可重复。', '温度传感器校准')
-  }
-  const first = await h.step('温度传感器校准', { turn: 7, id: 'u-a' })
-  assert.equal(first.messages.length, 2)
-  const firstClues = first.messages[1].source.recall.clues
-  assert(firstClues.length >= 1 && firstClues.length <= 2)
-  assert(first.messages[1].source.recall.usedTokens <= 320)
-  const repeatedMessage = await h.step('温度传感器校准', { turn: 7, id: 'u-a' })
-  assert.equal(repeatedMessage.messages.length, 1)
-  const repeatedTurn = await h.step('温度传感器校准', { turn: 7, id: 'u-b' })
-  if (repeatedTurn.messages.length === 2) {
-    const repeatedIds = repeatedTurn.messages[1].source.recall.clues.map(clue => clue.id)
-    assert(repeatedIds.every(id => !firstClues.some(clue => clue.id === id)))
-  }
-  const nextTurn = await h.step('温度传感器校准', { turn: 8, id: 'u-c' })
-  assert.equal(nextTurn.messages.length, 2)
-  const tiny = recallHarness(t, { recallTokenBudget: 5 })
-  await tiny.card('tiny', '温度传感器校准记录确认基线稳定。', '温度传感器校准')
-  const skipped = await tiny.step('温度传感器校准', { turn: 1 })
-  assert.equal(skipped.messages.length, 1)
-})
-
-test('auto recall silent mode still supplies clues while marked silent for the folded UI', async t => {
-  const h = recallHarness(t, { recallSilent: true })
-  const id = await h.card('silent', '温度传感器校准记录确认基线稳定。', '温度传感器校准')
-  const out = await h.step('温度传感器校准', { turn: 1 })
-  assert.equal(out.messages.length, 2)
-  assert.equal(out.messages[1].source.recall.silent, true)
-  assert.equal(out.messages[1].source.recall.collapsed, true)
-  assert(out.messages[1].content[0].text.includes(id))
-  const gate = await h.step('继续', { turn: 2, id: 'ack-gate' })
-  assert.equal(gate.messages.length, 1)
-  const afterAck = await h.step('温度传感器校准', { turn: 2, id: 'after-ack' })
-  assert.equal(afterAck.messages.length, 1, 'acknowledgements do not reset the recent clue window')
-})
-
-test('auto recall follows global and workspace switches independently from compression', async t => {
-  const cwd = '/recall-workspace'
-  const h = recallHarness(t, { autoRecall: false })
-  const id = await h.card('workspace-card', '温度传感器校准记录确认基线稳定。', '温度传感器校准')
-  assert.equal((await h.step('温度传感器校准', { turn: 1 })).messages.length, 1)
-  h.reopen(true, { autoRecall: false, workspaceOverrides: { [cwd]: { autoRecall: true } } })
-  h.session.header = { cwd }
-  const enabled = await h.step('温度传感器校准', { turn: 2 })
-  assert.equal(enabled.messages.length, 2)
-  assert(enabled.messages[1].content[0].text.includes(id))
-  h.session.header = { cwd: '/other-workspace' }
-  assert.equal((await h.step('温度传感器校准', { turn: 3 })).messages.length, 1)
-  h.reopen(true, { autoRecall: false, workspaceOverrides: { [cwd]: { enabled: false, autoRecall: true } } })
-  h.session.header = { cwd }
-  assert.equal((await h.step('温度传感器校准', { turn: 4 })).messages.length, 2)
-  h.reopen(false, { enabled: false, autoRecall: true })
-  delete h.session.header
-  assert.equal((await h.step('温度传感器校准', { turn: 5 })).messages.length, 2)
-  h.reopen(true, { autoRecall: true, workspaceOverrides: { [cwd]: { autoRecall: false } } })
-  h.session.header = { cwd }
-  assert.equal((await h.step('温度传感器校准', { turn: 6 })).messages.length, 1)
-  const settingsFor = resolveSettings({ autoRecall: false, workspaceOverrides: { [cwd]: { autoRecall: true, recallSilent: true } } })
-  assert.equal(settingsFor({ header: { cwd: '/elsewhere' } }).autoRecall, false)
-  assert.equal(settingsFor({ header: { cwd } }).autoRecall, true)
-  assert.equal(settingsFor({ header: { cwd } }).recallSilent, true)
-  assert.equal(settingsFor({ header: { cwd } }).recallTimeoutMs, 300)
-  assert.equal(settingsFor({ header: { cwd } }).recallMaxResults, 3)
-  assert.equal(settingsFor({ header: { cwd } }).recallTokenBudget, 200)
-  assert.throws(() => resolveSettings({ autoRecall: 'yes' }), /boolean/i)
-  assert.throws(() => resolveSettings({ recallTimeoutMs: 0 }), /recall/i)
-  assert.throws(() => resolveSettings({ workspaceOverrides: { relative: { autoRecall: true } } }), /workspace/i)
-})
-
-test('auto recall shares one timeout budget across parallel providers and ignores late results', async t => {
-  const h = recallHarness(t, {
-    recallTimeoutMs: 60, recallMaxResults: 3, recallTokenBudget: 200,
-    embeddingBaseUrl: 'http://127.0.0.1:59991/v1', embeddingModel: 'embeddinggemma-2-f16',
-    recallCooldownMs: 5000, recallFailureThreshold: 2,
-  })
-  const originalFetch = globalThis.fetch
-  t.after(() => { globalThis.fetch = originalFetch })
-  globalThis.fetch = async () => new Response(JSON.stringify({ data: [{ embedding: [0.1, 0.2, 0.3] }] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-  const id = await h.card('parallel', '温度传感器校准记录确认基线稳定。', '温度传感器校准')
-  await waitFor(() => embeddingMapCount(h.snapshotPath, h.session.id) === 1)
-  const calls = []
-  globalThis.fetch = (url, options = {}) => {
-    calls.push({ url: String(url), options, time: Date.now() })
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => resolve(new Response(JSON.stringify({ data: [{ embedding: [0.1, 0.2, 0.3] }] }), { status: 200, headers: { 'Content-Type': 'application/json' } })), 350)
-      options.signal?.addEventListener('abort', () => { clearTimeout(timer); reject(Object.assign(new Error('aborted'), { name: 'AbortError' })) }, { once: true })
-    })
-  }
-  const started = Date.now()
-  const partial = await h.step('温度传感器校准', { turn: 1 })
-  const elapsed = Date.now() - started
-  assert.equal(partial.messages.length, 2)
-  assert(calls.length === 1 && calls[0].url.endsWith('/embeddings'))
-  assert.equal(JSON.parse(calls[0].options.body).model, 'embeddinggemma-2-f16')
-  assert(JSON.parse(calls[0].options.body).input[0].includes('温度传感器校准'))
-  assert(elapsed >= 45 && elapsed < 300, 'used the shared budget: ' + elapsed)
-  assert(partial.messages[1].content[0].text.includes(id))
-  const logLength = h.log.length
-  await new Promise(resolve => setTimeout(resolve, 400))
-  assert.equal(h.log.length, logLength, 'late provider result must not append or inject anything')
-  assert.equal(calls.length, 1)
-
-  globalThis.fetch = (url, options = {}) => new Promise((resolve, reject) => {
-    calls.push({ url: String(url), options, time: Date.now() })
-    const timer = setTimeout(() => resolve(new Response(JSON.stringify({ data: [{ embedding: [0.1, 0.2, 0.3] }] }), { status: 200 })), 300)
-    options.signal?.addEventListener('abort', () => { clearTimeout(timer); reject(Object.assign(new Error('aborted'), { name: 'AbortError' })) }, { once: true })
-  })
-  const before = calls.length
-  const startedAll = Date.now()
-  const none = await h.step('今天天气不错我们去公园散步', { turn: 2 })
-  const noneElapsed = Date.now() - startedAll
-  assert.equal(none.messages.length, 1)
-  assert.equal(calls.length, before + 1)
-  assert(noneElapsed >= 45 && noneElapsed < 300, 'all-timeout skips within budget: ' + noneElapsed)
-  await new Promise(resolve => setTimeout(resolve, 350))
-  assert.equal(h.log.length, logLength)
-})
-
-test('auto recall cools down a repeatedly failing provider and recovers after the short cooldown', async t => {
-  const h = recallHarness(t, {
-    recallTimeoutMs: 40, recallCooldownMs: 90, recallFailureThreshold: 2,
-    embeddingBaseUrl: 'http://127.0.0.1:59992/v1', embeddingModel: 'embeddinggemma-2-f16',
-  })
-  const originalFetch = globalThis.fetch
-  t.after(() => { globalThis.fetch = originalFetch })
-  globalThis.fetch = async () => new Response(JSON.stringify({ data: [{ embedding: [0.1, 0.2, 0.3] }] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-  const id = await h.card('cooldown', '温度传感器校准记录确认基线稳定。', '温度传感器校准')
-  await waitFor(() => embeddingMapCount(h.snapshotPath, h.session.id) === 1)
-  let calls = 0
-  globalThis.fetch = async () => { calls++; throw new Error('local embedding offline') }
-  const first = await h.step('温度传感器校准', { turn: 1 })
-  assert.equal(calls, 1)
-  assert.equal(first.messages.length, 2)
-  assert(first.messages[1].content[0].text.includes(id))
-  const second = await h.step('温度传感器校准', { turn: 2 })
-  assert.equal(calls, 2)
-  assert.equal(second.messages.length, 1)
-  const cooling = await h.step('温度传感器校准', { turn: 4 })
-  assert.equal(calls, 2, 'provider in cooldown is skipped')
-  assert.equal(cooling.messages.length, 2, 'keyword recall still works while embedding cools down')
-  await new Promise(resolve => setTimeout(resolve, 120))
-  const retry = await h.step('温度传感器校准', { turn: 7 })
-  assert.equal(calls, 3, 'provider retries after cooldown')
-  assert.equal(retry.messages.length, 2)
-  await new Promise(resolve => setTimeout(resolve, 120))
-  const ack = await h.step('继续', { turn: 8 })
-  assert.equal(ack.messages.length, 1)
-  assert.equal(calls, 3)
-})
-
-test('automatic keyword and semantic recall exclude every unsettled submission', async t => {
-  const server = await startToggleEmbeddingServer(t, () => [1, 0, 0, 0])
-  server.setOnline(true)
-  const h = recallHarness(t, {
-    recallTimeoutMs: 250, recallTokenBudget: 1000,
-    embeddingBaseUrl: server.url, embeddingModel: 'embed-test',
-  })
-  const committed = await h.card('committed', 'Reticulated calibration verified.')
+test('explicit reads still recover unsettled submissions', async t => {
+  const h = cardFixture(t)
   const statuses = new Map()
   for (const status of ['pending', 'unsubmitted', 'unknown']) {
     statuses.set(await h.card(status, `Reticulated calibration ${status}.`), status)
   }
-  await waitFor(() => embeddingMapCount(h.snapshotPath, h.session.id) === 4)
   const connection = new DatabaseSync(h.snapshotPath)
   try {
     const statement = connection.prepare('INSERT INTO submissions (session_id, id, status) VALUES (?, ?, ?)')
     for (const [id, status] of statuses) statement.run(h.session.id, id, status)
   } finally { connection.close() }
 
-  const keyword = await h.step('Reticulated calibration', { turn: 1 })
-  assert.deepEqual(keyword.messages[1]?.source.recall.clues.map(clue => clue.id), [committed])
-  const semantic = await h.step('thermal instrument readings', { turn: 4 })
-  assert.deepEqual(semantic.messages[1]?.source.recall.clues.map(clue => clue.id), [committed])
   for (const id of statuses.keys()) {
     assert.match((await h.readCard(id))[0].text, /Reticulated calibration/)
     assert.deepEqual(await h.read(id), original)
   }
-})
-
-test('auto recall ignores aborted pre-step calls and never calls remote embedding services', async t => {
-  const h = recallHarness(t, {
-    recallTimeoutMs: 60, embeddingBaseUrl: 'https://example.com/v1', embeddingModel: 'embeddinggemma-2-f16',
-  })
-  await h.card('abort', '温度传感器校准记录确认基线稳定。', '温度传感器校准')
-  const originalFetch = globalThis.fetch
-  t.after(() => { globalThis.fetch = originalFetch })
-  let calls = 0
-  globalThis.fetch = async () => { calls++; return new Response('{}', { status: 200 }) }
-  const controller = new AbortController()
-  const pending = h.step('温度传感器校准', { turn: 1, signal: controller.signal })
-  controller.abort()
-  const aborted = await pending
-  assert.equal(aborted.messages.length, 1)
-  assert.equal(calls, 0)
-  const normal = await h.step('温度传感器校准', { turn: 2 })
-  assert.equal(normal.messages.length, 2)
-  assert.equal(calls, 0, 'non-loopback embedding endpoints are never contacted')
-})
-
-test('auto recall uses real sqlite-vec semantic clues and follows combined switches', async t => {
-  const server = await startToggleEmbeddingServer(t, text =>
-    /温度|发热|传感器|读数/.test(text) ? [1, 0, 0, 0] : /部署|紫色/.test(text) ? [0, 1, 0, 0] : [0, 0, 1, 0])
-  server.setOnline(true)
-  const cwd = '/recall-vector-workspace'
-  const h = recallHarness(t, {
-    recallTimeoutMs: 250, recallMaxResults: 3, recallTokenBudget: 200,
-    embeddingBaseUrl: server.url, embeddingModel: 'embed-test',
-  })
-  const sensor = await h.card('sensor', '温度传感器校准记录确认基线稳定可靠。', '温度传感器校准')
-  const deploy = await h.card('deploy', '部署流水线使用紫色大象配置。', '部署')
-  await waitFor(() => embeddingMapCount(h.snapshotPath, h.session.id) === 2)
-  const seededRequests = server.requests.length
-  const logBefore = h.log.length
-  const result = await h.step('上次那个发热设备读数异常怎么处理', { turn: 1, id: 'semantic-user' })
-  assert.equal(result.messages.length, 2)
-  const hint = result.messages[1]
-  const clues = hint.source.recall.clues
-  assert(clues.some(clue => clue.id === sensor), 'semantic clue references the matching card')
-  assert(!clues.some(clue => clue.id === deploy), 'unrelated card is not recalled')
-  assert(hint.content[0].text.includes(sensor))
-  assert(!hint.content[0].text.includes('unique-visible-marker'))
-  assert(!hint.content[0].text.includes('fixture-display'))
-  assert.equal(h.log.length, logBefore, 'recall does not read original evidence')
-  const queryRequests = server.requests.slice(seededRequests)
-  assert.equal(queryRequests.length, 1, 'one local query embedding request')
-  assert(queryRequests[0].input[0].includes('发热设备'))
-  assert(server.requests.every(request => !JSON.stringify(request.input).includes('unique-visible-marker')))
-  h.session.header = { cwd }
-
-  // Global off: no keyword or semantic recall and no embedding request.
-  h.reopen(true, { autoRecall: false })
-  const beforeOff = server.requests.length
-  assert.equal((await h.step('上次那个发热设备读数异常怎么处理', { turn: 2, id: 'semantic-off' })).messages.length, 1)
-  assert.equal(server.requests.length, beforeOff, 'autoRecall off does not start embedding')
-
-  // Global off with workspace override on and silent: semantic recall works and marks silence.
-  h.reopen(true, { autoRecall: false, workspaceOverrides: { [cwd]: { autoRecall: true, recallSilent: true } } })
-  const silent = await h.step('上次那个发热设备读数异常怎么处理', { turn: 3, id: 'semantic-workspace-silent' })
-  assert.equal(silent.messages.length, 2)
-  assert.equal(silent.messages[1].source.recall.silent, true)
-  assert.equal(silent.messages[1].source.recall.collapsed, true)
-  assert(silent.messages[1].source.recall.clues.some(clue => clue.id === sensor))
-  assert.equal(server.requests.length, beforeOff + 1)
-
-  // Global on with workspace override off: no injection or embedding request for that workspace.
-  h.reopen(true, { autoRecall: true, workspaceOverrides: { [cwd]: { autoRecall: false } } })
-  const beforeWorkspaceOff = server.requests.length
-  assert.equal((await h.step('上次那个发热设备读数异常怎么处理', { turn: 4, id: 'semantic-workspace-off' })).messages.length, 1)
-  assert.equal(server.requests.length, beforeWorkspaceOff, 'workspace autoRecall off skips embedding')
-
-  // Compression disabled while recall stays on: semantic clues still arrive.
-  h.reopen(true, { enabled: false, autoRecall: true, workspaceOverrides: { [cwd]: { enabled: false, autoRecall: true } } })
-  const recallOnly = await h.step('上次那个发热设备读数异常怎么处理', { turn: 5, id: 'semantic-compression-off' })
-  assert.equal(recallOnly.messages.length, 2)
-  assert(recallOnly.messages[1].source.recall.clues.some(clue => clue.id === sensor))
-  assert.equal(server.requests.length, beforeWorkspaceOff + 1)
-})
-
-test('disposing the plugin during recall aborts semantic work without late injection', async t => {
-  const server = await startToggleEmbeddingServer(t, text => /温度|发热|传感器|读数/.test(text) ? [1, 0, 0, 0] : [0, 0, 0, 1])
-  server.setOnline(true)
-  const h = recallHarness(t, {
-    recallTimeoutMs: 500, embeddingBaseUrl: server.url, embeddingModel: 'embed-test',
-  })
-  await h.card('sensor', '温度传感器校准记录确认基线稳定可靠。', '温度传感器校准')
-  await waitFor(() => embeddingMapCount(h.snapshotPath, h.session.id) === 1)
-  server.setDelay(200)
-  const before = server.requests.length
-  const pending = h.step('上次那个发热设备读数异常怎么处理', { turn: 1, id: 'semantic-dispose' })
-  await waitFor(() => server.requests.length === before + 1)
-  h.reopen(true)
-  const result = await pending
-  assert.equal(result.messages.length, 1, 'disposed recall injects nothing')
-  await new Promise(resolve => setTimeout(resolve, 280))
-  assert.equal(result.messages.length, 1)
-  assert.equal(server.requests.length, before + 1, 'no retry after dispose')
-})
-
-function recallHealthRows(snapshotPath, sessionId) {
-  const raw = new DatabaseSync(snapshotPath)
-  try {
-    return raw.prepare('SELECT provider, failures, cooldown_until FROM recall_health WHERE session_id = ? ORDER BY provider').all(sessionId)
-  } finally { raw.close() }
-}
-
-test('auto recall discards a synchronous provider return after its monotonic deadline', async t => {
-  const h = recallHarness(t, {
-    recallTimeoutMs: 25, recallMaxResults: 3, recallTokenBudget: 200,
-    embeddingBaseUrl: 'http://127.0.0.1:59993/v1', embeddingModel: 'embed-test',
-    recallCooldownMs: 5000, recallFailureThreshold: 2,
-  })
-  const originalFetch = globalThis.fetch
-  t.after(() => { globalThis.fetch = originalFetch })
-  const vectorFor = text => /温度|发热|传感器|读数/.test(text) ? [1, 0, 0, 0] : [0, 0, 1, 0]
-  let blockQuery = false
-  let blockedMs = 0
-  globalThis.fetch = async (_url, options = {}) => {
-    const body = JSON.parse(options.body)
-    if (blockQuery && body.input[0].includes('发热设备')) {
-      const started = performance.now()
-      while (performance.now() - started < 70) { /* synchronously block past the recall deadline */ }
-      blockedMs = performance.now() - started
-    }
-    return new Response(JSON.stringify({ data: [{ embedding: vectorFor(body.input[0]) }] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-  }
-  await h.card('sync-sensor', '温度传感器校准记录确认基线稳定可靠。', '温度传感器校准')
-  await waitFor(() => embeddingMapCount(h.snapshotPath, h.session.id) === 1)
-  blockQuery = true
-  const started = performance.now()
-  const result = await h.step('上次那个发热设备读数异常怎么处理', { turn: 1, id: 'sync-timeout' })
-  const elapsedMs = performance.now() - started
-  assert.equal(result.messages.length, 1, 'expired synchronous semantic result is not injected')
-  assert(blockedMs >= 60, 'provider synchronously crossed the 25ms budget: ' + blockedMs)
-  assert(elapsedMs >= blockedMs, 'end-to-end step time includes synchronous provider work: ' + elapsedMs)
-  const rows = recallHealthRows(h.snapshotPath, h.session.id)
-  const semantic = rows.find(row => row.provider.startsWith('semantic:'))
-  assert(semantic, 'semantic source health is recorded')
-  assert.equal(Number(semantic.failures), 1)
-  assert.equal(Number(semantic.cooldown_until), 0)
-  const keyword = rows.find(row => row.provider === 'keyword')
-  assert.equal(Number(keyword.failures), 0, 'keyword provider completed before the deadline')
-})
-
-test('auto recall keeps a pre-deadline result while discarding a later synchronous return', async t => {
-  const h = recallHarness(t, {
-    recallTimeoutMs: 35, recallMaxResults: 3, recallTokenBudget: 320,
-    embeddingBaseUrl: 'http://127.0.0.1:59994/v1', embeddingModel: 'embed-test',
-    recallCooldownMs: 5000, recallFailureThreshold: 2,
-  })
-  const originalFetch = globalThis.fetch
-  t.after(() => { globalThis.fetch = originalFetch })
-  let blockQuery = false
-  let blockedMs = 0
-  globalThis.fetch = async (_url, options = {}) => {
-    const body = JSON.parse(options.body)
-    const text = body.input[0]
-    if (blockQuery && text.includes('发热')) {
-      const started = performance.now()
-      while (performance.now() - started < 85) { /* synchronously block past the recall deadline */ }
-      blockedMs = performance.now() - started
-    }
-    const embedding = /heat|发热/.test(text) ? [1, 0, 0, 0] : [0, 0, 1, 0]
-    return new Response(JSON.stringify({ data: [{ embedding }] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-  }
-  const keywordCard = await h.card('sync-keyword', '温度传感器校准记录确认基线稳定可靠。', '温度传感器校准')
-  const heatCard = await h.card('sync-heat', 'heat incident review complete.', 'heat incident')
-  await waitFor(() => embeddingMapCount(h.snapshotPath, h.session.id) === 2)
-  blockQuery = true
-  const started = performance.now()
-  const result = await h.step('温度传感器校准发热', { turn: 1, id: 'sync-partial' })
-  const elapsedMs = performance.now() - started
-  assert(blockedMs >= 75, 'semantic provider synchronously crossed the 35ms budget: ' + blockedMs)
-  assert(elapsedMs >= blockedMs, 'end-to-end step includes the synchronous block: ' + elapsedMs)
-  assert.equal(result.messages.length, 2)
-  const clues = result.messages[1].source.recall.clues
-  assert(clues.some(clue => clue.id === keywordCard), 'pre-deadline keyword clue is preserved')
-  assert(!clues.some(clue => clue.id === heatCard), 'post-deadline semantic clue is discarded')
-  assert(!result.messages[1].content[0].text.includes(heatCard))
-  const rows = recallHealthRows(h.snapshotPath, h.session.id)
-  assert.equal(Number(rows.find(row => row.provider === 'keyword').failures), 0)
-  assert.equal(Number(rows.find(row => row.provider.startsWith('semantic:')).failures), 1)
-})
-
-test('auto recall bounds keyword and vector candidates without repairing or rebuilding indexes', async t => {
-  const h = recallHarness(t, {
-    recallTimeoutMs: 250, recallMaxResults: 3, recallTokenBudget: 320,
-    embeddingBaseUrl: 'http://127.0.0.1:59995/v1', embeddingModel: 'embed-test',
-  })
-  const originalFetch = globalThis.fetch
-  t.after(() => { globalThis.fetch = originalFetch })
-  globalThis.fetch = async (_url, options = {}) => {
-    const body = JSON.parse(options.body)
-    const embedding = /温度|发热/.test(body.input[0]) ? [1, 0, 0] : [0, 1, 0]
-    return new Response(JSON.stringify({ data: [{ embedding }] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-  }
-  const sensor = await h.card('limit-sensor', '温度传感器校准记录确认基线稳定可靠。', '温度传感器校准')
-  const heat = await h.card('limit-heat', '发热设备维护记录确认流程可靠。', '发热设备维护')
-  await waitFor(() => embeddingMapCount(h.snapshotPath, h.session.id) === 2)
-  const originalPrepare = DatabaseSync.prototype.prepare
-  const traced = []
-  DatabaseSync.prototype.prepare = function (sql) {
-    const statement = originalPrepare.call(this, sql)
-    return new Proxy(statement, {
-      get(target, property) {
-        if ((property === 'all' || property === 'get') && !/^PRAGMA\b/i.test(String(sql).trim())) {
-          return (...args) => {
-            const result = target[property](...args)
-            traced.push({ sql: String(sql).replace(/\s+/g, ' ').trim(), args, rows: Array.isArray(result) ? result.length : (result === undefined ? 0 : 1) })
-            return result
-          }
-        }
-        const value = target[property]
-        return typeof value === 'function' ? value.bind(target) : value
-      },
-    })
-  }
-  let result
-  try { result = await h.step('温度传感器校准发热设备', { turn: 1, id: 'bounded' }) } finally { DatabaseSync.prototype.prepare = originalPrepare }
-  assert.equal(result.messages.length, 2)
-  assert(result.messages[1].source.recall.clues.some(clue => clue.id === sensor))
-  const fts = traced.find(query => /FROM card_fts/.test(query.sql) && query.sql.includes('LIMIT ?'))
-  assert(fts, 'automatic FTS query uses a bound candidate limit')
-  assert.equal(fts.args[2], 24)
-  assert(fts.rows <= 24)
-  const vector = traced.find(query => /FROM card_vectors/.test(query.sql) && query.sql.includes('k = ?'))
-  assert(vector, 'automatic vector query uses bounded k')
-  assert.equal(vector.args[1], 16, 'automatic k is bounded instead of using the 4096 full-search cap')
-  assert(vector.rows <= 16)
-  assert.equal(traced.some(query => /DROP TABLE|CREATE VIRTUAL TABLE|DELETE FROM card_vectors/i.test(query.sql)), false,
-    'automatic recall does not repair, reset or rebuild indexes')
-  const raw = new DatabaseSync(h.snapshotPath)
-  try {
-    assert.equal(Number(raw.prepare("SELECT COUNT(*) AS count FROM card_index WHERE session_id = ? AND id = ?").get(h.session.id, sensor).count), 1)
-    assert.equal(Number(raw.prepare("SELECT COUNT(*) AS count FROM card_index WHERE session_id = ? AND id = ?").get(h.session.id, heat).count), 1)
-  } finally { raw.close() }
-})
-
-test('auto recall cools down a failing keyword source without repairing its index', async t => {
-  const h = recallHarness(t, {
-    recallTimeoutMs: 160, recallCooldownMs: 5000, recallFailureThreshold: 2,
-    embeddingBaseUrl: 'http://127.0.0.1:59996/v1', embeddingModel: 'embed-test',
-  })
-  const originalFetch = globalThis.fetch
-  t.after(() => { globalThis.fetch = originalFetch })
-  globalThis.fetch = async (_url, options = {}) => {
-    const body = JSON.parse(options.body)
-    const embedding = /温度|发热/.test(body.input[0]) ? [1, 0, 0, 0] : [0, 0, 1, 0]
-    return new Response(JSON.stringify({ data: [{ embedding }] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-  }
-  const id = await h.card('broken-fts', '温度传感器校准记录确认基线稳定可靠。', '温度传感器校准')
-  await waitFor(() => embeddingMapCount(h.snapshotPath, h.session.id) === 1)
-  const raw = new DatabaseSync(h.snapshotPath)
-  try { raw.exec('DROP TABLE card_fts') } finally { raw.close() }
-  const first = await h.step('温度传感器校准', { turn: 1, id: 'keyword-fail-1' })
-  assert.equal(first.messages.length, 2)
-  assert(first.messages[1].source.recall.clues.some(clue => clue.id === id))
-  let rows = recallHealthRows(h.snapshotPath, h.session.id)
-  let keyword = rows.find(row => row.provider === 'keyword')
-  assert.equal(Number(keyword.failures), 1)
-  assert.equal(Number(keyword.cooldown_until), 0)
-  const second = await h.step('温度传感器校准', { turn: 2, id: 'keyword-fail-2' })
-  assert.equal(second.messages.length, 1)
-  rows = recallHealthRows(h.snapshotPath, h.session.id)
-  keyword = rows.find(row => row.provider === 'keyword')
-  assert.equal(Number(keyword.failures), 2)
-  assert(Number(keyword.cooldown_until) > Date.now())
-  const originalPrepare = DatabaseSync.prototype.prepare
-  const traced = []
-  DatabaseSync.prototype.prepare = function (sql) {
-    traced.push(String(sql))
-    return originalPrepare.call(this, sql)
-  }
-  let third
-  try { third = await h.step('温度传感器校准', { turn: 4, id: 'keyword-fail-3' }) } finally { DatabaseSync.prototype.prepare = originalPrepare }
-  assert.equal(third.messages.length, 2, 'semantic source still works while keyword is cooling down')
-  assert.equal(traced.some(sql => /card_fts/i.test(sql)), false, 'cooling keyword source is not queried')
-  const rawAfter = new DatabaseSync(h.snapshotPath)
-  try {
-    assert.equal(rawAfter.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'card_fts'").get(), undefined,
-      'automatic recall does not rebuild the missing FTS table')
-    assert.equal(Number(rawAfter.prepare('SELECT COUNT(*) AS count FROM card_index').get().count), 1)
-  } finally { rawAfter.close() }
-})
-
-test('auto recall records a semantic space mismatch as a source fault without resetting or rebuilding vectors', async t => {
-  const h = recallHarness(t, {
-    recallTimeoutMs: 160, recallCooldownMs: 5000, recallFailureThreshold: 2,
-    embeddingBaseUrl: 'http://127.0.0.1:59997/v1', embeddingModel: 'embed-test',
-  })
-  const originalFetch = globalThis.fetch
-  t.after(() => { globalThis.fetch = originalFetch })
-  let dims = 3
-  const requests = []
-  globalThis.fetch = async (_url, options = {}) => {
-    const body = JSON.parse(options.body)
-    requests.push(body)
-    const zero = Array.from({ length: dims }, () => 0)
-    const vector = /温度|发热/.test(body.input[0]) ? [1, ...zero.slice(1)] : [0, 1, ...zero.slice(2)]
-    return new Response(JSON.stringify({ data: [{ embedding: vector }] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-  }
-  const id = await h.card('dim-card', '温度传感器校准记录确认基线稳定可靠。', '温度传感器校准')
-  await waitFor(() => embeddingMapCount(h.snapshotPath, h.session.id) === 1)
-  const embeddedRequests = requests.length
-  dims = 2
-  const result = await h.step('温度传感器校准', { turn: 1, id: 'dim-mismatch' })
-  assert.equal(result.messages.length, 2, 'keyword clue is still delivered')
-  assert(result.messages[1].source.recall.clues.some(clue => clue.id === id))
-  assert.equal(requests.length, embeddedRequests + 1, 'only the query was embedded; no card rebuild was scheduled')
-  const raw = vectorDatabase(h.snapshotPath)
-  try {
-    assert.equal(raw.prepare("SELECT value FROM vector_meta WHERE key = 'model'").get().value, 'embed-test')
-    assert.equal(raw.prepare("SELECT value FROM vector_meta WHERE key = 'dims'").get().value, '3')
-    const mapped = raw.prepare('SELECT model, dims FROM card_embedding_map WHERE session_id = ?').all(h.session.id)
-    assert.equal(mapped.length, 1)
-    assert.equal(mapped[0].model, 'embed-test')
-    assert.equal(Number(mapped[0].dims), 3)
-    assert.equal(Number(raw.prepare('SELECT COUNT(*) AS count FROM card_vectors').get().count), 1)
-  } finally { raw.close() }
-  const rows = recallHealthRows(h.snapshotPath, h.session.id)
-  assert.equal(Number(rows.find(row => row.provider === 'keyword').failures), 0)
-  const semantic = rows.find(row => row.provider.startsWith('semantic:'))
-  assert.equal(Number(semantic.failures), 1)
-  assert.equal(Number(semantic.cooldown_until), 0)
 })
 
 test('Sidebar reflects evidence cleanup, card deletion and released snapshots without substituting sources', async t => {

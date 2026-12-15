@@ -1,25 +1,24 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile } from 'node:fs/promises'
 import { readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { dirname, join, resolve, delimiter } from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
-import { DatabaseSync } from 'node:sqlite'
+import { createRequire } from 'node:module'
 
 const cli = process.env.DSH_INSTALL_DIR && resolve(process.env.DSH_INSTALL_DIR, 'lib/bin.js')
 const node = process.env.DSH_NODE_EXECUTABLE || process.execPath
 assert(cli, 'Set DSH_INSTALL_DIR to the installed DSH package')
-const bundle = resolve(import.meta.dirname, '..')
+const bundle = process.env.RECALL_BUNDLE ? resolve(process.env.RECALL_BUNDLE) : resolve(import.meta.dirname, '..')
 const fixturePath = resolve(import.meta.dirname, 'fixture.js')
 const root = await mkdtemp(join(import.meta.dirname, '.recall-'))
 const model = 'summarymodel'
 const embedModel = 'embeddinggemma-2-f16'
-const real = process.argv.includes('--real')
-let realTarget
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
-
+const require = createRequire(import.meta.url)
+let sqliteVecPath
+try { sqliteVecPath = require('sqlite-vec').getLoadablePath() } catch { /* optional in candidate */ }
 const serverState = { run: null }
 const readBody = async request => {
   const parts = []
@@ -73,25 +72,12 @@ const server = createServer(async (request, response) => {
     assert.equal(body.model, model)
     const entry = { time: Date.now(), body }
     current.chat.push(entry)
-    if (current.proxyChat) {
-      const upstream = await fetch('http://127.0.0.1:54841/v1/chat/completions', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: raw, redirect: 'error', signal: AbortSignal.timeout(180000),
-      })
-      entry.status = upstream.status
-      response.writeHead(upstream.status, { 'Content-Type': upstream.headers.get('Content-Type') || 'text/plain' })
-      const chunks = []
-      for await (const chunk of upstream.body) { chunks.push(chunk); response.write(chunk) }
-      const wire = Buffer.concat(chunks).toString()
-      const usages = wire.split('\n').filter(line => line.startsWith('data: {')).map(line => { try { return JSON.parse(line.slice(6)).usage } catch { return null } }).filter(Boolean)
-      entry.usage = usages.at(-1) ?? null
-      response.end()
-      return
-    }
     const step = current.chat.length - 1
     if (current.mode === 'seed') {
       if (step === 0) return sendTool(response, 'staging_fixture', {})
       if (step === 1) return sendTool(response, 'context_staging_stage', { conclusion: current.seed.conclusion, task: current.seed.task })
     }
+    if (current.mode === 'read' && step === 0) return sendTool(response, 'context_staging_read', { id: current.cardId })
     return sendDone(response)
   } catch (error) {
     if (!response.headersSent) response.writeHead(500).end(String(error))
@@ -137,14 +123,14 @@ async function writePatch(group, config) {
   group.config = config
 }
 
-async function prepareGroup(name, configFactory) {
+async function prepareGroup(name, configFactory, bundlePath = bundle) {
   const dir = join(root, name)
   const home = join(dir, 'home')
   const workspace = join(dir, 'workspace')
   await mkdir(home, { recursive: true })
   await mkdir(workspace, { recursive: true })
   const env = createEnv(home)
-  const install = await runProcess(node, [cli, 'plugin', '--profile', 'headless', 'add', 'link:' + bundle, '--offline', '--ignore-scripts'], { cwd: workspace, env, timeout: 30000 })
+  const install = await runProcess(node, [cli, 'plugin', '--profile', 'headless', 'add', 'link:' + bundlePath, '--offline', '--ignore-scripts'], { cwd: workspace, env, timeout: 30000 })
   assert.equal(install.code, 0, install.stderr || install.stdout)
   const group = { name, dir, home, cwd: realpathSync(workspace), env, patchPath: join(home, 'acceptance.yml') }
   await writePatch(group, configFactory(group))
@@ -178,9 +164,8 @@ async function seedCard(group, conclusion, task, sessionId) {
 
 async function ask(group, sessionId, prompt, options = {}) {
   const run = {
-    id: group.name + '-' + (options.name ?? 'query'), mode: 'query', chat: [], embeds: [], embedTimers: [],
+    id: group.name + '-' + (options.name ?? 'query'), mode: options.cardId ? 'read' : 'query', cardId: options.cardId, chat: [], embeds: [], embedTimers: [],
     embedBehavior: options.embedBehavior ?? 'ok', embedDelayMs: options.embedDelayMs ?? 900,
-    proxyChat: options.proxyChat ?? false,
   }
   serverState.run = run
   const result = await invoke(group, prompt, sessionId)
@@ -217,192 +202,65 @@ function recallHints(requests) {
     .map(message => ({ requestIndex, text: messageText(message) })))
 }
 
-const evidence = []
-function record(name, detail) {
-  evidence.push({ name, ...detail })
-  console.log(JSON.stringify({ scenario: name, ...detail }))
-}
-
-async function main() {
-  // 1. Core trigger, clue shape, acknowledgement/PTC skipping, same-session isolation of raw evidence.
-  {
-    const group = await prepareGroup('core', () => ({ enabled: true, autoRecall: true }))
-    const seed = await seedCard(group, '温度传感器校准记录确认基线稳定可靠。', '温度传感器校准')
-    assert.equal(recallEvents(group, seed.sessionId).length, 0, 'tool continuation steps must not trigger recall')
-    const first = await ask(group, seed.sessionId, '再次帮我排查温度传感器校准的问题', { name: 'first' })
-    const hints = recallHints(first.requests)
-    assert.equal(hints.length, 1, 'one compact hint in the first model request')
-    assert(hints[0].text.includes(seed.cardId))
-    assert.match(hints[0].text, /Context Staging recall \(\d+ clues?, \d+ tokens; cards only, not opened\):/)
-    assert(!hints[0].text.includes('fixture-display-7c643ea1'))
-    assert(!hints[0].text.includes('record 0 temperature'))
-    const events1 = recallEvents(group, seed.sessionId)
-    assert.equal(events1.length, 1)
-    assert.equal(events1[0].data.source.recall.collapsed, true)
-    assert.equal(events1[0].data.source.recall.silent, false)
-    assert(events1[0].data.source.recall.count >= 1 && events1[0].data.source.recall.count <= 3)
-    assert(events1[0].data.source.recall.usedTokens <= 200)
-    assert(events1[0].data.source.recall.clues.some(clue => clue.id === seed.cardId))
-    const calls = sessionLog(group, seed.sessionId).filter(event => event.type === 'tool/call')
-    assert(!calls.some(event => event.data?.tool === 'context_staging_read' || event.data?.name === 'context_staging_read'), 'recall must not auto-open card evidence through tools')
-    const ack = await ask(group, seed.sessionId, '继续', { name: 'ack' })
-    assert.equal(recallEvents(group, seed.sessionId).length, 1, 'standalone short acknowledgement adds no recall')
-    assert.equal(recallHints(ack.requests).length, 1, 'only the prior turn hint remains in history')
-    const unrelated = await ask(group, seed.sessionId, '今天天气不错我们去公园散步喝咖啡', { name: 'unrelated' })
-    assert.equal(recallEvents(group, seed.sessionId).length, 1)
-    assert.equal(recallHints(unrelated.requests).length, 1)
-    record('core', { sessionId: seed.sessionId, cardId: seed.cardId, recallTokens: events1[0].data.source.recall.usedTokens, recallCount: events1[0].data.source.recall.count, ackRecalls: 0, unrelatedRecalls: 0 })
-    realTarget = { group, sessionId: seed.sessionId }
-  }
-
-  // 2. Default dual budget: at most 3 clues and at most 200 estimated tokens.
-  {
-    const group = await prepareGroup('budgets', () => ({ enabled: true, autoRecall: true }))
-    let sessionId
-    let cardId
-    for (let index = 0; index < 5; index++) {
-      const seeded = await seedCard(group, '温度传感器校准记录第' + index + '份，确认基线稳定且可重复。', '温度传感器校准', sessionId)
-      sessionId = seeded.sessionId
-      cardId = seeded.cardId
-    }
-    const result = await ask(group, sessionId, '温度传感器校准', { name: 'budget' })
-    const events = recallEvents(group, sessionId)
-    assert.equal(events.length, 1)
-    const recall = events[0].data.source.recall
-    assert(recall.count >= 1 && recall.count <= 3)
-    assert(recall.count === recall.clues.length)
-    assert(recall.usedTokens <= 200)
-    const hints = recallHints(result.requests)
-    assert.equal(hints.length, 1)
-    assert(hints[0].text.includes('Context Staging recall (' + recall.count + ' clue'))
-    assert(hints[0].text.includes(', ' + recall.usedTokens + ' tokens; cards only, not opened):'))
-    assert(hints[0].text.includes(cardId) || recall.clues.length >= 1)
-    record('budgets', { sessionId, cards: 5, recallCount: recall.count, recallTokens: recall.usedTokens, budgetClues: 3, budgetTokens: 200 })
-  }
-
-  // 3. Global/workspace switch combinations.
-  {
-    const group = await prepareGroup('workspace', group => ({ enabled: true, autoRecall: false, workspaceOverrides: { [group.cwd]: { autoRecall: true } } }))
-    const seed = await seedCard(group, '温度传感器校准记录确认基线稳定可靠。', '温度传感器校准')
-    const on = await ask(group, seed.sessionId, '温度传感器校准', { name: 'workspace-on' })
-    assert.equal(recallEvents(group, seed.sessionId).length, 1)
-    assert.equal(recallHints(on.requests).length, 1)
-    await writePatch(group, { enabled: true, autoRecall: true, workspaceOverrides: { [group.cwd]: { autoRecall: false } } })
-    const off = await ask(group, seed.sessionId, '温度传感器校准', { name: 'workspace-off' })
-    assert.equal(recallEvents(group, seed.sessionId).length, 1, 'workspace override disables recall despite global default')
-    assert.equal(recallHints(off.requests).length, 1, 'no new hint was injected')
-    await writePatch(group, { enabled: false, autoRecall: true })
-    const recallOnly = await ask(group, seed.sessionId, '温度传感器校准', { name: 'recall-only' })
-    assert.equal(recallEvents(group, seed.sessionId).length, 2, 'recall works with compression disabled')
-    assert.equal(recallHints(recallOnly.requests).length, 2)
-    record('workspace', { sessionId: seed.sessionId, globalOffWorkspaceOn: true, globalOnWorkspaceOff: true, compressionOffRecallOn: true })
-  }
-
-  // 4. Global off switch
-  {
-    const group = await prepareGroup('off', () => ({ enabled: true, autoRecall: false }))
-    const seed = await seedCard(group, '温度传感器校准记录确认基线稳定可靠。', '温度传感器校准')
-    const result = await ask(group, seed.sessionId, '温度传感器校准', { name: 'off' })
-    assert.equal(recallEvents(group, seed.sessionId).length, 0)
-    assert.equal(recallHints(result.requests).length, 0)
-    record('off', { sessionId: seed.sessionId, recalls: 0 })
-  }
-
-  // 5. Silent mode keeps model clues and marks the folded hint silent.
-  {
-    const group = await prepareGroup('silent', () => ({ enabled: true, autoRecall: true, recallSilent: true }))
-    const seed = await seedCard(group, '温度传感器校准记录确认基线稳定可靠。', '温度传感器校准')
-    const result = await ask(group, seed.sessionId, '温度传感器校准', { name: 'silent' })
-    const events = recallEvents(group, seed.sessionId)
-    assert.equal(events.length, 1)
-    assert.equal(events[0].data.source.recall.silent, true)
-    assert.equal(events[0].data.source.recall.collapsed, true)
-    assert.equal(recallHints(result.requests).length, 1)
-    record('silent', { sessionId: seed.sessionId, silent: events[0].data.source.recall.silent, collapsed: events[0].data.source.recall.collapsed })
-  }
-
-  // 6. Shared 300ms budget, partial result on timeout, late response ignored, all-timeout skip, cooldown.
-  {
-    const group = await prepareGroup('timeout', group => ({
-      enabled: true, autoRecall: true, recallTimeoutMs: 300, recallCooldownMs: 5000, recallFailureThreshold: 2,
-      embeddingBaseUrl: llmBase, embeddingModel: embedModel,
-    }))
-    const seed = await seedCard(group, '温度传感器校准记录确认基线稳定可靠。', '温度传感器校准')
-    const partial = await ask(group, seed.sessionId, '温度传感器校准', { name: 'partial', embedBehavior: 'slow', embedDelayMs: 900 })
-    const embed = partial.run.embeds[0]
-    assert(embed, 'embedding query was launched')
-    assert.equal(embed.body.model, embedModel)
-    assert(embed.body.input[0].includes('温度传感器校准'))
-    const waitMs = partial.run.chat[0].time - embed.time
-    assert(waitMs >= 240 && waitMs < 850, 'partial timeout used shared 300ms budget: ' + waitMs)
-    const partialEvents = recallEvents(group, seed.sessionId)
-    assert.equal(partialEvents.length, 1)
-    assert.equal(recallHints(partial.requests).length, 1, 'keyword clue is injected when semantic times out')
-    assert(recallHints(partial.requests)[0].text.includes(seed.cardId))
-    await sleep(750)
-    assert(embed.respondedAt > partial.run.chat[0].time, 'late embedding response arrived after the model request')
-    assert.equal(recallEvents(group, seed.sessionId).length, 1, 'late response injected no second hint')
-
-    const none = await ask(group, seed.sessionId, '今天天气不错我们去公园散步', { name: 'none', embedBehavior: 'slow', embedDelayMs: 900 })
-    const embed2 = none.run.embeds[0]
-    assert(embed2, 'second embedding query attempted')
-    const noneWait = none.run.chat[0].time - embed2.time
-    assert(noneWait >= 240 && noneWait < 850, 'all-timeout skip used shared 300ms budget: ' + noneWait)
-    assert.equal(recallEvents(group, seed.sessionId).length, 1, 'no hint when all providers yield no completed clue')
-    assert.equal(recallHints(none.requests).length, 1, 'only prior turn hint remains')
-    await sleep(750)
-
-    const cooling = await ask(group, seed.sessionId, '温度传感器校准', { name: 'cooldown', embedBehavior: 'slow', embedDelayMs: 900 })
-    assert.equal(cooling.run.embeds.length, 0, 'semantic provider is skipped during cooldown')
-    assert.equal(recallEvents(group, seed.sessionId).length, 2, 'keyword recall still supplies a clue during cooldown')
-    assert(recallHints(cooling.requests).at(-1).text.includes(seed.cardId))
-    record('timeout', { sessionId: seed.sessionId, partialBudgetWaitMs: waitMs, noneBudgetWaitMs: noneWait, lateResponseAt: embed.respondedAt - embed.time, cooldownEmbedCalls: cooling.run.embeds.length })
-    // Use the timeout group for the real local probes: it already has a stored
-    // scripted 4-dimensional card space to verify automatic recall never resets it.
-    realTarget = { group, sessionId: seed.sessionId }
-  }
-
-  if (real) {
-    const listing = await fetch('http://127.0.0.1:54841/v1/models', { redirect: 'error', signal: AbortSignal.timeout(5000) })
-    assert(listing.ok, 'local GMD model listing returned ' + listing.status)
-    const models = await listing.json()
-    assert(models.data.some(item => item.id === model && item.owned_by === 'ghostmodeldeck'), 'local GMD summarymodel route is unavailable')
-    const { group, sessionId } = realTarget
-    const before = recallEvents(group, sessionId).length
-    const result = await ask(group, sessionId, '温度传感器校准的结果是什么？请只回复 DONE，不要调用工具。', { name: 'real', proxyChat: true })
-    const events = recallEvents(group, sessionId)
-    assert.equal(events.length, before + 1, 'real local model request carried a new recall hint')
-    assert.equal(result.run.chat[0].status, 200, 'local GMD chat completion returned HTTP 200')
-    assert(result.run.chat[0].usage, 'local GMD returned usage')
-    assert(recallHints(result.requests).at(-1).text.includes('cs-'))
-    record('real-local-gmd', { sessionId, model, httpStatus: result.run.chat[0].status, usage: result.run.chat[0].usage, recallCount: events.at(-1).data.source.recall.count, recallTokens: events.at(-1).data.source.recall.usedTokens })
-    await writePatch(group, { enabled: true, autoRecall: true, recallTimeoutMs: 1500, embeddingBaseUrl: 'http://127.0.0.1:54841/v1', embeddingModel: embedModel })
-    const embedded = await ask(group, sessionId, '温度传感器校准', { name: 'real-embedding' })
-    const afterEmbed = recallEvents(group, sessionId)
-    assert.equal(afterEmbed.length, events.length + 1, 'local embedding recall still injects the keyword clue')
-    assert(recallHints(embedded.requests).at(-1).text.includes('cs-'))
-    const storageDbPath = join(group.home, 'storages', 'context-staging', 'snapshots.sqlite')
-    const localProvider = 'semantic:' + embedModel + ':http://127.0.0.1:54841/v1/embeddings'
-    const healthDb = new DatabaseSync(storageDbPath)
-    const health = healthDb.prepare('SELECT provider, failures, cooldown_until FROM recall_health WHERE session_id = ? AND provider = ?').all(sessionId, localProvider)
-    const spaceDims = healthDb.prepare("SELECT value FROM vector_meta WHERE key = 'dims'").get()?.value
-    const mappedDims = healthDb.prepare('SELECT dims FROM card_embedding_map WHERE session_id = ?').all(sessionId).map(row => Number(row.dims))
-    healthDb.close()
-    assert.equal(health.length, 1, 'local embedding provider health was recorded')
-    assert.equal(Number(health[0].failures), 1, 'valid local 768-dimensional vector mismatched the scripted 4-dimensional automatic recall space and was recorded as a source fault')
-    assert.equal(Number(health[0].cooldown_until), 0)
-    assert.equal(String(spaceDims), '4', 'automatic recall did not reset the existing vector space')
-    assert.deepEqual(mappedDims, [4], 'automatic recall did not schedule a rebuild of existing cards')
-    record('real-local-embedding', { sessionId, model: embedModel, provider: health[0].provider, failures: Number(health[0].failures), cooldownUntil: Number(health[0].cooldown_until), automaticSpaceDims: String(spaceDims), rebuilt: false })
-  }
-
-  console.log(JSON.stringify({ mode: 'scripted isolated loopback', artifacts: root, scenarios: evidence.length, evidence }))
-}
+const conclusion = "温度传感器校准记录确认基线稳定可靠。"
+const query = "再次帮我排查温度传感器校准的问题"
+const toolDefinitions = request => (request.tools ?? []).filter(tool => tool.function?.name?.startsWith('context_staging_'))
 
 try {
-  await main()
+  const group = await prepareGroup('comparison', () => ({ enabled: true, autoRecall: true, embeddingBaseUrl: llmBase, embeddingModel: embedModel, ...(sqliteVecPath ? { sqliteVecPath } : {}) }))
+  const seed = await seedCard(group, conclusion, '温度传感器校准')
+  if (sqliteVecPath) assert(seed.run.embeds.length > 0, 'the indexed fixture must call the embedding service while staging')
+  const before = recallEvents(group, seed.sessionId).length
+  const result = await ask(group, seed.sessionId, query)
+  const request = result.requests[0]
+  const hints = recallHints([request])
+  const queryIndex = (request.messages ?? []).findLastIndex(message => message.role === 'user' && messageText(message) === query)
+  assert(queryIndex >= 0, 'matching user query reaches the model')
+  const appended = request.messages.slice(queryIndex)
+  const text = JSON.stringify(appended)
+  const definitions = toolDefinitions(request)
+  await writeFile(join(root, 'query-requests.json'), JSON.stringify(result.requests, null, 2))
+  await writeFile(join(root, 'query-embeddings.json'), JSON.stringify(result.run.embeds, null, 2))
+  assert.deepEqual(definitions, toolDefinitions(seed.run.chat[0].body), 'tool definitions stay stable after staging')
+  assert(definitions.some(tool => tool.function.name === 'context_staging_read'), 'read tool is available')
+  console.log(JSON.stringify({ phase: 'query', artifacts: root, sessionId: seed.sessionId, cardId: seed.cardId, seedEmbeddingCalls: seed.run.embeds.length, hints: hints.map(h => h.text), embeddingCalls: result.run.embeds.length, eventDelta: recallEvents(group, seed.sessionId).length - before, tools: definitions.map(tool => tool.function.name) }))
+  if (process.env.RECALL_EXPECT_LEGACY) {
+    assert.equal(hints.length, 1, 'baseline must demonstrate the matching automatic clue')
+    assert(hints[0].text.includes(seed.cardId))
+    assert(result.run.embeds.length > 0, 'baseline must demonstrate automatic embedding')
+  } else {
+    assert.equal(hints.length, 0, 'matching query must not inject a recall clue')
+    assert.equal(recallEvents(group, seed.sessionId).length, before, 'matching query must not append recall events')
+    assert.equal(result.run.embeds.length, 0, 'matching query must not call embeddings')
+    assert(!text.includes(conclusion), 'matching query must not inject historical conclusion')
+    assert(!text.includes('record 0 temperature'), 'matching query must not inject historical body')
+  }
+  const read = await ask(group, seed.sessionId, 'Read the saved evidence.', { cardId: seed.cardId })
+  await writeFile(join(root, 'read-requests.json'), JSON.stringify(read.requests, null, 2))
+  assert.deepEqual(toolDefinitions(read.requests[0]), definitions, 'tool definitions stay stable across requests')
+  const last = read.requests.at(-1)
+  const toolMessages = (last.messages ?? []).filter(message => message.role === 'tool')
+  assert(toolMessages.some(message => messageText(message).includes('record 0 temperature stable checksum 0')), 'explicit read returns the original evidence')
+  console.log(JSON.stringify({ phase: 'explicit-read', artifacts: root, sessionId: seed.sessionId, cardId: seed.cardId, stableDefinitions: definitions.length, recovered: true }))
+  if (process.env.RECALL_UPGRADE_FROM) {
+    const old = await prepareGroup('upgrade', () => ({ enabled: true, autoRecall: true, embeddingBaseUrl: llmBase, embeddingModel: embedModel, ...(sqliteVecPath ? { sqliteVecPath } : {}) }), resolve(process.env.RECALL_UPGRADE_FROM))
+    const seeded = await seedCard(old, conclusion, '温度传感器校准')
+    const legacy = await ask(old, seeded.sessionId, query)
+    const oldEvents = recallEvents(old, seeded.sessionId)
+    assert.equal(oldEvents.length, 1, 'legacy run persisted a recall event')
+    assert.equal(recallHints(legacy.requests).length, 1)
+    const install = await runProcess(node, [cli, 'plugin', '--profile', 'headless', 'add', 'link:' + bundle, '--offline', '--ignore-scripts'], { cwd: old.cwd, env: old.env, timeout: 30000 })
+    assert.equal(install.code, 0, install.stderr || install.stdout)
+    const reopened = await ask(old, seeded.sessionId, query)
+    const newEvents = recallEvents(old, seeded.sessionId)
+    assert.deepEqual(newEvents, oldEvents, 'old persisted recall is retained and no event is added')
+    assert.equal(recallHints(reopened.requests).length, 1, 'only the persisted old clue remains')
+    assert.equal(reopened.run.embeds.length, 0, 'reopened candidate does not embed')
+    await writeFile(join(root, 'upgrade-requests.json'), JSON.stringify(reopened.requests, null, 2))
+    console.log(JSON.stringify({ phase: 'upgrade', artifacts: root, sessionId: seeded.sessionId, oldEvents: oldEvents.length, newEvents: newEvents.length, embeddingCalls: reopened.run.embeds.length }))
+  }
 } finally {
-  for (const entry of [...(serverState.run?.embedTimers ?? [])]) clearTimeout(entry)
+  for (const timer of serverState.run?.embedTimers ?? []) clearTimeout(timer)
   server.closeAllConnections()
   await new Promise(resolve => server.close(resolve))
 }
