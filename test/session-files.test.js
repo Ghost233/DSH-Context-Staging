@@ -68,7 +68,9 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
       id,
       receipts,
       seq: previous?.seq ?? 0,
-      surface: previous ? structuredClone(previous.surface) : { contentGeneration: 0, nodes: [] },
+      surface: previous ? structuredClone(previous.surface) : { contentGeneration: 0, replaceGeneration: 0, nodes: [] },
+      messages: previous ? structuredClone(previous.messages) : [],
+      deriveMessages() { return this.messages },
       async readEvents(start, end) {
         ranges.push([start, end])
         assert.equal(end, start + 1, 'History reads must address only the original result event')
@@ -84,7 +86,14 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
       },
       replacements: [],
       deriveEventMessage: event => event.data.message,
-      append(batch) {
+      append(batch, data, intent) {
+        if (batch === 'user/message') {
+          assert.equal(intent.surfaceOp, 'append')
+          this.messages.push(data)
+          const event = { type: batch, data, ...intent, seq: this.seq++ }
+          listeners.get('session/event')(this, event)
+          return event
+        }
         const published = batch.map(([type, data, options], index) => ({ type, data, ...options, seq: this.seq + index }))
         for (const { type, data, surfaceOp, sourceEventSeqs, seq } of published) {
           if (type !== 'tool/result') continue
@@ -98,6 +107,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
         }
         this.seq += batch.length
         this.surface.contentGeneration++
+        this.surface.replaceGeneration++
         return published
       },
     }
@@ -116,6 +126,26 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
     const { signal } = controller
     return {
       session, tools, warnings, stop: () => controller.abort(),
+      async enter(messages = [], kind = 'enter') {
+        const next = async () => ({ kind, messages })
+        return (listeners.get('agent/pre-step') ?? ((_payload, proceed) => proceed()))({ agent, signal }, next)
+      },
+      admit(messages) {
+        session.messages.push(...messages)
+        for (const data of messages) listeners.get('session/event')(session, { seq: session.seq++, type: 'user/message', data, surfaceOp: 'append' })
+      },
+      compact(messages) {
+        const emit = type => listeners.get('session/event')(session, { seq: session.seq++, type, data: { compactionId: 'fixture-compaction' } })
+        emit('compaction/start')
+        session.messages = messages
+        session.surface.contentGeneration++
+        session.surface.replaceGeneration++
+        emit('compaction/end')
+      },
+      async onRequestError(code, next) {
+        const handler = listeners.get('agent/request-error') ?? ((_payload, proceed) => proceed())
+        return handler({ agent, signal, failure: { code } }, next)
+      },
       async publish() {
         for (const event of mountedEvents) {
           session.seq = event.seq + 1
@@ -139,6 +169,86 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
   }
   return { mount, ranges, root }
 }
+
+test('restores a missing fixed history entry after compactions and reopen', async t => {
+  const { mount, ranges } = await fixture(t, { projected: true })
+  const first = mount()
+  assert.deepEqual((await first.enter()).messages, [])
+  assert(await first.publish())
+  const before = ranges.length
+  const marker = 'Session history is available. Use context_staging_browse with no arguments to open the directory.'
+  const user = { id: 'user-verbatim', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: marker }] }
+  first.admit([user])
+  assert.deepEqual((await first.enter([], 'reject')).messages, [])
+  const hint = (await first.enter()).messages[0]
+  assert.deepEqual(hint?.content, [{ type: 'text', text: marker }])
+  assert.notEqual(hint.source.kind, 'user')
+  assert.equal((await first.enter([hint])).messages.length, 1, 'do not duplicate a hint from the current decision')
+  first.admit([hint])
+  assert.deepEqual((await first.enter()).messages, [])
+  first.compact([hint])
+  assert.deepEqual((await first.enter()).messages, [], 'native compaction can retain the fixed entry')
+  first.compact([user])
+  const afterCompact = (await first.enter()).messages
+  assert.equal(afterCompact.length, 1)
+  first.admit(afterCompact)
+  first.compact([])
+  first.stop()
+  assert.deepEqual((await first.enter()).messages, [])
+  const reopened = mount(first.session, { enabled: false, autoStage: false })
+  const afterReopen = (await reopened.enter()).messages
+  assert.equal(afterReopen.length, 1)
+  reopened.admit(afterReopen)
+  assert.deepEqual((await mount(reopened.session).enter()).messages, [])
+  assert.equal(ranges.length, before, 'fixed entry discovery must not read host history')
+})
+
+test('does not advertise a pending submission or another session’s evidence', async t => {
+  const { mount } = await fixture(t, { projected: true, flushed: false })
+  const first = mount()
+  assert(await first.publish())
+  const reopened = mount(first.session, { enabled: false })
+  assert.deepEqual((await reopened.enter()).messages, [])
+  reopened.session.flush = async () => true
+  assert.equal((await reopened.enter()).messages.length, 1, 'a temporarily unavailable receipt must be rechecked')
+  const foreign = mount(undefined, {}, { id: 'foreign-session' })
+  assert.deepEqual((await foreign.enter()).messages, [])
+})
+
+test('one corrupt observation does not hide valid history in the same session', async t => {
+  const { mount, root, ranges } = await fixture(t, { projected: true })
+  const first = mount()
+  assert(await first.publish())
+  const before = ranges.length
+  const routes = join(root, 'cards', `${createHash('sha256').update(first.session.id).digest('hex')}-observations`)
+  await writeFile(join(routes, '0.json'), '{')
+  const reopened = mount(first.session)
+  assert.equal((await reopened.enter()).messages.length, 1)
+  await rm(join(routes, '3.json'))
+  assert.deepEqual((await mount(first.session).enter()).messages, [])
+  assert.equal(ranges.length, before)
+})
+
+test('a native overflow retry restores the entry only after a committed replacement', async t => {
+  const { mount } = await fixture(t, { projected: true })
+  const first = mount()
+  assert(await first.publish())
+  const { messages } = await first.enter()
+  first.admit(messages)
+  const retry = { kind: 'retry' }
+  const overflow = 'CONTEXT_WINDOW_EXCEEDED'
+  assert.equal(await first.onRequestError(overflow, async () => { first.compact(messages); return retry }), retry)
+  assert.deepEqual(first.session.messages, messages)
+  assert.equal(await first.onRequestError(overflow, async () => { first.compact([]) }), undefined)
+  assert.deepEqual(first.session.messages, [])
+  assert.equal(await first.onRequestError(overflow, async () => retry), retry)
+  assert.deepEqual(first.session.messages, [])
+  assert.equal(await first.onRequestError('UNKNOWN', async () => retry), retry)
+  assert.deepEqual(first.session.messages, [])
+  assert.equal(await first.onRequestError(overflow, async () => { first.compact([]); return retry }), retry)
+  assert.deepEqual(first.session.messages.map(message => message.content), messages.map(message => message.content))
+  assert.deepEqual((await first.enter()).messages, [])
+})
 
 test('file browse exposes root branches without scanning history', async t => {
   const { mount, ranges } = await fixture(t)
@@ -636,7 +746,7 @@ test('explicit retry can finish preparation after a card was saved but an observ
 })
 
 test('a durable replacement remains discoverable when final route confirmation cannot be written', async t => {
-  const { mount } = await fixture(t)
+  const { mount, ranges } = await fixture(t)
   const first = mount()
   const rename = fs.renameSync
   fs.renameSync = (from, to) => {
@@ -649,6 +759,10 @@ test('a durable replacement remains discoverable when final route confirmation c
     syncBuiltinESMExports()
   }
   const reopened = mount(first.session, { enabled: false })
+  const before = ranges.length
+  assert.equal((await reopened.enter()).messages.length, 1)
+  const [receiptSeq] = first.session.receipts.keys()
+  assert.deepEqual(ranges.slice(before), [[receiptSeq, receiptSeq + 1]])
   assert.deepEqual(await reopened.read({ observation: 3 }), displayed)
   assert.deepEqual(await reopened.read({ source: 'fixture #1' }), displayed)
 })

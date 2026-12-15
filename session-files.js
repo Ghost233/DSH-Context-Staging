@@ -10,6 +10,9 @@ const isPart = value => Number.isSafeInteger(value) && value > 0
 const isAccessDenied = error => error?.code === 'EACCES' || error?.code === 'EPERM'
 const idPattern = /^cs-file-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const activeSubmissions = new Set()
+const historyEntryText = 'Session history is available. Use context_staging_browse with no arguments to open the directory.'
+const isHistoryEntry = message => message?.role === 'user' && message.source?.kind === 'context-staging' &&
+  message.source.entry === 'history' && message.content?.some(block => block.type === 'text' && block.text === historyEntryText)
 
 export function applyFiles(ctx, config, helpers) {
   const { resolveSettings, answerSettings, observeAnswer, matchesSurface, replaceAt, shortenedOutput, extractDisplay, messageDigest } = helpers
@@ -162,14 +165,17 @@ export function applyFiles(ctx, config, helpers) {
         (route.receiptOffset !== undefined && !isObservation(route.receiptOffset)))) throw new Error('Invalid observation')
     return route
   }
-  function captureDirectory(session) {
+  function observationSeqs(session) {
     let names
     try { names = readdirSync(checkedDir(routesPath(session))) } catch (error) {
       if (error.code !== 'ENOENT') throw error
-      names = []
+      return []
     }
-    const observations = names.filter(name => /^(?:0|[1-9]\d*)\.json$/.test(name))
-      .map(name => Number.parseInt(name, 10)).filter(isObservation).sort((a, b) => b - a)
+    return names.filter(name => /^(?:0|[1-9]\d*)\.json$/.test(name))
+      .map(name => Number.parseInt(name, 10)).filter(isObservation)
+  }
+  function captureDirectory(session) {
+    const observations = observationSeqs(session).sort((a, b) => b - a)
     const records = []
     let missingRecords = 0
     for (const seq of observations) {
@@ -199,6 +205,41 @@ export function applyFiles(ctx, config, helpers) {
     } catch (error) {
       return error.code === 'ENOENT' ? 'missing' : 'unavailable'
     }
+  }
+  async function hasHistory(session) {
+    const unresolved = []
+    let unavailable = false
+    for (const seq of observationSeqs(session)) {
+      try {
+        const route = readRoute(session, seq)
+        if (!route) continue
+        if (directoryFileState(cardPath(session, route.id)) !== 'present') {
+          unavailable = true
+          continue
+        }
+        if (route.confirmed === true) return true
+        unresolved.push(route)
+      } catch (error) {
+        if (isAccessDenied(error)) throw error
+        if (error.code && error.code !== 'ELOOP') unavailable = true
+      }
+    }
+    // An interrupted registration may have a durable host receipt. Only
+    // check the receipt named by the saved submission, never the session log range.
+    for (const route of unresolved) {
+      try {
+        const latest = route.receiptOffset === undefined ? undefined : submission(session, route.id)
+        const status = await outcome(session, route, latest)
+        if (status === 'committed') return true
+        if (status === 'unknown') unavailable = true
+      } catch (error) {
+        if (isAccessDenied(error)) throw error
+        unavailable = true
+      }
+    }
+    // Cache only absence. A later admitted step can see storage or receipts
+    // that were temporarily unavailable during this check.
+    return unavailable ? undefined : false
   }
   function directoryLeaf(session, record) {
     const { id, part, observation, source, version, sourceKind, displayBlocks, confirmed, copy } = record
@@ -372,6 +413,8 @@ export function applyFiles(ctx, config, helpers) {
     })
     if (verified.length !== outputs.length) ctx.logger?.warn('Context staging could not verify replacement; evidence retained')
     if (!verified.length || !await ctx.sessions.flush(session)) return 'unknown'
+    const state = states.get(session)
+    if (state) state.noHistory = false
     // Recover the exact host receipt if registration is interrupted.
     for (const route of verified) {
       try { save(routePath(session, route.observation), { ...route, confirmed: true }) } catch (error) {
@@ -380,15 +423,76 @@ export function applyFiles(ctx, config, helpers) {
     }
     return verified.length === routes.length ? 'committed' : 'unknown'
   }
-  ctx.effect(() => () => { active = false })
-  ctx.on('session/disposed', session => states.delete(session))
-  ctx.on('session/event', (session, event) => {
-    if (!active) return
+  function stateFor(session) {
     let state = states.get(session)
     if (!state) { state = {}; states.set(session, state) }
-    if (event.type === 'user/message' && event.surfaceOp === 'append' || event.type === 'agent/inbox/spliced' && event.data.inserted?.length) state.userSeq = event.seq
+    return state
+  }
+  function hasProjectedEntry(session, state) {
+    const generation = session.surface.contentGeneration
+    if (state.entryGeneration !== generation) {
+      state.entryPresent = session.deriveMessages().some(isHistoryEntry)
+      state.entryGeneration = generation
+    }
+    return state.entryPresent
+  }
+  async function historyEntry(session, signal, messages = []) {
+    if (!active || signal?.aborted || messages.some(isHistoryEntry)) return
+    const state = stateFor(session)
+    if (state.compacting || state.noHistory) return
+    try {
+      if (hasProjectedEntry(session, state)) return
+      const generation = session.surface.contentGeneration
+      const available = await hasHistory(session)
+      if (!active || signal?.aborted || states.get(session) !== state || state.compacting ||
+          session.surface.contentGeneration !== generation || hasProjectedEntry(session, state)) return
+      state.noHistory = available === false
+      if (available) return { id: `cs-history-${randomUUID()}`, role: 'user', source: { kind: 'context-staging', entry: 'history' },
+        content: [{ type: 'text', text: historyEntryText }] }
+    } catch (error) { ctx.logger?.warn('Context staging history availability check failed', error) }
+  }
+  ctx.effect(() => () => { active = false })
+  ctx.on('session/disposed', session => states.delete(session))
+  ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
+    const decision = await next()
+    if (decision.kind !== 'enter') return decision
+    const entry = await historyEntry(agent.session, signal, decision.messages)
+    return entry ? { ...decision, messages: [...decision.messages, entry] } : decision
+  })
+  // An overflow retry rebuilds the request inside the same admitted step.
+  // Observe the native recovery decision even when its listener owns the retry.
+  ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
+    if (failure.code !== 'CONTEXT_WINDOW_EXCEEDED') return next()
+    const { session } = agent
+    const generation = session.surface.replaceGeneration
+    const decision = await next()
+    if (decision?.kind === 'retry' && session.surface.replaceGeneration > generation) {
+      const entry = await historyEntry(session, signal)
+      if (entry && active && !signal?.aborted) {
+        try { session.append('user/message', entry, { surfaceOp: 'append' }) } catch (error) {
+          ctx.logger?.warn('Context staging could not restore the history entry before retry', error)
+        }
+      }
+    }
+    return decision
+  }, { prepend: true })
+  ctx.on('session/event', (session, event) => {
+    if (!active) return
+    const state = stateFor(session)
+    if (event.type === 'user/message' && event.surfaceOp === 'append') {
+      if (isHistoryEntry(event.data)) {
+        state.entryGeneration = session.surface.contentGeneration
+        state.entryPresent = true
+        return
+      }
+      state.userSeq = event.seq
+    }
+    if (event.type === 'agent/inbox/spliced' && event.data.inserted?.length) state.userSeq = event.seq
     if (event.type === 'compaction/start') state.compacting = true
-    if (event.type === 'compaction/end' || event.type === 'session/end-seed') state.compacting = false
+    if (event.type === 'compaction/end' || event.type === 'session/end-seed') {
+      state.compacting = false
+      state.noHistory = false
+    }
     const settings = settingsFor(session)
     if (event.type === 'turn/start') state.turn = settings.enabled && settings.autoStage ? { id: event.data.turn } : undefined
     if (settings.enabled && settings.autoStage) observeAnswer(state.turn, event, config, approved, ctx)
