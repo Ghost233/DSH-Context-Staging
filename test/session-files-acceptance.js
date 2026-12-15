@@ -78,7 +78,8 @@ server.listen(0, '127.0.0.1')
 await once(server, 'listening')
 
 async function command(label, args, { fault, expectedSignal, expectedOutcome } = {}) {
-  const timed = process.platform === 'darwin' && (process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement'))
+  const timed = process.platform === 'darwin' && ['--shared-read-window', '--navigation-retirement', '--readback-retirement', '--nested-evidence-merge']
+    .some(flag => process.argv.includes(flag))
   const child = spawn(timed ? '/usr/bin/time' : node, timed ? ['-l', node, cli, ...args] : [cli, ...args], { cwd, env: { ...env, ...(fault ? { STAGING_TEST_CRASH: fault } : {}) }, stdio: ['ignore', 'pipe', 'pipe'], timeout: 45000 })
   activeChild = child
   let stdout = '', stderr = ''
@@ -298,6 +299,159 @@ async function checkPausedConclusion() {
   }], origin.id)
   assert.deepEqual(await readFile(legacy), legacyStat)
   console.log(JSON.stringify({ scenario: 'paused-conclusion', sessionId: origin.id, citation, answerOccurrences: 1 }))
+}
+
+async function checkNestedEvidenceMerge() {
+  const dir = join(home, 'nested-evidence-merge')
+  const config = { finalAnswerBatch: true }
+  const browse = args => ({ name: 'context_staging_browse', args })
+  const readback = ({ id, part, selection }, retain = false) => ({ name: 'context_staging_read', args: { id, part, selection, retain } })
+  const output = (requests, step, callId) => JSON.parse(toolOutput(requests[step], callId))
+  const cardFiles = async () => (await readdir(dir)).filter(name => name.includes('-cs-file-') && name.endsWith('.json')).sort()
+  const revisedMarker = '新版展示-94b2-🌿'
+  const old = await session('merge-original', dir, [[read, read], conclusion], undefined, config)
+  await writeFile(input, material.replace(marker, revisedMarker))
+  const revised = await session('merge-revised', dir, [read, conclusion], old.id, config)
+  const displays = [toolOutput(old.requests[1], 'merge-original-0'), toolOutput(old.requests[1], 'merge-original-0-1'),
+    toolOutput(revised.requests[1], 'merge-revised-0')]
+  const cards = await Promise.all((await cardFiles()).map(async name => JSON.parse(await readFile(join(dir, name), 'utf8'))))
+  const original = cards.find(card => card.results.length === 2)
+  const current = cards.find(card => card.results.length === 1)
+  const observation = (card, index, text, anchor, extra = 0) => {
+    const result = card.results[index]
+    const lines = text.split(/\r\n|\r|\n/)
+    const line = lines.findIndex(value => value.includes(anchor)) + 1
+    assert(line > 0)
+    const selection = { block: 1, startLine: line, endLine: line + extra }
+    return { citation: { id: card.id, part: result.part, observation: result.seq, version: result.digest, selection },
+      text: lines.slice(line - 1, line + extra).join('\n') + '\n' }
+  }
+  const first = observation(original, 0, displays[0], marker)
+  const second = observation(original, 1, displays[1], marker)
+  const changed = observation(current, 0, displays[2], revisedMarker)
+  const independent = observation(original, 0, displays[0], marker, 1)
+  assert.equal(first.citation.version, second.citation.version)
+  assert.notEqual(first.citation.observation, second.citation.observation)
+  assert.notEqual(first.citation.version, changed.citation.version)
+  const tasks = [
+    { label: 'merge-task-old', prompt: 'Keep OLD-CONSTRAINT-31 and verify both original observations.', pending: 'Original time remains open.', selected: [first, second] },
+    { label: 'merge-task-new', prompt: 'Keep NEW-CONSTRAINT-64 and verify the revised observation.', pending: 'New date remains open.', selected: [changed] },
+    { label: 'merge-task-independent', prompt: 'Keep INDEPENDENT-CONSTRAINT-91 and corroborate the original.', pending: 'Independent corroboration remains open.', selected: [independent] },
+  ]
+  let retained
+  for (const task of tasks) {
+    await session(task.label, dir, [task.selected.map(({ citation }, index) => readback(citation, task === tasks[0] && index === 0)),
+      requests => {
+        for (const [index, { text }] of task.selected.entries()) {
+          const callId = `${task.label}-0${index ? `-${index}` : ''}`
+          const raw = toolOutput(requests[1], callId)
+          assert.equal(JSON.parse(raw).pieces[0].text, text)
+          if (task === tasks[0] && index === 0) retained = raw
+        }
+        return { name: 'context_staging_phase', args: { action: 'record', citations: task.selected.map(({ citation }) => citation), openItems: [task.pending] } }
+      }, requests => {
+        assert.equal(output(requests, 2, `${task.label}-1`).status, 'registered')
+        return `Completed investigation ${task.label}.`
+      },
+    ], old.id, { ...config, userPrompt: task.prompt })
+  }
+
+  const inventory = await cardFiles()
+  const routeDir = join(dir, `${sha256(old.id)}-observations`)
+  const untouched = [...inventory.map(name => join(dir, name)),
+    ...(await readdir(routeDir)).filter(name => /^conclusion-/.test(name)).map(name => join(routeDir, name))]
+  const fingerprints = await Promise.all(untouched.map(async path => sha256(await readFile(path))))
+  const parentOf = (snapshot, parent, limit) => browse({ snapshot, parent, limit })
+  const merge = (childIds, conclusion) => ({ name: 'context_staging_merge', args: { action: 'submit', childIds, conclusion } })
+  let priorNext, originalCards, inner, outer
+  await session('merge-publish', dir, [browse({}), requests => {
+    return parentOf(output(requests, 1, 'merge-publish-0').snapshot, 'conclusions', 2)
+  }, requests => {
+    const page = output(requests, 2, 'merge-publish-1')
+    priorNext = page.next
+    originalCards = page.entries
+    return browse(priorNext)
+  }, requests => {
+    originalCards = [...originalCards, ...output(requests, 3, 'merge-publish-2').entries].reverse()
+    assert.equal(originalCards.length, 3)
+    assert.equal(new Set(originalCards.map(card => card.requirement)).size, 3)
+    return merge(originalCards.slice(0, 2).map(card => card.id), 'Review the original and revised observations.')
+  }, requests => {
+    inner = output(requests, 4, 'merge-publish-3')
+    assert(inner.id, JSON.stringify(inner))
+    assert.equal(inner.childCount, 2)
+    assert.equal(inner.children, undefined)
+    return merge([inner.id, originalCards[2].id], 'Include the independent corroboration.')
+  }, requests => {
+    outer = output(requests, 5, 'merge-publish-4')
+    assert(outer.id, JSON.stringify(outer))
+    assert.equal(outer.childCount, 2)
+    assert.equal(outer.children, undefined)
+    return 'Two parent cards published.'
+  }], old.id, config)
+
+  let independentLink
+  const replay = await session('merge-reopen', dir, [browse({}), requests => {
+    assert.equal(toolOutput(requests[0], 'merge-task-old-0'), retained)
+    const messages = JSON.stringify(requests[0].messages)
+    for (const task of tasks) {
+      assert(messages.includes(task.prompt))
+      assert.equal(requests[0].messages.filter(message => message.content === `Completed investigation ${task.label}.`).length, 1)
+    }
+    const { snapshot, entries } = output(requests, 1, 'merge-reopen-0')
+    assert(entries.some(entry => entry.path === 'merges'))
+    return parentOf(snapshot, 'merges')
+  }, requests => {
+    const { snapshot, entries } = output(requests, 2, 'merge-reopen-1')
+    const group = entries.find(entry => entry.id === outer.id)
+    assert(group)
+    return parentOf(snapshot, group.path, 1)
+  }, requests => {
+    const { entries, next } = output(requests, 3, 'merge-reopen-2')
+    assert.equal(entries.length, 1)
+    assert.equal(entries[0].path, `merges/${inner.id}`)
+    assert(next)
+    return browse(next)
+  }, requests => {
+    const { snapshot, entries } = output(requests, 4, 'merge-reopen-3')
+    assert.equal(entries.length, 1)
+    independentLink = entries[0]
+    return parentOf(snapshot, `merges/${inner.id}`)
+  }, requests => {
+    const { snapshot, entries } = output(requests, 5, 'merge-reopen-4')
+    const links = [...entries, independentLink]
+    assert.deepEqual(links.map(link => link.id), originalCards.map(card => card.id))
+    for (const [index, link] of links.entries()) {
+      assert.equal(link.requirement, originalCards[index].requirement)
+      assert.equal(link.citationCount, tasks[index].selected.length)
+      assert.equal(link.openItemCount, 1)
+      assert.equal(link.trace, undefined)
+      assert.equal(link.citations, undefined)
+    }
+    return links.map(link => parentOf(snapshot, link.path))
+  }, requests => {
+    const details = tasks.map((_, index) => output(requests, 6, `merge-reopen-5${index ? `-${index}` : ''}`).entries[0])
+    assert.deepEqual(details, originalCards)
+    for (const [index, card] of details.entries()) {
+      assert.deepEqual(card.openItems, [tasks[index].pending])
+      assert.deepEqual(card.citations, tasks[index].selected.map(({ citation }) => citation))
+    }
+    return [readback(details[0].citations[1]), readback(details[1].citations[0]), readback(details[2].citations[0])]
+  }, requests => {
+    assert.equal(output(requests, 7, 'merge-reopen-6').pieces[0].text, second.text)
+    assert.equal(output(requests, 7, 'merge-reopen-6-1').pieces[0].text, changed.text)
+    assert.equal(output(requests, 7, 'merge-reopen-6-2').pieces[0].text, independent.text)
+    return browse(priorNext)
+  }, requests => {
+    assert.deepEqual(output(requests, 8, 'merge-reopen-7').entries, [originalCards[0]])
+    return 'Historical display ranges verified.'
+  }], old.id, config)
+  assert.deepEqual(await cardFiles(), inventory)
+  assert.deepEqual(await Promise.all(untouched.map(async path => sha256(await readFile(path)))), fingerprints)
+  assert.deepEqual(await readFile(legacy), legacyStat)
+  console.log(JSON.stringify({ scenario: 'nested-evidence-merge', root, sessionId: old.id, inner, outer,
+    requirements: originalCards.map(card => card.requirement), displaySha256: displays.map(sha256),
+    requestBytes: replay.requestBytes, processMeasurements, measurement: 'HTTP request body bytes and CLI peak RSS; model token usage not measured' }))
 }
 
 async function crashBundle(anchors) {
@@ -1027,7 +1181,8 @@ try {
   const hostPruneSpill = process.argv.includes('--host-prune-spill')
   const citedConclusion = process.argv.includes('--cited-conclusion')
   const pausedConclusion = process.argv.includes('--paused-conclusion')
-  const isolatedBundle = hostPruneSpill || citedConclusion || pausedConclusion || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
+  const nestedEvidenceMerge = process.argv.includes('--nested-evidence-merge')
+  const isolatedBundle = hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
     'before-save': 'save(cardPath(session, id),',
     'before-arm': 'save(submissionPath(session, routes[0].id, attempt),',
     'before-replace': "const receipts = replaceResults(session, outputs, generation, 'replacement')",
@@ -1042,6 +1197,7 @@ try {
       await checkDisabledHistory()
     } else if (citedConclusion) await checkCitedConclusion()
     else if (pausedConclusion) await checkPausedConclusion()
+    else if (nestedEvidenceMerge) await checkNestedEvidenceMerge()
     else if (process.argv.includes('--readback-retirement')) await checkReadbackRetirement()
     else if (process.argv.includes('--navigation-retirement')) await checkNavigationRetirement()
     else if (process.argv.includes('--shared-read-window')) await checkSharedReadWindow()

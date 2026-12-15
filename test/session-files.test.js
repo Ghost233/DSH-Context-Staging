@@ -404,6 +404,144 @@ test('publishes only selected delivered leaf ranges after completion and keeps o
   assert.equal(JSON.parse(evidence[0].text).pieces[0].text, 'first block\r\n')
 })
 
+test('file merges preserve nested conclusions and their exact evidence', async t => {
+  const { mount, root: workspace } = await fixture(t)
+  const owner = mount()
+  const id = await owner.publish()
+  const root = owner.browse()
+  const [leaf] = owner.browse({ snapshot: root.snapshot, parent: 'recent' }).entries
+  const answers = []
+  for (let i = 0; i < 3; i++) {
+    const investigation = owner.investigation()
+    await investigation.start()
+    await investigation.toolStep([['read', { id, part: 1 }]])
+    await investigation.toolStep([['phase', { action: 'record', citations: [{ id, part: 1, observation: leaf.observation, version: leaf.version }], openItems: [`open ${i}`] }]])
+    answers.push(await investigation.finish(`Answer ${i}`))
+  }
+  const merge = owner.tools.get('context_staging_merge')
+  assert(merge)
+  const exec = { agent: { session: owner.session, inbox: { nextStep: [], nextTurn: [] } }, signal: new AbortController().signal }
+  const key = createHash('sha256').update(owner.session.id).digest('hex')
+  const conclusionId = seq => `conclusion-${seq}-${key}`
+  const childIds = answers.slice(0, 2).map(conclusionId)
+  const first = await merge.execute({ action: 'submit', childIds, conclusion: 'First grouping' }, exec)
+  assert.deepEqual(Object.keys(first).sort(), ['childCount', 'id'])
+  assert.equal(first.childCount, 2)
+  const second = await merge.execute({ action: 'submit', childIds: [first.id, conclusionId(answers[2])], conclusion: 'Outer grouping' }, exec)
+  const reopened = mount(owner.session)
+  const directory = reopened.browse()
+  const routes = join(workspace, 'cards', `${key}-observations`)
+  const currentSnapshot = JSON.parse(await readFile(join(routes, `directory-${directory.snapshot}.json`), 'utf8'))
+  const legacy = { ...currentSnapshot, conclusions: currentSnapshot.conclusions.map(({ id, ...card }) => card) }
+  delete legacy.merges
+  const legacyId = createHash('sha256').update(JSON.stringify(legacy)).digest('hex')
+  await writeFile(join(routes, `directory-${legacyId}.json`), JSON.stringify(legacy))
+  const oldPage = reopened.browse({ snapshot: legacyId, parent: 'conclusions', limit: 1 })
+  assert.deepEqual(oldPage.entries[0], legacy.conclusions[0])
+  assert(oldPage.next)
+  assert.deepEqual(reopened.browse(oldPage.next).entries[0], legacy.conclusions[1])
+  const children = reopened.browse({ snapshot: directory.snapshot, parent: `merges/${second.id}`, limit: 1 })
+  assert.equal(children.entries[0].id, first.id)
+  assert.equal(children.entries[0].childCount, 2)
+  assert.equal(children.entries[0].children, undefined)
+  assert(children.next)
+  assert.equal(reopened.browse(children.next).entries[0].id, conclusionId(answers[2]))
+  const nested = reopened.browse({ snapshot: directory.snapshot, parent: `merges/${first.id}` })
+  assert.deepEqual(nested.entries.map(card => card.openItemCount), [1, 1])
+  assert.deepEqual(await reopened.read({ id, part: 1 }), displayed)
+  await assert.rejects(() => merge.execute({ action: 'submit', childIds: [first.id, first.id], conclusion: 'duplicate' }, exec), /distinct|duplicate/i)
+  await assert.rejects(() => merge.execute({ action: 'submit', childIds: [first.id, conclusionId(999999)], conclusion: 'missing' }, exec), /missing|unavailable|not found/i)
+  const foreign = mount(undefined, {}, { id: 'foreign-session' })
+  await assert.rejects(() => foreign.tools.get('context_staging_merge').execute({ action: 'submit', childIds, conclusion: 'foreign' }, { agent: { session: foreign.session }, signal: exec.signal }), /invalid|missing|unavailable/i)
+  const foreignId = await foreign.publish()
+  const foreignRoot = foreign.browse()
+  const [foreignLeaf] = foreign.browse({ snapshot: foreignRoot.snapshot, parent: 'recent' }).entries
+  const foreignInvestigation = foreign.investigation()
+  await foreignInvestigation.start()
+  await foreignInvestigation.toolStep([['read', { id: foreignId, part: 1 }]])
+  await foreignInvestigation.toolStep([['phase', { action: 'record', citations: [{ id: foreignId, part: 1, observation: foreignLeaf.observation, version: foreignLeaf.version }] }]])
+  const foreignAnswer = await foreignInvestigation.finish('Foreign answer')
+  assert.equal(foreignAnswer, answers[0])
+  const foreignDirectory = foreign.browse()
+  const [foreignConclusion] = foreign.browse({ snapshot: foreignDirectory.snapshot, parent: 'conclusions' }).entries
+  await assert.rejects(() => merge.execute({ action: 'submit', childIds: [foreignConclusion.id, childIds[1]], conclusion: 'foreign collision' }, exec), /invalid/i)
+  const disabled = mount(owner.session, { enabled: false })
+  await assert.rejects(() => disabled.tools.get('context_staging_merge').execute({ action: 'submit', childIds, conclusion: 'disabled' }, { agent: { session: disabled.session }, signal: exec.signal }), /enabled|stable/i)
+  const file = join(routes, `${first.id}.json`)
+  const outerFile = join(routes, `${second.id}.json`)
+  const outer = JSON.parse(await readFile(outerFile, 'utf8'))
+  const outerChildren = outer.card.children
+  outer.card.children = [first.id, childIds[0]]
+  await writeFile(outerFile, JSON.stringify(outer))
+  const duplicateRoot = reopened.browse()
+  assert.equal(duplicateRoot.missingRecords, 1)
+  const duplicateList = reopened.browse({ snapshot: duplicateRoot.snapshot, parent: 'merges' })
+  assert(!duplicateList.entries.some(entry => entry.id === second.id))
+  assert(duplicateList.entries.some(entry => entry.id === first.id))
+  assert.deepEqual(reopened.browse({ snapshot: duplicateRoot.snapshot, parent: `merges/${first.id}` }).entries.map(card => card.id), childIds)
+  await assert.rejects(() => merge.execute({ action: 'submit', childIds: [second.id, conclusionId(answers[2])], conclusion: 'duplicate descendant' }, exec), /duplicate/i)
+  outer.card.children = outerChildren
+  await writeFile(outerFile, JSON.stringify(outer))
+  const saved = JSON.parse(await readFile(file, 'utf8'))
+  saved.card.children = [first.id, childIds[0]]
+  await writeFile(file, JSON.stringify(saved))
+  await assert.rejects(() => merge.execute({ action: 'submit', childIds: [first.id, conclusionId(answers[2])], conclusion: 'cycle' }, exec), /cyclic/i)
+  const damaged = reopened.browse()
+  assert(damaged.missingRecords >= 2)
+  assert(!damaged.entries.some(entry => entry.path === 'merges'))
+  assert.equal(reopened.browse({ snapshot: directory.snapshot, parent: `merges/${first.id}` }).entries.length, 2)
+  saved.card.children = [foreignConclusion.id, childIds[0]]
+  await writeFile(file, JSON.stringify(saved))
+  const foreignDamage = reopened.browse()
+  assert(foreignDamage.missingRecords >= 2)
+  assert(!foreignDamage.entries.some(entry => entry.path === 'merges'))
+  saved.card.children = childIds
+  const summary = saved.card.conclusion
+  for (const conclusion of [{ invalid: true }, '  ', '🌱'.repeat(200)]) {
+    saved.card.conclusion = conclusion
+    await writeFile(file, JSON.stringify(saved))
+    const unavailable = reopened.browse()
+    assert.equal(unavailable.missingRecords, 2)
+    assert(!unavailable.entries.some(entry => entry.path === 'merges'))
+    assert.equal(reopened.browse({ snapshot: unavailable.snapshot, parent: 'conclusions' }).entries.length, 3)
+    await assert.rejects(() => merge.execute({ action: 'submit', childIds: [first.id, conclusionId(answers[2])], conclusion: 'New group' }, exec), /merge.*unavailable/i)
+  }
+  saved.card.conclusion = summary
+  await writeFile(file, JSON.stringify(saved))
+  await assert.rejects(() => merge.execute({ action: 'submit', childIds, conclusion: '🌱'.repeat(200) }, exec), /conclusion.*512/i)
+  const template = JSON.parse(await readFile(join(routes, `conclusion-${answers[0]}.json`), 'utf8'))
+  const wideIds = []
+  for (let seq = 10000; seq < 10021; seq++) {
+    const record = structuredClone(template)
+    record.card.answer.seq = seq
+    record.card.trace = Array.from({ length: 100 }, (_, index) => ({ text: `long trace ${index} `.repeat(40) }))
+    await writeFile(join(routes, `conclusion-${seq}.json`), JSON.stringify(record))
+    wideIds.push(conclusionId(seq))
+  }
+  const wide = await merge.execute({ action: 'submit', childIds: wideIds, conclusion: 'Wide group' }, exec)
+  const wideRoot = reopened.browse()
+  const wideList = reopened.browse({ snapshot: wideRoot.snapshot, parent: 'merges' })
+  const wideSummary = wideList.entries.find(entry => entry.id === wide.id)
+  assert.equal(wideSummary.childCount, 21)
+  assert.equal(wideSummary.children, undefined)
+  const widePage = reopened.browse({ snapshot: wideRoot.snapshot, parent: wideSummary.path, limit: 20 })
+  assert.equal(widePage.entries.length, 20)
+  assert(Buffer.byteLength(JSON.stringify(widePage)) < 12000)
+  assert(widePage.entries.every(entry => entry.kind === 'branch' && !entry.trace && !entry.citations))
+  const [detail] = reopened.browse({ snapshot: wideRoot.snapshot, parent: widePage.entries[0].path }).entries
+  const original = JSON.parse(await readFile(join(routes, 'conclusion-10000.json'), 'utf8')).card
+  assert.deepEqual(detail, { ...original, id: widePage.entries[0].id })
+  assert.equal(detail.trace.length, 100)
+  assert.equal(reopened.browse(widePage.next).entries.length, 1)
+  delete original.citations
+  delete original.openItems
+  await writeFile(join(routes, 'conclusion-10000.json'), JSON.stringify({ sessionId: owner.session.id, card: original }))
+  const legacyRoot = reopened.browse()
+  const legacyChild = reopened.browse({ snapshot: legacyRoot.snapshot, parent: wideSummary.path }).entries[0]
+  assert.equal(legacyChild.citationCount, null)
+  assert.equal(legacyChild.openItemCount, null)
+})
+
 test('file conclusion rejects undelivered, out-of-range and mismatched evidence', async t => {
   const { mount } = await fixture(t)
   const owner = mount()
@@ -984,7 +1122,7 @@ test('browse marks legacy observation display range as unknown', async t => {
 test('file mode opens without plugin SQLite and resolves only the addressed session event', async t => {
   const { mount, ranges } = await fixture(t)
   const first = mount()
-  assert.deepEqual([...first.tools.keys()].sort(), ['context_staging_browse', 'context_staging_phase', 'context_staging_read', 'context_staging_retry'])
+  assert.deepEqual([...first.tools.keys()].sort(), ['context_staging_browse', 'context_staging_merge', 'context_staging_phase', 'context_staging_read', 'context_staging_retry'])
   const id = await first.publish()
   assert(id)
   assert.deepEqual(first.warnings, [], 'Successful replacement should verify against the host append receipt')
