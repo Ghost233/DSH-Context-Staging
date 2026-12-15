@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { constants, closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, writeFileSync, realpathSync, renameSync, unlinkSync, lstatSync, readdirSync } from 'node:fs'
+import { constants, closeSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, writeFileSync, realpathSync, renameSync, unlinkSync, lstatSync, readdirSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { setImmediate as yieldToHost } from 'node:timers/promises'
 
@@ -13,6 +13,109 @@ const activeSubmissions = new Set()
 const historyEntryText = 'Session history is available. Use context_staging_browse with no arguments to open the directory.'
 const isHistoryEntry = message => message?.role === 'user' && message.source?.kind === 'context-staging' &&
   message.source.entry === 'history' && message.content?.some(block => block.type === 'text' && block.text === historyEntryText)
+const maxPageBytes = 8192
+const selectionFields = ['block', 'startLine', 'endLine', 'startColumn', 'endColumn', 'maxBytes']
+const asText = text => [{ type: 'text', text }]
+const pageOutput = page => asText(JSON.stringify(page))
+
+function validateSelection(selection = {}) {
+  if (!selection || typeof selection !== 'object' || Array.isArray(selection) ||
+      Object.entries(selection).some(([key, value]) => !selectionFields.includes(key) || !isPart(value)) ||
+      (selection.maxBytes ?? maxPageBytes) > maxPageBytes) throw new Error('Invalid display selection')
+  const { block, startLine, endLine, startColumn, endColumn } = selection
+  if ((startLine !== undefined || endLine !== undefined || startColumn !== undefined || endColumn !== undefined) &&
+      (block === undefined || startLine === undefined || endLine === undefined || startLine > endLine)) {
+    throw new Error('Display range requires a block and ordered start and end lines')
+  }
+  // Canonical field order keeps continuation arguments stable after JSON replay.
+  return Object.fromEntries(selectionFields.filter(key => selection[key] !== undefined).map(key => [key, selection[key]]))
+}
+
+function displayLines(text) {
+  const lines = []
+  let start = 0
+  for (const match of text.matchAll(/\r\n|\r|\n/g)) {
+    const next = match.index + match[0].length
+    lines.push({ start, end: match.index, next })
+    start = next
+  }
+  lines.push({ start, end: text.length, next: text.length })
+  return lines
+}
+
+function columnOffset(text, line, column) {
+  let offset = line.start, remaining = column - 1
+  while (remaining > 0 && offset < line.end) {
+    offset += text.codePointAt(offset) > 0xffff ? 2 : 1
+    remaining--
+  }
+  if (remaining) throw new Error('Display column is out of range')
+  return offset
+}
+
+function displayPosition(text, lines, offset) {
+  const index = lines.findLastIndex(line => line.start <= offset)
+  let column = 1
+  for (const character of text.slice(lines[index].start, offset)) column++
+  return { line: index + 1, column }
+}
+
+function pageEnd(text, start, end, maxBytes) {
+  let offset = start, bytes = 0
+  while (offset < end) {
+    const point = text.codePointAt(offset)
+    const crlf = point === 13 && text.charCodeAt(offset + 1) === 10
+    const width = crlf || point > 0xffff ? 2 : 1
+    bytes += Buffer.byteLength(text.slice(offset, offset + width))
+    if (bytes > maxBytes) break
+    offset += width
+  }
+  return offset
+}
+
+function readAllowance(session, tokenMeter) {
+  const route = session.requestContext?.()
+  const header = session.requestHeader?.()
+  const reserved = header?.config?.maxTokens
+  if (!isPart(route?.contextWindow) || !isPart(reserved) ||
+      route.provider !== header.config.provider || route.model !== header.config.model) return
+  const used = tokenMeter.measure?.(session)?.totalTokens
+  if (isObservation(used)) return route.contextWindow - reserved - used
+}
+
+function displayPage(sessionKey, selected, content, selection, cursor, fits) {
+  const first = selection.block ?? 1
+  const last = selection.block ?? content.length
+  const checkpoint = (block, offset) => `${block}.${offset}.${hash(JSON.stringify([sessionKey, selected, selection, block, offset]))}`
+  const [block, offset] = cursor === undefined ? [first, undefined] : cursor.split('.', 2).map(Number)
+  if (!isPart(block) || block < first || block > last || block > content.length) throw new Error('Display block is out of range')
+  const text = content[block - 1].text
+  const lines = displayLines(text)
+  const from = lines[(selection.startLine ?? 1) - 1]
+  const to = lines[(selection.endLine ?? lines.length) - 1]
+  if (!from || !to) throw new Error('Display line is out of range')
+  const start = columnOffset(text, from, selection.startColumn ?? 1)
+  const end = selection.endColumn === undefined ? to.next : columnOffset(text, to, selection.endColumn)
+  if (end < start) throw new Error('Display columns are out of order')
+  if (cursor !== undefined && (!isObservation(offset) || offset < start || offset > end || cursor !== checkpoint(block, offset))) {
+    throw new Error('Display continuation does not match this observation and range')
+  }
+  const begin = offset ?? start
+  const origin = { ...selected, sourceCoordinates: 'unknown' }
+  const fromPosition = displayPosition(text, lines, begin)
+  let bytes = selection.maxBytes ?? maxPageBytes
+  while (bytes > 0) {
+    const stop = pageEnd(text, begin, end, bytes)
+    if (stop === begin && begin < end) break
+    const next = stop < end ? checkpoint(block, stop) : block < last ? checkpoint(block + 1, 0) : null
+    const reply = pageOutput({ origin, requested: selection,
+      pieces: [{ block, start: fromPosition, end: displayPosition(text, lines, stop), text: text.slice(begin, stop) }],
+      unread: { next: next && { id: selected.id, part: selected.part, selection, cursor: next } },
+      sourceCoverage: 'unknown', delivery: 'prepared' })
+    if (fits(reply)) return reply
+    bytes = Math.floor(bytes / 2)
+  }
+}
 
 export function applyFiles(ctx, config, helpers) {
   const { resolveSettings, answerSettings, observeAnswer, matchesSurface, replaceAt, shortenedOutput, extractDisplay, messageDigest } = helpers
@@ -41,10 +144,15 @@ export function applyFiles(ctx, config, helpers) {
     if (realpathSync(path) !== path) throw new Error('Evidence directory must not contain symlinks')
     return path
   }
-  function readBytes(path) {
+  function readBytes(path, readOnly = false) {
     checkedDir(dirname(path))
-    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
-    try { return readFileSync(fd) } finally { closeSync(fd) }
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const info = fstatSync(fd)
+      if (!info.isFile()) throw new Error('Evidence must be a regular file')
+      if (readOnly && (info.mode & 0o222)) return
+      return readFileSync(fd)
+    } finally { closeSync(fd) }
   }
   const readRecord = path => JSON.parse(readBytes(path).toString('utf8'))
   function readOptional(path) {
@@ -88,7 +196,7 @@ export function applyFiles(ctx, config, helpers) {
       return false
     }
   }
-  function save(path, record, { exclusive = false, reuse = false } = {}) {
+  function save(path, record, { exclusive = false, reuse = false, mode = 0o600 } = {}) {
     const directory = dirname(path)
     let parent = directory
     while (true) {
@@ -106,7 +214,7 @@ export function applyFiles(ctx, config, helpers) {
     let fd
     try {
       const bytes = JSON.stringify(record)
-      fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
+      fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode)
       writeFileSync(fd, bytes)
       fsyncSync(fd)
       closeSync(fd)
@@ -125,6 +233,17 @@ export function applyFiles(ctx, config, helpers) {
       const dir = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
       try { fsyncSync(dir) } finally { closeSync(dir) }
       if (dirname(path) === path) break
+    }
+  }
+  function cachedReadback(path, digest) {
+    try {
+      const bytes = readBytes(path, true)
+      return bytes && hash(bytes) === digest
+    } catch (error) {
+      if (error.code !== 'ENOENT') {
+        if (isAccessDenied(error)) throw error
+        throw new Error('Read-only history copy is unavailable')
+      }
     }
   }
   function sourceName(call, part) {
@@ -251,10 +370,10 @@ export function applyFiles(ctx, config, helpers) {
       status = 'pending'
       const card = directoryFileState(cardPath(session, id))
       if (card !== 'present') gaps.push(`card_${card}`)
-      else if (copy) {
+      else {
         const file = directoryFileState(copyPath(session, version))
         if (file === 'present') status = 'readable'
-        else gaps.push(`copy_${file}`)
+        else if (copy || file !== 'missing') gaps.push(`copy_${file}`)
       }
     }
     return { kind: 'observation', id, part, observation, source, sourceKind, version, versionKind: 'display-digest',
@@ -629,16 +748,28 @@ export function applyFiles(ctx, config, helpers) {
   })
   ctx.tools.register({
     name: 'context_staging_read',
-    description: 'Recover previously displayed content by card ID and part, exact source, display digest, or observation. Lookups can return candidate locators or saved cards awaiting explicit retry.',
+    description: 'Recover a historical display by card ID and part, exact source, display digest, or observation. Replay unread.next to continue a page. Page text is in pieces[].text.',
     parameters: { type: 'object', additionalProperties: false, properties: {
       id: { type: 'string' }, part: { type: 'integer', minimum: 1 }, source: { type: 'string' },
       version: { type: 'string' }, observation: { type: 'integer', minimum: 0 },
+      selection: { type: 'object', additionalProperties: false, properties: {
+        block: { type: 'integer', minimum: 1, description: 'Display block, starting at 1. Omit for the whole result.' },
+        startLine: { type: 'integer', minimum: 1, description: 'First display line, starting at 1. Use with endLine and block.' },
+        endLine: { type: 'integer', minimum: 1, description: 'Last display line, inclusive, including its newline by default.' },
+        startColumn: { type: 'integer', minimum: 1, description: 'Start column within startLine, in Unicode code points.' },
+        endColumn: { type: 'integer', minimum: 1, description: 'Exclusive end column within endLine, in Unicode code points.' },
+        maxBytes: { type: 'integer', minimum: 1, maximum: maxPageBytes, description: 'Maximum UTF-8 text bytes per page, subject to host capacity.' },
+      } },
+      cursor: { type: 'string', description: 'Use the exact cursor and arguments from unread.next.' },
     } },
     output: { schema: { type: 'array', items: { type: 'object', required: ['type', 'text'], properties: { type: { type: 'string', const: 'text' }, text: { type: 'string' } } } }, render: (_args, content) => content },
-    async execute({ id, part, source, version, observation }, exec) {
+    async execute({ id, part, source, version, observation, selection, cursor }, exec) {
       try {
         const session = exec.agent?.session
         if (!session) throw new Error('A session is required')
+        const range = validateSelection(selection)
+        if (cursor !== undefined && (typeof cursor !== 'string' || !/^\d+\.\d+\.[a-f0-9]{64}$/.test(cursor) ||
+            id === undefined || part === undefined || selection === undefined)) throw new Error('Invalid display continuation')
         if (part !== undefined && !isPart(part)) throw new Error('Unknown evidence part')
         if ((version !== undefined && (typeof version !== 'string' || !digestPattern.test(version))) ||
           (source !== undefined && (typeof source !== 'string' || !source)) ||
@@ -680,7 +811,22 @@ export function applyFiles(ctx, config, helpers) {
           }
         }
         if (!Array.isArray(content) || hash(JSON.stringify(content)) !== result.digest) throw new Error('Historical evidence is missing or unavailable')
-        return content
+        exec.signal?.throwIfAborted()
+        const allowance = readAllowance(session, ctx.tokenMeter)
+        const fits = content => allowance > 0 && ctx.tokenMeter.estimateMessage({ role: 'tool', content,
+          source: { callId: exec.callId ?? 'context_staging_read' }, isError: false }) <= allowance
+        if (selection === undefined && content.reduce((total, block) => total + Buffer.byteLength(block.text), 0) <= maxPageBytes && fits(content)) return content
+        const page = displayPage(keyFor(session), selected, content, range, cursor, fits)
+        if (!page) return pageOutput({ status: 'insufficient_capacity', delivery: 'none',
+          hint: 'The current host allowance or page size cannot fit the next display fragment. Retry when capacity is available or increase maxBytes.' })
+        const path = copyPath(session, result.digest)
+        if (!cachedReadback(path, result.digest)) {
+          try { save(path, content, { mode: 0o400 }) } catch (error) {
+            if (isAccessDenied(error)) throw error
+            throw new Error('Could not prepare the read-only history copy')
+          }
+        }
+        return page
       } catch (error) {
         if (isAccessDenied(error)) throw new Error('Historical evidence access denied')
         throw error

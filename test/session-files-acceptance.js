@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { cp, mkdir, mkdtemp, readFile, readdir, realpath, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, stat, unlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { delimiter, dirname, join, resolve } from 'node:path'
 
@@ -25,6 +25,7 @@ const sentinel = 'isolated legacy bytes\n'
 await writeFile(legacy, sentinel)
 const legacyStat = await readFile(legacy)
 const evidenceDir = join(home, 'session-files')
+const boundedFixture = join(root, 'bounded-fixture.js')
 const unavailableDir = join(home, 'blocked-evidence')
 await writeFile(unavailableDir, 'This path cannot contain evidence files.\n')
 const sha256 = value => createHash('sha256').update(value).digest('hex')
@@ -86,12 +87,14 @@ async function command(label, args, { fault, expectedSignal } = {}) {
 }
 
 async function session(label, dir, plan, sessionId, config = {}, spill = false, fault, compaction) {
+  const { bounded = false, ...pluginConfig } = config
   const patch = join(root, `${label}.json`)
   const disabled = ['settings', 'llm-deepseek', 'llm-deepseek-account', 'session-title-llm', 'deepseek-auth',
     'web-search-deepseek', 'web-deepseek-api', 'llm-retry', 'tool-registry-ptc']
   await writeFile(patch, JSON.stringify([
     ...disabled.map(id => ({ id, disabled: true })),
     { id: 'tool-registry-native', disabled: false },
+    ...(bounded ? [{ insert: [{ id: 'bounded-fixture', name: boundedFixture }] }] : []),
     { id: 'agent-default-model', config: { provider: 'gmd', model: 'fixture' } },
     { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions',
       baseURL: `http://127.0.0.1:${server.address().port}/v1`, headers: { Authorization: 'Bearer loopback-fixture' },
@@ -104,7 +107,7 @@ async function session(label, dir, plan, sessionId, config = {}, spill = false, 
     ...(compaction ? [{ id: 'compaction-basic', disabled: false, config: { auto: true, thresholdRatio: compaction === 'pressure' ? 0.45 : 0.95, retainTokens: 200, headroomTokens: 4096, maxTokens: 1024, summarizationProvider: 'gmd', summarizationModel: 'fixture' } },
       { id: 'tool-result-pruner', config: { thresholdChars: 3200, headChars: 800, tailChars: 800 } }] : []),
     { id: 'context-staging', config: { storageMode: 'files', evidenceDir: dir, snapshotPath: legacy,
-      enabled: true, autoStage: true, finalAnswerTools: ['read'], ...config } },
+      enabled: true, autoStage: true, finalAnswerTools: ['read'], ...pluginConfig } },
   ]))
   run = { label, plan, requests: [], step: 0, summaries: 0, overflow: compaction === 'overflow' }
   let stdout
@@ -141,15 +144,77 @@ async function crashBundle(anchors) {
   return target
 }
 
-try {
-  const isolatedBundle = await crashBundle({
-    'before-save': 'save(cardPath(session, id),',
-    'before-arm': 'save(submissionPath(session, routes[0].id, attempt),',
-    'before-replace': 'const appended = session.append(',
-    'before-register': 'for (const route of verified)',
-  })
-  await command('install', ['plugin', '--profile', 'headless', 'add', `link:${isolatedBundle}`, '--offline', '--ignore-scripts'])
-  assert.equal(await realpath(join(home, 'profiles/headless/node_modules/dsh-context-staging')), await realpath(isolatedBundle))
+async function checkBoundedReads() {
+  const tool = 'staging_bounded_fixture'
+  const crlf = String.fromCharCode(13, 10)
+  const blocks = [
+    { type: 'text', text: ['入口', '', '中🌱é'.repeat(160), '无换行尾行'].join(crlf) },
+    { type: 'text', text: `第二块${String.fromCharCode(13)}独立回车${String.fromCharCode(10, 10)}无换行尾行` },
+  ]
+  await writeFile(boundedFixture, [
+    "export const inject = ['tools']",
+    'export function apply(ctx) { ctx.tools.register({',
+    `  name: '${tool}', description: 'Return synthetic historical display blocks.',`,
+    "  parameters: { type: 'object', properties: {} },",
+    "  output: { schema: { type: 'array', items: { type: 'object', required: ['type', 'text'], properties: { type: { type: 'string', const: 'text' }, text: { type: 'string' } } } }, render: (_args, blocks) => blocks },",
+    `  execute() { return ${JSON.stringify(blocks)} },`,
+    '}) }',
+  ].join(String.fromCharCode(10)))
+  const dir = join(home, 'bounded-evidence')
+  const captured = await session('bounded-origin', dir, [{ name: tool, args: {} }, conclusion], undefined,
+    { bounded: true, finalAnswerTools: [tool] })
+  assert.match(toolOutput(captured.requests[1], 'bounded-origin-0'), /中🌱é/)
+  const stored = await readdir(dir)
+  const cardFile = stored.find(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name))
+  assert(cardFile, 'The official host must save the two-block result')
+  assert.equal(stored.filter(name => name.includes('-copy-')).length, 0, 'No access copy before first read')
+  const card = JSON.parse(await readFile(join(dir, cardFile), 'utf8'))
+  assert.equal(card.results[0].displayBlocks, 2)
+  const locator = { id: card.id, part: 1 }
+  const firstArgs = { ...locator, selection: { maxBytes: 400 } }
+  const readPage = async (label, args, sessionId = captured.id) => {
+    const result = await session(label, dir, [{ name: 'context_staging_read', args }, 'Checked.'], sessionId, { enabled: false })
+    return toolOutput(result.requests[1], `${label}-0`)
+  }
+  const firstWire = await readPage('bounded-first', firstArgs)
+  const first = JSON.parse(firstWire)
+  assert(first.unread.next, 'The long display must require a continuation')
+  const [copy] = (await readdir(dir)).filter(name => name.includes('-copy-'))
+  assert(copy, 'The first read must materialize the authorized display')
+  const copyPath = join(dir, copy)
+  const originalStat = await stat(copyPath)
+  assert.equal(originalStat.mode & 0o222, 0)
+  assert.equal(await readPage('bounded-reuse', firstArgs), firstWire)
+  assert.equal((await stat(copyPath)).ino, originalStat.ino, 'A valid read-only copy is reused')
+  await unlink(copyPath)
+  const output = ['', '']
+  let page = first, pageCount = 0
+  while (true) {
+    assert(++pageCount < 12, 'Continuation made no progress')
+    assert.equal(page.origin.observation, card.results[0].seq)
+    assert.equal(page.origin.version, card.results[0].digest)
+    assert.equal(page.delivery, 'prepared')
+    for (const piece of page.pieces) output[piece.block - 1] += piece.text
+    if (!page.unread.next) break
+    page = JSON.parse(await readPage(`bounded-page-${pageCount}`, page.unread.next))
+  }
+  assert.equal((await stat(copyPath)).mode & 0o222, 0, 'Continuation re-created the deleted access copy')
+  assert.deepEqual(output, blocks.map(block => block.text), 'Provider request fragments must reconstruct each original block')
+  const selected = JSON.parse(await readPage('bounded-display-line', { ...locator, selection: { block: 1, startLine: 2, endLine: 2 } }))
+  assert.deepEqual(selected.pieces.map(piece => piece.text), [crlf])
+  const columns = { block: 1, startLine: 3, endLine: 3, startColumn: 2, endColumn: 3 }
+  const segment = JSON.parse(await readPage('bounded-display-column', { ...locator, selection: columns }))
+  assert.deepEqual(segment.pieces.map(piece => piece.text), ['🌱'])
+  const outOfRange = await readPage('bounded-out-of-range', { ...locator, selection: { block: 3 } })
+  assert.match(outOfRange, /range|bounds|block/i)
+  assert.doesNotMatch(outOfRange, /中🌱é/)
+  const foreignPage = await readPage('bounded-cross-session', firstArgs, null)
+  assert.match(foreignPage, /not found|session/i)
+  assert.doesNotMatch(foreignPage, /中🌱é/)
+  return { root, sessionId: captured.id, pages: pageCount, blockSha256: output.map(sha256), observation: card.results[0].seq }
+}
+
+async function checkSessionFiles() {
   const first = await session('initial', evidenceDir, [read, conclusion])
   const notice = 'Session history is available. Use context_staging_browse with no arguments to open the directory.'
   assert(!JSON.stringify(first.requests[0].messages).includes(notice), 'Empty history must not advertise an entry')
@@ -376,6 +441,11 @@ try {
   const reopenedSpill = await session('spill-reopen', spillDir, [query({ id: previewId, part: 1 }), 'Preview recovered.'], spill.id, { enabled: false })
   assert.equal(JSON.stringify(reopenedSpill.requests[0].messages).split(notice).length - 1, 1)
   assert.equal(toolOutput(reopenedSpill.requests[1], 'spill-reopen-0'), preview)
+  const previewRange = await session('spill-read-page', spillDir, [query({ id: previewId, part: 1, selection: { block: 1, maxBytes: 80 } }), 'Preview page recovered.'], spill.id, { enabled: false })
+  const previewPage = JSON.parse(toolOutput(previewRange.requests[1], 'spill-read-page-0'))
+  assert.equal(previewPage.pieces[0].text, preview.slice(0, 80))
+  assert.equal(previewPage.sourceCoverage, 'unknown')
+  assert.doesNotMatch(JSON.stringify(previewPage), new RegExp(omitted))
   assert.equal(new Set(spill.requests.flatMap(request => request.messages.flatMap(message => message.tool_calls ?? []))
     .filter(call => call.function.name === 'staging_fixture').map(call => call.id)).size, 1)
   assert(!reopenedSpill.requests.some(request => request.messages.some(message =>
@@ -419,6 +489,21 @@ try {
     originalSha256: sha256(original), readbackSha256: sha256(recovered), legacySha256: sha256(legacyStat),
     spill: { sessionId: spill.id, cardId: previewId, previewSha256: sha256(preview), omittedMarker: omitted },
     observations: candidates.map((candidate, index) => ({ ...candidate, wireSha256: sha256([displays[0], displays[1], revisedDisplay, partialDisplay][index]) })), root }))
+}
+
+try {
+  const isolatedBundle = process.argv.includes('--bounded') ? bundle : await crashBundle({
+    'before-save': 'save(cardPath(session, id),',
+    'before-arm': 'save(submissionPath(session, routes[0].id, attempt),',
+    'before-replace': 'const appended = session.append(',
+    'before-register': 'for (const route of verified)',
+  })
+  await command('install', ['plugin', '--profile', 'headless', 'add', `link:${isolatedBundle}`, '--offline', '--ignore-scripts'])
+  assert.equal(await realpath(join(home, 'profiles/headless/node_modules/dsh-context-staging')), await realpath(isolatedBundle))
+  if (isolatedBundle === bundle) {
+    assert.equal(env.NODE_PATH, undefined)
+    console.log(JSON.stringify(await checkBoundedReads()))
+  } else await checkSessionFiles()
 } finally {
   server.closeAllConnections()
   await new Promise(resolve => server.close(resolve))
