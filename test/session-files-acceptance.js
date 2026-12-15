@@ -74,7 +74,7 @@ async function command(label, args) {
   return stdout
 }
 
-async function session(label, dir, plan, sessionId, config = {}) {
+async function session(label, dir, plan, sessionId, config = {}, spill = false) {
   const patch = join(root, `${label}.json`)
   const disabled = ['settings', 'llm-deepseek', 'llm-deepseek-account', 'session-title-llm', 'deepseek-auth',
     'web-search-deepseek', 'web-deepseek-api', 'llm-retry', 'tool-registry-ptc']
@@ -85,6 +85,11 @@ async function session(label, dir, plan, sessionId, config = {}) {
     { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions',
       baseURL: `http://127.0.0.1:${server.address().port}/v1`, headers: { Authorization: 'Bearer loopback-fixture' },
       models: [{ id: 'fixture', contextWindow: 65536, maxTokens: 2048 }] } } } },
+    ...(spill ? [
+      { insert: [{ id: 'staging-fixture', name: join(import.meta.dirname, 'fixture.js') }] },
+      { id: 'spill-policy', config: { maxInlineTokens: 500 } },
+      { id: 'spill-local', config: { root: join(home, 'spill'), cleanupPeriodDays: 0 } },
+    ] : []),
     { id: 'context-staging', config: { storageMode: 'files', evidenceDir: dir, snapshotPath: legacy,
       enabled: true, autoStage: true, finalAnswerTools: ['read'], ...config } },
   ]))
@@ -174,6 +179,7 @@ try {
   const partial = await session('partial-display', observationDir, [{ ...read, args: { ...read.args, offset: 1, limit: 40 } }, conclusion], batch.id, batchConfig)
   const partialDisplay = toolOutput(partial.requests[1], 'partial-display-0')
   assert(partialDisplay?.includes('humidity 0') && !partialDisplay.includes('新版展示-94b2-🌿'))
+  assert.match(partialDisplay, /Showing lines 1-40 of 96. Use offset=41 to continue./)
   const query = args => ({ name: 'context_staging_read', args })
   const discover = await session('discover', observationDir, [query({ source: input }), 'Candidates received.'], batch.id, batchConfig)
   const discoveryOutput = toolOutput(discover.requests[1], 'discover-0')
@@ -209,10 +215,35 @@ try {
   assert(!toolOutput(stranger.requests[1], 'observation-foreign-0').includes(marker))
   const missing = await session('observation-missing', observationDir, [query({ source: join(cwd, 'missing.txt') }), 'Rejected.'], batch.id, batchConfig)
   assert.match(toolOutput(missing.requests[1], 'observation-missing-0'), /unknown|not found|error/i)
+
+  const spillDir = join(home, 'spill-evidence')
+  const omitted = '02e98a7dd4b06f2c'
+  const spill = await session('spill-preview', spillDir, [{ name: 'staging_fixture', args: {} }, conclusion],
+    undefined, { finalAnswerTools: ['staging_fixture'] }, true)
+  const preview = toolOutput(spill.requests[1], 'spill-preview-0')
+  assert.match(preview, /Omitted \d+ bytes.*Full formatted result stored at:/)
+  assert.doesNotMatch(preview, new RegExp(omitted))
+  const asset = preview.match(/Full formatted result stored at: (.+?)\. Use read/)?.[1]
+  const spillRoot = await realpath(join(home, 'spill'))
+  assert(asset, 'The official preview must include a spill locator')
+  const assetPath = await realpath(asset)
+  assert(assetPath.startsWith(`${spillRoot}/`), 'Read only the isolated fixture asset')
+  const spilled = await readFile(assetPath, 'utf8')
+  assert(spilled.includes(omitted), 'The omitted marker must exist in the official asset')
+  assert(!spilled.includes('fixture-uninspected-dc90af03'), 'The never-rendered field must stay outside the display')
+  const spillFiles = await readdir(spillDir)
+  const spillCard = spillFiles.find(name => name.endsWith('.json'))
+  assert(spillCard, 'The official Spill preview must be staged')
+  const { id: previewId } = JSON.parse(await readFile(join(spillDir, spillCard), 'utf8'))
+  const reopenedSpill = await session('spill-reopen', spillDir, [query({ id: previewId, part: 1 }), 'Preview recovered.'], spill.id, { enabled: false })
+  assert.equal(toolOutput(reopenedSpill.requests[1], 'spill-reopen-0'), preview)
+  assert.equal(new Set(reopenedSpill.requests.flatMap(request => request.messages.flatMap(message => message.tool_calls ?? []))
+    .filter(call => call.function.name === 'staging_fixture').map(call => call.id)).size, 1)
   assert.equal(env.NODE_PATH, undefined)
   console.log(JSON.stringify({ hostVersion: JSON.parse(await readFile(resolve(dirname(cli), '../package.json'), 'utf8')).version,
     sessionId: first.id, cardId: id, part: 1, originalBytes: Buffer.byteLength(original), stagedBytes: Buffer.byteLength(staged),
     originalSha256: sha256(original), readbackSha256: sha256(recovered), legacySha256: sha256(legacyStat),
+    spill: { sessionId: spill.id, cardId: previewId, previewSha256: sha256(preview), omittedMarker: omitted },
     observations: candidates.map((candidate, index) => ({ ...candidate, wireSha256: sha256([displays[0], displays[1], revisedDisplay, partialDisplay][index]) })), root }))
 } finally {
   server.closeAllConnections()

@@ -58,11 +58,11 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
       call.arguments = JSON.stringify({ file_path: join(root, 'observed.txt') })
     }
   }
-  function mount(previous, overrides = {}) {
+  function mount(previous, overrides = {}, { id = 'fixture-session', offset = 0 } = {}) {
     const listeners = new Map()
     const tools = new Map()
     const warnings = []
-    const id = 'fixture-session'
+    const mountedEvents = events.map(event => ({ ...event, seq: event.seq + offset }))
     const receipts = previous?.receipts ?? new Map()
     const session = {
       id,
@@ -73,11 +73,11 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
         ranges.push([start, end])
         assert.equal(end, start + 1, 'History reads must address only the original result event')
         if (receipts.has(start)) return [receipts.get(start)]
-        const event = events.find(event => event.seq === start && event.type === 'tool/result')
+        const event = mountedEvents.find(event => event.seq === start && event.type === 'tool/result')
         assert(event)
         if (this.missingSource) return []
         if (!projected) return [event]
-        return [{ ...events[2], data: { ...events[2].data, message: { ...result,
+        return [{ ...event, data: { ...event.data, message: { ...result,
           content: [{ type: 'text', text: 'This text was never part of the host display.' }],
         } } }]
       },
@@ -116,7 +116,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
     return {
       session, tools, warnings, stop: () => controller.abort(),
       async publish() {
-        for (const event of events) {
+        for (const event of mountedEvents) {
           session.seq = event.seq + 1
           if (event.surfaceOp) { session.surface.nodes.push(event.seq); session.surface.contentGeneration++ }
           listeners.get('session/event')(session, event)
@@ -159,7 +159,100 @@ test('when the host original cannot prove the exact display, files retain only t
   reopened.session.missingSource = true
   const checked = ranges.length
   assert.deepEqual(await reopened.read(id), displayed)
-  assert.equal(ranges.length, checked)
+  assert.deepEqual(ranges.slice(checked), [[3, 4]])
+})
+
+test('source access denial never creates or reveals a fallback', async t => {
+  const { mount } = await fixture(t, { projected: true })
+  const denied = mount()
+  denied.session.readEvents = async () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }) }
+  assert.equal(await denied.publish(), undefined)
+  const first = mount()
+  const id = await first.publish()
+  assert(id)
+  first.session.readEvents = denied.session.readEvents
+  await assert.rejects(() => first.read(id), /denied|unavailable/i)
+})
+
+
+test('access revoked after fallback verification prevents replacement', async t => {
+  const { mount, ranges } = await fixture(t, { projected: true })
+  const first = mount()
+  const readEvents = first.session.readEvents.bind(first.session)
+  first.session.readEvents = (...args) => {
+    if (ranges.length) throw Object.assign(new Error('source revoked'), { code: 'EACCES' })
+    return readEvents(...args)
+  }
+  assert.equal(await first.publish(), undefined)
+  assert.deepEqual(first.session.surface.nodes, [2, 3, 4])
+})
+
+test('card and fallback access denial is reported without filesystem paths', async t => {
+  const { mount } = await fixture(t, { projected: true })
+  const first = mount()
+  const id = await first.publish()
+  assert(id)
+  const open = fs.openSync
+  try {
+    for (const suffix of [`-${id}.json`, '-copy-']) {
+      fs.openSync = (path, ...args) => {
+        if (String(path).includes(suffix)) throw Object.assign(new Error('private path'), { code: 'EPERM' })
+        return open(path, ...args)
+      }
+      syncBuiltinESMExports()
+      await assert.rejects(() => first.read(id), { message: 'Historical evidence access denied' })
+    }
+  } finally { fs.openSync = open; syncBuiltinESMExports() }
+})
+
+test('a changed raw source uses the authorized fallback and checks identity on recall', async t => {
+  const { mount } = await fixture(t)
+  const first = mount()
+  const original = first.session.readEvents.bind(first.session)
+  first.session.readEvents = async (...args) => {
+    const [event] = await original(...args)
+    if (!event) return []
+    return [{ ...event, projectedForTest: true, data: { ...event.data, message: { ...event.data.message, source: { callId: 'other' } } } }]
+  }
+  first.session.deriveEventMessage = event => event.projectedForTest ? { ...event.data.message, source: { callId: 'fixture-call' } } : event.data.message
+  const id = await first.publish()
+  assert(id)
+  first.session.missingSource = true
+  assert.deepEqual(await first.read(id), displayed)
+})
+
+test('identical fallback displays share bytes only within the same session', async t => {
+  const { mount, root } = await fixture(t, { projected: true })
+  const first = mount()
+  const firstId = await first.publish()
+  const same = mount(first.session, {}, { offset: 10 })
+  const secondId = await same.publish()
+  const foreign = mount(undefined, {}, { id: 'foreign-session' })
+  const foreignId = await foreign.publish()
+  assert(firstId && secondId && foreignId)
+  assert.notEqual(firstId, secondId)
+  assert.deepEqual(await same.read(firstId), displayed)
+  assert.deepEqual(await same.read(secondId), displayed)
+  assert.deepEqual(await foreign.read(foreignId), displayed)
+  await assert.rejects(() => foreign.read(firstId), /not found/i)
+  const directory = join(root, 'cards')
+  const names = await readdir(directory, { withFileTypes: true })
+  const persisted = await Promise.all(names.filter(entry => entry.isFile()).map(entry => readFile(join(directory, entry.name), 'utf8')))
+  assert.equal(persisted.filter(body => body.includes('visible text')).length, 2, 'One exact copy per session')
+})
+
+test('an existing damaged fallback cannot be reused for a replacement', async t => {
+  const { mount, root } = await fixture(t, { projected: true })
+  const first = mount()
+  const id = await first.publish()
+  assert(id)
+  const key = createHash('sha256').update(first.session.id).digest('hex')
+  const digest = createHash('sha256').update(JSON.stringify(displayed)).digest('hex')
+  await writeFile(join(root, 'cards', `${key}-copy-${digest}.json`), '[]')
+  const same = mount(first.session, {}, { offset: 10 })
+  assert.equal(await same.publish(), undefined)
+  assert(same.session.surface.nodes.includes(13))
+  await assert.rejects(() => same.read(id), /missing|unavailable/i)
 })
 
 test('a stop while verifying the source preserves the original result', async t => {
