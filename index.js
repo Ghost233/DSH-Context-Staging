@@ -878,7 +878,9 @@ function resolveBackfillConfig(config) {
 }
 
 export function apply(ctx, config = {}) {
-  const { snapshotPath } = config
+  const { snapshotPath, toolSet = 'full' } = config
+  // Keep the registered tool definitions fixed for this plugin mount.
+  if (toolSet !== 'full' && toolSet !== 'minimal') throw new Error('Context staging toolSet must be full or minimal')
   const settingsFor = resolveSettings(config)
   const names = config.finalAnswerTools ?? []
   if (!Array.isArray(names) || names.some(name => typeof name !== 'string' || !name.trim() ||
@@ -2264,7 +2266,7 @@ export function apply(ctx, config = {}) {
     if (!resolveEmbeddingConfig({ embeddingBaseUrl: global.embeddingBaseUrl, embeddingModel: 'validate' }).enabled) {
       global.embeddingBaseUrl = ''
     }
-    return { global, workspaces: [...workspaces.values()], canSave }
+    return { global, workspaces: [...workspaces.values()], canSave, toolSet }
   }
 
   function updateSettings(current, { workspace, values }) {
@@ -3780,7 +3782,7 @@ export function apply(ctx, config = {}) {
     }
   })
 
-  ctx.tools.register({
+  if (toolSet === 'full') ctx.tools.register({
     name: 'context_staging_stage',
     description: finalAnswerTools.size
       ? `${config.finalAnswerBatch ? 'Approved results' : 'A single result'} from ${[...finalAnswerTools].join(' / ')} can use your final reply automatically. Do not stage separately. Archive other settled results only if worthwhile.`
@@ -4118,7 +4120,7 @@ export function apply(ctx, config = {}) {
     },
   })
 
-  ctx.tools.register({
+  if (toolSet === 'full') ctx.tools.register({
     name: 'context_staging_merge',
     description: 'Recommend by task or merge confirmed cards. Read before selecting facts to carry forward.',
     parameters: {
@@ -4267,7 +4269,7 @@ export function apply(ctx, config = {}) {
     },
   })
 
-  ctx.tools.register({
+  if (toolSet === 'full') ctx.tools.register({
     name: 'context_staging_review',
     description: 'Compare saved and already-read same-source evidence. Never opens temporary files.',
     parameters: {
@@ -4853,7 +4855,7 @@ export function apply(ctx, config = {}) {
       return receipt
     },
   })
-  ctx.tools.register({
+  if (toolSet === 'full') ctx.tools.register({
     name: 'context_staging_backfill',
     description: 'Embed all missing session cards locally. Never reads original history.',
     parameters: { type: 'object', additionalProperties: false, properties: {} },
