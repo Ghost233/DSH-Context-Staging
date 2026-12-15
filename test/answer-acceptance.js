@@ -18,7 +18,15 @@ const model = 'isolated-answer'
 const rolling = process.argv.includes('--rolling')
 const long = rolling || process.argv.includes('--long')
 const parallel = process.argv.includes('--parallel')
-const multi = parallel || long || process.argv.includes('--multi')
+const mixedReadback = process.argv.includes('--mixed-readback')
+const multi = parallel || long || mixedReadback || process.argv.includes('--multi')
+const mixed = process.argv.includes('--mixed')
+assert(!mixed || (!long && !process.argv.includes('--measure')), 'Use --mixed with the scripted single or multi-tool harness')
+assert(!mixedReadback || (!parallel && !long && !mixed && !process.argv.includes('--measure')), 'Use --mixed-readback by itself')
+const prose = 'I’ll check the temperature records before drawing a conclusion.'
+const readProse = 'I’ll open the original evidence for the first temperature reading.'
+const sequentialParts = new Map([[2, 1], [3, 2], [5, 1], [6, 2]])
+const initialPrompt = 'Inspect the temperature data.'
 const reply = 'The verified temperature is stable. Calibration remains unverified.'
 const requests = []
 const inputs = []
@@ -122,6 +130,20 @@ const server = createServer(async (req, res) => {
     requests.push(messages)
     if (!long && i === 2) {
       const results = messages.filter(m => m.role === 'tool')
+      if (mixed) {
+        const firstDisplay = requests[1]
+        const userContent = JSON.stringify([{ type: 'text', text: initialPrompt }])
+        for (const request of [firstDisplay, messages]) {
+          assert(request.some(m => m.role === 'user' && JSON.stringify(m.content) === userContent))
+        }
+        const [assistant] = firstDisplay.filter(m => m.role === 'assistant')
+        assert.equal(assistant.content, prose)
+        assert.deepEqual(messages.filter(m => m.role === 'assistant'), [assistant, { role: 'assistant', content: reply }])
+        assert.deepEqual(results.map(m => m.tool_call_id), assistant.tool_calls.map(call => call.id))
+        assert(!results.some(m => m.content.includes('02e98a7dd4b06f2c')), 'Original tool body reached the next request')
+        const firstLine = firstDisplay.find(m => m.tool_call_id === assistant.tool_calls[0].id).content.split('\n')[0]
+        assert.equal(results[0].content.split('\n')[0], firstLine)
+      }
       cardId = results[0]?.content.match(/context_staging_read (cs-[a-f0-9-]+) 1\/\d+\]$/)?.[1]
       assert(cardId, 'Expected a durable reference at reopen')
       assert.equal(JSON.stringify(messages).split(reply).length, 2)
@@ -129,8 +151,10 @@ const server = createServer(async (req, res) => {
       if (multi) {
         assert.equal(messages.filter(m => m.role === 'tool' && m.content.includes(cardId)).length, 2)
         assert(results[0].content.startsWith('record 0 temperature stable'))
-        assert(results[1].content.startsWith('fixture-nested-plain'))
-        assert(!results[1].content.includes('record 0 temperature stable'))
+        if (!mixedReadback) {
+          assert(results[1].content.startsWith('fixture-nested-plain'))
+          assert(!results[1].content.includes('record 0 temperature stable'))
+        }
         assert(!JSON.stringify(messages).includes('02e98a7dd4b06f2c'))
       }
     }
@@ -145,12 +169,15 @@ const server = createServer(async (req, res) => {
         assert.equal(m.content.includes('context_staging_read cs-'), index < archived)
       }
     }
-    const tool = parallel && [2, 3, 5].includes(i) ? 'context_staging_read' : long ? (i < 20 && i % 2 === 0 ? 'staging_fixture' : undefined)
+    const readPart = mixedReadback ? sequentialParts.get(i) : undefined
+    const tool = readPart || (parallel && [2, 3, 5].includes(i)) ? 'context_staging_read' : long ? (i < 20 && i % 2 === 0 ? 'staging_fixture' : undefined)
       : i === 0 ? 'staging_fixture' : i === 2 ? 'context_staging_read' : undefined
     const delta = tool ? { role: 'assistant', tool_calls: [{ index: 0, id: `fixture-${i}`, type: 'function',
-      function: { name: tool, arguments: JSON.stringify(tool === 'context_staging_read' ? { id: cardId } : {}) } }] } : { role: 'assistant', content: i === 1 ? reply : 'Done.' }
+      function: { name: tool, arguments: JSON.stringify(tool === 'context_staging_read' ? { id: cardId, part: readPart } : {}) } }] } : { role: 'assistant', content: i === 1 ? reply : 'Done.' }
     if (multi && tool === 'staging_fixture') delta.tool_calls.push({ index: 1, id: `second-${i}`, type: 'function',
-      function: { name: long ? 'staging_fixture' : 'staging_plain_fixture', arguments: '{}' } })
+      function: { name: long || mixedReadback ? 'staging_fixture' : 'staging_plain_fixture', arguments: mixedReadback ? '{"updated":true}' : '{}' } })
+    if (mixed && i === 0) delta.content = prose
+    if (mixedReadback && (i === 2 || i === 5)) delta.content = readProse
     if (parallel && (i === 2 || i === 3 || i === 5)) {
       const name = i === 2 ? 'context_staging_search' : 'context_staging_read'
       delta.tool_calls = [1, 2].map((part, index) => ({ index, id: `step-${i}-${part}`, type: 'function',
@@ -172,7 +199,7 @@ try {
     { id: 'tool-registry-native', disabled: false },
     { id: 'agent-default-model', config: { provider: 'local', model } },
     { id: 'llm-pi-ai', config: { providers: { local: { api: 'openai-completions', baseURL, headers: { Authorization: 'Bearer isolated' }, models: [{ id: model, contextWindow: 65536, maxTokens: 512 }] } } } },
-    { insert: [{ id: 'staging-fixture', name: join(import.meta.dirname, 'fixture.js'), config: { phase: multi } }] },
+    { insert: [{ id: 'staging-fixture', name: join(import.meta.dirname, 'fixture.js'), config: { phase: multi, snapshotReview: mixedReadback } }] },
     { id: 'context-staging', config: { snapshotPath: join(home, 'snapshots.sqlite'), finalAnswerTools: ['staging_fixture', 'staging_plain_fixture'],
       ...(multi && { finalAnswerBatch: true, finalAnswerKeepLatest: rolling, finalAnswerRetain: { staging_fixture: [{ block: 1, startLine: 1, endLine: 1 }] } }) } },
   ]))
@@ -183,13 +210,38 @@ try {
     console.log(JSON.stringify({ root, rounds: 10, results: 20 }))
     if (process.argv.includes('--measure')) await measure(inputs)
   } else {
-    await turn('Inspect the temperature data.')
+    await turn(initialPrompt)
     assert.equal(requests.length, 2)
     const original = requests[1].filter(m => m.role === 'tool')
     assert.equal(original.length, multi ? 2 : 1)
     assert(original[0].content.includes('02e98a7dd4b06f2c'))
     await turn('Check the historical evidence.')
-    if (parallel) {
+    if (mixedReadback) {
+      assert.equal(requests.length, 5)
+      assert.notEqual(original[0].content, original[1].content)
+      await turn('Read those same results again.')
+      await turn('Continue after the repeated readback.')
+      assert.equal(requests.length, 9)
+      const pair = (request, i) => {
+        const id = `fixture-${i}`
+        return [request.find(m => m.tool_calls?.some(call => call.id === id)), request.find(m => m.tool_call_id === id)]
+      }
+      for (const [index, i] of [2, 3].entries()) {
+        const [beforeCall, beforeResult] = pair(requests[4], i)
+        const [afterCall, afterResult] = pair(requests[5], i)
+        const [repeatedCall, repeatedResult] = pair(requests[7], i + 3)
+        const [lastCall, lastResult] = pair(requests[8], i + 3)
+        assert.equal(beforeResult.content, original[index].content)
+        if (i === 2) assert.equal(beforeCall.content, readProse)
+        assert.deepEqual(afterCall, beforeCall)
+        assert(afterResult.content.length < beforeResult.content.length, `Evidence call ${i} still carries its original body after natural stop`)
+        assert.equal(afterResult.content, `[Evidence read: ${cardId}. Original omitted.]`)
+        assert.equal(repeatedResult.content, original[index].content)
+        assert.deepEqual(lastCall, repeatedCall)
+        assert.equal(lastResult.content, afterResult.content)
+      }
+      console.log(JSON.stringify({ requests: requests.length, mixedReadback, exactReadback: true, reopened: 3 }))
+    } else if (parallel) {
       assert.equal(requests.length, 5)
       assert.deepEqual(requests[4].slice(-2).map(m => m.content), original.map(m => m.content))
       await turn('Read those two pieces again.')
@@ -223,4 +275,12 @@ try {
       if (process.argv.includes('--measure')) await measure(inputs, original, cardId)
     }
   }
-} finally { server.closeAllConnections(); server.close() }
+} finally {
+  server.closeAllConnections()
+  server.close()
+  if (mixed || mixedReadback) {
+    const capture = join(root, 'requests.json')
+    await writeFile(capture, JSON.stringify(requests, null, 2))
+    console.log(JSON.stringify({ capture, sessionId, cardId }))
+  }
+}

@@ -619,6 +619,12 @@ function selectPhase(session, events, readSeq, retainSeqs, retainBySeq, pendingS
         }
         excerpts.push(...selected)
       }
+      if (group.mixed) {
+        run = undefined
+        runs.push({ position, entries, mixed: true, excerpts })
+        group = undefined
+        return
+      }
       if (!run) runs.push(run = { position, entries: [] })
       for (const entry of entries) run.entries.push(entry)
       if (excerpts.length) (run.excerpts ??= []).push(...excerpts)
@@ -638,9 +644,9 @@ function selectPhase(session, events, readSeq, retainSeqs, retainBySeq, pendingS
       const callId = message?.source?.callId
       if (event.data.turn === source.turn && event.data.step === source.step && group.pending.delete(callId)) {
         group.entries.push({ event, message })
-        if (message.role !== 'tool' || message.isError || event.data.error ||
+        if (message.role !== 'tool' || message.isError || event.data.error || event.data.interrupted ||
           !message.content.length || !message.content.every(isText)) {
-          group.reason ||= 'PTC group contains a failed or unsupported result'
+          group.reason ||= 'PTC group contains a failed, interrupted or unsupported result'
         }
         continue
       }
@@ -652,8 +658,9 @@ function selectPhase(session, events, readSeq, retainSeqs, retainBySeq, pendingS
       const pending = new Set(calls.map(call => call.id))
       const unsupported = calls.some(call => call.name !== 'run_code' || typeof call.id !== 'string')
         || pending.size !== calls.length || event.data.interrupted
-        || message.content.some(block => !['tool-call', 'reasoning'].includes(block.type) && !(isText(block) && !block.text.trim()))
-      group = { entries: [{ event, message }], pending, reason: unsupported ? 'Unsupported or protected assistant call group' : undefined }
+        || message.content.some(block => !['tool-call', 'reasoning'].includes(block.type) && !isText(block))
+      const mixed = message.content.some(block => isText(block) && block.text.trim())
+      group = { entries: [{ event, message }], pending, mixed, reason: unsupported ? 'Unsupported or protected assistant call group' : undefined }
     } else {
       const reason = event.type === 'tool/result' ? 'Result without its initiating message in the selected range' : 'Message preserved outside a PTC call group'
       skip(event.seq, event.seq, reason)
@@ -3269,14 +3276,14 @@ export function apply(ctx, config = {}) {
           for (const pending of batch) {
             const positions = []
             for (const [type] of pending.replacements) {
-              if (type === 'user/message') positions.push(nextSeq)
+              if (type === 'user/message' || type === 'tool/result') positions.push(nextSeq)
               nextSeq++
             }
             const reusedEvidence = save(session, pending.id, pending.saved[0].seq, {
               entries: pending.saved, positions, task: pending.task, carry: pending.carry, excerpts: pending.excerpts,
               kind: 'phase', title: pending.title, conclusion: pending.conclusion,
               ranges: pending.committed.map(({ startSeq, endSeq }) => ({ startSeq, endSeq })),
-              benefit: pending.benefit,
+              benefit: pending.benefit, outputDigests: pending.outputDigests,
             }, pending.card)
             if (reusedEvidence) reused.add(pending.id)
           }
@@ -3687,7 +3694,7 @@ export function apply(ctx, config = {}) {
     if (!state.turn || state.turn.id !== turn || state.turn.ended) return
     const ids = [...new Set([...group.evidence, ...group.hints])]
     state.turn.readbacks ??= []
-    state.turn.readbacks.push({ entries: group.entries, ids, readback: true, hints: group.hints, evidence: group.evidence })
+    state.turn.readbacks.push({ entries: group.entries, ids, readback: true, hints: group.hints, evidence: group.evidence, preserveMessage: group.preserveMessage })
   }
 
   // Only collapse a complete call/result group. A nested dispatch alone is log-only,
@@ -3712,8 +3719,12 @@ export function apply(ctx, config = {}) {
           blocks?.some(block => isText(block) && block.text.trim()) && !blocks.some(block => block.type === 'tool-call')
         state.turn.stopped = state.turn.answered && finish?.type === 'finish' && finish.reason?.kind === 'stop'
       }
-      if (!data.interrupted && lookups.size && lookups.size === blocks.length) {
+      const calls = blocks?.filter(block => block.type === 'tool-call') ?? []
+      const preserveMessage = blocks?.some(isText)
+      const supported = blocks?.every(block => block.type === 'tool-call' || isText(block))
+      if (!data.interrupted && !data.error && !data.message?.isError && data.message?.role === 'assistant' && supported && lookups.size && lookups.size === calls.length) {
         state.management = { event, lookups, evidence: new Set(), hints: new Set(),
+          preserveMessage,
           entries: [{ event, displayDigest: messageDigest(data.message) }] }
         return
       }
@@ -3812,6 +3823,7 @@ export function apply(ctx, config = {}) {
         ['tool/result', { ...data, message }, replaceAt(seq)])
     }
     if (updates.length) session.append(updates)
+    return updates.length > 0
   }
 
   async function retireReadbacks(session, state, turn, current) {
@@ -3830,6 +3842,7 @@ export function apply(ctx, config = {}) {
         if (state.committing || state.nativeCompleted || state.nativeCompaction ||
           !matchesSurface(session, item.entries) || item.ids.some(id => latestCorrection(session, id))) continue
         const openNative = !turn.ended && item.evidence?.size && !item.hints.size
+        if (item.preserveMessage && !openNative) continue
         if (!compactManagement(session, state, [item], openNative)) continue
         for (const id of item.evidence ?? item.ids) selected.add(id)
       } catch (error) {
@@ -3860,8 +3873,7 @@ export function apply(ctx, config = {}) {
       }
       if (!matchesSurface(session, entries) || !ids.every(id => confirmed.get(session.id, id))) continue
       if (openNative) {
-        shortenNativeEvidence(session, item)
-        return true
+        return shortenNativeEvidence(session, item)
       }
       const seqs = entries.map(e => e.event.seq)
       const startSeq = seqs[0], endSeq = seqs.at(-1)
@@ -3968,50 +3980,53 @@ export function apply(ctx, config = {}) {
     if (!turn || turn.ended || turn.ineligible || !finalAnswerTools.size ||
       (config.finalAnswerKeepFirst && turn.id === 1)) return
     const { type, data, surfaceOp } = event
-    const reject = () => {
+    const reject = reason => {
       turn.ineligible = true
+      ctx.logger?.debug?.(`Context staging kept the original answer evidence: ${reason}`)
       turn.calls = turn.sources = turn.reply = turn.observed = undefined
     }
-    if (type === 'compaction/start' || (type === 'agent/inbox/spliced' && turn.calls)) return reject()
+    if (type === 'compaction/start' || (type === 'agent/inbox/spliced' && turn.calls)) return reject('interrupted or native compaction')
     if (type === 'tool/ptc-dispatch' && turn.calls) {
       const call = turn.calls.get(data.parentCallId)
       if (!call?.ptc || call.dispatch || data.isError || !finalAnswerTools.has(data.name) ||
-        data.content?.length !== 1 || !isText(data.content[0])) return reject()
+        data.content?.length !== 1 || !isText(data.content[0])) return reject('unverified PTC dispatch')
       call.dispatch = data
       return
     }
     if (!surfaceOp) return
     if (!turn.calls && type !== 'assistant/message') return
     const { message, interrupted, step } = data
-    if (surfaceOp !== 'append' || interrupted || data.error || message?.isError || data.turn !== turn.id || turn.reply) return reject()
+    if (surfaceOp !== 'append' || interrupted || data.error || message?.isError || data.turn !== turn.id || turn.reply) return reject('interrupted, failed or unowned event')
     turn.observed ??= []
     if (type === 'assistant/message') {
-      if (turn.calls?.size) return reject()
+      if (message?.role !== 'assistant' || turn.calls?.size) return reject('assistant message or call ownership cannot be verified')
       const blocks = message.content.filter(block => block.type !== 'reasoning')
       const finish = data.stream?.at(-1)?.chunk
       if (turn.sources?.length && blocks.length === 1 && isText(blocks[0]) && blocks[0].text.trim() &&
         finish?.type === 'finish' && finish.reason?.kind === 'stop') {
         turn.reply = event
       } else {
-        if (!blocks.length || (!config.finalAnswerBatch && (turn.calls || blocks.length !== 1))) return reject()
+        const calls = blocks.filter(block => block.type === 'tool-call')
+        if (!calls.length || blocks.some(block => block.type !== 'tool-call' && !isText(block)) ||
+          (!config.finalAnswerBatch && (turn.calls || calls.length !== 1))) return reject('unsupported assistant content or call group')
         turn.calls = new Map()
-        for (const block of blocks) {
+        for (const block of calls) {
           const ptc = config.finalAnswerBatch && block.name === 'run_code'
-          if (block.type !== 'tool-call' || typeof block.id !== 'string' || turn.calls.has(block.id) ||
-            (!ptc && !finalAnswerTools.has(block.name))) return reject()
+          if (typeof block.id !== 'string' || turn.calls.has(block.id) ||
+            (!ptc && !finalAnswerTools.has(block.name))) return reject('unsupported or duplicate call')
           turn.calls.set(block.id, { name: block.name, step, ptc })
         }
       }
     } else if (type === 'tool/result') {
       const id = message.source?.callId
       const call = turn.calls.get(id)
-      if (!call || step !== call.step || message.role !== 'tool' || !message.content.length || !message.content.every(isText)) return reject()
+      if (!call || step !== call.step || message.role !== 'tool' || !message.content.length || !message.content.every(isText)) return reject('result ownership or content cannot be verified')
       if (call.ptc && (!call.dispatch || message.content.length !== 1 ||
-        message.content[0].text !== call.dispatch.content[0].text + '\n')) return reject()
+        message.content[0].text !== call.dispatch.content[0].text + '\n')) return reject('PTC result does not match dispatch')
       turn.calls.delete(id)
       turn.sources ??= []
       turn.sources.push({ event, name: call.dispatch?.name ?? call.name })
-    } else return reject()
+    } else return reject('unexpected surface event')
     turn.observed.push({ event, displayDigest: messageDigest(message) })
   }
 
@@ -4445,10 +4460,13 @@ export function apply(ctx, config = {}) {
     const card = cardWithExcerpts(cardText(id, conclusion, carry), excerpts)
     const saved = []
     const committed = []
+    const outputDigests = []
     let estimatedSaved = 0
     let tokensBefore = 0
     let tokensAfter = 0
-    const replacements = runs.flatMap(({ entries }, index) => {
+    const resultCount = runs.reduce((count, { entries }) => count + entries.filter(({ event }) => event.type === 'tool/result').length, 0)
+    let part = 0
+    const replacements = runs.flatMap(({ entries, mixed }, index) => {
       const seqs = entries.map(({ event }) => event.seq)
       const startSeq = seqs[0]
       const endSeq = seqs.at(-1)
@@ -4461,10 +4479,33 @@ export function apply(ctx, config = {}) {
         shadowedTokenCount += ctx.tokenMeter.estimateMessage(message)
         saved.push({ seq: event.seq, type: event.type, content: recoveryContent(event, message.content) })
       }
+      if (mixed) {
+        const results = entries.filter(({ event }) => event.type === 'tool/result')
+        const outputs = results.flatMap(({ event, message }, resultIndex) => {
+          const keep = extractDisplay(event.seq, message.content, retainBySeq.get(event.seq) ?? [])
+          const preview = shortenedOutput(message.content, keep, id, ++part, resultCount)
+          const text = index === runs.length - 1 && resultIndex === results.length - 1 ? `${card}\n${preview}` : preview
+          const replacement = { ...message, content: [{ type: 'text', text }] }
+          const originalTokens = ctx.tokenMeter.estimateMessage(message)
+          const replacementTokens = ctx.tokenMeter.estimateMessage(replacement)
+          tokensBefore += originalTokens
+          tokensAfter += replacementTokens
+          estimatedSaved += originalTokens - replacementTokens
+          outputDigests.push(digest(text))
+          return [
+            ['compaction/prune', { shadowedRange: { start: event.seq, end: event.seq }, shadowedSeqs: [event.seq], shadowedTokenCount: originalTokens }],
+            ['tool/result', { ...event.data, message: replacement }, replaceAt(event.seq)],
+          ]
+        })
+        committed.push({ id, startSeq, endSeq })
+        return outputs
+      }
+      part += entries.filter(({ event }) => event.type === 'tool/result').length
       const replacementTokens = ctx.tokenMeter.estimateMessage(cardMessage)
       tokensBefore += shadowedTokenCount
       tokensAfter += replacementTokens
       estimatedSaved += shadowedTokenCount - replacementTokens
+      outputDigests.push(digest(content[0].text))
       committed.push({ id, startSeq, endSeq })
       return [
         ['compaction/prune', { shadowedRange: { start: startSeq, end: endSeq }, shadowedSeqs: seqs, shadowedTokenCount }],
@@ -4474,6 +4515,7 @@ export function apply(ctx, config = {}) {
     if (estimatedSaved <= 0) return { status: 'skipped', reason: 'The card must use less context than the original phase', skipped }
     const candidate = {
       id, saved, card, committed, replacements, estimatedSaved, runs, task, carry, excerpts,
+      outputDigests: runs.some(run => run.mixed) ? outputDigests : undefined,
       title: typeof title === 'string' && title.trim() ? title.trim() : null,
       conclusion, benefit: cardBenefit(tokensBefore, tokensAfter),
     }

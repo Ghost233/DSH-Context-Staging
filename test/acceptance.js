@@ -39,8 +39,10 @@ const mergeCards = process.argv.includes('--merge-cards')
 const nestedRetain = process.argv.includes('--nested-retain')
 const drilldownCards = nestedRetain || process.argv.includes('--drilldown-cards')
 const autoStage = process.argv.includes('--auto-stage')
-const phase = mergeCards || drilldownCards || multiRange || autoStage || process.argv.includes('--phase')
+const mixedPhase = process.argv.includes('--phase-mixed')
+const phase = mergeCards || drilldownCards || multiRange || autoStage || mixedPhase || process.argv.includes('--phase')
 assert(!phase || !native, 'Phase acceptance requires the built-in PTC runtime')
+assert(!mixedPhase || (!real && !mergeCards && !drilldownCards && !multiRange && !autoStage), 'Use --phase-mixed by itself for scripted PTC validation')
 const history = Number(process.argv.find(value => value.startsWith('--history='))?.split('=')[1] ?? 0)
 assert(!references || (native && !real), 'Session probes require the scripted native-tool harness')
 assert(Number.isInteger(history) && history >= 0 && history <= 10000 && (!history || references), 'Use --session-reference with a history length of 0 to 10000')
@@ -100,7 +102,15 @@ const preservedFacts = ['Constraint: retain original units.', 'Failure: first ca
 const childPhase = (suffix, facts, keep = false) => `var child${suffix} = (await tools.context_staging_phase({ ...${JSON.stringify(submit)}, task: '${mergeTask}', ${keep ? 'retain: [{ sourceSeq: await tools.staging_last_result_fixture({}), block: 1, startLine: 3, endLine: 4 }], ' : ''}carry: ${JSON.stringify(facts)}, conclusion: '${childSeed(suffix)}'.repeat(14) })).committed?.[0]?.id; inspect(child${suffix});`
 const selectedLines = { block: 1, startLine: 3, endLine: 4 }
 const sourceSelection = `{ sourceSeq: ranges[1].endSeq, ...${JSON.stringify(selectedLines)} }`
-const phasePrograms = batch ? [
+const phaseProse = 'I’ll inspect the fixture records before closing this investigation.'
+const phaseSubmitProse = 'I’ve reviewed the records and will save the displayed evidence.'
+const phaseEvidenceTail = 'synthetic end of displayed evidence 7ec2e'
+const phasePrograms = mixedPhase ? [
+  "inspect(await tools.context_staging_phase({ action: 'mark' }));",
+  `inspect((await tools.staging_fixture({})).visible.slice(0, 2400) + ${JSON.stringify(phaseEvidenceTail)});`,
+  `const receipt = await tools.context_staging_phase(${JSON.stringify(submit)}); var phaseId = receipt.committed?.[0]?.id; inspect(JSON.stringify(receipt));`,
+  "if (phaseId) { const blocks = await tools.context_staging_read({ id: phaseId, view: 'evidence', part: 1 }); for (const block of blocks) inspect(block.text); }",
+] : batch ? [
   "inspect('staging-segment:A'); inspect((await tools.staging_fixture({})).visible);",
   "inspect('staging-segment:B'); inspect((await tools.staging_fixture({})).visible);",
   ...batchConclusions.map((conclusion, index) =>
@@ -345,6 +355,8 @@ async function fakeResponse(response, step, requests, probe, summary, programs, 
   const delta = calls.length ? { role: 'assistant', tool_calls: calls.map(([name, args], index) => ({
     index, id: `fixture-call-${requests.length - 1}-${index}`, type: 'function', function: { name, arguments: JSON.stringify(args) },
   })) } : { role: 'assistant', content: summary ? 'Native checkpoint for synthetic records.' : 'DONE' }
+  if (mixedPhase && step === 1) delta.content = phaseProse
+  if (mixedPhase && step === 2) delta.content = phaseSubmitProse
   const chunk = choices => JSON.stringify({ object: 'chat.completion.chunk', id: `fixture-${step}`, created: 0, model, choices })
   response.writeHead(200, { 'Content-Type': 'text/event-stream' })
   if (dedup && calls[0]?.[0] === 'context_staging_stage') {
@@ -565,11 +577,17 @@ async function run(group, enabled, failSave = false, options = {}) {
     const elapsedMs = Math.round(performance.now() - started)
     let resumeCode
     let resumeError
-    if ((references && !failSave) || ((nativeHandoff || mergeCards) && enabled) || autoStage || dedup) {
+    const mixedId = mixedPhase && enabled && !failSave && mixedPhaseReceipt(requests[3])?.content.match(/"id":"(cs-[a-f0-9-]+)"/)?.[1]
+    if ((references && !failSave) || ((nativeHandoff || mergeCards) && enabled) || autoStage || dedup || mixedId) {
       assert.equal(code, 0, stderr || stdout)
       const { sessionId } = JSON.parse(stdout.split('\n').find(line => line.startsWith('{"type":"session"')) ?? '{}')
       assert(sessionId, 'First run did not publish a Session ID')
       let resumePrompt = autoStage ? 'Respond only DONE. Do not execute tools.' : 'Probe the original reference.'
+      if (mixedId) {
+        resumePrograms = [`const blocks = await tools.context_staging_read({ id: ${JSON.stringify(mixedId)}, view: 'evidence', part: 1 }); for (const block of blocks) inspect(block.text);`]
+        resumeRequestIndex = requests.length
+        resumePrompt = 'Read the first saved result again.'
+      }
       if (mergeCards) {
         const receipt = mergeReceipt(requests.at(-1), requests.at(-2))
         assert(receipt?.id, 'The first run must publish a committed parent card')
@@ -999,7 +1017,8 @@ if (nativeHandoff) {
   process.exit(0)
 }
 if (phase) {
-  if (autoStage) verifyAutoStage()
+  if (mixedPhase) verifyMixedPhase()
+  else if (autoStage) verifyAutoStage()
   else if (pressureCheck) verifyPressureCheck()
   else if (batch) verifyBatch()
   else if (mergeCards) verifyMerge()
@@ -1328,6 +1347,40 @@ function verifyPhase() {
   }
   console.log(JSON.stringify({ phase: true, mode: real ? 'gmd/summarymodel' : 'scripted loopback responder', off: totals(off, control), on: totals(on, staged), saveFailureRetainedOriginal: Boolean(failed) }))
 }
+function mixedPhaseReceipt(request) {
+  return resultFor(request, 'context_staging_phase', call => call.function.arguments.includes('submit'))
+}
+
+function verifyMixedPhase() {
+  const source = request => resultFor(request, 'staging_fixture')
+  const before = on.requests[2]
+  const after = on.requests[3]
+  const original = source(before)
+  assert(original?.content.includes(phaseEvidenceTail))
+  assert.match(mixedPhaseReceipt(after)?.content ?? '', /"status":"committed"/)
+  const assistant = request => request.messages.find(message => message.content === phaseProse)
+  assert.equal(assistant(before)?.tool_calls.length, 2)
+  assert.deepEqual(assistant(after), assistant(before))
+  assert(after.messages.some(message => message.role === 'assistant' && message.content === phaseSubmitProse))
+  for (const call of assistant(after).tool_calls) assert(toolMessages(after).some(message => message.tool_call_id === call.id))
+  assert.equal(source(after)?.tool_call_id, original.tool_call_id)
+  assert(!source(after).content.includes(phaseEvidenceTail))
+  assert(source(after).content.length < original.content.length)
+  assert.deepEqual(mixedPhaseReceipt(on.requests[4]), mixedPhaseReceipt(after), 'Keep the management pair when the assistant added visible prose')
+  const recovered = resultFor(on.requests[4], 'context_staging_read')
+  assert.equal(recovered?.content, `${original.content}\n`, 'Recovery adds only the final PTC inspect newline')
+  const [reopened, afterReopen] = on.requests.slice(5)
+  assert.deepEqual(assistant(reopened), assistant(before))
+  assert.deepEqual(source(reopened), source(after))
+  assert(reopened.messages.some(message => message.role === 'assistant' && message.content === 'DONE'))
+  const reopenedRead = resultFor(afterReopen, 'context_staging_read', call => call.id !== recovered.tool_call_id)
+  assert.equal(reopenedRead?.content, recovered.content)
+  assert.equal(source(off.requests[3])?.content, original.content)
+  assert.equal(source(failed.requests[3])?.content, original.content)
+  assert.match(mixedPhaseReceipt(failed.requests[3])?.content ?? '', /Could not save the snapshot/)
+  console.log(JSON.stringify({ mixedPhase, exactReadback: true, evidenceDigest: digest(original.content), capture: join(root, 'on', 'requests.json') }))
+}
+
 function referenceReports(group) {
   const reports = new Map()
   for (const request of group.requests) for (const text of results(request)) {
