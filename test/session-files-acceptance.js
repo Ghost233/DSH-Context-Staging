@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readFile, readdir, realpath, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { delimiter, dirname, join, resolve } from 'node:path'
 
@@ -61,8 +61,8 @@ const server = createServer(async (request, response) => {
 server.listen(0, '127.0.0.1')
 await once(server, 'listening')
 
-async function command(label, args) {
-  const child = spawn(node, [cli, ...args], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 45000 })
+async function command(label, args, { fault, expectedSignal } = {}) {
+  const child = spawn(node, [cli, ...args], { cwd, env: { ...env, ...(fault ? { STAGING_TEST_CRASH: fault } : {}) }, stdio: ['ignore', 'pipe', 'pipe'], timeout: 45000 })
   let stdout = '', stderr = ''
   child.stdout.setEncoding('utf8').on('data', text => { stdout += text })
   child.stderr.setEncoding('utf8').on('data', text => { stderr += text })
@@ -70,11 +70,13 @@ async function command(label, args) {
   await writeFile(join(root, `${label}.out`), stdout)
   await writeFile(join(root, `${label}.err`), stderr)
   await writeFile(join(root, `${label}.process.json`), JSON.stringify({ pid: child.pid, code, signal }))
-  assert.equal(code, 0, stderr || stdout)
+  if (expectedSignal) assert.equal(signal, expectedSignal, stderr || stdout)
+  else assert.equal(code, 0, stderr || stdout)
+  assert(!stderr.includes('entry did not activate'), `${label}: ${stderr}`)
   return stdout
 }
 
-async function session(label, dir, plan, sessionId, config = {}, spill = false) {
+async function session(label, dir, plan, sessionId, config = {}, spill = false, fault) {
   const patch = join(root, `${label}.json`)
   const disabled = ['settings', 'llm-deepseek', 'llm-deepseek-account', 'session-title-llm', 'deepseek-auth',
     'web-search-deepseek', 'web-deepseek-api', 'llm-retry', 'tool-registry-ptc']
@@ -97,7 +99,7 @@ async function session(label, dir, plan, sessionId, config = {}, spill = false) 
   let stdout
   try {
     stdout = await command(label, ['--profile', 'headless', '--patch', patch, '--json',
-      ...(sessionId ? ['--session-id', sessionId] : []), `User instruction ${label}.`])
+      ...(sessionId ? ['--session-id', sessionId] : []), `User instruction ${label}.`], fault ? { fault, expectedSignal: 'SIGKILL' } : {})
   } finally {
     await writeFile(join(root, `${label}.requests.json`), JSON.stringify(run.requests, null, 2))
   }
@@ -112,9 +114,31 @@ const toolOutput = (request, label) => request.messages.find(message => message.
 const read = { name: 'read', args: { file_path: input } }
 const conclusion = 'The humidity records are documented.'
 
+async function crashBundle(anchors) {
+  const target = join(root, 'crash-bundle')
+  await mkdir(target)
+  for (const file of ['package.json', 'cordis.patch.yml', 'locale', 'icon.svg', 'index.js', 'client.js']) {
+    await cp(join(bundle, file), join(target, file), { recursive: true })
+  }
+  let source = await readFile(join(bundle, 'session-files.js'), 'utf8')
+  for (const [name, anchor] of Object.entries(anchors)) {
+    assert.equal(source.split(anchor).length, 2, `Crash anchor ${name} must be unique`)
+    const fault = `if (process.env.STAGING_TEST_CRASH === ${JSON.stringify(name)}) { await ctx.sessions.flush(session); process.kill(process.pid, 'SIGKILL') }\n      `
+    source = source.replace(anchor, fault + anchor)
+  }
+  await writeFile(join(target, 'session-files.js'), source)
+  return target
+}
+
 try {
-  await command('install', ['plugin', '--profile', 'headless', 'add', `link:${bundle}`, '--offline', '--ignore-scripts'])
-  assert.equal(await realpath(join(home, 'profiles/headless/node_modules/dsh-context-staging')), await realpath(bundle))
+  const isolatedBundle = await crashBundle({
+    'before-save': 'save(cardPath(session, id),',
+    'before-arm': 'save(submissionPath(session, routes[0].id, attempt),',
+    'before-replace': 'const appended = session.append(',
+    'before-register': 'for (const route of verified)',
+  })
+  await command('install', ['plugin', '--profile', 'headless', 'add', `link:${isolatedBundle}`, '--offline', '--ignore-scripts'])
+  assert.equal(await realpath(join(home, 'profiles/headless/node_modules/dsh-context-staging')), await realpath(isolatedBundle))
   const first = await session('initial', evidenceDir, [read, conclusion])
   const original = toolOutput(first.requests[1], 'initial-0')
   assert(original?.includes(marker), 'The original must reach a real model request first')
@@ -240,6 +264,39 @@ try {
   assert.equal(new Set(reopenedSpill.requests.flatMap(request => request.messages.flatMap(message => message.tool_calls ?? []))
     .filter(call => call.function.name === 'staging_fixture').map(call => call.id)).size, 1)
   assert.equal(env.NODE_PATH, undefined)
+  await writeFile(input, material)
+  for (const cut of ['before-save', 'before-arm', 'before-replace', 'before-register']) {
+    const dir = join(home, `crash-${cut}`)
+    const killed = await session(`crash-${cut}`, dir, [read, conclusion], undefined, {}, false, cut)
+    const initialDisplay = toolOutput(killed.requests[1], `crash-${cut}-0`)
+    assert(initialDisplay?.includes(marker), `${cut}: original must reach the model`)
+    const resumed = await session(`resume-${cut}`, dir, ['Resumed.'], killed.id, { autoStage: false })
+    const displayed = toolOutput(resumed.requests[0], `crash-${cut}-0`)
+    if (cut === 'before-register') {
+      assert(!displayed.includes(marker), `${cut}: durable replacement should survive`)
+    } else {
+      assert.equal(displayed, initialDisplay, `${cut}: unsubmitted original should survive`)
+    }
+    if (cut === 'before-save') continue
+    const cardFile = (await readdir(dir)).find(name => /^[a-f0-9]{64}-cs-file-.*\.json$/.test(name))
+    assert(cardFile, `${cut}: saved card missing`)
+    const card = JSON.parse(await readFile(join(dir, cardFile), 'utf8'))
+    const observation = card.results[0].seq
+    if (cut !== 'before-register') {
+      const retried = await session(`retry-${cut}`, dir, [{ name: 'context_staging_retry', args: { id: card.id } }, 'Retried.'], killed.id, cut === 'before-arm' ? { autoStage: false } : {})
+      assert.equal(JSON.parse(toolOutput(retried.requests[1], `retry-${cut}-0`)).status, 'committed')
+      const afterRetry = await session(`after-retry-${cut}`, dir, ['Checked.'], killed.id, { autoStage: false })
+      const replaced = toolOutput(afterRetry.requests[0], `crash-${cut}-0`)
+      assert(replaced?.includes(card.id) && !replaced.includes(marker), `${cut}: retry must publish the saved card`)
+    }
+    const routeDir = join(dir, `${sha256(killed.id)}-observations`)
+    const submissions = (await readdir(routeDir)).filter(name => name.startsWith(`${card.id}-submit-`)).sort()
+    const again = await session(`retry-again-${cut}`, dir, [{ name: 'context_staging_retry', args: { id: card.id } }, 'Checked.'], killed.id)
+    assert.equal(JSON.parse(toolOutput(again.requests[1], `retry-again-${cut}-0`)).status, 'committed')
+    assert.deepEqual((await readdir(routeDir)).filter(name => name.startsWith(`${card.id}-submit-`)).sort(), submissions, `${cut}: retry must not submit again`)
+    const recovered = await session(`recover-${cut}`, dir, [{ name: 'context_staging_read', args: cut === 'before-register' ? { observation } : { id: card.id, part: 1 } }, 'Recovered.'], killed.id, { autoStage: false })
+    assert.equal(toolOutput(recovered.requests[1], `recover-${cut}-0`), initialDisplay, `${cut}: exact historical display must survive`)
+  }
   console.log(JSON.stringify({ hostVersion: JSON.parse(await readFile(resolve(dirname(cli), '../package.json'), 'utf8')).version,
     sessionId: first.id, cardId: id, part: 1, originalBytes: Buffer.byteLength(original), stagedBytes: Buffer.byteLength(staged),
     originalSha256: sha256(original), readbackSha256: sha256(recovered), legacySha256: sha256(legacyStat),

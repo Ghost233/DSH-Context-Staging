@@ -73,6 +73,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
         ranges.push([start, end])
         assert.equal(end, start + 1, 'History reads must address only the original result event')
         if (receipts.has(start)) return [receipts.get(start)]
+        if (start >= this.seq) return []
         const event = mountedEvents.find(event => event.seq === start && event.type === 'tool/result')
         assert(event)
         if (this.missingSource) return []
@@ -105,7 +106,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
       logger: { warn(...args) { warnings.push(args) } },
       on(name, listener) { listeners.set(name, listener) },
       tools: { register(tool) { tools.set(tool.name, tool) } },
-      sessions: { get: () => session, flush: async () => flushed },
+      sessions: { get: () => session, flush: async () => session.flush ? session.flush() : flushed },
       tokenMeter: { estimateMessage: message => JSON.stringify(message.content).length },
     }
     apply(ctx, { ...options, ...(named ? { finalAnswerTools: ['read'] } : {}), ...overrides })
@@ -128,6 +129,9 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
         const args = typeof input === 'string' ? { id: input, part: 1 } : input
         return tools.get('context_staging_read').execute(args, { agent, signal })
       },
+      retry(id) {
+        return tools.get('context_staging_retry').execute({ id }, { agent, signal })
+      },
     }
   }
   return { mount, ranges, root }
@@ -136,7 +140,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
 test('file mode opens without plugin SQLite and resolves only the addressed session event', async t => {
   const { mount, ranges } = await fixture(t)
   const first = mount()
-  assert.deepEqual([...first.tools.keys()], ['context_staging_read'])
+  assert.deepEqual([...first.tools.keys()].sort(), ['context_staging_read', 'context_staging_retry'])
   const id = await first.publish()
   assert(id)
   assert.deepEqual(first.warnings, [], 'Successful replacement should verify against the host append receipt')
@@ -350,6 +354,152 @@ test('an unconfirmed submission is unavailable by source and observation', async
   assert.deepEqual(await reopened.read(id), displayed)
 })
 
+test('concurrent mounts of the same observation publish only one replacement', async t => {
+  const { mount } = await fixture(t, { projected: true })
+  const first = mount()
+  const second = mount()
+  const results = await Promise.all([first.publish(), second.publish()])
+  assert.equal(results.filter(Boolean).length, 1)
+  const winner = results[0] ? first : second
+  assert.deepEqual(await winner.read({ observation: 3 }), displayed)
+})
+
+test('an interrupted submission preserves its evidence and requires explicit retry after reopen', async t => {
+  const { mount, root } = await fixture(t)
+  const first = mount()
+  const link = fs.linkSync
+  fs.linkSync = (from, to) => {
+    if (String(to).includes('-submit-')) throw Object.assign(new Error('Injected full disk'), { code: 'ENOSPC' })
+    return link(from, to)
+  }
+  syncBuiltinESMExports()
+  try { assert.equal(await first.publish(), undefined) } finally {
+    fs.linkSync = link
+    syncBuiltinESMExports()
+  }
+  const [card] = (await readdir(join(root, 'cards'))).filter(name => name.endsWith('.json'))
+  const id = card.match(/(cs-file-.*)\.json$/)[1]
+  const reopened = mount(first.session)
+  assert.deepEqual(await reopened.read(id), displayed)
+  const [pending] = await reopened.read({ observation: 3 })
+  assert.deepEqual(JSON.parse(pending.text).pending.map(card => card.id), [id])
+  assert.equal(reopened.session.replacements.length, 0)
+  assert.equal((await reopened.retry(id)).status, 'committed')
+  assert.equal((await reopened.retry(id)).status, 'committed')
+  assert.equal(reopened.session.replacements.length, 1)
+  assert.deepEqual(await reopened.read({ observation: 3 }), displayed)
+})
+
+test('a live submission cannot be retried from a stale host view', async t => {
+  const { mount } = await fixture(t)
+  const writer = mount()
+  const stale = mount()
+  const reachedFlush = Promise.withResolvers()
+  const allowFlush = Promise.withResolvers()
+  writer.session.flush = () => { reachedFlush.resolve(); return allowFlush.promise }
+  const submitted = writer.publish()
+  try {
+    await reachedFlush.promise
+    const id = writer.session.replacements[0].content[0].text.match(/context_staging_read (cs-file-[a-f0-9-]+)/)[1]
+    assert.equal(await stale.publish(), undefined)
+    assert.equal((await stale.retry(id)).status, 'unknown')
+    assert.deepEqual(await stale.read(id), displayed)
+    assert.equal(stale.session.replacements.length, 0)
+  } finally { allowFlush.resolve(true) }
+  assert(await submitted)
+})
+
+test('late cancellation after arming leaves the original until an explicit retry', async t => {
+  const { mount, root } = await fixture(t)
+  const first = mount()
+  const link = fs.linkSync
+  fs.linkSync = (from, to) => {
+    link(from, to)
+    if (String(to).includes('-submit-')) first.stop()
+  }
+  syncBuiltinESMExports()
+  try { assert.equal(await first.publish(), undefined) } finally {
+    fs.linkSync = link
+    syncBuiltinESMExports()
+  }
+  const [card] = (await readdir(join(root, 'cards'))).filter(name => name.endsWith('.json'))
+  const id = card.match(/(cs-file-.*)\.json$/)[1]
+  assert.deepEqual(first.session.surface.nodes, [2, 3, 4])
+  const denied = mount(first.session)
+  denied.session.readEvents = async () => { throw Object.assign(new Error('permission revoked'), { code: 'EACCES' }) }
+  assert.equal((await denied.retry(id)).status, 'unknown')
+  assert.equal(denied.session.replacements.length, 0)
+  const reopened = mount(first.session, { autoStage: false })
+  assert.equal((await reopened.retry(id)).status, 'committed')
+  assert.equal(reopened.session.replacements.length, 1)
+})
+
+test('explicit retry verifies the live projection against its authorized fallback copy', async t => {
+  const { mount, root } = await fixture(t)
+  const useRawVariant = mounted => {
+    const readEvents = mounted.session.readEvents.bind(mounted.session)
+    mounted.session.readEvents = async (...args) => {
+      const [event] = await readEvents(...args)
+      if (!event) return []
+      if (event.surfaceOp !== 'append') return [event]
+      return [{ ...event, projection: event.data.message, data: { ...event.data, message: {
+        ...event.data.message, content: [{ type: 'text', text: 'Different raw storage' }],
+      } } }]
+    }
+    mounted.session.deriveEventMessage = event => event.projection ?? event.data.message
+  }
+  const first = mount()
+  useRawVariant(first)
+  const link = fs.linkSync
+  fs.linkSync = (from, to) => {
+    link(from, to)
+    if (String(to).includes('-submit-')) first.stop()
+  }
+  syncBuiltinESMExports()
+  try { assert.equal(await first.publish(), undefined) } finally {
+    fs.linkSync = link
+    syncBuiltinESMExports()
+  }
+  const [card] = (await readdir(join(root, 'cards'))).filter(name => name.includes('-cs-file-'))
+  const id = card.match(/(cs-file-.*)\.json$/)[1]
+  const reopened = mount(first.session)
+  useRawVariant(reopened)
+  const [pending] = await reopened.read({ observation: 3 })
+  assert.deepEqual(JSON.parse(pending.text).pending.map(candidate => candidate.id), [id])
+  const [copy] = (await readdir(join(root, 'cards'))).filter(name => name.includes('-copy-'))
+  const path = join(root, 'cards', copy)
+  const bytes = await readFile(path)
+  await writeFile(path, '[]')
+  assert.equal((await reopened.retry(id)).status, 'unknown')
+  assert.equal(reopened.session.replacements.length, 0)
+  await writeFile(path, bytes)
+  assert.equal((await reopened.retry(id)).status, 'committed')
+  assert.equal(reopened.session.replacements.length, 1)
+  assert.deepEqual(await reopened.read({ observation: 3 }), displayed)
+})
+
+test('explicit retry can finish preparation after a card was saved but an observation route was not', async t => {
+  const { mount, root } = await fixture(t, { multiple: true })
+  const first = mount(undefined, { finalAnswerBatch: true })
+  const link = fs.linkSync
+  fs.linkSync = (from, to) => {
+    if (String(to).endsWith('-observations/4.json')) throw Object.assign(new Error('Injected full disk'), { code: 'ENOSPC' })
+    return link(from, to)
+  }
+  syncBuiltinESMExports()
+  try { assert.equal(await first.publish(), undefined) } finally {
+    fs.linkSync = link
+    syncBuiltinESMExports()
+  }
+  const [card] = (await readdir(join(root, 'cards'))).filter(name => name.endsWith('.json'))
+  const id = card.match(/(cs-file-.*)\.json$/)[1]
+  const reopened = mount(first.session, { finalAnswerBatch: true })
+  assert.deepEqual(await reopened.read(id), displayed)
+  assert.equal((await reopened.retry(id)).status, 'committed')
+  assert.equal(reopened.session.replacements.length, 2)
+  assert.deepEqual(await reopened.read({ observation: 4 }), [{ type: 'text', text: 'second result '.repeat(80) }])
+})
+
 test('a durable replacement remains discoverable when final route confirmation cannot be written', async t => {
   const { mount } = await fixture(t)
   const first = mount()
@@ -368,6 +518,20 @@ test('a durable replacement remains discoverable when final route confirmation c
   assert.deepEqual(await reopened.read({ source: 'fixture #1' }), displayed)
 })
 
+test('an identical replacement body with a conflicting host receipt does not authorize replay', async t => {
+  const { mount } = await fixture(t, { flushed: false })
+  const first = mount()
+  const id = await first.publish()
+  const [[seq, receipt]] = first.session.receipts
+  first.session.receipts.set(seq, { ...receipt, sourceEventSeqs: [2] })
+  const reopened = mount(first.session)
+  reopened.session.flush = async () => true
+  await assert.rejects(() => reopened.read({ observation: 3 }), /not found/i)
+  assert.equal((await reopened.retry(id)).status, 'unknown')
+  assert.equal(reopened.session.replacements.length, 0)
+  assert.deepEqual(await reopened.read(id), displayed)
+})
+
 test('an unavailable receipt cannot silently drop a matching observation', async t => {
   const { mount, root } = await fixture(t, { multiple: 3, named: true })
   const first = mount(undefined, { finalAnswerBatch: true })
@@ -377,7 +541,7 @@ test('an unavailable receipt cannot silently drop a matching observation', async
   const { confirmed, ...pending } = JSON.parse(await readFile(routePath, 'utf8'))
   assert.equal(confirmed, true)
   await writeFile(routePath, JSON.stringify(pending))
-  first.session.receipts.set(pending.replacementSeq, undefined)
+  first.session.receipts.set(Math.min(...first.session.receipts.keys()), undefined)
   const reopened = mount(first.session, { enabled: false })
   await assert.rejects(() => reopened.read({ source: join(root, 'observed.txt') }), /Cannot confirm all matching observations/)
 })
