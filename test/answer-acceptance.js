@@ -179,7 +179,7 @@ const server = createServer(async (req, res) => {
     if (mixed && i === 0) delta.content = prose
     if (mixedReadback && (i === 2 || i === 5)) delta.content = readProse
     if (parallel && (i === 2 || i === 3 || i === 5)) {
-      const name = i === 2 ? 'context_staging_search' : 'context_staging_read'
+      const name = 'context_staging_read'
       delta.tool_calls = [1, 2].map((part, index) => ({ index, id: `step-${i}-${part}`, type: 'function',
         function: { name, arguments: JSON.stringify(i === 2 ? { id: cardId } : { id: cardId, part }) } }))
     }
@@ -250,9 +250,8 @@ try {
       for (const i of [5, 7]) {
         const text = JSON.stringify(requests[i])
         assert(!text.includes('02e98a7dd4b06f2c'))
-        assert(requests[i].every(m => !m.tool_calls?.some(c => c.function.name === 'context_staging_search')))
-        const reads = requests[i].flatMap(m => (m.tool_calls ?? []).filter(c => c.function.name === 'context_staging_read'))
-        assert.equal(reads.length, i === 5 ? 2 : 4)
+                const reads = requests[i].flatMap(m => (m.tool_calls ?? []).filter(c => c.function.name === 'context_staging_read'))
+        assert.equal(reads.length, i === 5 ? 4 : 6)
         for (const call of reads) {
           const response = requests[i].find(m => m.tool_call_id === call.id)
           assert(response.content.includes(cardId) || response.content === 'fixture-nested-plain')

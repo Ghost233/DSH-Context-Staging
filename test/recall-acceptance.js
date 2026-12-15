@@ -11,14 +11,20 @@ import { createRequire } from 'node:module'
 const cli = process.env.DSH_INSTALL_DIR && resolve(process.env.DSH_INSTALL_DIR, 'lib/bin.js')
 const node = process.env.DSH_NODE_EXECUTABLE || process.execPath
 assert(cli, 'Set DSH_INSTALL_DIR to the installed DSH package')
-const bundle = process.env.RECALL_BUNDLE ? resolve(process.env.RECALL_BUNDLE) : resolve(import.meta.dirname, '..')
+const currentBundle = resolve(import.meta.dirname, '..')
+const bundle = process.env.RECALL_BUNDLE ? resolve(process.env.RECALL_BUNDLE) : currentBundle
+const expectLegacy = process.env.RECALL_EXPECT_LEGACY === '1'
+const upgradeFrom = process.env.RECALL_UPGRADE_FROM && resolve(process.env.RECALL_UPGRADE_FROM)
+assert(!expectLegacy || (bundle !== currentBundle && !upgradeFrom), 'RECALL_EXPECT_LEGACY=1 requires a separate RECALL_BUNDLE without RECALL_UPGRADE_FROM')
 const fixturePath = resolve(import.meta.dirname, 'fixture.js')
 const root = await mkdtemp(join(import.meta.dirname, '.recall-'))
 const model = 'summarymodel'
 const embedModel = 'embeddinggemma-2-f16'
-const require = createRequire(import.meta.url)
-let sqliteVecPath
-try { sqliteVecPath = require('sqlite-vec').getLoadablePath() } catch { /* optional in candidate */ }
+function legacyExtension(bundlePath) {
+  if (!bundlePath) return {}
+  const require = createRequire(join(bundlePath, 'package.json'))
+  return { sqliteVecPath: require('sqlite-vec').getLoadablePath() }
+}
 const serverState = { run: null }
 const readBody = async request => {
   const parts = []
@@ -207,9 +213,10 @@ const query = "再次帮我排查温度传感器校准的问题"
 const toolDefinitions = request => (request.tools ?? []).filter(tool => tool.function?.name?.startsWith('context_staging_'))
 
 try {
-  const group = await prepareGroup('comparison', () => ({ enabled: true, autoRecall: true, embeddingBaseUrl: llmBase, embeddingModel: embedModel, ...(sqliteVecPath ? { sqliteVecPath } : {}) }))
+  const historicalConfig = { enabled: true, autoRecall: true, embeddingBaseUrl: llmBase, embeddingModel: embedModel }
+  const group = await prepareGroup('comparison', () => ({ ...historicalConfig, ...legacyExtension(expectLegacy ? bundle : undefined) }))
   const seed = await seedCard(group, conclusion, '温度传感器校准')
-  if (sqliteVecPath) assert(seed.run.embeds.length > 0, 'the indexed fixture must call the embedding service while staging')
+  if (!expectLegacy) assert.equal(seed.run.embeds.length, 0, 'retired settings must not trigger embeddings while staging')
   const before = recallEvents(group, seed.sessionId).length
   const result = await ask(group, seed.sessionId, query)
   const request = result.requests[0]
@@ -224,7 +231,7 @@ try {
   assert.deepEqual(definitions, toolDefinitions(seed.run.chat[0].body), 'tool definitions stay stable after staging')
   assert(definitions.some(tool => tool.function.name === 'context_staging_read'), 'read tool is available')
   console.log(JSON.stringify({ phase: 'query', artifacts: root, sessionId: seed.sessionId, cardId: seed.cardId, seedEmbeddingCalls: seed.run.embeds.length, hints: hints.map(h => h.text), embeddingCalls: result.run.embeds.length, eventDelta: recallEvents(group, seed.sessionId).length - before, tools: definitions.map(tool => tool.function.name) }))
-  if (process.env.RECALL_EXPECT_LEGACY) {
+  if (expectLegacy) {
     assert.equal(hints.length, 1, 'baseline must demonstrate the matching automatic clue')
     assert(hints[0].text.includes(seed.cardId))
     assert(result.run.embeds.length > 0, 'baseline must demonstrate automatic embedding')
@@ -238,12 +245,13 @@ try {
   const read = await ask(group, seed.sessionId, 'Read the saved evidence.', { cardId: seed.cardId })
   await writeFile(join(root, 'read-requests.json'), JSON.stringify(read.requests, null, 2))
   assert.deepEqual(toolDefinitions(read.requests[0]), definitions, 'tool definitions stay stable across requests')
+  if (!expectLegacy) assert.equal(read.run.embeds.length, 0, 'explicit read must not call embeddings')
   const last = read.requests.at(-1)
   const toolMessages = (last.messages ?? []).filter(message => message.role === 'tool')
   assert(toolMessages.some(message => messageText(message).includes('record 0 temperature stable checksum 0')), 'explicit read returns the original evidence')
   console.log(JSON.stringify({ phase: 'explicit-read', artifacts: root, sessionId: seed.sessionId, cardId: seed.cardId, stableDefinitions: definitions.length, recovered: true }))
-  if (process.env.RECALL_UPGRADE_FROM) {
-    const old = await prepareGroup('upgrade', () => ({ enabled: true, autoRecall: true, embeddingBaseUrl: llmBase, embeddingModel: embedModel, ...(sqliteVecPath ? { sqliteVecPath } : {}) }), resolve(process.env.RECALL_UPGRADE_FROM))
+  if (upgradeFrom) {
+    const old = await prepareGroup('upgrade', () => ({ ...historicalConfig, ...legacyExtension(upgradeFrom) }), upgradeFrom)
     const seeded = await seedCard(old, conclusion, '温度传感器校准')
     const legacy = await ask(old, seeded.sessionId, query)
     const oldEvents = recallEvents(old, seeded.sessionId)

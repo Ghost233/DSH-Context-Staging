@@ -37,9 +37,11 @@ const env = {
 }
 
 let run, activeChild
+const nonChatRequests = []
 const processMeasurements = []
 const server = createServer(async (request, response) => {
   try {
+    if (request.url !== '/v1/chat/completions') nonChatRequests.push(request.url)
     assert.equal(request.url, '/v1/chat/completions')
     const chunks = []
     for await (const chunk of request) chunks.push(chunk)
@@ -151,6 +153,33 @@ async function session(label, dir, plan, sessionId, config = {}, spill = false, 
 const toolOutput = (request, label) => request.messages.find(message => message.role === 'tool' && message.tool_call_id === label)?.content
 const read = { name: 'read', args: { file_path: input } }
 const conclusion = 'The humidity records are documented.'
+
+async function checkFixedTools() {
+  const dir = join(home, 'fixed-tools-evidence')
+  const oldSettings = { toolSet: 'minimal', embeddingBaseUrl: `http://127.0.0.1:${server.address().port}/v1`, embeddingModel: 'obsolete-fixture' }
+  const initial = await session('fixed-new', dir, [read, conclusion], undefined, oldSettings)
+  const files = (await readdir(dir)).filter(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name))
+  assert.equal(files.length, 1)
+  const card = JSON.parse(await readFile(join(dir, files[0]), 'utf8'))
+  await unlink(input)
+  const reopened = await session('fixed-reopen', dir, [
+    { name: 'grep', args: { path: cwd, pattern: marker } },
+    { name: 'context_staging_read', args: { id: card.id, part: card.results[0].part } },
+    'History checked.',
+  ], initial.id, { ...oldSettings, autoStage: false })
+  const expected = ['browse', 'merge', 'phase', 'read', 'retry'].map(name => `context_staging_${name}`).sort()
+  const definitions = request => request.tools.filter(tool => tool.function.name.startsWith('context_staging_'))
+  const first = definitions(initial.requests[0])
+  assert.deepEqual(first.map(tool => tool.function.name).sort(), expected)
+  for (const request of [...initial.requests, ...reopened.requests]) assert.deepEqual(definitions(request), first)
+  const search = toolOutput(reopened.requests[1], 'fixed-reopen-0')
+  assert.match(search, /No matches found/i, 'Native search must report no visible matches')
+  const recovered = toolOutput(reopened.requests[2], 'fixed-reopen-1')
+  assert(recovered.includes(marker), 'A zero native search result does not rule out saved historical evidence')
+  assert.deepEqual(nonChatRequests, [], 'Obsolete embedding configuration must not cause requests')
+  assert.deepEqual(await readFile(legacy), legacyStat)
+  console.log(JSON.stringify({ root, sessionId: initial.id, fixedTools: expected, nativeSearch: search, historyMarkerRecovered: true }))
+}
 
 async function checkCitedConclusion() {
   const dir = join(home, 'cited-conclusion-evidence')
@@ -1242,7 +1271,8 @@ try {
   const pausedConclusion = process.argv.includes('--paused-conclusion')
   const nestedEvidenceMerge = process.argv.includes('--nested-evidence-merge')
   const conclusionCorrection = process.argv.includes('--conclusion-correction')
-  const isolatedBundle = hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || conclusionCorrection || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
+  const fixedTools = process.argv.includes('--fixed-tools')
+  const isolatedBundle = fixedTools || hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || conclusionCorrection || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
     'before-save': 'save(cardPath(session, id),',
     'before-arm': 'save(submissionPath(session, routes[0].id, attempt),',
     'before-replace': "const receipts = replaceResults(session, outputs, generation, 'replacement')",
@@ -1252,7 +1282,8 @@ try {
   assert.equal(await realpath(join(home, 'profiles/headless/node_modules/dsh-context-staging')), await realpath(isolatedBundle))
   if (isolatedBundle === bundle) {
     assert.equal(env.NODE_PATH, undefined)
-    if (hostPruneSpill) {
+    if (fixedTools) await checkFixedTools()
+    else if (hostPruneSpill) {
       await checkPtcDisplay()
       await checkDisabledHistory()
     } else if (citedConclusion) await checkCitedConclusion()

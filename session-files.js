@@ -1406,7 +1406,7 @@ export function applyFiles(ctx, config, helpers) {
   })
   ctx.tools.register({
     name: browseToolName,
-    description: 'Browse this session’s saved evidence by task, display version, or recency. For confirmed entries, use context_staging_read with the card ID and part to retrieve the historical display. A retired page can be reopened with its reopen arguments.',
+    description: 'Browse this session’s saved evidence by task, display version, or recency. For confirmed entries, use context_staging_read with the card ID and part to retrieve the historical display. A retired page can be reopened with its reopen arguments. Native file search covers visible files only. Zero matches do not establish whether historical evidence exists.',
     parameters: { type: 'object', additionalProperties: false, properties: {
       snapshot: { type: 'string', description: 'Reuse the root page’s snapshot to open a child. Omit to start at the root.' },
       parent: { type: 'string', description: 'Branch path from the directory. Defaults to root.' },
