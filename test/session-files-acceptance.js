@@ -42,8 +42,17 @@ const server = createServer(async (request, response) => {
     const chunks = []
     for await (const chunk of request) chunks.push(chunk)
     const body = JSON.parse(Buffer.concat(chunks))
-    const step = run.requests.push(body) - 1
-    const action = run.plan[step]
+    run.requests.push(body)
+    const summary = JSON.stringify(body.messages.at(-1)?.content).includes('Output only the checkpoint text')
+    if (!summary && run.overflow) {
+      run.overflow = false
+      response.writeHead(400, { 'Content-Type': 'application/json' })
+      response.end(JSON.stringify({ error: { code: 'context_length_exceeded', message: 'Maximum context length exceeded.' } }))
+      return
+    }
+    const step = summary ? -1 : run.step++
+    if (summary) run.summaries++
+    const action = summary ? 'Native checkpoint for synthetic records.' : run.plan[step]
     assert(action, `Unexpected model request ${run.label}/${step}`)
     const actions = Array.isArray(action) ? action : [action]
     const delta = typeof action === 'string' ? { role: 'assistant', content: action } : {
@@ -76,7 +85,7 @@ async function command(label, args, { fault, expectedSignal } = {}) {
   return stdout
 }
 
-async function session(label, dir, plan, sessionId, config = {}, spill = false, fault) {
+async function session(label, dir, plan, sessionId, config = {}, spill = false, fault, compaction) {
   const patch = join(root, `${label}.json`)
   const disabled = ['settings', 'llm-deepseek', 'llm-deepseek-account', 'session-title-llm', 'deepseek-auth',
     'web-search-deepseek', 'web-deepseek-api', 'llm-retry', 'tool-registry-ptc']
@@ -88,14 +97,16 @@ async function session(label, dir, plan, sessionId, config = {}, spill = false, 
       baseURL: `http://127.0.0.1:${server.address().port}/v1`, headers: { Authorization: 'Bearer loopback-fixture' },
       models: [{ id: 'fixture', contextWindow: 65536, maxTokens: 2048 }] } } } },
     ...(spill ? [
-      { insert: [{ id: 'staging-fixture', name: join(import.meta.dirname, 'fixture.js') }] },
+      { insert: [{ id: 'staging-fixture', name: join(import.meta.dirname, 'fixture.js'), config: { nativeHandoff: compaction === 'pressure' } }] },
       { id: 'spill-policy', config: { maxInlineTokens: 500 } },
       { id: 'spill-local', config: { root: join(home, 'spill'), cleanupPeriodDays: 0 } },
     ] : []),
+    ...(compaction ? [{ id: 'compaction-basic', disabled: false, config: { auto: true, thresholdRatio: compaction === 'pressure' ? 0.45 : 0.95, retainTokens: 200, headroomTokens: 4096, maxTokens: 1024, summarizationProvider: 'gmd', summarizationModel: 'fixture' } },
+      { id: 'tool-result-pruner', config: { thresholdChars: 3200, headChars: 800, tailChars: 800 } }] : []),
     { id: 'context-staging', config: { storageMode: 'files', evidenceDir: dir, snapshotPath: legacy,
       enabled: true, autoStage: true, finalAnswerTools: ['read'], ...config } },
   ]))
-  run = { label, plan, requests: [] }
+  run = { label, plan, requests: [], step: 0, summaries: 0, overflow: compaction === 'overflow' }
   let stdout
   try {
     stdout = await command(label, ['--profile', 'headless', '--patch', patch, '--json',
@@ -103,11 +114,11 @@ async function session(label, dir, plan, sessionId, config = {}, spill = false, 
   } finally {
     await writeFile(join(root, `${label}.requests.json`), JSON.stringify(run.requests, null, 2))
   }
-  assert.equal(run.requests.length, plan.length)
+  assert.equal(run.step, plan.length)
   const identity = JSON.parse(stdout.split('\n').find(line => line.startsWith('{"type":"session"')) ?? '{}').sessionId
   assert(identity, 'Host did not publish a session ID')
   if (sessionId) assert.equal(identity, sessionId)
-  return { id: identity, requests: run.requests }
+  return { id: identity, requests: run.requests, summaries: run.summaries }
 }
 
 const toolOutput = (request, label) => request.messages.find(message => message.role === 'tool' && message.tool_call_id === label)?.content
@@ -140,12 +151,15 @@ try {
   await command('install', ['plugin', '--profile', 'headless', 'add', `link:${isolatedBundle}`, '--offline', '--ignore-scripts'])
   assert.equal(await realpath(join(home, 'profiles/headless/node_modules/dsh-context-staging')), await realpath(isolatedBundle))
   const first = await session('initial', evidenceDir, [read, conclusion])
+  const notice = 'Session history is available. Use context_staging_browse with no arguments to open the directory.'
+  assert(!JSON.stringify(first.requests[0].messages).includes(notice), 'Empty history must not advertise an entry')
   const original = toolOutput(first.requests[1], 'initial-0')
   assert(original?.includes(marker), 'The original must reach a real model request first')
   assert(first.requests[1].messages.some(message => message.role === 'assistant' && message.content === 'I will inspect the evidence.'))
   await writeFile(input, 'New file version.\n')
   const reopen = await session('reopen', evidenceDir, ['Reopen complete.'], first.id)
   const request = reopen.requests[0]
+  assert(JSON.stringify(request.messages).includes(notice), 'Reopening saved history must expose the fixed directory entry')
   const staged = toolOutput(request, 'initial-0')
   const id = staged?.match(/context_staging_read (cs-file-[a-f0-9-]+) 1\/1/)?.[1]
   assert(id, 'The reopened request must contain the new-format card and result number')
@@ -169,6 +183,7 @@ try {
   assert(!toolOutput(wrong.requests[1], 'wrong-part-0').includes(marker))
   const foreign = await session('foreign', evidenceDir, [locate, 'No such card.'])
   assert.notEqual(foreign.id, first.id)
+  assert(!JSON.stringify(foreign.requests[0].messages).includes(notice), 'Another session must not inherit the entry')
   assert(!toolOutput(foreign.requests[1], 'foreign-0').includes(marker))
   await writeFile(input, material)
   const blocked = await session('save-failure', unavailableDir, [read, conclusion])
@@ -324,10 +339,47 @@ try {
   const spillCard = spillFiles.find(name => name.endsWith('.json'))
   assert(spillCard, 'The official Spill preview must be staged')
   const { id: previewId } = JSON.parse(await readFile(join(spillDir, spillCard), 'utf8'))
+  // The official compactor must remove the old projected entry before it is restored.
+  const compacted = await session('native-compaction', spillDir, [
+    { name: 'staging_pressure_fixture', args: {} }, browse({}), browse({}), 'Directory checked.',
+  ], spill.id, { enabled: false }, true, undefined, 'pressure')
+  const checkpoint = 'automatically generated checkpoint condensing an earlier span'
+  assert(compacted.summaries > 0, 'A real native summarization request must occur')
+  const afterCheckpoint = compacted.requests.filter(request => JSON.stringify(request.messages).includes(checkpoint))
+  assert(afterCheckpoint.length >= 2, 'Inspect sequential requests after the native checkpoint')
+  for (const request of afterCheckpoint) {
+    assert.equal(JSON.stringify(request.messages).split(notice).length - 1, 1, 'Each projected request must have one fixed entry')
+    assert(request.tools.some(tool => tool.function.name === 'context_staging_browse'))
+    assert(!JSON.stringify(request.messages).includes(omitted), 'Never inject undelivered content')
+    for (const result of request.messages.filter(message => message.role === 'tool')) {
+      assert(request.messages.some(message => message.role === 'assistant' && message.tool_calls?.some(call => call.id === result.tool_call_id)), 'Tool calls and results must remain paired')
+    }
+  }
+  const compactRoot = JSON.parse(toolOutput(compacted.requests.find(request => toolOutput(request, 'native-compaction-1')), 'native-compaction-1'))
+  assert.deepEqual(compactRoot.entries.map(entry => entry.path), ['tasks', 'versions', 'recent'])
+  const compactRecent = await session('native-recent', spillDir, [browse({ snapshot: compactRoot.snapshot, parent: 'recent' }), 'Recent checked.'], spill.id, { enabled: false })
+  const previewLeaf = JSON.parse(toolOutput(compactRecent.requests[1], 'native-recent-0')).entries.find(entry => entry.id === previewId)
+  assert(previewLeaf, 'The directory must expose the original preview after compaction and process reopen')
+  const overflow = await session('native-overflow', spillDir, [browse({}), 'Overflow recovered.'], spill.id,
+    { enabled: false }, true, undefined, 'overflow')
+  assert.equal(overflow.summaries, 1, 'The provider error must trigger a second native compaction')
+  assert.equal(overflow.requests.length, 4, 'Expected overflow, summary, retry and tool continuation')
+  const [refused, summary, retry, afterBrowse] = overflow.requests
+  assert(JSON.stringify(summary.messages.at(-1)?.content).includes('Output only the checkpoint text'))
+  assert(JSON.stringify(summary.messages).includes(notice), 'Native overflow selected the earlier entry for compaction')
+  assert(JSON.stringify(retry.messages).includes(checkpoint))
+  for (const request of [refused, retry, afterBrowse]) {
+    assert.equal(JSON.stringify(request.messages).split(notice).length - 1, 1)
+    assert.deepEqual(request.tools, refused.tools)
+  }
+  assert.deepEqual(JSON.parse(toolOutput(afterBrowse, 'native-overflow-0')).entries.map(entry => entry.path), ['tasks', 'versions', 'recent'])
   const reopenedSpill = await session('spill-reopen', spillDir, [query({ id: previewId, part: 1 }), 'Preview recovered.'], spill.id, { enabled: false })
+  assert.equal(JSON.stringify(reopenedSpill.requests[0].messages).split(notice).length - 1, 1)
   assert.equal(toolOutput(reopenedSpill.requests[1], 'spill-reopen-0'), preview)
-  assert.equal(new Set(reopenedSpill.requests.flatMap(request => request.messages.flatMap(message => message.tool_calls ?? []))
+  assert.equal(new Set(spill.requests.flatMap(request => request.messages.flatMap(message => message.tool_calls ?? []))
     .filter(call => call.function.name === 'staging_fixture').map(call => call.id)).size, 1)
+  assert(!reopenedSpill.requests.some(request => request.messages.some(message =>
+    message.tool_calls?.some(call => call.function.name === 'staging_fixture'))), 'Recovery must not rerun the fixture')
   assert.equal(env.NODE_PATH, undefined)
   await writeFile(input, material)
   for (const cut of ['before-save', 'before-arm', 'before-replace', 'before-register']) {
