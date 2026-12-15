@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { constants, closeSync, fsyncSync, mkdirSync, openSync, readFileSync, writeFileSync, realpathSync, renameSync, unlinkSync, lstatSync, readdirSync } from 'node:fs'
+import { constants, closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, writeFileSync, realpathSync, renameSync, unlinkSync, lstatSync, readdirSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { setImmediate as yieldToHost } from 'node:timers/promises'
 
@@ -9,6 +9,7 @@ const isObservation = value => Number.isSafeInteger(value) && value >= 0
 const isPart = value => Number.isSafeInteger(value) && value > 0
 const isAccessDenied = error => error?.code === 'EACCES' || error?.code === 'EPERM'
 const idPattern = /^cs-file-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+const activeSubmissions = new Set()
 
 export function applyFiles(ctx, config, helpers) {
   const { resolveSettings, answerSettings, observeAnswer, matchesSurface, replaceAt, shortenedOutput, extractDisplay, messageDigest } = helpers
@@ -29,6 +30,7 @@ export function applyFiles(ctx, config, helpers) {
   }
   const routesPath = session => join(evidenceDir, `${keyFor(session)}-observations`)
   const routePath = (session, seq) => join(routesPath(session), `${seq}.json`)
+  const submissionPath = (session, id, attempt) => join(routesPath(session), `${id}-submit-${attempt}.json`)
   const candidatePath = (session, key, value) => join(routesPath(session), `${key}-${hash(value)}`)
   const copyPath = (session, digest) => join(evidenceDir, `${keyFor(session)}-copy-${digest}.json`)
   const checkedDir = path => {
@@ -41,6 +43,11 @@ export function applyFiles(ctx, config, helpers) {
     try { return readFileSync(fd) } finally { closeSync(fd) }
   }
   const readRecord = path => JSON.parse(readBytes(path).toString('utf8'))
+  function readOptional(path) {
+    try { return readRecord(path) } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
+  }
   function load(session, id) {
     const record = readRecord(cardPath(session, id))
     if (record.sessionId !== session.id || record.id !== id) throw new Error('Invalid evidence')
@@ -58,7 +65,7 @@ export function applyFiles(ctx, config, helpers) {
     try {
       const [event] = await session.readEvents(seq, seq + 1)
       if (event?.seq === seq && event.type === 'tool/result' && event.surfaceOp === 'append') {
-        return { raw: event.data.message, projected: session.deriveEventMessage(event) }
+        return { event, raw: event.data.message, projected: session.deriveEventMessage(event) }
       }
     } catch (error) {
       if (isAccessDenied(error)) throw error
@@ -66,7 +73,18 @@ export function applyFiles(ctx, config, helpers) {
   }
   const matchesPoint = (original, digest) =>
     messageDigest(original?.raw) === digest && messageDigest(original?.projected) === digest
-  function save(path, record) {
+  function matchesLivePoint(session, result, original) {
+    const message = original?.projected
+    if (!message || messageDigest(message) !== result.messageDigest || !session.surface.nodes.includes(result.seq)) return false
+    const bytes = Buffer.from(JSON.stringify(message.content))
+    if (hash(bytes) !== result.digest) return false
+    if (!result.copy) return messageDigest(original.raw) === result.messageDigest
+    try { return readBytes(copyPath(session, result.digest)).equals(bytes) } catch (error) {
+      if (isAccessDenied(error)) throw error
+      return false
+    }
+  }
+  function save(path, record, { exclusive = false, reuse = false } = {}) {
     const directory = dirname(path)
     let parent = directory
     while (true) {
@@ -83,12 +101,17 @@ export function applyFiles(ctx, config, helpers) {
     const temporary = `${path}.${randomUUID()}.tmp`
     let fd
     try {
+      const bytes = JSON.stringify(record)
       fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
-      writeFileSync(fd, JSON.stringify(record))
+      writeFileSync(fd, bytes)
       fsyncSync(fd)
       closeSync(fd)
       fd = undefined
-      renameSync(temporary, path)
+      if (exclusive) {
+        try { linkSync(temporary, path) } catch (error) {
+          if (!reuse || error.code !== 'EEXIST' || !readBytes(path).equals(Buffer.from(bytes))) throw error
+        }
+      } else renameSync(temporary, path)
     } finally {
       if (fd !== undefined) closeSync(fd)
       try { unlinkSync(temporary) } catch {}
@@ -117,13 +140,65 @@ export function applyFiles(ctx, config, helpers) {
       save(join(candidatePath(session, key, route[key]), `${route.observation}.json`), route.observation)
     }
   }
+  const routeFor = (session, id, result, index) => ({ ...locator(id, result), sessionId: session.id,
+    receiptOffset: index * 2, replacementDigest: result.replacementDigest,
+  })
+  function claimObservation(session, route) {
+    indexObservation(session, route)
+    save(routePath(session, route.observation), route, { exclusive: true })
+  }
   function matchesReceipt(session, receipt, observation, digest) {
     return receipt?.type === 'tool/result' && receipt.surfaceOp?.op === 'replace' &&
       receipt.surfaceOp.startSeq === observation && receipt.surfaceOp.endSeq === observation &&
       receipt.sourceEventSeqs?.length === 1 && receipt.sourceEventSeqs[0] === observation &&
       messageDigest(session.deriveEventMessage(receipt)) === digest
   }
+  function readRoute(session, seq) {
+    const route = readOptional(routePath(session, seq))
+    if (route !== undefined && (route?.sessionId !== session.id || route.observation !== seq || !idPattern.test(route.id) ||
+        !isPart(route.part) || !digestPattern.test(route.version) || typeof route.source !== 'string' ||
+        (route.receiptOffset !== undefined && !isObservation(route.receiptOffset)))) throw new Error('Invalid observation')
+    return route
+  }
+  function submission(session, id) {
+    let latest
+    for (let attempt = 0; ; attempt++) {
+      const record = readOptional(submissionPath(session, id, attempt))
+      if (record === undefined) return { ...latest, attempt }
+      if (!isObservation(record?.firstSeq) || !isPart(record.pid)) throw new Error('Invalid submission receipt')
+      latest = record
+    }
+  }
+  function writerMayStillAppend(session, id, { pid, attempt }) {
+    if (pid === process.pid) return activeSubmissions.has(submissionPath(session, id, attempt - 1))
+    // Liveness can veto retry. The durable host log and live source establish the outcome.
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch (error) {
+      return error.code !== 'ESRCH'
+    }
+  }
+  async function outcome(session, route, latest) {
+    if (route.confirmed === true) return 'committed'
+    const legacy = route.receiptOffset === undefined
+    const firstSeq = latest?.firstSeq
+    const seq = legacy ? route.replacementSeq : firstSeq === undefined ? undefined : firstSeq + route.receiptOffset
+    if (seq === undefined && !legacy) return 'unsubmitted'
+    if (!isObservation(seq) || !digestPattern.test(route.replacementDigest)) throw new Error('Invalid observation receipt')
+    if (!await ctx.sessions.flush(session)) return 'unknown'
+    const [receipt] = await session.readEvents(seq, seq + 1)
+    if (receipt?.seq === seq && matchesReceipt(session, receipt, route.observation, route.replacementDigest)) return 'committed'
+    if (latest?.pid && writerMayStillAppend(session, route.id, latest)) return 'unknown'
+    // An occupied receipt position can be unrelated (for instance a new turn after reopen).
+    // A gap inside the host log or a conflicting replacement leaves the result unknown.
+    const op = receipt?.surfaceOp
+    const conflicts = op?.op === 'replace' && op.startSeq <= route.observation && route.observation <= op.endSeq
+    if (legacy || conflicts || (receipt ? receipt.seq !== seq : seq < session.seq)) return 'unknown'
+    return session.surface.nodes.includes(route.observation) ? 'unsubmitted' : 'unknown'
+  }
   async function findRoutes(session, query) {
+    const submissions = new Map()
     const { observation, source, version, part } = query
     let observations = [observation]
     if (observation === undefined) {
@@ -133,36 +208,72 @@ export function applyFiles(ctx, config, helpers) {
           .filter(name => /^\d+\.json$/.test(name)).map(name => Number.parseInt(name, 10)).sort((a, b) => a - b)
       } catch (error) {
         if (error.code !== 'ENOENT') throw error
-        return []
+        return { routes: [], pending: [] }
       }
     }
     const routes = []
+    const pending = []
     let unconfirmed = false
     for (const seq of observations) {
-      let route
-      try { route = readRecord(routePath(session, seq)) } catch (error) {
-        if (error.code === 'ENOENT') continue
-        throw error
-      }
-      if (route.sessionId !== session.id || route.observation !== seq || !idPattern.test(route.id) ||
-        !isPart(route.part) || !digestPattern.test(route.version) || typeof route.source !== 'string') throw new Error('Invalid observation')
+      const route = readRoute(session, seq)
+      if (!route) continue
       if ((source === undefined || route.source === source) && (version === undefined || route.version === version) &&
         (part === undefined || route.part === part)) {
-        const { sessionId, confirmed, replacementSeq, replacementDigest, ...candidate } = route
-        if (confirmed !== true) {
-          if (!isObservation(replacementSeq) || !digestPattern.test(replacementDigest)) throw new Error('Invalid observation receipt')
-          const [receipt] = await session.readEvents(replacementSeq, replacementSeq + 1)
-          if (receipt && (receipt.seq !== replacementSeq || !matchesReceipt(session, receipt, seq, replacementDigest))) continue
-          if (!receipt || !await ctx.sessions.flush(session)) {
-            unconfirmed = true
-            continue
-          }
+        if (route.confirmed !== true && route.receiptOffset !== undefined && !submissions.has(route.id)) {
+          submissions.set(route.id, submission(session, route.id))
         }
-        routes.push(candidate)
+        const status = await outcome(session, route, submissions.get(route.id))
+        if (status === 'committed') routes.push(locator(route.id, { part: route.part, seq, source: route.source, digest: route.version }))
+        if (status === 'unsubmitted' && session.surface.nodes.includes(seq)) {
+          const result = load(session, route.id).find(result => result.seq === seq && result.part === route.part &&
+            result.digest === route.version && result.source === route.source)
+          if (result && matchesLivePoint(session, result, await readPoint(session, seq))) pending.push(locator(route.id, result))
+        }
+        if (status === 'unknown') unconfirmed = true
       }
     }
     if (unconfirmed && routes.length) throw new Error('Cannot confirm all matching observations; narrow the lookup by observation or use a card ID and part')
-    return routes
+    return { routes, pending: unconfirmed ? [] : pending }
+  }
+  function replacementFor(message, event, name, id, part, total, source) {
+    const keep = extractDisplay(event.seq, message.content, retainByTool.get(name) ?? [])
+    if (!keep) return
+    const text = shortenedOutput(message.content, keep, id, part, total) + `\n[Source ${JSON.stringify(source)}, observation ${event.seq}]`
+    return { ...message, content: [{ type: 'text', text }] }
+  }
+  async function submit(session, outputs, routes, attempt, generation, valid) {
+    const firstSeq = session.seq + 1
+    const path = submissionPath(session, routes[0].id, attempt)
+    if (activeSubmissions.has(path)) return 'unknown'
+    activeSubmissions.add(path)
+    try {
+      save(submissionPath(session, routes[0].id, attempt), { firstSeq, pid: process.pid }, { exclusive: true })
+      // The original surface and cancellation must still agree after the durable claim.
+      if (!valid()) return 'unknown'
+      return await appendReplacement(session, outputs, routes, firstSeq, generation)
+    } finally { activeSubmissions.delete(path) }
+  }
+  async function appendReplacement(session, outputs, routes, firstSeq, generation) {
+    const appended = session.append(outputs.flatMap(({ event, replacement, before }) => [
+      ['compaction/prune', { shadowedRange: { start: event.seq, end: event.seq }, shadowedSeqs: [event.seq], shadowedTokenCount: before }],
+      ['tool/result', { ...event.data, message: replacement }, replaceAt(event.seq)],
+    ]))
+    const surface = session.surface.nodes
+    const verified = routes.filter((route, index) => {
+      const result = Array.isArray(appended) ? appended[index * 2 + 1] : undefined
+      return result?.seq === firstSeq + route.receiptOffset && matchesReceipt(session, result, route.observation, route.replacementDigest) &&
+        surface.includes(result.seq) && !surface.includes(route.observation) &&
+        session.surface.contentGeneration !== generation
+    })
+    if (verified.length !== outputs.length) ctx.logger?.warn('Context staging could not verify replacement; evidence retained')
+    if (!verified.length || !await ctx.sessions.flush(session)) return 'unknown'
+    // Recover the exact host receipt if registration is interrupted.
+    for (const route of verified) {
+      try { save(routePath(session, route.observation), { ...route, confirmed: true }) } catch (error) {
+        ctx.logger?.warn('Context staging retained the confirmed host receipt in the session log', error)
+      }
+    }
+    return verified.length === routes.length ? 'committed' : 'unknown'
   }
   ctx.effect(() => () => { active = false })
   ctx.on('session/disposed', session => states.delete(session))
@@ -191,16 +302,14 @@ export function applyFiles(ctx, config, helpers) {
       const outputs = []
       for (const [index, call] of pending.sources.entries()) {
         const { event, name } = call
+        if (readRoute(session, event.seq)) return
         const message = session.deriveEventMessage(event)
         if (!message || message.role !== 'tool' || !message.content?.length || message.content.some(block => block.type !== 'text')) return
-        const keep = extractDisplay(event.seq, message.content, retainByTool.get(name) ?? [])
-        if (!keep) return
         const part = index + 1
         const source = sourceName(call, part)
-        const label = `
-[Source ${JSON.stringify(source)}, observation ${event.seq}]`
-        const text = shortenedOutput(message.content, keep, id, part, pending.sources.length) + label
-        const replacement = { ...message, content: [{ type: 'text', text }] }
+        const total = pending.sources.length
+        const replacement = replacementFor(message, event, name, id, part, total, source)
+        if (!replacement) return
         const before = ctx.tokenMeter.estimateMessage(message)
         if (ctx.tokenMeter.estimateMessage(replacement) >= before) continue
         const displayDigest = messageDigest(message)
@@ -214,22 +323,18 @@ export function applyFiles(ctx, config, helpers) {
             if (!readBytes(path).equals(bytes)) throw new Error('Fallback copy differs')
           } catch (error) {
             if (error.code !== 'ENOENT') throw error
-            save(path, message.content)
+            save(path, message.content, { exclusive: true, reuse: true })
           }
         }
-        const result = { part, source, seq: event.seq, digest, messageDigest: displayDigest, ...(point ? {} : { copy: true }) }
+        const result = { part, total, tool: name, source, seq: event.seq, digest, messageDigest: displayDigest,
+          replacementDigest: messageDigest(replacement), ...(point ? {} : { copy: true }) }
         outputs.push({ event, replacement, before, result, copyBytes: point ? undefined : bytes })
       }
       if (!outputs.length) return
       const results = outputs.map(output => output.result)
       save(cardPath(session, id), { version: 2, id, sessionId: session.id, results })
-      const routes = outputs.map(({ result, replacement }, index) => ({ ...locator(id, result), sessionId: session.id,
-        replacementSeq: seq + index * 2 + 1, replacementDigest: messageDigest(replacement),
-      }))
-      for (const route of routes) {
-        indexObservation(session, route)
-        save(routePath(session, route.observation), route)
-      }
+      const routes = results.map((result, index) => routeFor(session, id, result, index))
+      for (const route of routes) claimObservation(session, route)
       await yieldToHost()
       if (!valid() || JSON.stringify(load(session, id)) !== JSON.stringify(results)) return
       for (const { result, copyBytes } of outputs) {
@@ -239,32 +344,63 @@ export function applyFiles(ctx, config, helpers) {
         if (copyBytes ? !readBytes(copyPath(session, result.digest)).equals(copyBytes) : !matchesPoint(original, result.messageDigest)) return
       }
       if (!valid()) return
-      const appended = session.append(outputs.flatMap(({ event, replacement, before }) => [
-        ['compaction/prune', { shadowedRange: { start: event.seq, end: event.seq }, shadowedSeqs: [event.seq], shadowedTokenCount: before }],
-        ['tool/result', { ...event.data, message: replacement }, replaceAt(event.seq)],
-      ]))
-      const surface = session.surface.nodes
-      const verified = routes.filter((route, index) => {
-        const result = Array.isArray(appended) ? appended[index * 2 + 1] : undefined
-        return Number.isSafeInteger(result?.seq) && matchesReceipt(session, result, route.observation, route.replacementDigest) &&
-          surface.includes(result.seq) && !surface.includes(route.observation) &&
-          session.surface.contentGeneration !== generation
-      })
-      if (verified.length !== outputs.length) ctx.logger?.warn('Context staging could not verify replacement; evidence retained')
-      if (!verified.length) return
-      if (!await ctx.sessions.flush(session)) {
-        ctx.logger?.warn('Context staging could not verify durable host submission; evidence retained')
-        return
-      }
-      // A crash before confirmation leaves a route that can verify its exact host receipt on demand.
-      for (const route of verified) {
-        save(routePath(session, route.observation), { ...route, confirmed: true })
-      }
+      await submit(session, outputs, routes, 0, generation, valid)
     } catch (error) { ctx.logger?.warn('Context staging retained the original result or saved evidence', error) }
   })
   ctx.tools.register({
+    name: 'context_staging_retry',
+    description: 'Only on an explicit retry request, retry a saved file-mode card by ID. This requires live, verifiable original observations and skips replacements already submitted.',
+    parameters: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: { type: 'string' } } },
+    output: {
+      schema: { type: 'object', required: ['id', 'status'], properties: { id: { type: 'string' }, status: { type: 'string', enum: ['committed', 'unknown'] } } },
+      render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }],
+    },
+    async execute({ id }, { agent, signal }) {
+      const session = agent?.session
+      if (!session || !idPattern.test(id)) throw new Error('A session and saved card ID are required')
+      const state = states.get(session)
+      const seq = session.seq, generation = session.surface.contentGeneration
+      const stable = () => active && states.get(session) === state && !state?.compacting && !signal?.aborted &&
+        !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length && settingsFor(session).enabled &&
+        session.seq === seq && Number.isSafeInteger(generation) && session.surface.contentGeneration === generation
+      const unknown = { id, status: 'unknown' }
+      try {
+        if (!stable()) return unknown
+        const results = load(session, id)
+        const claimed = results.map(result => readRoute(session, result.seq))
+        if (claimed.some((route, index) => route && (route.id !== id || route.part !== results[index].part ||
+          route.source !== results[index].source || route.version !== results[index].digest))) return unknown
+        const latest = submission(session, id)
+        if (latest.attempt && claimed.some(route => !route)) return unknown
+        const outcomes = await Promise.all(claimed.map(route => route ? outcome(session, route, latest) : 'unsubmitted'))
+        if (outcomes.every(status => status === 'committed')) return { id, status: 'committed' }
+        if (!outcomes.every(status => status === 'unsubmitted') || !stable()) return unknown
+        const routes = results.map((result, index) => claimed[index] ?? routeFor(session, id, result, index))
+        const outputs = []
+        for (const [index, result] of results.entries()) {
+          if (routes[index].receiptOffset !== index * 2 || !approved.has(result.tool) ||
+              !isPart(result.total) || result.part > result.total) return unknown
+          const point = await readPoint(session, result.seq)
+          if (!stable() || !matchesLivePoint(session, result, point)) return unknown
+          const { event, projected: message } = point
+          const replacement = replacementFor(message, event, result.tool, id, result.part, result.total, result.source)
+          if (!replacement || messageDigest(replacement) !== routes[index].replacementDigest) return unknown
+          const before = ctx.tokenMeter.estimateMessage(message)
+          if (ctx.tokenMeter.estimateMessage(replacement) >= before) return unknown
+          outputs.push({ event, replacement, before })
+        }
+        if (!stable() || JSON.stringify(load(session, id)) !== JSON.stringify(results)) return unknown
+        for (const [index, route] of routes.entries()) if (!claimed[index]) claimObservation(session, route)
+        return { id, status: await submit(session, outputs, routes, latest.attempt, generation, stable) }
+      } catch (error) {
+        ctx.logger?.warn('Context staging retained the original result or saved evidence', error)
+        return unknown
+      }
+    },
+  })
+  ctx.tools.register({
     name: 'context_staging_read',
-    description: 'Recover only previously displayed content from one historical result by card ID and part, exact source name, displayed-content SHA-256, or historical observation number. Ambiguous lookups return candidate locators.',
+    description: 'Recover previously displayed content by card ID and part, exact source, display digest, or observation. Lookups can return candidate locators or saved cards awaiting explicit retry.',
     parameters: { type: 'object', additionalProperties: false, properties: {
       id: { type: 'string' }, part: { type: 'integer', minimum: 1 }, source: { type: 'string' },
       version: { type: 'string' }, observation: { type: 'integer', minimum: 0 },
@@ -289,7 +425,9 @@ export function applyFiles(ctx, config, helpers) {
           if (!candidates.length) throw new Error('Unknown evidence part')
         } else {
           if (source === undefined && version === undefined && observation === undefined) throw new Error('A card ID or historical selector is required')
-          candidates = await findRoutes(session, { source, version, observation, part })
+          const { routes, pending } = await findRoutes(session, { source, version, observation, part })
+          candidates = routes
+          if (!routes.length && pending.length) return [{ type: 'text', text: JSON.stringify({ pending }) }]
           if (!candidates.length) throw new Error('Historical observation not found in this session')
         }
         if (candidates.length > 1) return [{ type: 'text', text: JSON.stringify({ candidates }) }]
