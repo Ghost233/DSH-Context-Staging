@@ -60,20 +60,19 @@ function fixture(t, { config = {}, persisted = new Map() } = {}) {
     } }, { writeHead(status) { response.status = status }, end(text) { response.body = JSON.parse(text) } })
     return response
   }
-  function seed(rows, extra) {
-    // Open plugin-owned storage through its normal quota write before simulating preexisting records.
-    return request('storage/quota', 'PUT', { quotaBytes: 1_000_000 }).then(({ status }) => {
-      assert.equal(status, 200)
-      const connection = new DatabaseSync(snapshotPath)
-      try {
-        for (const { sessionId, id = 'saved', pending, content = { output: [{ type: 'text', text: 'evidence' }] } } of rows) {
-          connection.prepare('INSERT INTO snapshots (session_id, id, source_seq, content, card, created_at) VALUES (?, ?, 0, ?, ?, 1)')
-            .run(sessionId, id, JSON.stringify(content), 'fixture card')
-          if (pending) connection.prepare('INSERT INTO submissions (session_id, id, status) VALUES (?, ?, ?)').run(sessionId, id, pending)
-        }
-        extra?.(connection)
-      } finally { connection.close() }
-    })
+  async function seed(rows, extra) {
+    // Let the storage route initialize the schema before inserting historical fixtures.
+    new DatabaseSync(snapshotPath).close()
+    assert.equal((await request('storage')).status, 200)
+    const connection = new DatabaseSync(snapshotPath)
+    try {
+      for (const { sessionId, id = 'saved', pending, content = { output: [{ type: 'text', text: 'evidence' }] } } of rows) {
+        connection.prepare('INSERT INTO snapshots (session_id, id, source_seq, content, card, created_at) VALUES (?, ?, 0, ?, ?, 1)')
+          .run(sessionId, id, JSON.stringify(content), 'fixture card')
+        if (pending) connection.prepare('INSERT INTO submissions (session_id, id, status) VALUES (?, ?, ?)').run(sessionId, id, pending)
+      }
+      extra?.(connection)
+    } finally { connection.close() }
   }
   return { request, seed, snapshotPath, live, persisted, artifacts, services, listeners, tools, settings: () => settings, remount() { dispose(); mount() } }
 }

@@ -79,10 +79,10 @@ const server = createServer(async (request, response) => {
 server.listen(0, '127.0.0.1')
 await once(server, 'listening')
 
-async function command(label, args, { fault, expectedSignal, expectedOutcome } = {}) {
+async function command(label, args, { fault, expectedSignal, expectedOutcome, fullDisk } = {}) {
   const timed = process.platform === 'darwin' && ['--shared-read-window', '--navigation-retirement', '--readback-retirement', '--nested-evidence-merge']
     .some(flag => process.argv.includes(flag))
-  const child = spawn(timed ? '/usr/bin/time' : node, timed ? ['-l', node, cli, ...args] : [cli, ...args], { cwd, env: { ...env, ...(fault ? { STAGING_TEST_CRASH: fault } : {}) }, stdio: ['ignore', 'pipe', 'pipe'], timeout: 45000 })
+  const child = spawn(timed ? '/usr/bin/time' : node, timed ? ['-l', node, cli, ...args] : [cli, ...args], { cwd, env: { ...env, ...(fault ? { STAGING_TEST_CRASH: fault } : {}), ...(fullDisk ? { STAGING_TEST_ENOSPC: '1' } : {}) }, stdio: ['ignore', 'pipe', 'pipe'], timeout: 45000 })
   activeChild = child
   let stdout = '', stderr = ''
   child.stdout.setEncoding('utf8').on('data', text => { stdout += text })
@@ -106,7 +106,7 @@ async function command(label, args, { fault, expectedSignal, expectedOutcome } =
 }
 
 async function session(label, dir, plan, sessionId, config = {}, spill = false, fault, compaction) {
-  const { bounded = false, stopHost = false, expectedOutcome, modelWindow = 65536, userPrompt = `User instruction ${label}.`, ptc = false, finalAnswerTools = ['read'],
+  const { bounded = false, stopHost = false, fullDisk = false, expectedOutcome, modelWindow = 65536, userPrompt = `User instruction ${label}.`, ptc = false, finalAnswerTools = ['read'],
     spillTokens, finalAnswerRetain = Object.fromEntries(finalAnswerTools.map(name => [name, []])), ...pluginConfig } = config
   const patch = join(root, `${label}.json`)
   const disabled = ['settings', 'llm-deepseek', 'llm-deepseek-account', 'session-title-llm', 'deepseek-auth',
@@ -138,7 +138,7 @@ async function session(label, dir, plan, sessionId, config = {}, spill = false, 
   let stdout
   try {
     stdout = await command(label, ['--profile', 'headless', '--patch', patch, '--json',
-      ...(sessionId ? ['--session-id', sessionId] : []), userPrompt], { fault, expectedSignal: fault || stopHost ? 'SIGKILL' : undefined, expectedOutcome })
+      ...(sessionId ? ['--session-id', sessionId] : []), userPrompt], { fault, expectedSignal: fault || stopHost ? 'SIGKILL' : undefined, expectedOutcome, fullDisk })
   } finally {
     await writeFile(join(root, `${label}.requests.json`), JSON.stringify(run.requests, null, 2))
     await writeFile(join(root, `${label}.wire-bytes.json`), JSON.stringify(run.requestBytes))
@@ -545,6 +545,15 @@ async function crashBundle(anchors) {
     await cp(join(bundle, file), join(target, file), { recursive: true })
   }
   let source = await readFile(join(bundle, 'session-files.js'), 'utf8')
+  if (process.argv.includes('--storage-retirement')) {
+    const write = 'writeFileSync(fd, bytes)'
+    assert.equal(source.split(write).length, 2, 'Disk-full injection anchor must be unique')
+    source = source.replace(write, `if (process.env.STAGING_TEST_ENOSPC === '1') {
+        console.error('STAGING_TEST_ENOSPC')
+        throw Object.assign(new Error('Injected full disk'), { code: 'ENOSPC' })
+      }
+      ${write}`)
+  }
   for (const [name, anchor] of Object.entries(anchors)) {
     assert.equal(source.split(anchor).length, 2, `Crash anchor ${name} must be unique`)
     const fault = `if (process.env.STAGING_TEST_CRASH === ${JSON.stringify(name)}) { await ctx.sessions.flush(session); process.kill(process.pid, 'SIGKILL') }\n      `
@@ -1265,6 +1274,45 @@ async function checkPtcDisplay() {
   assert.deepEqual(await readFile(legacy), legacyStat)
 }
 
+async function checkStorageRetirement() {
+  const dir = join(home, 'storage-retirement-evidence')
+  const oldSettings = { quotaBytes: 1, storagePolicy: { quotaBytes: 1, warningLowRatio: 0.1,
+    warningHighRatio: 0.2, reclaimRatio: 0.3, reclaimTargetRatio: 0.1 } }
+  const cardFiles = async () => (await readdir(dir)).filter(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name)).sort()
+  const original = await session('retirement-before-limit', dir, [read, conclusion], undefined, oldSettings)
+  const [originalCard] = await cardFiles()
+  const originalPath = join(dir, originalCard)
+  const cardText = await readFile(originalPath, 'utf8')
+  assert(Buffer.byteLength(cardText) > oldSettings.quotaBytes)
+  const historical = { name: 'context_staging_read', args: { id: JSON.parse(cardText).id, part: 1 } }
+
+  const markerDuringFailure = 'NEW-DISPLAY-DURING-ENOSPC'
+  await writeFile(input, material.replace(marker, markerDuringFailure))
+  const failed = await session('retirement-full', dir, [read, conclusion], original.id, { ...oldSettings, fullDisk: true })
+  const unsaved = toolOutput(failed.requests[1], 'retirement-full-0')
+  assert(unsaved.includes(markerDuringFailure))
+  assert.match(await readFile(join(root, 'retirement-full.err'), 'utf8'), /STAGING_TEST_ENOSPC/)
+  assert.deepEqual(await cardFiles(), [originalCard])
+  assert.equal(await readFile(originalPath, 'utf8'), cardText)
+
+  const reopened = await session('retirement-reopened', dir, [historical, 'Old evidence recovered.'], original.id,
+    { ...oldSettings, enabled: false })
+  assert.equal(toolOutput(reopened.requests[0], 'retirement-full-0'), unsaved)
+  assert.equal(toolOutput(reopened.requests[1], 'retirement-reopened-0'), toolOutput(original.requests[1], 'retirement-before-limit-0'))
+
+  const resumed = await session('retirement-resumed', dir, [read, conclusion], original.id, oldSettings)
+  assert.equal(toolOutput(resumed.requests[1], 'retirement-resumed-0'), unsaved)
+  const after = await cardFiles()
+  assert.equal(after.length, 2)
+  assert.equal(await readFile(originalPath, 'utf8'), cardText)
+  const final = await session('retirement-final', dir, ['Storage writes resumed.'], original.id, { ...oldSettings, enabled: false })
+  assert.match(toolOutput(final.requests[0], 'retirement-resumed-0'), /context_staging_read cs-file-/)
+  assert.deepEqual(await readFile(legacy), legacyStat)
+  assert.deepEqual((await readdir(home)).filter(name => name.startsWith('old-snapshot.sqlite')), ['old-snapshot.sqlite'])
+  console.log(JSON.stringify({ scenario: 'storage-retirement', root, sessionId: original.id, priorCardSha256: sha256(cardText),
+    preservedDisplaySha256: sha256(unsaved), cardCountAfterFailure: 1, cardCountAfterRecovery: after.length }))
+}
+
 try {
   const hostPruneSpill = process.argv.includes('--host-prune-spill')
   const citedConclusion = process.argv.includes('--cited-conclusion')
@@ -1293,7 +1341,8 @@ try {
     else if (process.argv.includes('--navigation-retirement')) await checkNavigationRetirement()
     else if (process.argv.includes('--shared-read-window')) await checkSharedReadWindow()
     else console.log(JSON.stringify(await checkBoundedReads()))
-  } else await checkSessionFiles()
+  } else if (process.argv.includes('--storage-retirement')) await checkStorageRetirement()
+  else await checkSessionFiles()
 } finally {
   server.closeAllConnections()
   await new Promise(resolve => server.close(resolve))

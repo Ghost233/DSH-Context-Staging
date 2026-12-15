@@ -91,6 +91,7 @@ function createClient(cards, options = {}) {
   let cardView
   let recallView
   let dockView
+  let storageView
   let cardDefinition
   let cardDictionary
   const requests = []
@@ -136,6 +137,7 @@ function createClient(cards, options = {}) {
         if (config.name === 'conversation.chat.node' && config.key === 'context-staging-card') cardView = component
         if (config.name === 'conversation.chat.node' && config.key === 'context-staging-recall') recallView = component
         if (config.name === 'conversation.composer.dock' && config.id === 'context-staging-session-storage') dockView = component
+        if (config.id === 'context-staging-storage') storageView = component
         return () => {}
       },
     },
@@ -159,7 +161,7 @@ function createClient(cards, options = {}) {
     if (vars) text = text.replace(/\{(\w+)\}/g, (_, name) => String(vars[name] ?? ''))
     return text
   }
-  return { runtime, cardView, recallView, dockView, cardDefinition, t, requests, openedPanels }
+  return { runtime, cardView, recallView, dockView, storageView, cardDefinition, t, requests, openedPanels }
 }
 
 function makeReplacementEvent(cardId, seq, { parent = false, archive = false, children = [] } = {}) {
@@ -725,6 +727,20 @@ test('archive marker jumps to a mounted full card and explains an unloaded targe
   clickButton(client, chat, 'card-10', client.t('jump'))
   assert.deepEqual(actions, ['focus', 'scroll'])
   assert.doesNotMatch(textOf(renderCard(client, chat, 'card-10')), /完整卡片尚未加载/)
+})
+
+test('storage settings never request or display retired quota controls', async () => {
+  const client = createClient([], { fetch: async () => ({ ok: true, json: async () => ({ totalBytes: 0, sessions: [] }) }) })
+  const render = () => client.runtime.render(client.storageView, { t: key => key }, 'storage')
+  render()
+  await settle()
+  render()
+  await settle()
+  const tree = render()
+  assert.ok(client.requests.length > 0)
+  assert.ok(client.requests.every(url => url === '/api/context-staging/storage'))
+  assert.doesNotMatch(textOf(tree), /quotaTitle|quotaLimit|warningLow|reclaimTitle/)
+  client.runtime.unmount('storage')
 })
 
 test('session storage dock displays the selected session usage', async () => {

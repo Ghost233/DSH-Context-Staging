@@ -153,20 +153,6 @@ function fixture(t, config = {}) {
     await route.handler({ method: 'GET', url: path + query, headers: {} }, res)
     return { status: res.status, body }
   }
-  async function quota(method = 'GET', payload) {
-    const path = '/api/context-staging/storage/quota'
-    const route = routes.get(path)
-    assert.ok(route, 'The Settings quota route is registered')
-    assert.equal(route.auth, 'required')
-    let body
-    const res = { writeHead(status) { this.status = status }, end(text) { body = text && JSON.parse(text) } }
-    const req = {
-      method, url: path, headers: {},
-      async *[Symbol.asyncIterator]() { if (payload !== undefined) yield Buffer.from(JSON.stringify(payload)) },
-    }
-    await route.handler(req, res)
-    return { status: res.status, body }
-  }
   function addSession(id, { status = 'idle', time, ownDisplay = false } = {}) {
     const extraAgent = { status }
     const extraEvent = {
@@ -198,13 +184,37 @@ function fixture(t, config = {}) {
     }
     return controller
   }
-  return { session, agent, stage, read, readCard, review, seen, observe, event, reopen, phase, merge, preStep, services, storage, quota, cards, evidence, addSession, listeners, ctx, meter: ctx.tokenMeter, snapshotPath: options.snapshotPath,
+  return { session, agent, stage, read, readCard, review, seen, observe, event, reopen, phase, merge, preStep, services, storage, cards, evidence, addSession, listeners, ctx, quotaRoutePresent: () => routes.has('/api/context-staging/storage/quota'), meter: ctx.tokenMeter, snapshotPath: options.snapshotPath,
     disposeSession: () => listeners.get('session/disposed')(session),
     openSession: () => listeners.get('session/created')?.(session),
     turnStopping: (turn, signal) => listeners.get('agent/turn-stopping')({ agent: { session }, turn, signal }),
   }
 }
 
+
+test('legacy quota configuration does not prevent staging or retain a quota API after reopen', async t => {
+  const env = fixture(t, { quotaBytes: 1, warningLowRatio: -1 })
+  env.seen()
+  const staged = await env.stage()
+  assert.ok(staged.id)
+  assert.ok((await env.storage()).body.totalBytes > 1)
+  const database = new DatabaseSync(env.snapshotPath)
+  database.exec("CREATE TABLE storage_policy (id INTEGER PRIMARY KEY, overrides TEXT); INSERT INTO storage_policy VALUES (1, '{\"quotaBytes\":1}'); CREATE TABLE storage_state (key TEXT PRIMARY KEY, value TEXT); INSERT INTO storage_state VALUES ('paused', '1')")
+  database.close()
+  env.listeners.get('workspace/session-archived')({ sessionId: env.session.id })
+  assert.deepEqual(await env.read(staged.id), original)
+  env.reopen(true)
+  assert.deepEqual(await env.read(staged.id), original)
+  const second = env.addSession('over-old-limit')
+  second.seen()
+  assert.ok((await second.stage()).id)
+  assert.deepEqual(await env.read(staged.id), original)
+  assert.equal(env.quotaRoutePresent(), false)
+  const old = new DatabaseSync(env.snapshotPath, { readOnly: true })
+  assert.equal(old.prepare("SELECT value FROM storage_state WHERE key = 'paused'").get().value, '1')
+  assert.equal(old.prepare('SELECT overrides FROM storage_policy WHERE id = 1').get().overrides, '{"quotaBytes":1}')
+  old.close()
+})
 
 test('Chat card metadata reports summary fields and this card benefit without original evidence', async t => {
   const { session, call, result, stage, cards, log } = phaseFixture(t)
@@ -744,12 +754,8 @@ test('correction writes skip the recovery journal and explicit cleanup removes s
     env.listeners.get('workspace/session-archived')({ sessionId: env.session.id })
     const total = (await env.storage()).body.totalBytes
     assert.ok(total > 0)
-    const reclaimed = await env.quota('PUT', {
-      quotaBytes: Math.ceil(total / 0.96),
-      stages: [{ kind: 'archived-evidence', enabled: false }, { kind: 'archived-cards', enabled: true }, { kind: 'inactive-evidence', enabled: false }],
-    })
-    assert.equal(reclaimed.status, 200)
-    assert(reclaimed.body.lastReclaim.actions.some(action => action.kind === 'archived-cards'))
+    assert.equal((await env.storage()).body.totalBytes, total)
+    assert.equal((await env.storage('DELETE', '?sessionId=' + env.session.id, { 'x-context-staging-confirm': 'delete-session' })).status, 200)
     database = new DatabaseSync(env.snapshotPath, { readOnly: true })
     try {
       assert.deepEqual(journal(database, env.session.id), { submissions: [], snapshots: 0 })
@@ -883,8 +889,8 @@ test('a confirmed correction shares deduplicated evidence, meters its card and k
   assert.equal((await readCard(a.id)).length, 2)
 })
 
-test('a confirmed correction respects storage pause and missing evidence stays unverified', async t => {
-  const { session, call, result, stage, review, read, readCard, storage, quota, reopen } = phaseFixture(t)
+test('a confirmed correction remains available and missing evidence stays unverified', async t => {
+  const { session, call, result, stage, review, read, readCard, storage, reopen } = phaseFixture(t)
   const derive = session.deriveEventMessage
   const projections = new Map()
   session.deriveEventMessage = event => projections.has(event.seq)
@@ -902,20 +908,9 @@ test('a confirmed correction respects storage pause and missing evidence stays u
   const correction = { conclusion: 'The value increased to 103.', change: 'The current projection reports 103.' }
   const confirmed = await review({ id: a.id, currentSeq, correction })
   assert.equal(confirmed.status, 'corrected')
-  const total = (await storage()).body.totalBytes
-  const stagesOff = defaultReclaimStages.map(stage => ({ ...stage, enabled: false }))
-  const paused = await quota('PUT', { quotaBytes: Math.ceil(total / 1.2), stages: stagesOff })
-  assert.equal(paused.status, 200)
-  assert.equal(paused.body.paused, true)
-  const snapshot = await storage()
   const cardBefore = await readCard(a.id)
   assert.equal(cardBefore.length, 2)
-  await assert.rejects(review({ id: a.id, currentSeq, correction: { conclusion: 'A later revision.', change: 'Another confirmed change.' } }), /paused/i)
-  assert.deepEqual((await storage()).body, snapshot.body)
-  assert.deepEqual(await readCard(a.id), cardBefore)
   assert.equal((await review({ id: a.id, currentSeq })).status, 'changed')
-  const grown = await quota('PUT', { quotaBytes: total * 4 })
-  assert.equal(grown.body.paused, false)
   const revised = await review({ id: a.id, currentSeq, correction: { conclusion: 'The value increased to 104.', change: 'A repeated reading confirmed the rise.' } })
   assert.equal(revised.status, 'corrected')
   assert.notEqual(revised.correctionId, confirmed.correctionId)
@@ -2988,357 +2983,6 @@ test('Sidebar parent cards direct readers to child cards and reject invalid evid
   assert.equal((await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(first) + '&lines=abc')).status, 400)
 })
 
-const defaultStageKinds = ['archived-evidence', 'archived-cards', 'inactive-evidence']
-const defaultReclaimStages = defaultStageKinds.map(kind => ({ kind, enabled: true }))
-const defaultQuotaPolicy = {
-  quotaBytes: 2 * 1024 ** 3, warningLowRatio: 0.8, warningHighRatio: 0.9,
-  reclaimRatio: 0.95, reclaimTargetRatio: 0.8, stages: defaultReclaimStages,
-}
-
-test('storage quota defaults are adjustable, persist across reopen and reset', async t => {
-  const { quota, reopen } = fixture(t)
-  const initial = await quota()
-  assert.equal(initial.status, 200)
-  assert.deepEqual(initial.body.policy, defaultQuotaPolicy)
-  assert.deepEqual(initial.body.defaults, defaultQuotaPolicy)
-  assert.deepEqual(initial.body.usage, { totalBytes: 0, quotaBytes: defaultQuotaPolicy.quotaBytes, ratio: 0 })
-  assert.equal(initial.body.level, 0)
-  assert.equal(initial.body.paused, false)
-  assert.deepEqual(initial.body.notices, [])
-  assert.equal(initial.body.lastReclaim, null)
-  assert.equal((await quota('PUT', { quotaBytes: 0 })).status, 400)
-  assert.equal((await quota('PUT', { warningLowRatio: 0.91, warningHighRatio: 0.9 })).status, 400)
-  assert.equal((await quota('PUT', { reclaimTargetRatio: 0.96, reclaimRatio: 0.95 })).status, 400)
-  assert.equal((await quota('PUT', { stages: [{ kind: 'archived-evidence', enabled: true }] })).status, 400)
-  const stages = [
-    { kind: 'inactive-evidence', enabled: true },
-    { kind: 'archived-cards', enabled: false },
-    { kind: 'archived-evidence', enabled: true },
-  ]
-  const updated = await quota('PUT', {
-    quotaBytes: 100_000, warningLowRatio: 0.7, warningHighRatio: 0.85,
-    reclaimRatio: 0.9, reclaimTargetRatio: 0.75, stages,
-  })
-  assert.equal(updated.status, 200)
-  const policy = {
-    quotaBytes: 100_000, warningLowRatio: 0.7, warningHighRatio: 0.85,
-    reclaimRatio: 0.9, reclaimTargetRatio: 0.75, stages,
-  }
-  assert.deepEqual(updated.body.policy, policy)
-  reopen()
-  assert.deepEqual((await quota()).body.policy, policy)
-  const reset = await quota('PUT', { reset: true })
-  assert.equal(reset.status, 200)
-  assert.deepEqual(reset.body.policy, defaultQuotaPolicy)
-  assert.equal((await quota('POST', { quotaBytes: 50_000 })).status, 405)
-})
-
-test('crossing warnings fire once and write-first auto reclaim reaches its target', async t => {
-  const probe = fixture(t)
-  const probeSession = probe.addSession('probe', { time: 10, ownDisplay: true })
-  probeSession.seen()
-  await probeSession.stage()
-  const measured = (await probe.storage()).body.totalBytes
-  assert.ok(measured > 0)
-  const shared = fixture(t, { quotaBytes: Math.ceil(measured / 0.85) })
-  const target = shared.addSession('target', { time: 20, ownDisplay: true })
-  target.seen()
-  const { id } = await target.stage()
-  const report = await shared.quota()
-  assert.equal(report.status, 200)
-  assert.equal(report.body.level, 1)
-  assert.deepEqual(report.body.notices.map(notice => notice.kind), ['warning-low'])
-  assert.equal(report.body.usage.totalBytes, measured)
-  const firstId = report.body.notices[0].id
-  assert.deepEqual((await shared.quota()).body.notices.map(notice => notice.id), [firstId])
-  const percent = Math.ceil(measured / 0.92)
-  const high = await shared.quota('PUT', { quotaBytes: percent })
-  assert.equal(high.status, 200)
-  assert.deepEqual(high.body.notices.map(notice => notice.kind), ['warning-low', 'warning-high'])
-  const highId = high.body.notices[1].id
-  const same = await shared.quota('PUT', { quotaBytes: percent })
-  assert.deepEqual(same.body.notices.map(notice => notice.id), [firstId, highId])
-  shared.reopen()
-  const reopened = await shared.quota('PUT', { quotaBytes: percent })
-  assert.deepEqual(reopened.body.notices.map(notice => notice.id), [firstId, highId])
-  const reclaim = await shared.quota('PUT', { quotaBytes: Math.ceil(measured / 0.96) })
-  assert.equal(reclaim.status, 200)
-  const reclaimNotice = reclaim.body.notices.filter(notice => notice.kind === 'reclaim')
-  assert.equal(reclaimNotice.length, 1)
-  assert.ok(reclaimNotice[0].freedBytes > 0)
-  assert.equal(reclaimNotice[0].reachedTarget, true)
-  assert.ok(reclaim.body.usage.totalBytes <= reclaim.body.policy.quotaBytes * reclaim.body.policy.reclaimTargetRatio)
-  assert.equal(reclaim.body.lastReclaim.reachedTarget, true)
-  assert.equal(reclaim.body.lastReclaim.freedBytes, reclaimNotice[0].freedBytes)
-  assert.equal(reclaim.body.usage.ratio <= 0.8, true)
-  const card = await target.read(id, 'card')
-  assert.match(card[0].text, new RegExp(`Context staging card ${id}`))
-  await assert.rejects(target.read(id, 'evidence'), /original display snapshot is missing/i)
-  const repeat = await shared.quota('PUT', { quotaBytes: Math.ceil(measured / 0.96) })
-  assert.equal(repeat.body.notices.filter(notice => notice.kind === 'reclaim').length, 1)
-  assert.equal(repeat.body.notices.length, reclaim.body.notices.length)
-})
-
-test('a write that crosses the reclaim watermark is saved first and then reclaimed', async t => {
-  const probe = fixture(t)
-  const probeSession = probe.addSession('probe', { time: 10, ownDisplay: true })
-  probeSession.seen()
-  await probeSession.stage()
-  const measured = (await probe.storage()).body.totalBytes
-  const env = fixture(t, { quotaBytes: Math.ceil(measured / 0.96) })
-  const controller = env.addSession('writer', { time: 100, ownDisplay: true })
-  controller.seen()
-  const { id } = await controller.stage()
-  const report = await env.quota()
-  assert.equal(report.body.lastReclaim.freedBytes > 0, true)
-  assert.equal(report.body.lastReclaim.reachedTarget, true)
-  assert.ok(report.body.usage.totalBytes <= report.body.policy.quotaBytes * report.body.policy.reclaimTargetRatio)
-  assert.deepEqual(report.body.notices.map(notice => notice.kind), ['warning-low', 'warning-high', 'reclaim'])
-  assert.match((await controller.read(id, 'card'))[0].text, new RegExp(`Context staging card ${id}`))
-  await assert.rejects(controller.read(id, 'evidence'), /original display snapshot is missing/i)
-})
-
-test('automatic reclaim follows archive order, LRU inactive sessions and protects running sessions', async t => {
-  const env = fixture(t)
-  env.services.workspaceRegistry = { archivedSessionIds: ['arch-oldest', 'arch-newer', 'archived-running'] }
-  const make = async (id, time, status = 'idle') => {
-    const controller = env.addSession(id, { time, status, ownDisplay: true })
-    controller.seen()
-    const { id: cardId } = await controller.stage()
-    return { ...controller, cardId }
-  }
-  const archOldest = await make('arch-oldest', 100)
-  const archNewer = await make('arch-newer', 150)
-  const archivedRunning = await make('archived-running', 120, 'running')
-  const activeOld = await make('active-old', 200)
-  const activeNew = await make('active-new', 400)
-  const running = await make('running-oldest', 50, 'running')
-  const before = (await env.storage()).body
-  assert.equal(before.sessions.length, 6)
-  const total = before.totalBytes
-  const reclaim = await env.quota('PUT', { quotaBytes: Math.ceil((total * 0.5) / 0.8) })
-  assert.equal(reclaim.status, 200)
-  const actions = reclaim.body.lastReclaim.actions
-  assert.deepEqual(actions.map(action => [action.kind, action.sessionId]), [
-    ['archived-evidence', 'arch-oldest'],
-    ['archived-evidence', 'arch-newer'],
-    ['archived-cards', 'arch-oldest'],
-    ['archived-cards', 'arch-newer'],
-    ['inactive-evidence', 'active-old'],
-    ['inactive-evidence', 'active-new'],
-  ])
-  assert.ok(reclaim.body.lastReclaim.reachedTarget)
-  assert.ok(reclaim.body.usage.totalBytes <= reclaim.body.policy.quotaBytes * 0.8)
-  await assert.rejects(env.read(archOldest.cardId, archOldest.session, undefined, 'card'), /historical card may have been deleted/i)
-  assert.match((await env.read(activeOld.cardId, activeOld.session, undefined, 'card'))[0].text, new RegExp(`Context staging card ${activeOld.cardId}`))
-  await assert.rejects(env.read(activeOld.cardId, activeOld.session, undefined, 'evidence'), /original display snapshot is missing/i)
-  await assert.rejects(env.read(activeNew.cardId, activeNew.session, undefined, 'evidence'), /original display snapshot is missing/i)
-  assert.equal((await running.read(running.cardId))[0].text, `  projected ${original[0].text}`)
-  assert.equal((await archivedRunning.read(archivedRunning.cardId))[0].text, `  projected ${original[0].text}`)
-  assert.ok(actions.every(action => action.sessionId !== 'archived-running' && action.sessionId !== 'running-oldest'))
-})
-
-test('reclaim stages can be disabled and reordered and restored to defaults', async t => {
-  const env = fixture(t)
-  env.services.workspaceRegistry = { archivedSessionIds: ['arch-a'] }
-  const seed = async (id, time, status = 'idle') => {
-    const controller = env.addSession(id, { time, status, ownDisplay: true })
-    controller.seen()
-    const { id: cardId } = await controller.stage()
-    return { ...controller, cardId }
-  }
-  const archived = await seed('arch-a', 100)
-  const inactiveOld = await seed('inactive-old', 200)
-  const running = await seed('inactive-running', 50, 'running')
-  const total = (await env.storage()).body.totalBytes
-  const customStages = [
-    { kind: 'inactive-evidence', enabled: true },
-    { kind: 'archived-evidence', enabled: false },
-    { kind: 'archived-cards', enabled: true },
-  ]
-  const configured = await env.quota('PUT', {
-    quotaBytes: Math.ceil(total / 0.6), reclaimRatio: 0.9, reclaimTargetRatio: 0.8, stages: customStages,
-  })
-  assert.equal(configured.status, 200)
-  assert.deepEqual(configured.body.policy.stages, customStages)
-  const trigger = await env.quota('PUT', { quotaBytes: Math.ceil((total - 1) / 0.95) })
-  assert.equal(trigger.status, 200)
-  const actions = trigger.body.lastReclaim.actions
-  assert.deepEqual(actions.map(action => [action.kind, action.sessionId]), [['inactive-evidence', 'inactive-old']])
-  assert.equal(trigger.body.lastReclaim.reachedTarget, true)
-  assert.match((await env.read(archived.cardId, archived.session, undefined, 'card'))[0].text, new RegExp(`Context staging card ${archived.cardId}`))
-  assert.match((await env.read(archived.cardId, archived.session, undefined, 'evidence'))[0].text, /projected\s+unique-visible-marker/)
-  assert.equal((await running.read(running.cardId))[0].text, `  projected ${original[0].text}`)
-  const reset = await env.quota('PUT', { reset: true })
-  assert.equal(reset.status, 200)
-  assert.deepEqual(reset.body.policy, defaultQuotaPolicy)
-  assert.match((await env.read(inactiveOld.cardId, inactiveOld.session, undefined, 'card'))[0].text, new RegExp(`Context staging card ${inactiveOld.cardId}`))
-  await assert.rejects(env.read(inactiveOld.cardId, inactiveOld.session, undefined, 'evidence'), /original display snapshot is missing/i)
-})
-
-test('an over-quota write is retained and later compression pauses until the quota is increased', async t => {
-  const env = fixture(t)
-  const stagesOff = defaultReclaimStages.map(stage => ({ ...stage, enabled: false }))
-  const writer = env.addSession('writer', { time: 100, status: 'running', ownDisplay: true })
-  writer.seen()
-  await writer.stage()
-  const firstBytes = (await env.storage()).body.totalBytes
-  assert.ok(firstBytes > 0)
-  const configured = await env.quota('PUT', { quotaBytes: Math.ceil(firstBytes / 0.6), stages: stagesOff })
-  assert.equal(configured.status, 200)
-  assert.equal(configured.body.paused, false)
-  const secondWriter = env.addSession('second-writer', { time: 200, status: 'running', ownDisplay: true })
-  secondWriter.seen()
-  const second = await secondWriter.stage({ conclusion: 'The second fixture confirmed the records.' })
-  const afterSecond = (await env.quota()).body
-  assert.equal(afterSecond.paused, true)
-  assert.ok(afterSecond.usage.totalBytes > afterSecond.policy.quotaBytes)
-  assert.deepEqual(afterSecond.lastReclaim.actions, [])
-  assert.equal(afterSecond.lastReclaim.freedBytes, 0)
-  assert.equal(afterSecond.lastReclaim.reachedTarget, false)
-  assert.equal(afterSecond.policy.stages.every(stage => !stage.enabled), true)
-  assert.equal(afterSecond.notices.filter(notice => notice.kind === 'paused').length, 1)
-  assert.match((await secondWriter.read(second.id))[0].text, /projected.*unique-visible-marker/)
-  const blocked = env.addSession('blocked', { time: 300, status: 'running', ownDisplay: true })
-  blocked.seen()
-  const beforeBlocked = [...blocked.session.surface.nodes]
-  const bytesBefore = (await env.storage()).body.totalBytes
-  assert.equal(afterSecond.usage.totalBytes, bytesBefore)
-  await assert.rejects(blocked.stage(), /paused/i)
-  assert.deepEqual(blocked.session.surface.nodes, beforeBlocked)
-  assert.equal((await env.storage()).body.totalBytes, bytesBefore)
-  assert(!(await env.storage()).body.sessions.some(row => row.sessionId === 'blocked'))
-  assert.match((await secondWriter.read(second.id, 'card'))[0].text, /Context staging card/)
-  assert.equal((await env.quota()).body.paused, true)
-  const repeated = (await env.quota('PUT', { quotaBytes: afterSecond.policy.quotaBytes })).body
-  assert.equal(repeated.notices.filter(notice => notice.kind === 'paused').length, 1)
-  env.reopen(true)
-  assert.equal((await env.quota()).body.paused, true)
-  await assert.rejects(blocked.stage(), /paused/i)
-  assert.deepEqual(blocked.session.surface.nodes, beforeBlocked)
-  const recovered = await env.quota('PUT', { quotaBytes: Math.ceil(bytesBefore / 0.5) })
-  assert.equal(recovered.status, 200)
-  assert.equal(recovered.body.paused, false)
-  assert.equal(recovered.body.notices.filter(notice => notice.kind === 'resumed').length, 1)
-  blocked.seen()
-  const resumed = await blocked.stage()
-  assert.match((await blocked.read(resumed.id, 'card'))[0].text, /Context staging card/)
-  assert.notDeepEqual(blocked.session.surface.nodes, beforeBlocked)
-  assert.equal((await env.quota()).body.notices.filter(notice => notice.kind === 'resumed').length, 1)
-})
-
-test('protected running data keeps a write paused until releasing plugin data restores the quota', async t => {
-  const env = fixture(t)
-  const first = env.addSession('running-a', { time: 100, status: 'running', ownDisplay: true })
-  first.seen()
-  await first.stage()
-  const firstBytes = (await env.storage()).body.totalBytes
-  const configured = await env.quota('PUT', { quotaBytes: Math.ceil(firstBytes / 0.6), stages: defaultReclaimStages })
-  assert.equal(configured.body.paused, false)
-  const second = env.addSession('running-b', { time: 200, status: 'running', ownDisplay: true })
-  second.seen()
-  await second.stage()
-  const paused = (await env.quota()).body
-  assert.equal(paused.paused, true)
-  assert.deepEqual(paused.lastReclaim.actions, [])
-  assert.equal(paused.lastReclaim.freedBytes, 0)
-  assert.equal(paused.notices.filter(notice => notice.kind === 'paused').length, 1)
-  const blocked = env.addSession('blocked', { time: 300, status: 'running', ownDisplay: true })
-  blocked.seen()
-  const surface = [...blocked.session.surface.nodes]
-  await assert.rejects(blocked.stage(), /paused/i)
-  assert.deepEqual(blocked.session.surface.nodes, surface)
-  const query = '?sessionId=running-a'
-  const confirmed = { 'x-context-staging-confirm': 'delete-session' }
-  assert.equal((await env.storage('DELETE', query, confirmed)).status, 409)
-  assert.equal((await env.quota()).body.paused, true)
-  first.agent.status = 'idle'
-  const freed = await env.storage('DELETE', query, confirmed)
-  assert.equal(freed.status, 200)
-  const recovered = (await env.quota()).body
-  assert.equal(recovered.paused, false)
-  assert.ok(recovered.usage.totalBytes <= recovered.policy.quotaBytes)
-  assert.equal(recovered.notices.filter(notice => notice.kind === 'resumed').length, 1)
-  const id = (await blocked.stage()).id
-  assert.match((await blocked.read(id, 'card'))[0].text, /Context staging card/)
-})
-
-test('storage pause skips new phase and merge compression without removing source materials', async t => {
-  const { session, append, call, result, phase, merge, read, storage, quota } = phaseFixture(t)
-  const ids = []
-  for (const label of ['left', 'right']) {
-    const start = call(label)
-    const end = result(start, label)
-    call('confirm-' + label)
-    const receipt = await phase({ action: 'submit', startSeq: start, endSeq: end, retainSeqs: [], task: 'investigate', conclusion: `Finding for ${label}. `.repeat(10) })
-    assert.equal(receipt.status, 'committed')
-    ids.push(receipt.committed[0].id)
-  }
-  const total = (await storage()).body.totalBytes
-  const stagesOff = defaultReclaimStages.map(stage => ({ ...stage, enabled: false }))
-  const paused = await quota('PUT', { quotaBytes: Math.ceil(total / 1.2), stages: stagesOff })
-  assert.equal(paused.status, 200)
-  assert.equal(paused.body.paused, true)
-  assert.equal(paused.body.notices.filter(notice => notice.kind === 'paused').length, 1)
-  assert.match((await read(ids[0], session, undefined, 'card'))[0].text, /Finding for left/)
-  assert.equal((await merge({ action: 'recommend', task: 'investigate' })).candidates.length, 2)
-  const expectedMark = session.seq
-  assert.deepEqual(await phase({ action: 'mark' }), { status: 'registered', startSeq: expectedMark })
-  const start = call('new-work')
-  const end = result(start, 'new-work')
-  call('submit-new')
-  append('turn/start', { turn: 1 })
-  const surfaceBefore = [...session.surface.nodes]
-  const recorded = await phase({ action: 'record', ranges: [{ startSeq: start, endSeq: end }], retainSeqs: [], conclusion: 'This should wait for space.' })
-  assert.equal(recorded.status, 'skipped')
-  assert.match(recorded.reason, /paused/i)
-  const receipt = await phase({ action: 'submit', startSeq: start, endSeq: end, retainSeqs: [], conclusion: 'This should wait for space.' })
-  assert.equal(receipt.status, 'skipped')
-  assert.match(receipt.reason, /paused/i)
-  assert.deepEqual(session.surface.nodes, surfaceBefore)
-  await assert.rejects(merge({ action: 'submit', childIds: ids, conclusion: 'Parent conclusion should wait.' }), /paused/i)
-  assert.deepEqual(session.surface.nodes, surfaceBefore)
-  assert.equal((await storage()).body.totalBytes, total)
-  const grown = await quota('PUT', { quotaBytes: Math.ceil(total / 0.5) })
-  assert.equal(grown.body.paused, false)
-  assert.equal(grown.body.notices.filter(notice => notice.kind === 'resumed').length, 1)
-  const retried = await phase({ action: 'submit', startSeq: start, endSeq: end, retainSeqs: [], conclusion: 'This should wait for space.' })
-  assert.equal(retried.status, 'committed')
-  const recovered = await read(retried.committed[0].id)
-  assert.ok(recovered.some(block => block.text === original[0].text))
-  const merged = await merge({ action: 'submit', childIds: ids, conclusion: 'Both earlier findings are settled.' })
-  assert.match((await read(merged.id, session, undefined, 'card'))[0].text, /Both earlier findings/)
-})
-
-test('pressure-triggered commits do not replace sources while storage is paused', async t => {
-  const harness = pressureFixture(t)
-  const { session, preStep, pressure, storage, quota } = harness
-  const seeded = harness.addSession('seed', { time: 1, ownDisplay: true })
-  seeded.seen()
-  await seeded.stage()
-  const total = (await storage()).body.totalBytes
-  const first = batchPhase(harness, 'alpha', 1000)
-  assert.equal((await first.submit()).status, 'registered')
-  const stagesOff = defaultReclaimStages.map(stage => ({ ...stage, enabled: false }))
-  const paused = await quota('PUT', { quotaBytes: Math.ceil(total / 1.2), stages: stagesOff })
-  assert.equal(paused.body.paused, true)
-  const before = [...session.surface.nodes]
-  pressure(560)
-  await preStep()
-  assert.deepEqual(session.surface.nodes, before)
-  assert.equal((await quota()).body.paused, true)
-  const grown = await quota('PUT', { quotaBytes: Math.ceil(total / 0.5) })
-  assert.equal(grown.body.paused, false)
-  const second = batchPhase(harness, 'bravo', 1000)
-  assert.equal((await second.submit()).status, 'registered')
-  pressure(559)
-  await preStep()
-  pressure(560)
-  await preStep()
-  assert(session.surface.nodes.includes(first.endSeq))
-  assert(!session.surface.nodes.includes(second.endSeq))
-})
-
 test('late retry after evidence cleanup cannot recreate released display evidence', async t => {
   const harness = phaseFixture(t)
   const { session, stage, result, call, read, readCard, storage, meter, snapshotPath } = harness
@@ -3490,9 +3134,9 @@ test('canceled batch retry reuses snapshot body and keeps storage accounting sta
   assert((await read(committed.committed[0].id)).some(block => block.text.includes('owned display')))
 })
 
-test('archiving a saved batch cancels publication and quota reclaim is not undone', async t => {
+test('archiving a saved batch cancels publication and retains saved evidence', async t => {
   const harness = phaseFixture(t)
-  const { session, storage, quota, listeners, read, snapshotPath } = harness
+  const { session, storage, listeners, read, snapshotPath } = harness
   const first = batchPhase(harness, 'archived', 1)
   const derive = session.deriveEventMessage
   session.deriveEventMessage = event => event.seq === first.endSeq && event.surfaceOp === 'append'
@@ -3514,23 +3158,20 @@ test('archiving a saved batch cancels publication and quota reclaim is not undon
   assert(session.surface.nodes.includes(first.endSeq))
   const saved = (await storage()).body
   assert.ok(saved.sessions[0].snapshotBytes > 0)
-  const reclaimed = await quota('PUT', { quotaBytes: Math.ceil(saved.totalBytes / 2), stages: defaultReclaimStages })
-  assert.equal(reclaimed.status, 200)
-  assert.ok(reclaimed.body.lastReclaim.freedBytes > 0)
-  assert.equal((await storage()).body.sessions[0].snapshotBytes, 0)
+  assert.equal((await storage()).body.totalBytes, saved.totalBytes)
   const after = (await storage()).body
   const retried = await first.submit()
   assert.equal(retried.status, 'skipped')
   assert.equal((await storage()).body.totalBytes, after.totalBytes)
   assert(session.surface.nodes.includes(first.endSeq))
-  await assert.rejects(read(canceled.savedIds[0]), /original display snapshot is missing/i)
+  assert.ok(await read(canceled.savedIds[0]))
   const bodies = new DatabaseSync(snapshotPath)
   try {
-    assert.equal(bodies.prepare('SELECT count(*) AS count FROM snapshot_bodies WHERE session_id = ?').get(session.id).count, 0)
+    assert.equal(bodies.prepare('SELECT count(*) AS count FROM snapshot_bodies WHERE session_id = ?').get(session.id).count, 1)
   } finally { bodies.close() }
 })
 
-test('canceling a saved single card after yield updates storage watermarks and preserves evidence', async t => {
+test('canceling a saved single card after yield preserves evidence', async t => {
   const probe = fixture(t)
   const probeWriter = probe.addSession('writer', { time: 100, ownDisplay: true })
   probeWriter.seen()
@@ -3555,17 +3196,12 @@ test('canceling a saved single card after yield updates storage watermarks and p
   })
   env.meter.estimateMessage = estimate
   assert.deepEqual(writer.session.surface.nodes, [writer.event.seq])
-  const report = await env.quota()
-  assert.equal(report.status, 200)
-  assert.equal(report.body.usage.totalBytes, measured)
-  assert.equal(report.body.level, 2)
-  assert.deepEqual(report.body.notices.map(notice => notice.kind), ['warning-low', 'warning-high'])
-  assert.equal(report.body.lastReclaim, null)
+  assert.equal((await env.storage()).body.totalBytes, measured)
   assert.match((await writer.read(savedId, 'card'))[0].text, new RegExp(`Context staging card ${savedId}`))
   assert.equal((await writer.read(savedId))[0].text, `  projected ${original[0].text}`)
 })
 
-test('canceling a saved batch after yield reconciles watermarks and reclaim while protecting running evidence', async t => {
+test('canceling a saved batch after yield preserves running evidence', async t => {
   const makeBatch = async quotaBytes => {
     const harness = phaseFixture(t, { batchMinTokens: 1, batchMaxTokens: 1, ...(quotaBytes === undefined ? {} : { quotaBytes }) })
     const { session } = harness
@@ -3597,19 +3233,13 @@ test('canceling a saved batch after yield reconciles watermarks and reclaim whil
   assert.match(canceled.reason, /user message arrived/i)
   assert.equal(canceled.savedIds.length, 1)
   assert.deepEqual(session.surface.nodes, surface)
-  const report = await env.quota()
-  assert.equal(report.status, 200)
-  assert.equal(report.body.usage.totalBytes, measured)
-  assert.deepEqual(report.body.notices.map(notice => notice.kind), ['warning-low', 'warning-high', 'reclaim'])
-  assert.equal(report.body.lastReclaim.reachedTarget, false)
-  assert.deepEqual(report.body.lastReclaim.actions, [])
-  assert.equal(report.body.paused, false)
+  assert.equal((await env.storage()).body.totalBytes, measured)
   const id = canceled.savedIds[0]
   assert.match((await env.readCard(id))[0].text, /Checked alpha/)
   assert((await env.read(id)).some(block => block.text.includes('projected batch evidence')))
 })
 
-test('canceling a saved merge parent after yield updates storage watermarks and preserves child evidence', async t => {
+test('canceling a saved merge parent after yield preserves child evidence', async t => {
   const makeMerge = async () => {
     const harness = phaseFixture(t, { batchMinTokens: 1, batchMaxTokens: 1 })
     const { session } = harness
@@ -3632,9 +3262,6 @@ test('canceling a saved merge parent after yield updates storage watermarks and 
   const measured = (await probe.harness.storage()).body.totalBytes
   const { harness: env, session, ids } = await makeMerge()
   const before = (await env.storage()).body.totalBytes
-  const configured = await env.quota('PUT', { quotaBytes: Math.ceil(measured / 0.92) })
-  assert.equal(configured.status, 200)
-  assert.equal(configured.body.notices.length, 0, `before=${before} measured=${measured}`)
   const surface = [...session.surface.nodes]
   const estimate = env.meter.estimateMessage
   let fired = false
@@ -3652,11 +3279,7 @@ test('canceling a saved merge parent after yield updates storage watermarks and 
   })
   env.meter.estimateMessage = estimate
   assert.deepEqual(session.surface.nodes, surface)
-  const report = await env.quota()
-  assert.equal(report.status, 200)
-  assert.equal(report.body.usage.totalBytes, measured)
-  assert.deepEqual(report.body.notices.map(notice => notice.kind), ['warning-low', 'warning-high'])
-  assert.equal(report.body.lastReclaim, null)
+  assert.equal((await env.storage()).body.totalBytes, measured)
   assert.match((await env.readCard(savedParent))[0].text, /Both children settled/)
   assert((await env.read(ids[0])).some(block => block.text.includes('projected merge evidence')))
 })
