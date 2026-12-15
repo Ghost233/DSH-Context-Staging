@@ -12,7 +12,7 @@ const displayed = [
   { type: 'text', text: '第二块   \n' },
 ]
 
-async function fixture(t, { projected = false, multiple = false, flushed = true, shortFirst = false, named = false, chinese = false } = {}) {
+async function fixture(t, { projected = false, multiple = false, flushed = true, shortFirst = false, named = false, chinese = false, emptyBlock = false } = {}) {
   const root = await mkdtemp(join(import.meta.dirname, '.acceptance-session-files-fixture-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   let databaseResolutions = 0
@@ -27,7 +27,8 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
   const { apply } = await import('../index.js')
   const options = { ...config, evidenceDir: join(root, 'cards'), snapshotPath: join(root, 'old.sqlite') }
   const ranges = []
-  const result = { role: 'tool', source: { callId: 'fixture-call' }, content: shortFirst ? [{ type: 'text', text: 'short' }] : displayed, isError: false }
+  const content = emptyBlock ? [...displayed, { type: 'text', text: '' }] : displayed
+  const result = { role: 'tool', source: { callId: 'fixture-call' }, content: shortFirst ? [{ type: 'text', text: 'short' }] : content, isError: false }
   const events = [
     { seq: 1, type: 'turn/start', data: { turn: 1 } },
     { seq: 2, type: 'assistant/message', surfaceOp: 'append', data: { turn: 1, step: 1, message: {
@@ -233,6 +234,72 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
         emit('turn/end', { reason: { kind: outcome } })
         return result
       },
+      investigation() {
+        const owner = this
+        const turn = 2
+        let step = 1
+        const events = session.navigationEvents ??= new Map()
+        const send = async (type, data = {}, surfaceOp) => {
+          const event = { seq: session.seq++, type, data: { turn, step, ...data }, surfaceOp }
+          events.set(event.seq, event)
+          if (surfaceOp) {
+            const message = type === 'user/message' ? data : data.message
+            session.surface.nodes.push(event.seq)
+            session.surface.contentGeneration++
+            session.messages.push(message)
+          }
+          await listeners.get('session/event')(session, event)
+          return event.seq
+        }
+        const toolStep = async (calls, { delivered = true } = {}) => {
+          await send('step/start')
+          await listeners.get('llm/stream')({ sessionId: session.id, signal, messages: delivered ? session.messages : [] }, () => ({}))
+          const batch = calls.map(([name, args], index) => ({ type: 'tool-call', id: `investigation-${step}-${index}`, name: `context_staging_${name}`, arguments: JSON.stringify(args) }))
+          await send('assistant/message', { message: { role: 'assistant', content: batch } }, 'append')
+          const outputs = await Promise.all(batch.map(async ({ id, name }, index) => {
+            const tool = tools.get(name)
+            assert(tool, `${name} must be available in file mode`)
+            const args = calls[index][1]
+            const result = await tool.execute(args, { agent, signal, callId: id, rootCallId: id })
+            return { id, result, content: tool.output.render(args, result) }
+          }))
+          for (const { id, content } of outputs) await send('tool/result', {
+            message: { id, role: 'tool', source: { callId: id }, content, isError: false },
+          }, 'append')
+          await send('step/end')
+          step++
+          return outputs.map(({ result }) => result)
+        }
+        return {
+          async start({ runtimeContext = false } = {}) {
+            const requirement = await send('user/message', { role: 'user', source: { kind: 'user' },
+              content: [{ type: 'text', text: 'Compare earlier observations.' }],
+            }, 'append')
+            await send('turn/start')
+            if (runtimeContext) await this.addRuntimeContext()
+            await owner.enter([], 'enter', { turn, step })
+            return requirement
+          },
+          addRuntimeContext() {
+            return send('user/message', { role: 'user', source: { kind: 'runtime-context' },
+              content: [{ type: 'text', text: 'Runtime reminder.' }],
+            }, 'append')
+          },
+          toolStep,
+          async finish(text, { outcome = 'completed', steering = false } = {}) {
+            await send('step/start')
+            await listeners.get('llm/stream')({ sessionId: session.id, signal, messages: session.messages }, () => ({}))
+            const answer = await send('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text }] },
+              stream: [{ chunk: { type: 'finish', reason: { kind: 'stop' } } }],
+            }, 'append')
+            await send('step/end')
+            await listeners.get('agent/turn-stopping')({ agent, signal, turn })
+            if (steering) await send('agent/inbox/spliced', { inserted: [{ id: 'new-user-request' }] })
+            await send('turn/end', { reason: { kind: outcome } })
+            return answer
+          },
+        }
+      },
       async readBatch(calls, queued = []) {
         agent.inbox.nextStep = queued
         const step = 3
@@ -267,6 +334,156 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
   }
   return { mount, ranges, root }
 }
+
+test('publishes only selected delivered leaf ranges after completion and keeps one final answer', async t => {
+  const { mount, ranges, root: workspace } = await fixture(t, { multiple: true, named: true })
+  const owner = mount(undefined, { finalAnswerBatch: true })
+  const id = await owner.publish()
+  assert(id)
+  const investigation = owner.investigation()
+  const requirement = await investigation.start({ runtimeContext: true })
+  const source = join(workspace, 'observed.txt')
+  const [lookup] = await investigation.toolStep([['read', { source }]])
+  assert.equal(JSON.parse(lookup[0].text).candidates.length, 2)
+  const [entry] = await investigation.toolStep([['browse', {}]])
+  const [page] = await investigation.toolStep([['browse', { snapshot: entry.snapshot, parent: 'recent' }]])
+  const selected = page.entries.find(item => item.part === 1)
+  const excluded = page.entries.find(item => item.part === 2)
+  const selection = { block: 1, startLine: 1, endLine: 1 }
+  await investigation.toolStep([
+    ['read', { id, part: 1, selection, retain: true }],
+    ['read', { id, part: 2 }],
+  ])
+  const { observation, version } = selected
+  const citations = [{ id, part: 1, observation, version, selection }]
+  const openItems = ['Check the effective date independently.']
+  const [receipt] = await investigation.toolStep([['phase', { action: 'record', citations, openItems }]])
+  assert.equal(receipt.status, 'registered')
+  await investigation.addRuntimeContext()
+  assert(!owner.browse().entries.some(item => item.path === 'conclusions'))
+  const text = `Final finding. Excluded observation ${excluded.observation}.`
+  const answer = await investigation.finish(text)
+  assert.equal(owner.session.messages.filter(message => message.content.some(block => block.text === text)).length, 1)
+  const before = ranges.length
+  const reopened = mount(owner.session)
+  const root = reopened.browse()
+  assert(root.entries.some(item => item.path === 'conclusions'))
+  const conclusions = reopened.browse({ snapshot: root.snapshot, parent: 'conclusions' })
+  assert.equal(conclusions.entries.length, 1)
+  assert.equal(ranges.length, before, 'Browsing conclusions must not read host history')
+  const [conclusion] = conclusions.entries
+  assert.equal(conclusion.requirement, requirement)
+  assert.equal(conclusion.answer.seq, answer)
+  assert.deepEqual(conclusion.openItems, openItems)
+  assert.equal(conclusion.citations.length, 1)
+  assert.equal(conclusion.citations[0].observation, observation)
+  assert.deepEqual(conclusion.citations[0].selection, selection)
+  assert.deepEqual(conclusion.trace[0].lookup, { source })
+  assert.equal(conclusion.entry, conclusion.trace[0].seq)
+  assert.equal(conclusion.trace[0].delivery, 'served')
+  assert(conclusion.trace.some(item => item.origin?.observation === excluded.observation))
+  assert(!JSON.stringify(conclusion).includes(text))
+  const evidence = await reopened.read({ id, part: 1, selection })
+  assert.equal(JSON.parse(evidence[0].text).pieces[0].text, 'first block\r\n')
+})
+
+test('file conclusion rejects undelivered, out-of-range and mismatched evidence', async t => {
+  const { mount } = await fixture(t)
+  const owner = mount()
+  const id = await owner.publish()
+  assert(id)
+  const investigation = owner.investigation()
+  await investigation.start()
+  const root = owner.browse()
+  const [{ observation, version }] = owner.browse({ snapshot: root.snapshot, parent: 'recent' }).entries
+  const selection = { block: 1, startLine: 2, endLine: 2, startColumn: 1, endColumn: 20 }
+  const chosen = { id, part: 1, observation, version, selection }
+  const phase = citations => ['phase', { action: 'record', citations }]
+  const read = ['read', { id, part: 1, selection: { ...selection, maxBytes: 8 } }]
+  const [, parallel] = await investigation.toolStep([read, phase([chosen])])
+  assert.equal(parallel.status, 'skipped')
+  const [partial] = await investigation.toolStep([read])
+  const [unserved] = await investigation.toolStep([phase([chosen])], { delivered: false })
+  assert.equal(unserved.status, 'skipped')
+  const [tail] = await investigation.toolStep([phase([chosen])])
+  assert.equal(tail.status, 'skipped')
+  const unseenPoint = { ...chosen, selection: { ...selection, startColumn: 100, endColumn: 100 } }
+  const [empty] = await investigation.toolStep([phase([unseenPoint])])
+  assert.equal(empty.status, 'skipped', 'An empty selection outside the delivered prefix is not evidence')
+  const prefix = { ...chosen, selection: { ...selection, endColumn: 9 } }
+  const other = mount(undefined, {}, { id: 'foreign-session' })
+  const foreignId = await other.publish()
+  assert(foreignId && foreignId !== id)
+  for (const citation of [{ ...prefix, id: foreignId }, { ...prefix, observation: observation + 1 }, { ...prefix, version: '0'.repeat(64) }]) {
+    const [receipt] = await investigation.toolStep([phase([citation])])
+    assert.equal(receipt.status, 'skipped')
+  }
+  const [receipt] = await investigation.toolStep([phase([prefix])])
+  assert.equal(receipt.status, 'registered')
+  const next = JSON.parse(partial[0].text).unread.next
+  assert(next, 'The delivered prefix must expose a continuation')
+  await investigation.toolStep([['read', next]])
+  const combined = { ...chosen, selection: { ...selection, endColumn: 17 } }
+  const [combinedReceipt] = await investigation.toolStep([phase([combined])])
+  assert.equal(combinedReceipt.status, 'registered', combinedReceipt.reason)
+  await investigation.finish('The confirmed display sections support the comparison.')
+  const saved = owner.browse()
+  assert(saved.entries.some(item => item.path === 'conclusions'))
+  const [published] = owner.browse({ snapshot: saved.snapshot, parent: 'conclusions' }).entries
+  assert.deepEqual(published.citations[0].selection, combined.selection)
+})
+
+test('file conclusion accepts a retained full display and retires only the other delivered read', async t => {
+  const { mount } = await fixture(t, { multiple: true, emptyBlock: true })
+  const owner = mount(undefined, { finalAnswerBatch: true })
+  const id = await owner.publish()
+  assert(id)
+  const investigation = owner.investigation()
+  await investigation.start()
+  const root = owner.browse()
+  const { observation, version } = owner.browse({ snapshot: root.snapshot, parent: 'recent' }).entries.find(item => item.part === 1)
+  await investigation.toolStep([['read', { id, part: 1, retain: true }], ['read', { id, part: 2 }]])
+  const [receipt] = await investigation.toolStep([['phase', { action: 'record', citations: [{ id, part: 1, observation, version }] }]])
+  assert.equal(receipt.status, 'registered')
+  await investigation.finish('The retained display establishes the result.')
+  const reopened = mount(owner.session)
+  await reopened.enter(reopened.session.messages, 'enter', { turn: 3, step: 1 })
+  assert.equal(reopened.session.replacements.length, 1)
+  assert.equal(reopened.session.replacements[0].source.callId, 'investigation-1-1')
+  const retained = reopened.session.messages.find(message => message.source?.callId === 'investigation-1-0')
+  assert.deepEqual(retained.content, [...displayed, { type: 'text', text: '' }])
+})
+
+test('file conclusion stays unpublished for browsing, no explicit selection, disabled mode, and failed completion', async t => {
+  const scenarios = [
+    ['browse only'], ['no citations'], ['disabled'], ['cancelled', { outcome: 'cancelled' }],
+    ['steered', { steering: true }], ['flush failed'], ['source denied'], ['investigation continued'],
+  ]
+  for (const [scenario, finish] of scenarios) await t.test(scenario, async t => {
+    const { mount } = await fixture(t)
+    const original = mount()
+    const id = await original.publish()
+    assert(id)
+    const owner = mount(original.session, { enabled: scenario !== 'disabled' })
+    const investigation = owner.investigation()
+    await investigation.start()
+    const [root] = await investigation.toolStep([['browse', {}]])
+    const [page] = await investigation.toolStep([['browse', { snapshot: root.snapshot, parent: 'recent' }]])
+    if (scenario !== 'browse only') {
+      const [{ observation, version }] = page.entries
+      const read = ['read', { id, part: 1 }]
+      await investigation.toolStep([read])
+      const citations = scenario === 'no citations' ? [] : [{ id, part: 1, observation, version }]
+      const [receipt] = await investigation.toolStep([['phase', { action: 'record', citations }]])
+      assert.equal(receipt.status, ['disabled', 'no citations'].includes(scenario) ? 'skipped' : 'registered')
+      if (scenario === 'flush failed') owner.session.flush = () => false
+      if (scenario === 'source denied') owner.session.sourceDenied = true
+      if (scenario === 'investigation continued') await investigation.toolStep([read])
+    }
+    await investigation.finish('The earlier display was consulted.', finish)
+    assert(!mount(owner.session).browse().entries.some(item => item.path === 'conclusions'))
+  })
+})
 
 test('retires served history only after a completed turn and replays the same page after reopen', async t => {
   const { mount } = await fixture(t)
@@ -678,7 +895,7 @@ test('browse marks legacy observation display range as unknown', async t => {
 test('file mode opens without plugin SQLite and resolves only the addressed session event', async t => {
   const { mount, ranges } = await fixture(t)
   const first = mount()
-  assert.deepEqual([...first.tools.keys()].sort(), ['context_staging_browse', 'context_staging_read', 'context_staging_retry'])
+  assert.deepEqual([...first.tools.keys()].sort(), ['context_staging_browse', 'context_staging_phase', 'context_staging_read', 'context_staging_retry'])
   const id = await first.publish()
   assert(id)
   assert.deepEqual(first.warnings, [], 'Successful replacement should verify against the host append receipt')
