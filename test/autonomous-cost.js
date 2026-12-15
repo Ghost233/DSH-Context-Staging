@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
-import { delimiter, dirname, join, resolve } from 'node:path'
+import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createPairedManifest, parsePairedManifest, verifyPairedRequest } from './paired-variants.js'
 import { prepareAutonomousTask } from './autonomous-cost-material.js'
@@ -53,17 +54,18 @@ async function command(node, cli, args, cwd, env, onOutput) {
 }
 
 // upstream is injectable only by an in-process test; the CLI always uses the fixed route.
-export async function runAutonomous({ manifest, root, reverse = false, upstream = fetch }) {
+export async function runAutonomous({ manifest, root, reverse = false, upstream = fetch, replay }) {
   assert(process.env.DSH_INSTALL_DIR, 'Set DSH_INSTALL_DIR to the installed DSH CLI package')
   manifest = parsePairedManifest(JSON.stringify(manifest))
   const regenerated = createPairedManifest(manifest.seed)
   assert.equal(regenerated.sha256, manifest.sha256, 'Manifest does not match the generator')
-  root ??= await mkdtemp(join(here, '.acceptance-autonomous-cost-'))
-  console.log(`Autonomous evidence: ${root}`)
+  root ??= await mkdtemp(join(here, replay ? '.acceptance-equal-evidence-' : '.acceptance-autonomous-cost-'))
+  console.log(`${replay ? 'Equal evidence capture' : 'Autonomous evidence'}: ${root}`)
   const node = process.env.DSH_NODE_EXECUTABLE || process.execPath
   const cli = resolve(process.env.DSH_INSTALL_DIR, 'lib/bin.js')
   const arms = []
   const artifacts = []
+  const requests = []
   for (const name of reverse ? ['candidate', 'official'] : ['official', 'candidate']) {
     const armRoot = await mkdtemp(join(root, 'run-')), home = join(armRoot, 'home'), cwd = join(armRoot, 'workspace')
     await mkdir(home, { recursive: true }); await mkdir(cwd, { recursive: true })
@@ -73,7 +75,7 @@ export async function runAutonomous({ manifest, root, reverse = false, upstream 
     artifacts.push(saved)
     const arm = { name, root: armRoot, turns: recorder.turns, configuration: { provider: 'gmd', model, contextWindow: 65536, maxTokens: 8192, reasoning: null, tools: 'native', pluginEnabled: name === 'candidate' } }
     arms.push(arm)
-    let activeTurn, sessionId, server, proxyError
+    let activeTurn, activeSpec, sessionId, server, proxyError
     try {
       if (name === 'candidate') {
         const install = await command(node, cli, ['plugin', '--profile', 'headless', 'add', `link:${bundle}`, '--offline', '--ignore-scripts'], cwd, env)
@@ -92,12 +94,24 @@ export async function runAutonomous({ manifest, root, reverse = false, upstream 
           const body = Buffer.concat(chunks)
           const original = JSON.parse(body)
           row = recorder.request(activeTurn, original)
+          if (replay) {
+            const path = join(basename(armRoot), `${activeTurn.label}.${row.number}.request.json`)
+            requests.push({ arm: name, turn: activeTurn.label, request: row.number, path,
+              bodySha256: createHash('sha256').update(body).digest('hex') })
+            await writeFile(join(root, path), body, { mode: 0o600 })
+          }
           verifyPairedRequest(body.toString('utf8'), manifest)
           assert.equal(original.model, model, 'Unexpected requested model')
-          const outgoing = original.stream && original.stream_options?.include_usage !== true
-            ? { ...original, stream_options: { ...original.stream_options, include_usage: true } } : original
-          if (outgoing !== original) row.outgoingBody = outgoing
-          const response = await upstream(route, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer loopback' }, body: JSON.stringify(outgoing), redirect: 'error', signal: AbortSignal.any([AbortSignal.timeout(170000), disconnected.signal]) })
+          let response
+          if (replay) {
+            assert(original.stream === true && original.stream_options?.include_usage === true, 'Capture requires native streaming usage requests')
+            response = await replay({ arm, turn: activeSpec, body: original })
+          } else {
+            const outgoing = original.stream && original.stream_options?.include_usage !== true
+              ? { ...original, stream_options: { ...original.stream_options, include_usage: true } } : original
+            if (outgoing !== original) row.outgoingBody = outgoing
+            response = await upstream(route, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer loopback' }, body: JSON.stringify(outgoing), redirect: 'error', signal: AbortSignal.any([AbortSignal.timeout(170000), disconnected.signal]) })
+          }
           row.httpStatus = response.status
           res.writeHead(response.status, { 'content-type': response.headers.get('content-type') || 'application/json' })
           const failed = []
@@ -126,6 +140,7 @@ export async function runAutonomous({ manifest, root, reverse = false, upstream 
       ]))
       for (const spec of task.turns) {
         await spec.before?.()
+        activeSpec = spec
         activeTurn = recorder.beginTurn(spec.label)
         const result = await command(node, cli, ['--profile', 'headless', '--patch', patch, '--json', ...(sessionId ? ['--session-id', sessionId] : []), spec.prompt], cwd, env, data => recorder.cli(activeTurn, data))
         recorder.endTurn(activeTurn, { code: result.code, signal: result.signal })
@@ -152,13 +167,19 @@ export async function runAutonomous({ manifest, root, reverse = false, upstream 
     try { assert.deepEqual(arms[0].files, arms[1].files, 'Paired initial material differs') }
     catch (error) { for (const arm of arms) arm.error ??= String(error) }
   }
-  const report = reportAutonomousPair(arms)
   for (const [index, arm] of arms.entries()) {
     arm.configuration.observedTools = arm.turns[0]?.requests[0]?.body?.tools?.map(tool => tool.function.name) ?? null
     for (const [file, bytes] of artifacts[index]) await writeFile(join(arm.root, file), bytes, { mode: 0o600 })
     await writeFile(join(arm.root, 'record.json'), JSON.stringify(arm, null, 2) + '\n', { mode: 0o600 })
   }
   await writeFile(join(root, 'fixture-manifest.json'), JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600 })
+  if (replay) {
+    const runs = arms.map(({ root }) => basename(root))
+    await writeFile(join(root, 'capture.json'), JSON.stringify({ manifestSha256: manifest.sha256, runs }, null, 2) + '\n', { mode: 0o600 })
+    await writeFile(join(root, 'requests.json'), JSON.stringify(requests, null, 2) + '\n', { mode: 0o600 })
+    return { root, arms, requests }
+  }
+  const report = reportAutonomousPair(arms)
   await writeFile(join(root, 'report.json'), JSON.stringify({ manifestSha256: manifest.sha256, arms, report }, null, 2) + '\n', { mode: 0o600 })
   return { root, arms, report }
 }
