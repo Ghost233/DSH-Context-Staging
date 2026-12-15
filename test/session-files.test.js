@@ -12,7 +12,7 @@ const displayed = [
   { type: 'text', text: '第二块   \n' },
 ]
 
-async function fixture(t, { projected = false, multiple = false, flushed = true, shortFirst = false, named = false } = {}) {
+async function fixture(t, { projected = false, multiple = false, flushed = true, shortFirst = false, named = false, chinese = false } = {}) {
   const root = await mkdtemp(join(import.meta.dirname, '.acceptance-session-files-fixture-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   let databaseResolutions = 0
@@ -55,7 +55,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
   if (named) {
     for (const call of events[1].data.message.content) {
       call.name = 'read'
-      call.arguments = JSON.stringify({ file_path: join(root, 'observed.txt') })
+      call.arguments = JSON.stringify({ file_path: join(root, chinese ? '中文资料.txt' : 'observed.txt') })
     }
   }
   function mount(previous, overrides = {}, { id = 'fixture-session', offset = 0 } = {}) {
@@ -129,6 +129,9 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
         const args = typeof input === 'string' ? { id: input, part: 1 } : input
         return tools.get('context_staging_read').execute(args, { agent, signal })
       },
+      browse(input = {}) {
+        return tools.get('context_staging_browse').execute(input, { agent, signal })
+      },
       retry(id) {
         return tools.get('context_staging_retry').execute({ id }, { agent, signal })
       },
@@ -137,10 +140,142 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
   return { mount, ranges, root }
 }
 
+test('file browse exposes root branches without scanning history', async t => {
+  const { mount, ranges } = await fixture(t)
+  const first = mount()
+  const browse = first.tools.get('context_staging_browse')
+  assert(browse, 'file mode registers the browse tool')
+  const root = await browse.execute({}, { agent: { session: first.session }, signal: new AbortController().signal })
+  assert.deepEqual(root.entries.map(entry => [entry.kind, entry.path]), [
+    ['branch', 'tasks'], ['branch', 'versions'], ['branch', 'recent'],
+  ])
+  assert(root.snapshot)
+  assert.equal(root.parent, 'root')
+  assert.deepEqual(ranges, [])
+})
+
+test('browse pages distinct observations of identical versions and persists snapshots across reopen', async t => {
+  const { mount, ranges } = await fixture(t, { projected: true })
+  const first = mount()
+  const firstId = await first.publish()
+  const second = mount(first.session, {}, { offset: 10 })
+  const secondId = await second.publish()
+  assert(firstId && secondId && firstId !== secondId)
+  const before = ranges.length
+  const root = await second.browse()
+  const page = await second.browse({ snapshot: root.snapshot, parent: 'recent', limit: 1 })
+  assert.equal(page.entries.length, 1)
+  assert(page.next)
+  assert.equal(page.entries[0].observation, 13)
+  assert.throws(() => second.browse({ ...page.next, parent: 'versions' }), /cursor|parent|invalid/i)
+  const third = mount(second.session, {}, { offset: 20 })
+  const thirdId = await third.publish()
+  assert(thirdId)
+  const reopened = mount(third.session, { enabled: false })
+  const next = await reopened.browse(page.next)
+  assert.deepEqual(next.entries.map(entry => entry.observation), [3])
+  assert.equal(next.next, undefined)
+  const newer = await reopened.browse()
+  const recent = await reopened.browse({ snapshot: newer.snapshot, parent: 'recent' })
+  assert.deepEqual(recent.entries.map(entry => entry.observation), [23, 13, 3])
+  for (const entry of recent.entries) {
+    assert.equal(entry.kind, 'observation')
+    assert.equal(entry.status, 'readable')
+    assert.equal(entry.versionKind, 'display-digest')
+    assert.equal(entry.range.displayBlocks, 2)
+    assert.deepEqual(entry.gaps, ['source_extent_unknown'])
+    assert.deepEqual(await reopened.read({ id: entry.id, part: entry.part }), displayed)
+  }
+  assert.equal(new Set(recent.entries.map(entry => entry.version)).size, 1)
+  const versions = await reopened.browse({ snapshot: newer.snapshot, parent: 'versions' })
+  assert.equal(versions.entries.length, 1)
+  const group = await reopened.browse({ snapshot: newer.snapshot, parent: versions.entries[0].path })
+  assert.deepEqual(group.entries.map(entry => entry.observation), [23, 13, 3])
+  const tasks = await reopened.browse({ snapshot: newer.snapshot, parent: 'tasks' })
+  assert(tasks.entries.some(entry => entry.path === `tasks/${firstId}`))
+  const task = await reopened.browse({ snapshot: newer.snapshot, parent: `tasks/${firstId}` })
+  assert.deepEqual(task.entries.map(entry => entry.observation), [3])
+  assert(ranges.slice(before).every(([start, end]) => end === start + 1))
+})
+
+test('browse reports pending when a required display copy is missing', async t => {
+  const { mount, root: directory, ranges } = await fixture(t, { projected: true })
+  const first = mount()
+  assert(await first.publish())
+  const before = ranges.length
+  const root = await first.browse()
+  const recent = await first.browse({ snapshot: root.snapshot, parent: 'recent' })
+  assert.equal(recent.entries[0].status, 'readable')
+  const [copy] = (await readdir(join(directory, 'cards'))).filter(name => name.includes('-copy-'))
+  await rm(join(directory, 'cards', copy))
+  const newer = await first.browse()
+  const missing = await first.browse({ snapshot: newer.snapshot, parent: 'recent' })
+  assert.equal(missing.entries[0].status, 'pending')
+  assert.equal(ranges.length, before)
+})
+
+test('browse isolates sessions and reports unconfirmed observations', async t => {
+  const { mount, ranges } = await fixture(t, { flushed: false })
+  const first = mount()
+  const id = await first.publish()
+  assert(id)
+  const before = ranges.length
+  const root = await first.browse()
+  const recent = await first.browse({ snapshot: root.snapshot, parent: 'recent' })
+  assert.equal(recent.entries.length, 1)
+  assert.equal(recent.entries[0].id, id)
+  assert.equal(recent.entries[0].status, 'unconfirmed')
+  const foreign = mount(undefined, {}, { id: 'foreign-session' })
+  assert.throws(() => foreign.browse({ snapshot: root.snapshot, parent: 'recent' }), /snapshot|session|not found|invalid/i)
+  const foreignRoot = await foreign.browse()
+  const foreignRecent = await foreign.browse({ snapshot: foreignRoot.snapshot, parent: 'recent' })
+  assert.deepEqual(foreignRecent.entries, [])
+  assert.equal(ranges.length, before, 'Browsing must not scan host history')
+})
+
+test('browse traverses a wide page of Chinese sources without losing observations', async t => {
+  const { mount, ranges, root: directory } = await fixture(t, { multiple: 30, named: true, chinese: true })
+  const first = mount(undefined, { finalAnswerBatch: true })
+  const id = await first.publish()
+  assert(id)
+  const before = ranges.length
+  const root = await first.browse()
+  let query = { snapshot: root.snapshot, parent: 'recent', limit: 7 }
+  const entries = []
+  do {
+    const page = await first.browse(query)
+    entries.push(...page.entries)
+    query = page.next
+  } while (query)
+  assert.equal(entries.length, 30)
+  assert.deepEqual(entries.map(entry => entry.observation), Array.from({ length: 30 }, (_, i) => 32 - i))
+  assert(entries.every(entry => entry.source === join(directory, '中文资料.txt')))
+  assert.equal(new Set(entries.map(entry => entry.part)).size, 30)
+  assert.equal(ranges.length, before)
+})
+
+test('browse marks legacy observation display range as unknown', async t => {
+  const { mount, root: directory } = await fixture(t)
+  const first = mount()
+  assert(await first.publish())
+  const key = createHash('sha256').update(first.session.id).digest('hex')
+  const routePath = join(directory, 'cards', `${key}-observations`, '3.json')
+  const route = JSON.parse(await readFile(routePath, 'utf8'))
+  delete route.displayBlocks
+  await writeFile(routePath, JSON.stringify(route))
+  const reopened = mount(first.session, { enabled: false })
+  const root = await reopened.browse()
+  const recent = await reopened.browse({ snapshot: root.snapshot, parent: 'recent' })
+  assert.equal(recent.entries[0].status, 'pending')
+  assert.equal(recent.entries[0].range.displayBlocks, null)
+  assert(recent.entries[0].gaps.includes('source_extent_unknown'))
+  assert(recent.entries[0].gaps.includes('display_range_unknown'))
+})
+
 test('file mode opens without plugin SQLite and resolves only the addressed session event', async t => {
   const { mount, ranges } = await fixture(t)
   const first = mount()
-  assert.deepEqual([...first.tools.keys()].sort(), ['context_staging_read', 'context_staging_retry'])
+  assert.deepEqual([...first.tools.keys()].sort(), ['context_staging_browse', 'context_staging_read', 'context_staging_retry'])
   const id = await first.publish()
   assert(id)
   assert.deepEqual(first.warnings, [], 'Successful replacement should verify against the host append receipt')

@@ -32,6 +32,7 @@ export function applyFiles(ctx, config, helpers) {
   const routePath = (session, seq) => join(routesPath(session), `${seq}.json`)
   const submissionPath = (session, id, attempt) => join(routesPath(session), `${id}-submit-${attempt}.json`)
   const candidatePath = (session, key, value) => join(routesPath(session), `${key}-${hash(value)}`)
+  const snapshotPath = (session, id) => join(routesPath(session), `directory-${id}.json`)
   const copyPath = (session, digest) => join(evidenceDir, `${keyFor(session)}-copy-${digest}.json`)
   const checkedDir = path => {
     if (realpathSync(path) !== path) throw new Error('Evidence directory must not contain symlinks')
@@ -127,10 +128,10 @@ export function applyFiles(ctx, config, helpers) {
     if (typeof call.readArguments === 'string') {
       try {
         const { file_path: path } = JSON.parse(call.readArguments)
-        if (typeof path === 'string' && isAbsolute(path) && !path.includes('\0')) return path
+        if (typeof path === 'string' && isAbsolute(path) && !path.includes('\0')) return { source: path, sourceKind: 'path' }
       } catch {}
     }
-    return `${call.name} #${part}`
+    return { source: `${call.name} #${part}`, sourceKind: 'tool' }
   }
   function locator(id, { part, seq, source, digest }) {
     return { id, part, observation: seq, source, version: digest }
@@ -142,6 +143,7 @@ export function applyFiles(ctx, config, helpers) {
   }
   const routeFor = (session, id, result, index) => ({ ...locator(id, result), sessionId: session.id,
     receiptOffset: index * 2, replacementDigest: result.replacementDigest,
+    task: result.task, displayBlocks: result.displayBlocks, sourceKind: result.sourceKind, copy: result.copy,
   })
   function claimObservation(session, route) {
     indexObservation(session, route)
@@ -159,6 +161,109 @@ export function applyFiles(ctx, config, helpers) {
         !isPart(route.part) || !digestPattern.test(route.version) || typeof route.source !== 'string' ||
         (route.receiptOffset !== undefined && !isObservation(route.receiptOffset)))) throw new Error('Invalid observation')
     return route
+  }
+  function captureDirectory(session) {
+    let names
+    try { names = readdirSync(checkedDir(routesPath(session))) } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+      names = []
+    }
+    const observations = names.filter(name => /^(?:0|[1-9]\d*)\.json$/.test(name))
+      .map(name => Number.parseInt(name, 10)).filter(isObservation).sort((a, b) => b - a)
+    const records = []
+    let missingRecords = 0
+    for (const seq of observations) {
+      try {
+        const route = readRoute(session, seq)
+        if (!route) { missingRecords++; continue }
+        const { id, part, observation, source, version } = route
+        records.push({ id, part, observation, source, version, confirmed: route.confirmed === true,
+          task: isObservation(route.task) ? route.task : null,
+          displayBlocks: isPart(route.displayBlocks) ? route.displayBlocks : null,
+          sourceKind: ['path', 'tool'].includes(route.sourceKind) ? route.sourceKind : 'unknown',
+          copy: route.copy === true,
+        })
+      } catch (error) {
+        if (isAccessDenied(error)) throw error
+        missingRecords++
+      }
+    }
+    return { sessionId: session.id, records, missingRecords }
+  }
+  function directoryFileState(path) {
+    try {
+      checkedDir(dirname(path))
+      if (!lstatSync(path).isFile()) return 'unavailable'
+      closeSync(openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK))
+      return 'present'
+    } catch (error) {
+      return error.code === 'ENOENT' ? 'missing' : 'unavailable'
+    }
+  }
+  function directoryLeaf(session, record) {
+    const { id, part, observation, source, version, sourceKind, displayBlocks, confirmed, copy } = record
+    const gaps = ['source_extent_unknown']
+    if (displayBlocks === null) gaps.push('display_range_unknown')
+    let status = 'unconfirmed'
+    if (!confirmed) gaps.push('receipt_unconfirmed')
+    else {
+      status = 'pending'
+      const card = directoryFileState(cardPath(session, id))
+      if (card !== 'present') gaps.push(`card_${card}`)
+      else if (copy) {
+        const file = directoryFileState(copyPath(session, version))
+        if (file === 'present') status = 'readable'
+        else gaps.push(`copy_${file}`)
+      }
+    }
+    return { kind: 'observation', id, part, observation, source, sourceKind, version, versionKind: 'display-digest',
+      range: { displayBlocks }, status, gaps }
+  }
+  const branch = (path, label) => ({ kind: 'branch', path, label })
+  const directoryRoots = [branch('tasks', 'Tasks'), branch('versions', 'Display versions'), branch('recent', 'Recent observations')]
+  const taskBranch = record => record.task === null
+    ? branch(`tasks/${record.id}`, `Saved card ${record.id} (task unknown)`)
+    : branch(`tasks/${record.task}`, `Request at event ${record.task}`)
+  const versionBranch = ({ version }) => branch(`versions/${version}`, version)
+  function directoryChildren(records, parent) {
+    if (parent === 'root') return directoryRoots
+    if (parent === 'recent') return records
+    const [view, child, extra] = parent.split('/')
+    const group = view === 'tasks' ? taskBranch : view === 'versions' ? versionBranch : undefined
+    if (!group || extra !== undefined) throw new Error('Directory entry not found in this snapshot')
+    if (child === undefined) return [...new Map(records.map(record => {
+      const entry = group(record)
+      return [entry.path, entry]
+    })).values()]
+    const entries = records.filter(record => group(record).path === parent)
+    if (!entries.length) throw new Error('Directory entry not found in this snapshot')
+    return entries
+  }
+  const directoryCursor = (snapshot, parent, offset) => `${offset}.${hash(JSON.stringify([snapshot, parent, offset]))}`
+  function browseDirectory(session, { snapshot, parent = 'root', cursor, limit = 10 }) {
+    if (typeof parent !== 'string' || !isPart(limit) || limit > 20) throw new Error('Invalid directory page')
+    let directory
+    if (snapshot === undefined) {
+      if (parent !== 'root' || cursor !== undefined) throw new Error('Open the directory root first')
+      directory = captureDirectory(session)
+      snapshot = hash(JSON.stringify(directory))
+      save(snapshotPath(session, snapshot), directory, { exclusive: true, reuse: true })
+    } else {
+      if (typeof snapshot !== 'string' || !digestPattern.test(snapshot)) throw new Error('Invalid directory snapshot')
+      directory = readOptional(snapshotPath(session, snapshot))
+      if (directory?.sessionId !== session.id || hash(JSON.stringify(directory)) !== snapshot) {
+        throw new Error('Directory snapshot not found in this session')
+      }
+    }
+    const offset = cursor === undefined ? 0 : Number(typeof cursor === 'string' && cursor.split('.', 1)[0])
+    if (!isObservation(offset) || (cursor !== undefined && cursor !== directoryCursor(snapshot, parent, offset))) {
+      throw new Error('Directory cursor does not match this snapshot and parent')
+    }
+    const children = directoryChildren(directory.records, parent)
+    const entries = children.slice(offset, offset + limit).map(entry => entry.kind === 'branch' ? entry : directoryLeaf(session, entry))
+    const nextOffset = offset + entries.length
+    const next = nextOffset < children.length ? { snapshot, parent, cursor: directoryCursor(snapshot, parent, nextOffset), limit } : undefined
+    return { snapshot, parent, entries, missingRecords: directory.missingRecords, ...(next ? { next } : {}) }
   }
   function submission(session, id) {
     let latest
@@ -306,7 +411,7 @@ export function applyFiles(ctx, config, helpers) {
         const message = session.deriveEventMessage(event)
         if (!message || message.role !== 'tool' || !message.content?.length || message.content.some(block => block.type !== 'text')) return
         const part = index + 1
-        const source = sourceName(call, part)
+        const { source, sourceKind } = sourceName(call, part)
         const total = pending.sources.length
         const replacement = replacementFor(message, event, name, id, part, total, source)
         if (!replacement) return
@@ -327,6 +432,7 @@ export function applyFiles(ctx, config, helpers) {
           }
         }
         const result = { part, total, tool: name, source, seq: event.seq, digest, messageDigest: displayDigest,
+          task: userSeq, displayBlocks: message.content.length, sourceKind,
           replacementDigest: messageDigest(replacement), ...(point ? {} : { copy: true }) }
         outputs.push({ event, replacement, before, result, copyBytes: point ? undefined : bytes })
       }
@@ -396,6 +502,25 @@ export function applyFiles(ctx, config, helpers) {
         ctx.logger?.warn('Context staging retained the original result or saved evidence', error)
         return unknown
       }
+    },
+  })
+  ctx.tools.register({
+    name: 'context_staging_browse',
+    description: 'Browse this session’s saved evidence by task, display version, or recency. For confirmed entries, use context_staging_read with the card ID and part to retrieve the historical display.',
+    parameters: { type: 'object', additionalProperties: false, properties: {
+      snapshot: { type: 'string', description: 'Reuse the root page’s snapshot to open a child. Omit to start at the root.' },
+      parent: { type: 'string', description: 'Branch path from the directory. Defaults to root.' },
+      cursor: { type: 'string', description: 'For the next page, pass the returned next arguments together.' },
+      limit: { type: 'integer', minimum: 1, maximum: 20 },
+    } },
+    output: { schema: { type: 'object', required: ['snapshot', 'parent', 'entries'], properties: {
+      snapshot: { type: 'string' }, parent: { type: 'string' }, entries: { type: 'array', items: { type: 'object' } },
+      missingRecords: { type: 'integer' }, next: { type: 'object' },
+    } }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
+    execute(args, { agent }) {
+      const session = agent?.session
+      if (!session) throw new Error('A session is required')
+      return browseDirectory(session, args)
     },
   })
   ctx.tools.register({
