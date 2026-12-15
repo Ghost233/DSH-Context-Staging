@@ -13,7 +13,7 @@ const worktreeRoot = resolve(import.meta.dirname, '..')
 const artifactsRoot = mkdtempSync(join(import.meta.dirname, '.acceptance-ui-t9-'))
 const logDir = join(artifactsRoot, 'logs')
 mkdirSync(logDir, { recursive: true })
-const summary = { mode: 'scripted-local-only', candidateBase: 'b93f5b8', artifactsRoot, startedAt: new Date().toISOString(), cleanup: {} }
+const summary = { mode: 'scripted-local-only', clientSha256: sha256(await readFile(join(worktreeRoot, 'client.js'))), artifactsRoot, startedAt: new Date().toISOString(), cleanup: {} }
 const servers = []
 const responders = []
 const browserSessions = []

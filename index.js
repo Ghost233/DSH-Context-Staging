@@ -796,6 +796,9 @@ const defaults = {
   recallTimeoutMs: 300, recallMaxResults: 3, recallTokenBudget: 200, recallMinScore: 0.3,
   recallCooldownMs: 30000, recallFailureThreshold: 2, recallSilent: false,
 }
+const embeddingDefaults = {
+  embeddingBaseUrl: '', embeddingModel: '', embeddingTimeoutMs: 2000, backfillBatchSize: 8, backfillConcurrency: 2,
+}
 
 function validateSettings({ enabled, autoRecall, autoStage, recallSilent, batchRatio, batchMinTokens, batchMaxTokens,
   nativePressureRatio, searchPageSize, searchTokenBudget, recallTimeoutMs, recallMaxResults, recallTokenBudget,
@@ -855,21 +858,23 @@ export function resolveSettings(config = {}) {
   return session => workspaces.get(session?.header?.cwd) ?? inherited
 }
 
-export function apply(ctx, config = {}) {
-  const { snapshotPath } = config
-  const settingsFor = resolveSettings(config)
-  const backfillBatchSize = config.backfillBatchSize ?? 8
-  const backfillConcurrency = config.backfillConcurrency ?? 2
+function resolveBackfillConfig(config) {
+  const backfillBatchSize = config.backfillBatchSize ?? embeddingDefaults.backfillBatchSize
+  const backfillConcurrency = config.backfillConcurrency ?? embeddingDefaults.backfillConcurrency
   if (!Number.isSafeInteger(backfillBatchSize) || backfillBatchSize < 1 || backfillBatchSize > 1000) {
     throw new Error('Invalid context staging backfill batch size')
   }
   if (!Number.isSafeInteger(backfillConcurrency) || backfillConcurrency < 1 || backfillConcurrency > 32) {
     throw new Error('Invalid context staging backfill concurrency')
   }
-  const embedding = resolveEmbeddingConfig({
-    embeddingBaseUrl: config.embeddingBaseUrl, embeddingModel: config.embeddingModel,
-    embeddingTimeoutMs: config.embeddingTimeoutMs, sqliteVecPath: config.sqliteVecPath,
-  })
+  return { backfillBatchSize, backfillConcurrency }
+}
+
+export function apply(ctx, config = {}) {
+  const { snapshotPath } = config
+  const settingsFor = resolveSettings(config)
+  const { backfillBatchSize, backfillConcurrency } = resolveBackfillConfig(config)
+  const embedding = resolveEmbeddingConfig(config)
   let active = true
   let sessions = new WeakMap()
   const recoveries = new WeakMap()
@@ -1642,6 +1647,7 @@ export function apply(ctx, config = {}) {
         CREATE TABLE IF NOT EXISTS submissions (
           session_id TEXT NOT NULL, id TEXT NOT NULL,
           status TEXT NOT NULL CHECK (status IN ('pending', 'unsubmitted', 'unknown')),
+          preserve_evidence INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY (session_id, id)
         ) STRICT;
         CREATE INDEX IF NOT EXISTS pending_submissions ON submissions (session_id) WHERE status = 'pending';
@@ -1649,6 +1655,9 @@ export function apply(ctx, config = {}) {
       if (!connection.prepare('PRAGMA table_info(snapshots)').all().some(column => column.name === 'created_at')) {
         // Legacy cards keep an unknown creation time instead of inheriting the upgrade time.
         connection.exec('ALTER TABLE snapshots ADD COLUMN created_at INTEGER')
+      }
+      if (!connection.prepare('PRAGMA table_info(submissions)').all().some(column => column.name === 'preserve_evidence')) {
+        connection.exec('ALTER TABLE submissions ADD COLUMN preserve_evidence INTEGER NOT NULL DEFAULT 0')
       }
       try {
         ensureSearchSchema(connection)
@@ -1733,6 +1742,17 @@ export function apply(ctx, config = {}) {
   function releaseSession(sessionId) {
     const session = ctx.sessions.get(sessionId)
     if (session) sessions.delete(session)
+  }
+
+  function retireActivity(sessionId) {
+    const lastUsed = activity.get(sessionId)
+    activity.delete(sessionId)
+    if (lastUsed === undefined || (!database && (!snapshotPath || !existsSync(snapshotPath)))) return
+    try {
+      db().prepare('UPDATE session_meta SET last_used = max(last_used, ?) WHERE session_id = ?').run(lastUsed, sessionId)
+    } catch (error) {
+      ctx.logger?.warn('Context staging activity could not be saved', error)
+    }
   }
 
   function agentsService() {
@@ -1915,6 +1935,7 @@ export function apply(ctx, config = {}) {
           connection.prepare('DELETE FROM submissions WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM snapshot_bodies WHERE session_id = ?').run(sessionId)
           releaseSession(sessionId)
+          activity.delete(sessionId)
         }
         const afterRow = connection.prepare(`
           SELECT card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes, index_bytes AS indexBytes,
@@ -1956,20 +1977,7 @@ export function apply(ctx, config = {}) {
       connection.exec('BEGIN IMMEDIATE')
       try {
         const policy = effectiveStoragePolicy(connection)
-        const rows = connection.prepare(`
-          SELECT session_id AS sessionId, card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes,
-            index_bytes AS indexBytes, vector_bytes AS vectorBytes FROM storage_usage
-        `).all()
-        const usageIds = new Set(rows.map(row => row.sessionId))
-        for (const sessionId of usageIds) {
-          connection.prepare('INSERT OR IGNORE INTO session_meta (session_id, last_used) VALUES (?, 0)').run(sessionId)
-        }
-        for (const [sessionId, lastUsed] of activity) {
-          if (usageIds.has(sessionId)) touchSessionMeta(connection, sessionId, lastUsed)
-        }
-        const lastUsed = new Map(connection.prepare('SELECT session_id AS sessionId, last_used AS lastUsed FROM session_meta')
-          .all().map(row => [row.sessionId, row.lastUsed]))
-        let total = rows.reduce((sum, row) => sum + row.cardBytes + row.snapshotBytes + row.indexBytes + row.vectorBytes, 0)
+        let total = usageTotal(connection)
         const now = Date.now()
         const previousLevel = Number(readState(connection, 'alertLevel') ?? 0) || 0
         let level = thresholdLevel(total, policy)
@@ -1986,6 +1994,10 @@ export function apply(ctx, config = {}) {
           const targetBytes = policy.quotaBytes * policy.reclaimTargetRatio
           const archived = archivedOrder(connection)
           const archivedSet = new Set(archived)
+          const lastUsed = new Map(connection.prepare(`
+            SELECT usage.session_id AS sessionId, coalesce(meta.last_used, 0) AS lastUsed
+            FROM storage_usage AS usage LEFT JOIN session_meta AS meta USING (session_id)
+          `).all().map(row => [row.sessionId, Math.max(row.lastUsed, activity.get(row.sessionId) ?? 0)]))
           const actions = []
           for (const stage of policy.stages) {
             if (!stage.enabled || total <= targetBytes) continue
@@ -2033,10 +2045,10 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  function runStorageCheck() {
+  function runStorageCheck(options) {
     if (!active) return
     try {
-      return checkStorage()
+      return checkStorage(options)
     } catch (error) {
       ctx.logger?.warn('Context staging quota check failed', error)
     }
@@ -2097,12 +2109,12 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  function deleteCard(connection, sessionId, cardId) {
+  function deleteCard(connection, sessionId, cardId, { pruneReferences = true } = {}) {
     const row = connection.prepare('DELETE FROM snapshots WHERE session_id = ? AND id = ? RETURNING content').get(sessionId, cardId)
     if (!row) return false
     deleteSearchRows(connection, sessionId, cardId)
     connection.prepare('DELETE FROM corrections WHERE session_id = ? AND (card_id = ? OR correction_id = ?)').run(sessionId, cardId, cardId)
-    pruneSearchReferences(connection, sessionId, cardId)
+    if (pruneReferences) pruneSearchReferences(connection, sessionId, cardId)
     connection.prepare('DELETE FROM submissions WHERE session_id = ? AND id = ?').run(sessionId, cardId)
     const saved = JSON.parse(row.content)
     const evidence = Array.isArray(saved.entries) ? saved.entries.map(entry => entry.content) : [saved.output]
@@ -2141,6 +2153,7 @@ export function apply(ctx, config = {}) {
           try { connection.prepare('DELETE FROM recall_health WHERE session_id = ?').run(sessionId) } catch (error) {
             ctx.logger?.warn('Context staging recall health cleanup failed', error)
           }
+          connection.prepare('DELETE FROM session_meta WHERE session_id = ?').run(sessionId)
         }
         connection.prepare('DELETE FROM snapshot_bodies WHERE session_id = ?').run(sessionId)
       }
@@ -2153,6 +2166,10 @@ export function apply(ctx, config = {}) {
     // retry cannot recreate cleaned records. Releasing display evidence only
     // marks persisted records, which a retry must preserve as released.
     if (scope !== 'evidence') releaseSession(sessionId)
+    if (scope === 'session') {
+      activity.delete(sessionId)
+      observedArchives.delete(sessionId)
+    }
     return deleted
   }
 
@@ -2161,9 +2178,13 @@ export function apply(ctx, config = {}) {
     recoveries.set(session, recovery)
     return recovery
   })
-  ctx.on('session/disposed', session => { sessions.delete(session) })
+  ctx.on('session/disposed', session => {
+    sessions.delete(session)
+    retireActivity(session.id)
+  })
   ctx.on('workspace/session-archived', ({ sessionId }) => {
     releaseSession(sessionId)
+    retireActivity(sessionId)
     markArchived(sessionId)
   })
   ctx.on('workspace/session-unarchiving', ({ sessionId }) => { unmarkArchived(sessionId) })
@@ -2180,29 +2201,148 @@ export function apply(ctx, config = {}) {
     return value
   }
 
+  // The Session Store only knows live Sessions, and disposal also fires for normal closes.
+  function knownSession(sessionId, agents) {
+    return ctx.sessions.get(sessionId) || isRunning(agents, sessionId) ||
+      ctx.get?.('workspaceRegistry')?.archivedSessionIds?.includes(sessionId) || observedArchives.has(sessionId)
+  }
+
+  async function orphanStatus(sessionId, agents) {
+    try {
+      if (knownSession(sessionId, agents)) return 'present'
+      const persistence = ctx.get?.('sessionPersistence')
+      if (typeof persistence?.stat !== 'function') return 'unknown'
+      const stored = await persistence.stat(sessionId)
+      if (stored !== undefined || knownSession(sessionId, agents)) return 'present'
+      // JSONL stat also returns undefined for malformed headers. Check artifact existence
+      // via the public backend API, without opening or migrating a host log.
+      if (typeof persistence.hasStoredJsonl !== 'function') return 'unknown'
+      const exists = await persistence.hasStoredJsonl(sessionId)
+      if (exists === true || knownSession(sessionId, agents)) return 'present'
+      if (exists !== false) return 'unknown'
+      return await persistence.stat(sessionId) === undefined && !knownSession(sessionId, agents) ? 'orphan' : 'present'
+    } catch (error) {
+      ctx.logger?.warn('Context staging could not verify the stored session', error)
+      return 'unknown'
+    }
+  }
+
+  function settingsView(canSave) {
+    const registry = ctx.get?.('workspaceRegistry')
+    const workspaces = new Map((registry?.list?.() ?? []).map(({ path, title }) => [path, { path, title, overrides: {} }]))
+    for (const [path, overrides] of Object.entries(config.workspaceOverrides ?? {})) {
+      workspaces.set(path, { path, title: workspaces.get(path)?.title ?? path, overrides })
+    }
+    const global = Object.fromEntries(Object.entries({ ...defaults, ...embeddingDefaults }).map(([key, value]) => [key, config[key] ?? value]))
+    if (!resolveEmbeddingConfig({ embeddingBaseUrl: global.embeddingBaseUrl, embeddingModel: 'validate' }).enabled) {
+      global.embeddingBaseUrl = ''
+    }
+    return { global, workspaces: [...workspaces.values()], canSave }
+  }
+
+  function updateSettings(current, { workspace, values }) {
+    const next = { ...current }
+    if (workspace === undefined) Object.assign(next, values)
+    else {
+      const overrides = { ...current.workspaceOverrides?.[workspace] }
+      for (const [key, value] of Object.entries(values)) {
+        if (value === null) delete overrides[key]
+        else overrides[key] = value
+      }
+      next.workspaceOverrides = { ...current.workspaceOverrides, [workspace]: overrides }
+      if (!Object.keys(overrides).length) delete next.workspaceOverrides[workspace]
+    }
+    resolveSettings(next)
+    resolveBackfillConfig(next)
+    resolveEmbeddingConfig(next)
+    if (Object.hasOwn(values, 'embeddingBaseUrl') && values.embeddingBaseUrl.trim()) {
+      // Check a newly entered address even when the model field is still empty.
+      const candidate = resolveEmbeddingConfig({ embeddingBaseUrl: values.embeddingBaseUrl, embeddingModel: 'validate' })
+      if (!candidate.enabled) throw new Error(candidate.reason)
+    }
+    return next
+  }
+
   ctx.inject(['webServer', 'agents'], child => {
     child.effect(() => child.webServer.register({
+      kind: 'exact', path: '/api/context-staging/settings', auth: 'required',
+      async handler(req, res) {
+        const reply = (status, body) => {
+          res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+          res.end(JSON.stringify(body))
+        }
+        const editor = ctx.get?.('configEditor')
+        const entry = ctx.fiber?.entry
+        const canSave = Boolean(entry && typeof editor?.edit === 'function')
+        if (req.method === 'GET') return reply(200, settingsView(canSave))
+        if (req.method !== 'PUT') return reply(405, { error: 'method' })
+        if (!canSave) return reply(503, { error: 'settings-unavailable' })
+        let patch
+        try {
+          patch = await readStorageSettingsBody(req)
+          const { workspace, values } = patch
+          if (Object.keys(patch).some(key => key !== 'values' && key !== 'workspace') ||
+            !values || typeof values !== 'object' || Array.isArray(values) || !Object.keys(values).length ||
+            (workspace !== undefined && (typeof workspace !== 'string' || !isAbsolute(workspace)))) {
+            return reply(400, { error: 'settings-invalid' })
+          }
+          for (const [key, value] of Object.entries(values)) {
+            const defaultValue = Object.hasOwn(defaults, key) ? defaults[key] :
+              workspace === undefined && Object.hasOwn(embeddingDefaults, key) ? embeddingDefaults[key] : undefined
+            if (defaultValue === undefined || (typeof value !== typeof defaultValue && !(workspace !== undefined && value === null))) {
+              return reply(400, { error: 'settings-invalid' })
+            }
+          }
+          updateSettings(config, patch)
+        } catch (error) {
+          return reply(400, { error: 'settings-invalid' })
+        }
+        try {
+          await editor.edit(entry, current => updateSettings(current, patch))
+          return reply(200, { saved: true })
+        } catch (error) {
+          ctx.logger?.warn('Context staging settings could not be saved', error)
+          return reply(409, { error: 'settings-rejected' })
+        }
+      },
+    }))
+    child.effect(() => child.webServer.register({
       kind: 'exact', path: '/api/context-staging/storage', auth: 'required',
-      handler(req, res) {
+      async handler(req, res) {
         const reply = (status, body) => {
           res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
           res.end(JSON.stringify(body))
         }
         try {
+          const params = new URL(req.url, 'http://localhost').searchParams
           if (req.method === 'DELETE') {
-            const params = new URL(req.url, 'http://localhost').searchParams
             const ids = params.getAll('sessionId')
             const cards = params.getAll('cardId')
             const scope = params.get('scope') ?? 'session'
             if (ids.length !== 1 || !ids[0] || params.getAll('scope').length > 1 ||
-              !['session', 'evidence', 'card'].includes(scope) || req.headers['x-context-staging-confirm'] !== `delete-${scope}` ||
+              !['session', 'evidence', 'card', 'orphan'].includes(scope) || req.headers['x-context-staging-confirm'] !== `delete-${scope}` ||
               (scope === 'card' ? cards.length !== 1 || !cards[0] : cards.length !== 0)) {
               return reply(400, { error: 'confirmation' })
             }
             if (isRunning(child.agents, ids[0])) return reply(409, { error: 'running' })
-            if (!deleteStorage(ids[0], scope, cards[0])) return reply(404, { error: 'card' })
-            runStorageCheck()
+            if (scope === 'orphan' && (await orphanStatus(ids[0], child.agents) !== 'orphan' || !active || knownSession(ids[0], child.agents))) {
+              return reply(409, { error: 'orphan-status-changed' })
+            }
+            if (!deleteStorage(ids[0], scope === 'orphan' ? 'session' : scope, cards[0])) return reply(404, { error: 'card' })
+            if (scope === 'orphan') runStorageCheck({ reclaim: false })
+            else runStorageCheck()
           } else if (req.method !== 'GET') return reply(405, { error: 'method' })
+          else if (params.get('check') === 'orphaned') {
+            const orphans = []
+            let unknown = 0
+            for (const { sessionId } of storageUsage(child.agents).sessions) {
+              if (!active) return reply(503, { error: 'unavailable' })
+              const status = await orphanStatus(sessionId, child.agents)
+              if (status === 'orphan') orphans.push(sessionId)
+              if (status === 'unknown') unknown++
+            }
+            return reply(200, { orphans, unknown })
+          }
           return reply(200, storageUsage(child.agents))
         } catch (error) {
           ctx.logger?.warn('Context staging storage request failed', error)
@@ -2532,7 +2672,8 @@ export function apply(ctx, config = {}) {
         if (!trackSubmission) return
         const receipt = connection.prepare(`
           INSERT INTO submissions (session_id, id, status) VALUES (?, ?, 'pending')
-          ON CONFLICT(session_id, id) DO UPDATE SET status = excluded.status WHERE submissions.status = 'unsubmitted'
+          ON CONFLICT(session_id, id) DO UPDATE SET status = excluded.status, preserve_evidence = 1
+          WHERE submissions.status = 'unsubmitted'
         `).run(session.id, id)
         if (!receipt.changes) throw new Error('An earlier staging submission is still unresolved')
       }
@@ -2700,18 +2841,21 @@ export function apply(ctx, config = {}) {
   async function recover(session) {
     const boundary = session.seq
     const retained = []
+    const confirmed = []
     try {
       if (!snapshotPath || !existsSync(snapshotPath)) return
       const pending = db().prepare(`
-        SELECT s.id, s.card, json_extract(s.content, '$.positions') AS positions
+        SELECT s.id, s.card, s.source_seq AS sourceSeq, s.content, p.preserve_evidence AS preserveEvidence
         FROM submissions AS p JOIN snapshots AS s USING (session_id, id)
         WHERE p.session_id = ? AND p.status = 'pending'
       `).all(session.id)
-      for (const { id, card, positions } of pending) {
+      let durableBoundary
+      for (const { id, card, sourceSeq, content, preserveEvidence } of pending) {
         if (!active) return
         let status = 'unknown'
         try {
-          const seqs = JSON.parse(positions)
+          const saved = JSON.parse(content)
+          const seqs = saved.positions
           if (Array.isArray(seqs) && seqs.length && seqs.every(isSequence)) {
             let matched = 0
             let absent = 0
@@ -2723,11 +2867,28 @@ export function apply(ctx, config = {}) {
               const [event] = await session.readEvents(seq, seq + 1)
               if (event?.seq !== seq) continue
               const expected = index === seqs.length - 1 ? card : archiveLabel(id)
-              if (matchesCard(event, session.deriveEventMessage(event), seq, expected)) matched++
-              else absent++
+              const message = session.deriveEventMessage(event)
+              if (matchesCard(event, message, seq, expected)) matched++
+              else if (event.surfaceOp?.op !== 'replace' || message) absent++
             }
             if (matched === seqs.length) status = undefined
-            else if (absent === seqs.length) status = 'unsubmitted'
+            else if (absent === seqs.length) {
+              status = 'unsubmitted'
+              if (!preserveEvidence) {
+                const persistence = ctx.get?.('sessionPersistence')
+                if (typeof persistence?.stat === 'function') {
+                  durableBoundary ??= persistence.stat(session.id)
+                  const stored = await durableBoundary
+                  if (!active) return
+                  const durablePrefix = stored?.eventCount ??
+                    (stored?.location?.kind === 'jsonl' && stored.formatStatus === 'current' ? session.firstLifecycleSeq : undefined)
+                  if (stored?.header?.id === session.id && durablePrefix === boundary &&
+                    await usesOnlyAvailableReferences(session, saved, sourceSeq)) {
+                    confirmed.push({ id, content })
+                  }
+                }
+              }
+            }
           }
         } catch (error) {
           ctx.logger?.warn('Context staging could not verify an in-flight replacement', error)
@@ -2735,10 +2896,55 @@ export function apply(ctx, config = {}) {
         settle(session, [id], status)
         if (status) retained.push({ id, status })
       }
+      if (confirmed.length && active && session.seq === boundary && ctx.sessions.get(session.id) === session) {
+        const removed = reclaimUnsubmitted(session.id, confirmed)
+        return retained.filter(item => !removed.has(item.id))
+      }
     } catch (error) {
       ctx.logger?.warn('Context staging recovery could not access storage', error)
     }
     return retained
+  }
+
+  async function usesOnlyAvailableReferences(session, saved, sourceSeq) {
+    const entries = saved.entries ?? [{ seq: sourceSeq, type: 'tool/result', content: saved.output }]
+    if (!Array.isArray(entries) || !entries.length || entries.some(entry =>
+      !entry || !isSequence(entry.seq) || typeof entry.content?.sha256 !== 'string')) return false
+    // A plugin snapshot may be the only exact display copy, even when no replacement happened.
+    for (const entry of entries) {
+      try {
+        const { content } = await restoreEvidence(session.id, session, entry.seq, entry.type, entry.content)
+        if (hasUnverifiedNotice(content)) return false
+      } catch { return false }
+    }
+    return true
+  }
+
+  function reclaimUnsubmitted(sessionId, confirmed) {
+    const connection = db()
+    const removed = new Set()
+    transaction(() => {
+      const missingIndex = connection.prepare(`
+        SELECT 1 FROM snapshots AS s WHERE s.session_id = ? AND NOT EXISTS (
+          SELECT 1 FROM card_index AS i WHERE i.session_id = s.session_id AND i.id = s.id
+        ) LIMIT 1
+      `).get(sessionId)
+      if (missingIndex) return
+      const referenced = new Set(connection.prepare(`
+        SELECT ref.value AS id FROM card_index AS i, json_each(i.refs) AS ref WHERE i.session_id = ?
+        UNION SELECT card_id FROM corrections WHERE session_id = ?
+        UNION SELECT correction_id FROM corrections WHERE session_id = ?
+      `).all(sessionId, sessionId, sessionId).map(row => row.id))
+      const current = connection.prepare(`
+        SELECT s.content FROM submissions AS p JOIN snapshots AS s USING (session_id, id)
+        WHERE p.session_id = ? AND p.id = ? AND p.status = 'unsubmitted' AND p.preserve_evidence = 0
+      `)
+      for (const { id, content } of confirmed) {
+        if (!referenced.has(id) && current.get(sessionId, id)?.content === content &&
+          deleteCard(connection, sessionId, id, { pruneReferences: false })) removed.add(id)
+      }
+    })
+    return removed
   }
 
   function unavailableContent(code) {

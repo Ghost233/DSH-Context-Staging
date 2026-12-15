@@ -6,6 +6,13 @@ window.__ModuleLoader__.load({
     const locale = 'context-staging.storage'
     const endpoint = '/api/context-staging/storage'
     const quotaEndpoint = '/api/context-staging/storage/quota'
+    const settingsEndpoint = '/api/context-staging/settings'
+    const settingsGroups = {
+      compressionSettings: ['enabled', 'autoStage', 'batchRatio', 'batchMinTokens', 'batchMaxTokens', 'nativePressureRatio'],
+      recallSettings: ['autoRecall', 'recallSilent', 'searchPageSize', 'searchTokenBudget', 'recallTimeoutMs', 'recallMaxResults',
+        'recallTokenBudget', 'recallMinScore', 'recallCooldownMs', 'recallFailureThreshold'],
+      embeddingSettings: ['embeddingBaseUrl', 'embeddingModel', 'embeddingTimeoutMs', 'backfillBatchSize', 'backfillConcurrency'],
+    }
     const fields = ['cardBytes', 'snapshotBytes', 'indexBytes', 'vectorBytes']
     const dictionaries = {
       en: {
@@ -33,6 +40,50 @@ window.__ModuleLoader__.load({
         stageTitle: 'Release order and categories', archivedEvidence: 'Archived sessions: release display snapshots', archivedCards: 'Archived sessions: delete remaining plugin data', inactiveEvidence: 'Inactive sessions (least recently used): release display snapshots',
         stageHint: 'Running sessions are always protected. Use the arrows to change category order.', enabled: 'Enabled', moveUp: 'Move up', moveDown: 'Move down', orderSaved: 'Release order saved.',
         saving: 'Saving space settings…', quotaLoadError: 'Could not load space settings.',
+        runtimeSettings: 'Compression, search and recall settings',
+        settingsScope: 'Settings scope',
+        globalSettings: 'Global defaults',
+        compressionSettings: 'Compression',
+        recallSettings: 'Search and recall',
+        embeddingSettings: 'Local embeddings',
+        saveRuntimeSettings: 'Save preferences',
+        runtimeSaved: 'Preferences saved.',
+        runtimeReadOnly: 'This profile provides read-only settings.',
+        runtimeLoadError: 'Could not load preferences.',
+        runtimeInvalid: 'Check the values, including ranges and the local embedding address.',
+        runtimeRejected: 'Could not save preferences in this profile.',
+        useWorkspaceValue: 'Override global value',
+        disabled: 'Disabled',
+        enabledLabel: 'Enable compression',
+        autoStage: 'Stage automatically',
+        batchRatio: 'Batch threshold (window fraction)',
+        batchMinTokens: 'Minimum batch threshold (tokens)',
+        batchMaxTokens: 'Maximum batch threshold (tokens)',
+        nativePressureRatio: 'Early check (native threshold fraction)',
+        autoRecall: 'Enable automatic recall',
+        recallSilent: 'Hide automatic recall hints',
+        searchPageSize: 'Search results per page',
+        searchTokenBudget: 'Search token budget',
+        recallTimeoutMs: 'Recall time budget (ms)',
+        recallMaxResults: 'Maximum recall results',
+        recallTokenBudget: 'Recall token budget',
+        recallMinScore: 'Minimum recall relevance (0–1)',
+        recallCooldownMs: 'Provider cooldown (ms)',
+        recallFailureThreshold: 'Failures before cooldown',
+        embeddingBaseUrl: 'Loopback service URL',
+        embeddingModel: 'Embedding model',
+        embeddingTimeoutMs: 'Embedding timeout (ms)',
+        backfillBatchSize: 'Embedding backfill batch size',
+        backfillConcurrency: 'Concurrent embedding requests',
+        checkOrphans: 'Check for orphaned data',
+        checkingOrphans: 'Checking stored sessions…',
+        noOrphans: 'No orphaned data confirmed.',
+        orphansFound: 'Orphaned plugin data found',
+        orphanUnknown: 'Sessions that could not be verified',
+        orphanCheckError: 'Could not check orphaned data.',
+        removeOrphan: 'Delete orphaned plugin data',
+        orphanWarning: 'DSH reports no stored session for this ID. Confirm permanent deletion of its plugin cards and snapshots.',
+        orphanChanged: 'The session could not be confirmed absent. Check again before deleting.',
       },
       zh: {
         title: '上下文暂存占用', refresh: '刷新', total: '总占用', session: '会话 ID', usage: '占用明细', action: '操作',
@@ -59,6 +110,50 @@ window.__ModuleLoader__.load({
         stageTitle: '释放顺序与类别', archivedEvidence: '最早归档：释放展示原文', archivedCards: '最早归档：清除剩余插件资料', inactiveEvidence: '最久未用且非归档：释放展示原文',
         stageHint: '运行中的会话始终受保护。可用上下按钮调整类别顺序。', enabled: '启用', moveUp: '上移', moveDown: '下移', orderSaved: '已保存释放顺序。',
         saving: '正在保存空间设置…', quotaLoadError: '无法读取空间设置。',
+        runtimeSettings: '压缩、搜索与召回设置',
+        settingsScope: '设置范围',
+        globalSettings: '全局默认值',
+        compressionSettings: '压缩',
+        recallSettings: '搜索与召回',
+        embeddingSettings: '本地嵌入',
+        saveRuntimeSettings: '保存偏好',
+        runtimeSaved: '已保存偏好。',
+        runtimeReadOnly: '此配置仅支持读取设置。',
+        runtimeLoadError: '无法读取偏好。',
+        runtimeInvalid: '请检查设置值、参数范围与本地嵌入地址。',
+        runtimeRejected: '无法保存到此配置。',
+        useWorkspaceValue: '覆盖全局值',
+        disabled: '停用',
+        enabledLabel: '启用压缩',
+        autoStage: '自动暂存',
+        batchRatio: '批量门槛（占窗口比例）',
+        batchMinTokens: '最低批量门槛（Token）',
+        batchMaxTokens: '最高批量门槛（Token）',
+        nativePressureRatio: '提前检查（占原生阈值比例）',
+        autoRecall: '启用自动召回',
+        recallSilent: '隐藏自动召回提示',
+        searchPageSize: '每页搜索结果数',
+        searchTokenBudget: '搜索 Token 预算',
+        recallTimeoutMs: '召回时限（毫秒）',
+        recallMaxResults: '最多召回条数',
+        recallTokenBudget: '召回 Token 预算',
+        recallMinScore: '最低召回相关度（0–1）',
+        recallCooldownMs: '来源冷却时间（毫秒）',
+        recallFailureThreshold: '触发冷却的连续失败次数',
+        embeddingBaseUrl: '回环服务地址',
+        embeddingModel: '嵌入模型',
+        embeddingTimeoutMs: '嵌入超时（毫秒）',
+        backfillBatchSize: '向量补齐批量',
+        backfillConcurrency: '嵌入请求并发数',
+        checkOrphans: '核对孤立资料',
+        checkingOrphans: '正在核对持久会话…',
+        noOrphans: '未确认有孤立资料。',
+        orphansFound: '发现孤立插件资料',
+        orphanUnknown: '无法核实的会话',
+        orphanCheckError: '无法核对孤立资料。',
+        removeOrphan: '删除孤立插件资料',
+        orphanWarning: 'DSH 查不到该 ID 对应的持久会话。确认后会永久删除其插件卡片和快照。',
+        orphanChanged: '无法确认会话缺失，请重新核对。',
       },
     }
     const styles = `
@@ -91,6 +186,12 @@ window.__ModuleLoader__.load({
       .context-staging-storage .quota-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; margin: 8px 0; }
       .context-staging-storage .quota-grid label { display: grid; gap: 3px; font-size: 12px; }
       .context-staging-storage .quota-grid input { width: 100%; box-sizing: border-box; border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; padding: 4px 6px; background: transparent; }
+      .context-staging-storage .settings-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr)); }
+      .context-staging-storage .settings-grid input[type=checkbox] { width: auto; margin-inline-end: 6px; }
+      .context-staging-storage .settings-grid select { width: 100%; }
+      .context-staging-storage fieldset { border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; min-width: 0; margin: 10px 0; }
+      .context-staging-storage .settings-scope { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 8px; }
+      .context-staging-storage .settings-scope select { max-width: 100%; }
       .context-staging-storage .quota-stages { list-style: none; padding: 0; margin: 6px 0; display: grid; gap: 6px; }
       .context-staging-storage .quota-stages li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
       .context-staging-storage .quota-stages label { display: flex; align-items: center; gap: 4px; flex: 1 1 220px; }
@@ -1049,6 +1150,104 @@ window.__ModuleLoader__.load({
             h('section', { className: 'cs-panel-box cs-panel-detail', 'aria-label': tr('panelCardDetails') }, detailContent)))
         }
 
+    function BehaviorSettings({ t }) {
+      const [open, setOpen] = useState(false)
+      const [report, setReport] = useState(null)
+      const [scope, setScope] = useState('')
+      const [draft, setDraft] = useState({})
+      const [status, setStatus] = useState(null)
+      const [saving, setSaving] = useState(false)
+      const activeRequest = useRef(null)
+      const settingsTitle = useId()
+      const feedback = useRef(null)
+      const scopeValues = (data, path) => path ? (data?.workspaces.find(item => item.path === path)?.overrides ?? {}) : (data?.global ?? {})
+      const load = useCallback(async (signal, path) => {
+        const response = await fetch(settingsEndpoint, { signal })
+        if (!response.ok) throw new Error('settings')
+        const result = await response.json()
+        if (signal.aborted) return
+        setReport(result)
+        setDraft(scopeValues(result, path))
+      }, [])
+      useEffect(() => {
+        if (!open) return
+        const request = new AbortController()
+        activeRequest.current = request
+        setStatus(null)
+        void load(request.signal, '').catch(() => { if (!request.signal.aborted) setStatus('runtimeLoadError') })
+        return () => activeRequest.current?.abort()
+      }, [open, load])
+      useEffect(() => {
+        if (status === 'runtimeInvalid' || status === 'runtimeRejected') feedback.current?.focus()
+      }, [status])
+      const baseline = scopeValues(report, scope)
+      const changed = Object.fromEntries([...new Set([...Object.keys(baseline), ...Object.keys(draft)])]
+        .filter(key => draft[key] !== baseline[key]).map(key => [key, draft[key] ?? null]))
+      async function save(event) {
+        event.preventDefault()
+        const values = Object.fromEntries(Object.entries(changed).map(([key, value]) => [key,
+          typeof report.global[key] === 'number' && value !== null ? Number(value) : value]))
+        if (Object.entries(changed).some(([key, value]) => typeof report.global[key] === 'number' && value === '')) {
+          return setStatus('runtimeInvalid')
+        }
+        const request = new AbortController()
+        activeRequest.current = request
+        setSaving(true)
+        setStatus(null)
+        try {
+          const response = await fetch(settingsEndpoint, { method: 'PUT', signal: request.signal,
+            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...(scope && { workspace: scope }), values }) })
+          if (request.signal.aborted) return
+          if (!response.ok) return setStatus(response.status === 400 ? 'runtimeInvalid' : 'runtimeRejected')
+          setStatus('runtimeSaved')
+          await load(request.signal, scope)
+        } catch {
+          if (!request.signal.aborted) setStatus('runtimeRejected')
+        } finally {
+          if (!request.signal.aborted) setSaving(false)
+        }
+      }
+      function setting(key) {
+        const label = t(key === 'enabled' ? 'enabledLabel' : key)
+        const inherited = report.global[key]
+        const overridden = Object.hasOwn(draft, key)
+        const current = draft[key] ?? inherited
+        const set = value => setDraft(previous => ({ ...previous, [key]: value }))
+        const disabled = Boolean(saving || !report.canSave || (scope && !overridden))
+        const control = typeof inherited === 'boolean'
+          ? h('select', { value: String(current), disabled, onChange: event => set(event.target.value === 'true') },
+            h('option', { value: 'true' }, t('enabled')), h('option', { value: 'false' }, t('disabled')))
+          : h('input', { type: typeof inherited === 'number' ? 'number' : 'text', step: 'any',
+            value: current, disabled, onChange: event => set(event.target.value) })
+        return h('div', { key }, h('label', null, label, control), scope && h('label', null,
+          h('span', null, h('input', { type: 'checkbox', checked: overridden, disabled: saving || !report.canSave,
+            'aria-label': `${t('useWorkspaceValue')} · ${label}`, onChange: event => {
+              if (event.target.checked) set(inherited)
+              else setDraft(({ [key]: ignored, ...previous }) => previous)
+            } }), t('useWorkspaceValue'))))
+      }
+      return h('details', { className: 'quota-panel', onToggle: event => {
+        const next = event.currentTarget.open
+        if (!next) { setScope(''); setReport(null); setSaving(false) }
+        setOpen(next)
+      } },
+        h('summary', { id: settingsTitle }, t('runtimeSettings')),
+        (status || (open && !report)) && h('p', { role: 'status', ref: feedback, tabIndex: -1 }, t(status ?? 'loading')),
+        report && h('form', { onSubmit: save, 'aria-labelledby': settingsTitle },
+          h('label', { className: 'settings-scope' }, t('settingsScope'),
+            h('select', { value: scope, disabled: saving, onChange: event => {
+              const path = event.target.value
+              setStatus(null)
+              setScope(path)
+              setDraft(scopeValues(report, path))
+            } }, h('option', { value: '' }, t('globalSettings')),
+            ...report.workspaces.map(({ path, title }) => h('option', { key: path, value: path }, title === path ? title : `${title} · ${path}`)))),
+          ...Object.entries(settingsGroups).filter(([group]) => !scope || group !== 'embeddingSettings').map(([group, keys]) =>
+            h('fieldset', { key: group }, h('legend', null, t(group)), h('div', { className: 'quota-grid settings-grid' }, ...keys.map(setting)))),
+          report.canSave ? h('button', { type: 'submit', disabled: saving || !Object.keys(changed).length }, t('saveRuntimeSettings')) :
+            h('p', { role: 'status' }, t('runtimeReadOnly'))))
+    }
+
     function StorageRow({ t }) {
       const [report, setReport] = useState(null)
       const [pending, setPending] = useState('loading')
@@ -1059,6 +1258,7 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = useState(null)
       const [quotaPending, setQuotaPending] = useState(null)
       const [quotaStatus, setQuotaStatus] = useState(null)
+      const [orphanReport, setOrphanReport] = useState(null)
       const controller = useRef(null)
       const focusTarget = useRef(null)
       const refreshButton = useRef(null)
@@ -1078,6 +1278,7 @@ window.__ModuleLoader__.load({
         controller.current = operation
         setPending(deleting ? 'deleting' : 'loading')
         setStatus(null)
+        setOrphanReport(null)
         try {
           const response = await fetch(deleting ? `${endpoint}?${new URLSearchParams(selection)}` : endpoint, {
             ...(deleting ? { method: 'DELETE', headers: { 'X-Context-Staging-Confirm': `delete-${selection.scope}` } } : {}),
@@ -1085,8 +1286,8 @@ window.__ModuleLoader__.load({
           })
           if (operation.signal.aborted) return
           if (deleting && response.status === 409) {
-            setStatus('running')
-            setReport(current => ({ ...current, sessions: current.sessions.map(row =>
+            setStatus(selection.scope === 'orphan' ? 'orphanChanged' : 'running')
+            if (selection.scope !== 'orphan') setReport(current => ({ ...current, sessions: current.sessions.map(row =>
               row.sessionId === selection.sessionId ? { ...row, running: true } : row) }))
             focusTarget.current = 'refresh'
             setSelected(null)
@@ -1104,7 +1305,7 @@ window.__ModuleLoader__.load({
           if (deleting) {
             focusTarget.current = 'refresh'
             setSelected(null)
-            setStatus({ session: 'deleted', evidence: 'evidenceCleared', card: 'cardDeleted' }[selection.scope])
+            setStatus({ session: 'deleted', evidence: 'evidenceCleared', card: 'cardDeleted', orphan: 'deleted' }[selection.scope])
           }
         } catch {
           if (!operation.signal.aborted) {
@@ -1115,6 +1316,25 @@ window.__ModuleLoader__.load({
           if (!operation.signal.aborted) setPending(null)
         }
       }, [])
+      async function checkOrphans() {
+        controller.current?.abort()
+        const operation = new AbortController()
+        controller.current = operation
+        setSelected(null)
+        setStatus(null)
+        setOrphanReport(null)
+        setPending('checkingOrphans')
+        try {
+          const response = await fetch(`${endpoint}?check=orphaned`, { signal: operation.signal })
+          if (!response.ok) throw new Error('orphan-check')
+          const result = await response.json()
+          if (!operation.signal.aborted) setOrphanReport(result)
+        } catch {
+          if (!operation.signal.aborted) setStatus('orphanCheckError')
+        } finally {
+          if (!operation.signal.aborted) setPending(null)
+        }
+      }
       useEffect(() => {
         void request()
         return () => controller.current?.abort()
@@ -1161,7 +1381,7 @@ window.__ModuleLoader__.load({
         const breakdown = fields.map(key => h('div', { key }, h('dt', null, t(key)), h('dd', null, format.format(row[key]))))
         const total = fields.reduce((sum, key) => sum + row[key], 0)
         const actions = row.running ? h('p', null, t('running')) : selected?.sessionId === row.sessionId ? h('div', null,
-          h('p', { id: warningId }, t({ session: 'warning', evidence: 'evidenceWarning', card: 'cardWarning' }[selected.scope])),
+          h('p', { id: warningId }, t({ session: 'warning', evidence: 'evidenceWarning', card: 'cardWarning', orphan: 'orphanWarning' }[selected.scope])),
           selected.scope === 'card' && h('div', { className: 'storage-card-id' },
             h('label', { htmlFor: cardInputId }, t('cardId')),
             h('input', { id: cardInputId, value: cardId, disabled: !!pending, onChange: event => setCardId(event.target.value),
@@ -1174,7 +1394,9 @@ window.__ModuleLoader__.load({
             } }, t('cancel')),
             h('button', { type: 'button', disabled: !!pending || (selected.scope === 'card' && !cardId.trim()), 'aria-describedby': warningId,
               onClick: () => void request({ ...selected, ...(selected.scope === 'card' && { cardId: cardId.trim() }) }) }, t('confirm')))) :
-          h('div', { className: 'storage-confirm' }, ...Object.entries({ evidence: 'evidence', card: 'card', session: 'remove' }).map(([scope, key]) => h('button', {
+          h('div', { className: 'storage-confirm' }, ...Object.entries({ evidence: 'evidence', card: 'card', session: 'remove',
+            ...(orphanReport?.orphans.includes(row.sessionId) && { orphan: 'removeOrphan' }),
+          }).map(([scope, key]) => h('button', {
             key: scope, type: 'button', disabled: !!pending || (scope === 'evidence' && !row.snapshotBytes),
             'aria-label': `${t(key)} ${row.sessionId}`, ref: focusOnMount(`${row.sessionId}:${scope}`),
             onClick: () => {
@@ -1273,7 +1495,12 @@ window.__ModuleLoader__.load({
             void request()
           } }, t('refresh'))),
         h('p', { className: 'storage-description' }, t('description')),
+        h(BehaviorSettings, { t }),
         usageInfo,
+        report?.sessions.length > 0 && h('button', { type: 'button', disabled: !!pending, onClick: () => void checkOrphans() }, t('checkOrphans')),
+        orphanReport && h('p', { role: 'status' }, orphanReport.orphans.length ?
+          `${t('orphansFound')} (${orphanReport.orphans.length})` : t('noOrphans'),
+          orphanReport.unknown > 0 ? ` · ${t('orphanUnknown')} (${orphanReport.unknown})` : null),
         h('p', { role: 'status' }, pending || status ? t(pending ?? status) : null),
         report && h('p', null, `${t('total')} · ${format.format(report.totalBytes)}`),
         rows && (rows.length === 0 ? h('p', null, t('empty')) :
