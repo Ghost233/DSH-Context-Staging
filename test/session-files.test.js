@@ -1,12 +1,106 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises'
 import { registerHooks, syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 
 const config = { storageMode: 'files', finalAnswerTools: ['fixture'], finalAnswerRetain: { fixture: [] }, enabled: true, autoStage: true }
+test('session storage counts owned logical files across mutations and reopen without reading messages', async t => {
+  const { root, mount } = await fixture(t)
+  const current = mount()
+  const route = current.storageRoute
+  assert.equal(route.auth, 'required')
+  async function request(target, id = current.session.id, method = 'GET', refresh = false) {
+    let status, payload
+    const params = new URLSearchParams({ sessionId: id })
+    if (refresh) params.set('refresh', '1')
+    await target.handler({ method, url: `${target.path}?${params}` }, {
+      writeHead(code, headers) { status = code; assert.equal(headers['Cache-Control'], 'no-store') },
+      end(body) { payload = JSON.parse(body) },
+    })
+    return [status, payload]
+  }
+  const readUsage = async (target = route, refresh = false) => (await request(target, current.session.id, 'GET', refresh))[1].bytes
+  const expectUsage = async expected => {
+    const limit = Date.now() + 3000
+    let actual
+    do {
+      actual = await readUsage()
+      if (actual === expected) return
+      await delay(30)
+    } while (Date.now() < limit)
+    assert.equal(actual, expected)
+  }
+  const cards = join(root, 'cards')
+  const key = createHash('sha256').update(current.session.id).digest('hex')
+  const observations = join(cards, `${key}-observations`)
+  const card = join(cards, `${key}-cs-file-11111111-1111-4111-8111-111111111111.json`)
+  const copy = join(cards, `${key}-copy-${'a'.repeat(64)}.json`)
+  const external = join(root, 'old.sqlite')
+  const refsBefore = [...current.session.messages]
+  assert.equal(await readUsage(), null)
+  await mkdir(cards)
+  assert.equal(await readUsage(), 0)
+  assert.equal((await request(route, 'unloaded-session'))[1].bytes, null)
+  assert.equal((await request(route, current.session.id, 'POST'))[0], 405)
+  await mkdir(observations, { recursive: true })
+  await writeFile(card, '🌱')
+  await writeFile(copy, 'abc')
+  await writeFile(join(observations, `directory-${'f'.repeat(64)}.json`), 'dir')
+  await writeFile(join(observations, 'conclusion-4.json'), 'done')
+  await writeFile(join(observations, 'merge-11111111-1111-4111-8111-111111111111.json'), 'merge')
+  await writeFile(join(cards, 'official.json'), 'excluded')
+  await writeFile(join(cards, `${'b'.repeat(64)}-copy-${'a'.repeat(64)}.json`), 'excluded')
+  await writeFile(external, 'excluded')
+  await symlink(external, join(cards, `${key}-copy-${'c'.repeat(64)}.json`))
+  await expectUsage(19)
+  const alias = join(cards, `${key}-copy-${'d'.repeat(64)}.json`)
+  const independent = join(cards, `${key}-copy-${'e'.repeat(64)}.json`)
+  await link(copy, alias)
+  await link(external, join(cards, `${key}-copy-${'f'.repeat(64)}.json`))
+  await writeFile(independent, 'abc')
+  await expectUsage(22)
+  await unlink(alias)
+  await unlink(independent)
+  const index = join(observations, `source-${'f'.repeat(64)}`)
+  await mkdir(index)
+  await writeFile(join(index, '4.json'), '4')
+  await writeFile(join(observations, 'cs-file-11111111-1111-4111-8111-111111111111-submit-0.json'), 'receipt')
+  await expectUsage(27)
+  await writeFile(copy, 'ABCDEF')
+  await expectUsage(30)
+  await unlink(card)
+  await expectUsage(26)
+  await writeFile(card, '恢复')
+  assert.equal(await readUsage(mount().storageRoute, true), 32)
+  const historyOnly = mount(undefined, {}, { id: 'other-session', storedId: current.session.id })
+  assert.equal((await request(historyOnly.storageRoute))[1].bytes, 32)
+  const originalStat = fs.lstatSync
+  let childStats = 0
+  try {
+    fs.lstatSync = (path, ...args) => {
+      if (typeof path === 'string' && path.startsWith(cards + '/')) childStats++
+      return originalStat(path, ...args)
+    }
+    syncBuiltinESMExports()
+    assert.equal((await request(historyOnly.storageRoute))[1].bytes, 32)
+    assert.equal(childStats, 0, 'unchanged usage must not stat individual session files')
+  } finally {
+    fs.lstatSync = originalStat
+    syncBuiltinESMExports()
+  }
+  assert.deepEqual(current.session.messages, refsBefore)
+  await rm(observations, { recursive: true })
+  await expectUsage(12)
+  await symlink(root, observations)
+  await expectUsage(null)
+  await rm(cards, { recursive: true })
+  assert.equal(await readUsage(mount().storageRoute), null)
+})
+
 const displayed = [
   { type: 'text', text: `first block\r\n${'visible text '.repeat(80)}🌱  \r\n` },
   { type: 'text', text: '第二块   \n' },
@@ -59,7 +153,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
       call.arguments = JSON.stringify({ file_path: join(root, chinese ? '中文资料.txt' : 'observed.txt') })
     }
   }
-  function mount(previous, overrides = {}, { id = 'fixture-session', offset = 0 } = {}) {
+  function mount(previous, overrides = {}, { id = 'fixture-session', offset = 0, storedId } = {}) {
     const listeners = new Map()
     const tools = new Map()
     const warnings = []
@@ -117,8 +211,14 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
         return published
       },
     }
+    const routes = new Map()
     const ctx = {
       effect(fn) { fn() },
+      get(name) { return name === 'sessionPersistence' && { stat: async id => id === storedId ? { id } : undefined } },
+      inject(_services, callback) { callback({
+        effect(fn) { t.after(fn()) },
+        webServer: { register(route) { routes.set(route.path, route); return () => routes.delete(route.path) } },
+      }) },
       logger: { warn(...args) { warnings.push(args) } },
       on(name, listener) { listeners.set(name, listener) },
       tools: { register(tool) { tools.set(tool.name, tool) } },
@@ -131,7 +231,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
     const controller = new AbortController()
     const { signal } = controller
     return {
-      session, tools, warnings, stop: () => controller.abort(),
+      session, tools, warnings, storageRoute: routes.get('/api/context-staging/session-storage'), stop: () => controller.abort(),
       async enter(messages = [], kind = 'enter', boundary = {}) {
         const next = async () => ({ kind, messages })
         return (listeners.get('agent/pre-step') ?? ((_payload, proceed) => proceed()))({ agent, signal, ...boundary }, next)

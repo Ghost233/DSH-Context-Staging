@@ -90,6 +90,7 @@ function createClient(cards, options = {}) {
   let definition
   let cardView
   let recallView
+  let dockView
   let cardDefinition
   let cardDictionary
   const requests = []
@@ -99,8 +100,10 @@ function createClient(cards, options = {}) {
     return runtime.hooks
   }
   const sandbox = {
-    window: { __ModuleLoader__: { load(registered) { definition = registered } }, matchMedia: () => ({ matches: false }) },
+    window: { __ModuleLoader__: { load(registered) { definition = registered } }, matchMedia: () => ({ matches: false }), addEventListener: options.windowAdd ?? (() => {}), removeEventListener: options.windowRemove ?? (() => {}) },
+    setInterval: options.setInterval ?? (() => 1), clearInterval: options.clearInterval ?? (() => {}),
     document: {
+      get visibilityState() { return options.visibility?.() ?? 'visible' }, addEventListener: options.documentAdd ?? (() => {}), removeEventListener: options.documentRemove ?? (() => {}),
       querySelector() { throw new Error('Native transcript DOM is private') },
       getElementById: options.getElementById ?? (id => options.elements?.get(id) ?? null),
     },
@@ -132,6 +135,7 @@ function createClient(cards, options = {}) {
       register(config, component) {
         if (config.name === 'conversation.chat.node' && config.key === 'context-staging-card') cardView = component
         if (config.name === 'conversation.chat.node' && config.key === 'context-staging-recall') recallView = component
+        if (config.name === 'conversation.composer.dock' && config.id === 'context-staging-session-storage') dockView = component
         return () => {}
       },
     },
@@ -155,7 +159,7 @@ function createClient(cards, options = {}) {
     if (vars) text = text.replace(/\{(\w+)\}/g, (_, name) => String(vars[name] ?? ''))
     return text
   }
-  return { runtime, cardView, recallView, cardDefinition, t, requests, openedPanels }
+  return { runtime, cardView, recallView, dockView, cardDefinition, t, requests, openedPanels }
 }
 
 function makeReplacementEvent(cardId, seq, { parent = false, archive = false, children = [] } = {}) {
@@ -721,4 +725,72 @@ test('archive marker jumps to a mounted full card and explains an unloaded targe
   clickButton(client, chat, 'card-10', client.t('jump'))
   assert.deepEqual(actions, ['focus', 'scroll'])
   assert.doesNotMatch(textOf(renderCard(client, chat, 'card-10')), /完整卡片尚未加载/)
+})
+
+test('session storage dock displays the selected session usage', async () => {
+  const client = createClient([], { fetch: async () => ({ ok: true, json: async () => ({ bytes: 1024 }) }) })
+  assert.equal(typeof client.dockView, 'function')
+  const props = { sessionId: 'session one', t: key => ({ dockStorage: '会话存储', dockUnknown: '未知' })[key] }
+  client.runtime.render(client.dockView, props, 'dock')
+  await settle()
+  assert.match(textOf(client.runtime.render(client.dockView, props, 'dock')), /会话存储.*1.*KiB/)
+  assert.match(client.requests[0], /sessionId=session[+]one&refresh=1/)
+  client.runtime.unmount('dock')
+})
+
+test('dock cancels stale requests, pauses while hidden, and refreshes on return', async () => {
+  let visibility = 'hidden'
+  const listeners = new Map(), requests = [], timers = new Map()
+  const client = createClient([], {
+    visibility: () => visibility,
+    documentAdd: (name, fn) => listeners.set(name, fn), documentRemove: name => listeners.delete(name),
+    windowAdd: (name, fn) => listeners.set(name, fn), windowRemove: name => listeners.delete(name),
+    setInterval: fn => { timers.set(1, fn); return 1 }, clearInterval: id => timers.delete(id),
+    fetch: (url, init) => new Promise(resolve => requests.push({ url, init, resolve })),
+  })
+  const props = id => ({ sessionId: id, t: key => ({ dockStorage: '存储', dockUnknown: '未知' })[key] })
+  const render = id => client.runtime.render(client.dockView, props(id), 'dock')
+  render('a')
+  assert.equal(timers.size, 0)
+  assert.equal(requests.length, 1)
+  visibility = 'visible'; listeners.get('visibilitychange')()
+  timers.get(1)()
+  assert.equal(requests.length, 1, 'slow reads must remain in flight across polling ticks')
+  render('b')
+  assert.equal(requests[0].init.signal.aborted, true)
+  requests[0].resolve({ ok: true, json: async () => ({ bytes: 999 }) })
+  requests[1].resolve({ ok: true, json: async () => ({ bytes: null }) })
+  await settle()
+  assert.match(textOf(render('b')), /未知/)
+  assert.doesNotMatch(textOf(render('b')), /999/)
+  visibility = 'hidden'; listeners.get('visibilitychange')()
+  assert.equal(timers.size, 0)
+  assert.equal(requests.length, 2)
+  visibility = 'visible'; listeners.get('visibilitychange')()
+  assert.equal(requests.length, 3)
+  requests[2].resolve({ ok: false, status: 404 }); await settle()
+  assert.equal(render('b'), null)
+  listeners.get('focus')(); assert.equal(requests.length, 3)
+  client.runtime.unmount('dock')
+  assert.equal(timers.size, 0); assert.equal(listeners.size, 0)
+  render('b'); assert.equal(requests.length, 4)
+  assert.equal(requests[3].init.cache, 'no-store')
+  client.runtime.unmount('dock')
+  assert.equal(requests[3].init.signal.aborted, true)
+})
+
+test('dock distinguishes zero usage from unavailable or invalid readings', async () => {
+  for (const [response, expected] of [
+    [{ ok: true, json: async () => ({ bytes: 0 }) }, /0 B/],
+    [{ ok: true, json: async () => ({ bytes: -1 }) }, /未知/],
+    [{ ok: false, status: 500 }, /未知/],
+  ]) {
+    const client = createClient([], { fetch: async () => response })
+    const props = { sessionId: 's', t: key => ({ dockStorage: '存储', dockUnknown: '未知' })[key] }
+    client.runtime.render(client.dockView, props, 'dock'); await settle()
+    const tree = client.runtime.render(client.dockView, props, 'dock')
+    assert.match(textOf(tree), expected)
+    assert.equal(findElements(tree, element => element.props?.['aria-live'] || element.props?.role === 'status').length, 0)
+    client.runtime.unmount('dock')
+  }
 })

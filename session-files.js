@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { constants, closeSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, writeFileSync, realpathSync, renameSync, unlinkSync, lstatSync, readdirSync } from 'node:fs'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { constants, closeSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, writeFileSync, realpathSync, renameSync, unlinkSync, lstatSync, readdirSync, watch } from 'node:fs'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { setImmediate as yieldToHost } from 'node:timers/promises'
 
 const hash = value => createHash('sha256').update(value).digest('hex')
@@ -274,6 +274,202 @@ export function applyFiles(ctx, config, helpers) {
     if (realpathSync(path) !== path) throw new Error('Evidence directory must not contain symlinks')
     return path
   }
+  const usageBySession = new Map()
+  const sequenceFile = /^(0|[1-9]\d*)\.json$/
+  const indexDirectory = /^(source|version)-[a-f0-9]{64}$/
+  let usageWatcher, evidenceIdentity, usageIdle
+
+  function fileStat(path) {
+    try { return lstatSync(path, { bigint: true }) } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
+  }
+
+  function directoryStat(path) {
+    const info = fileStat(path)
+    if (!info) return
+    if (!info.isDirectory()) throw new Error('Invalid storage directory')
+    checkedDir(path)
+    return info
+  }
+  const directoryRevision = info => info && `${info.dev}:${info.ino}:${info.ctimeNs}:${info.mtimeNs}`
+
+  function usageEntry(key, path) {
+    const [base, name, index, extra] = path.split(sep)
+    if (base === `${key}-observations`) {
+      if (name === undefined) return 'directory'
+      if (indexDirectory.test(name)) {
+        if (index === undefined) return 'directory'
+        if (extra === undefined && sequenceFile.test(index)) return 'file'
+      }
+      if (index !== undefined) return
+      if (sequenceFile.test(name) || /^conclusion-(0|[1-9]\d*)\.json$/.test(name) ||
+          /^directory-[a-f0-9]{64}\.json$/.test(name) || name === 'completed-readbacks.json' ||
+          (name.endsWith('.json') && mergeIdPattern.test(name.slice(0, -5)))) return 'file'
+      const submission = /^(cs-file-[a-f0-9-]+)-submit-(0|[1-9]\d*)\.json$/.exec(name)
+      if (submission && idPattern.test(submission[1])) return 'file'
+    } else if (name === undefined && base.startsWith(`${key}-`) && base.endsWith('.json')) {
+      const id = base.slice(key.length + 1, -5)
+      if (idPattern.test(id) || (id.startsWith('copy-') && digestPattern.test(id.slice(5)))) return 'file'
+    }
+  }
+
+  function stopUsageTracking() {
+    clearTimeout(usageIdle)
+    usageWatcher?.close()
+    usageWatcher = undefined
+    evidenceIdentity = undefined
+    usageBySession.clear()
+  }
+
+  function markUsageChange(path) {
+    if (!path) { usageBySession.clear(); return }
+    const key = path.slice(0, 64)
+    const usage = usageBySession.get(key)
+    if (!usage || !usageEntry(key, path)) return
+    usage.changed.add(path)
+    // A watcher backlog is reconciled in one pass on the next request.
+    if (usage.changed.size > 512) usageBySession.delete(key)
+  }
+
+  function refreshUsageFile(usage, path) {
+    const fullPath = join(evidenceDir, path)
+    const previous = usage.files.get(path)
+    const file = directoryStat(dirname(fullPath)) && fileStat(fullPath)
+    const identity = file?.isFile() ? `${file.dev}:${file.ino}` : undefined
+    const contribution = group => group && BigInt(group.paths.size) === group.nlink ? group.size : 0n
+    if (previous !== undefined && previous !== identity) {
+      const group = usage.inodes.get(previous)
+      usage.bytes -= contribution(group)
+      group.paths.delete(path)
+      usage.files.delete(path)
+      if (group.paths.size) {
+        // The surviving name determines the inode's live size and link count.
+        group.nlink = 0n
+        const remaining = group.paths.values().next().value
+        refreshUsageFile(usage, remaining)
+      } else usage.inodes.delete(previous)
+    }
+    if (identity !== undefined) {
+      const group = usage.inodes.get(identity) ?? { paths: new Set(), nlink: file.nlink, size: file.size }
+      usage.bytes -= contribution(group)
+      group.paths.add(path)
+      group.nlink = file.nlink
+      group.size = file.size
+      usage.inodes.set(identity, group)
+      usage.files.set(path, identity)
+      usage.bytes += contribution(group)
+    }
+  }
+
+  function refreshUsageDirectory(key, usage, path) {
+    const directory = join(evidenceDir, path)
+    const before = directoryStat(directory)
+    const names = before ? new Set(readdirSync(directory)) : new Set()
+    if (path) {
+      const prefix = path + sep
+      for (const file of usage.files.keys()) {
+        if (file.startsWith(prefix) && !names.has(file.slice(prefix.length).split(sep, 1)[0])) refreshUsageFile(usage, file)
+      }
+    }
+    for (const name of names) {
+      const entry = path ? join(path, name) : name
+      const kind = usageEntry(key, entry)
+      if (kind === 'directory') refreshUsageDirectory(key, usage, entry)
+      if (kind === 'file') refreshUsageFile(usage, entry)
+    }
+    const after = directoryStat(directory)
+    if (directoryRevision(before) !== directoryRevision(after)) {
+      throw new Error('Storage directory changed while measuring')
+    }
+  }
+
+  function refreshUsageRoot(key, usage, before) {
+    const entries = new Set(readdirSync(evidenceDir).filter(path => usageEntry(key, path)))
+    const changed = new Set(usage.rootEntries)
+    for (const path of entries) {
+      if (changed.has(path)) changed.delete(path)
+      else changed.add(path)
+    }
+    for (const path of changed) {
+      if (usageEntry(key, path) === 'directory') refreshUsageDirectory(key, usage, path)
+      else refreshUsageFile(usage, path)
+    }
+    const revision = directoryRevision(before)
+    if (revision !== directoryRevision(directoryStat(evidenceDir))) throw new Error('Storage root changed while measuring')
+    usage.rootEntries = entries
+    usage.rootRevision = revision
+  }
+
+  function sessionStorageBytes(session, reconcile) {
+    const key = keyFor(session)
+    try {
+      const info = directoryStat(evidenceDir)
+      if (!info) { stopUsageTracking(); return null }
+      const identity = `${info.dev}:${info.ino}`
+      if (evidenceIdentity !== identity) {
+        stopUsageTracking()
+        try {
+          const watcher = watch(evidenceDir, { recursive: true, persistent: false }, (_event, path) => {
+            if (usageWatcher === watcher) markUsageChange(path)
+          })
+          watcher.on('error', () => { if (usageWatcher === watcher) stopUsageTracking() })
+          usageWatcher = watcher
+          evidenceIdentity = identity
+        } catch { /* Reconcile directly on platforms where watching this storage is unavailable. */ }
+      }
+      let usage = !reconcile && usageWatcher && usageBySession.get(key)
+      if (!usage) {
+        usage = { files: new Map(), inodes: new Map(), changed: new Set(), bytes: 0n }
+      }
+      // Reconcile name additions/removals even when the OS coalesces individual events.
+      if (usage.rootRevision !== directoryRevision(info)) refreshUsageRoot(key, usage, info)
+      for (const path of usage.changed) {
+        const kind = usageEntry(key, path)
+        if (kind === 'directory') refreshUsageDirectory(key, usage, path)
+        if (kind === 'file') refreshUsageFile(usage, path)
+      }
+      usage.changed.clear()
+      if (usageWatcher) {
+        clearTimeout(usageIdle)
+        usageIdle = setTimeout(stopUsageTracking, 30_000)
+        usageIdle.unref()
+        usageBySession.delete(key)
+        usageBySession.set(key, usage)
+        if (usageBySession.size > 16) usageBySession.delete(usageBySession.keys().next().value)
+      }
+      return usage.bytes <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(usage.bytes) : null
+    } catch {
+      usageBySession.delete(key)
+      return null
+    }
+  }
+
+  ctx.inject?.(['webServer'], child => child.effect(() => {
+    const unregister = child.webServer.register({
+      kind: 'exact', path: '/api/context-staging/session-storage', auth: 'required',
+      async handler(req, res) {
+        const reply = (status, body) => {
+          res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+          res.end(JSON.stringify(body))
+        }
+        if (req.method !== 'GET') return reply(405, { error: 'method' })
+        const params = new URL(req.url, 'http://localhost').searchParams
+        const ids = params.getAll('sessionId')
+        const refresh = params.getAll('refresh')
+        if (ids.length !== 1 || !ids[0] || refresh.length > 1 || (refresh.length && refresh[0] !== '1') ||
+            params.size !== ids.length + refresh.length) return reply(400, { error: 'session' })
+        const id = ids[0]
+        try {
+          const live = ctx.sessions.get(id)
+          const saved = live?.id === id || await ctx.get?.('sessionPersistence')?.stat?.(id)
+          return reply(200, { bytes: saved ? sessionStorageBytes({ id }, refresh.length === 1) : null })
+        } catch { return reply(200, { bytes: null }) }
+      },
+    })
+    return () => { stopUsageTracking(); unregister() }
+  }))
+
   function readBytes(path, readOnly = false) {
     checkedDir(dirname(path))
     const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
@@ -388,6 +584,7 @@ export function applyFiles(ctx, config, helpers) {
           if (!reuse || error.code !== 'EEXIST' || !readBytes(path).equals(Buffer.from(bytes))) throw error
         }
       } else renameSync(temporary, path)
+      markUsageChange(relative(evidenceDir, path))
     } finally {
       if (fd !== undefined) closeSync(fd)
       try { unlinkSync(temporary) } catch {}
