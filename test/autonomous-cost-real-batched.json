@@ -1,0 +1,1848 @@
+{
+  "kind": "real",
+  "seed": "trial-85-9cd785b2-saffron",
+  "driverSha256Prefix": "1cf3e230",
+  "recorderSha256Prefix": "148c0b52",
+  "pairs": [
+    {
+      "order": "forward",
+      "manifestSha256": "157e003c68901d970738a1c46030ca4b7919337231d3cfd06315f92d4b824c10",
+      "rows": [
+        {
+          "name": "official",
+          "turns": [
+            {
+              "label": "inspect-1",
+              "correct": true,
+              "elapsedMs": 7991.735084,
+              "firstTextMs": 1852.976334,
+              "requests": [
+                {
+                  "input": 12477,
+                  "cache": 11892,
+                  "output": 167,
+                  "reasoning": 97,
+                  "firstGeneratedMs": 1037.267292,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 1037.267292,
+                  "elapsedMs": 1177.5038749999999,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "fe8965e8b3c6fe1f",
+                      "name": "glob"
+                    }
+                  ],
+                  "transitions": []
+                },
+                {
+                  "input": 12696,
+                  "cache": 12404,
+                  "output": 226,
+                  "reasoning": 25,
+                  "firstGeneratedMs": 1220.989708,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1505.114125,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "61915ef6cfc40c0f",
+                      "name": "read"
+                    },
+                    {
+                      "id": "82a94ed79f12437d",
+                      "name": "read"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "fe8965e8b3c6fe1f",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 16109,
+                  "cache": 12660,
+                  "output": 213,
+                  "reasoning": 89,
+                  "firstGeneratedMs": 1601.699583,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1603.551833,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "0810e2a4f67f6c0b",
+                      "name": "bash"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "61915ef6cfc40c0f",
+                      "from": null,
+                      "to": "body"
+                    },
+                    {
+                      "id": "82a94ed79f12437d",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 16428,
+                  "cache": 15988,
+                  "output": 128,
+                  "reasoning": 8,
+                  "firstGeneratedMs": 1596.979042,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1636.4202089999999,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "91ceaf25c5c8489f",
+                      "name": "grep"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "0810e2a4f67f6c0b",
+                      "from": null,
+                      "to": "error"
+                    }
+                  ]
+                },
+                {
+                  "input": 17681,
+                  "cache": 16372,
+                  "output": 47,
+                  "reasoning": 23,
+                  "firstGeneratedMs": 1198.7438750000001,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 1198.7438750000001,
+                  "elapsedMs": 1243.261125,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [],
+                  "transitions": [
+                    {
+                      "id": "91ceaf25c5c8489f",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "label": "inspect-2",
+              "correct": true,
+              "elapsedMs": 6777.3198330000005,
+              "firstTextMs": 2286.9416250000004,
+              "requests": [
+                {
+                  "input": 17749,
+                  "cache": 17652,
+                  "output": 99,
+                  "reasoning": 26,
+                  "firstGeneratedMs": 1575.0260420000013,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 1575.0260420000013,
+                  "elapsedMs": 1633.9596250000013,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "15c9207fc32e2acd",
+                      "name": "glob"
+                    }
+                  ],
+                  "transitions": []
+                },
+                {
+                  "input": 17900,
+                  "cache": 17652,
+                  "output": 114,
+                  "reasoning": 9,
+                  "firstGeneratedMs": 1354.5210420000003,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1433.2415840000012,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "a45065db86e35ce9",
+                      "name": "read"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "15c9207fc32e2acd",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 21593,
+                  "cache": 17780,
+                  "output": 128,
+                  "reasoning": 8,
+                  "firstGeneratedMs": 1354.5687089999992,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1468.1073339999984,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "860f3d642b0342a7",
+                      "name": "grep"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "a45065db86e35ce9",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 22040,
+                  "cache": 21492,
+                  "output": 40,
+                  "reasoning": 15,
+                  "firstGeneratedMs": 1433.8364999999994,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 1433.8364999999994,
+                  "elapsedMs": 1450.627375,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [],
+                  "transitions": [
+                    {
+                      "id": "860f3d642b0342a7",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "label": "recover-observation",
+              "correct": true,
+              "elapsedMs": 2575.6113330000007,
+              "firstTextMs": 2528.9762499999997,
+              "requests": [
+                {
+                  "input": 22103,
+                  "cache": 22004,
+                  "output": 78,
+                  "reasoning": 61,
+                  "firstGeneratedMs": 1917.2374999999993,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 1917.2374999999993,
+                  "elapsedMs": 1920.444833999998,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [],
+                  "transitions": []
+                }
+              ]
+            },
+            {
+              "label": "handoff",
+              "correct": true,
+              "elapsedMs": 2081.739834,
+              "firstTextMs": 2033.570958999997,
+              "requests": [
+                {
+                  "input": 22153,
+                  "cache": 22004,
+                  "output": 66,
+                  "reasoning": 56,
+                  "firstGeneratedMs": 1445.2853750000031,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 1445.2853750000031,
+                  "elapsedMs": 1448.0557500000032,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [],
+                  "transitions": []
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "candidate",
+          "turns": [
+            {
+              "label": "inspect-1",
+              "correct": true,
+              "elapsedMs": 9217.992167,
+              "firstTextMs": 2832.614999999998,
+              "requests": [
+                {
+                  "input": 13954,
+                  "cache": 4724,
+                  "output": 165,
+                  "reasoning": 94,
+                  "firstGeneratedMs": 2014.429458999999,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 2014.429458999999,
+                  "elapsedMs": 2174.6769170000007,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "6a7ee265b8de49b6",
+                      "name": "glob"
+                    }
+                  ],
+                  "transitions": []
+                },
+                {
+                  "input": 14171,
+                  "cache": 13940,
+                  "output": 106,
+                  "reasoning": 58,
+                  "firstGeneratedMs": 1414.6472499999982,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1476.4584579999973,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "f4f0d097aa0e35a7",
+                      "name": "glob"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "6a7ee265b8de49b6",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 14329,
+                  "cache": 14068,
+                  "output": 147,
+                  "reasoning": 38,
+                  "firstGeneratedMs": 998.5252909999981,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1156.8417499999996,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "e6291004a7108a32",
+                      "name": "read"
+                    },
+                    {
+                      "id": "dfc2d20f90c38dfc",
+                      "name": "read"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "f4f0d097aa0e35a7",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 20581,
+                  "cache": 14324,
+                  "output": 148,
+                  "reasoning": 74,
+                  "firstGeneratedMs": 2037.2244169999976,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 2139.136917,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "1c54bd31e6fd8647",
+                      "name": "grep"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "e6291004a7108a32",
+                      "from": null,
+                      "to": "body"
+                    },
+                    {
+                      "id": "dfc2d20f90c38dfc",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 21854,
+                  "cache": 20468,
+                  "output": 54,
+                  "reasoning": 30,
+                  "firstGeneratedMs": 968.8653330000016,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 968.8653330000016,
+                  "elapsedMs": 1397.304415999999,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [],
+                  "transitions": [
+                    {
+                      "id": "1c54bd31e6fd8647",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "label": "inspect-2",
+              "correct": true,
+              "elapsedMs": 7901.260417000001,
+              "firstTextMs": 4038.511709000002,
+              "requests": [
+                {
+                  "input": 15129,
+                  "cache": 14324,
+                  "output": 598,
+                  "reasoning": 525,
+                  "firstGeneratedMs": 3349.7913340000014,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 3349.7913340000014,
+                  "elapsedMs": 3461.5244999999995,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "c9ed3f7d07aca0c6",
+                      "name": "context_staging_browse"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "e6291004a7108a32",
+                      "from": "body",
+                      "to": "short"
+                    },
+                    {
+                      "id": "dfc2d20f90c38dfc",
+                      "from": "body",
+                      "to": "short"
+                    },
+                    {
+                      "id": "1c54bd31e6fd8647",
+                      "from": "body",
+                      "to": "short"
+                    }
+                  ]
+                },
+                {
+                  "input": 15850,
+                  "cache": 15092,
+                  "output": 399,
+                  "reasoning": 170,
+                  "firstGeneratedMs": 1957.0541669999948,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 2339.9873339999976,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "b365d6014d47d0a3",
+                      "name": "read"
+                    },
+                    {
+                      "id": "ce576194735b2c62",
+                      "name": "grep"
+                    },
+                    {
+                      "id": "aced38b19b5b9a7b",
+                      "name": "grep"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "c9ed3f7d07aca0c6",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 20844,
+                  "cache": 15732,
+                  "output": 52,
+                  "reasoning": 27,
+                  "firstGeneratedMs": 1332.3082089999953,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 1332.3082089999953,
+                  "elapsedMs": 1375.6134999999995,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [],
+                  "transitions": [
+                    {
+                      "id": "b365d6014d47d0a3",
+                      "from": null,
+                      "to": "body"
+                    },
+                    {
+                      "id": "ce576194735b2c62",
+                      "from": null,
+                      "to": "body"
+                    },
+                    {
+                      "id": "aced38b19b5b9a7b",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "label": "recover-observation",
+              "correct": true,
+              "elapsedMs": 18718.338583000004,
+              "firstTextMs": 9326.240125000004,
+              "requests": [
+                {
+                  "input": 16666,
+                  "cache": 15732,
+                  "output": 527,
+                  "reasoning": 466,
+                  "firstGeneratedMs": 2798.413708,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 2868.592791999996,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "0dd8a12dd5dbd76c",
+                      "name": "context_staging_browse"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "b365d6014d47d0a3",
+                      "from": "body",
+                      "to": "short"
+                    },
+                    {
+                      "id": "ce576194735b2c62",
+                      "from": "body",
+                      "to": "short"
+                    },
+                    {
+                      "id": "aced38b19b5b9a7b",
+                      "from": "body",
+                      "to": "short"
+                    }
+                  ]
+                },
+                {
+                  "input": 17234,
+                  "cache": 16628,
+                  "output": 156,
+                  "reasoning": 45,
+                  "firstGeneratedMs": 1339.2160000000003,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1381.2120830000058,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "d94e72dfa305b240",
+                      "name": "context_staging_browse"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "0dd8a12dd5dbd76c",
+                      "from": null,
+                      "to": "error"
+                    }
+                  ]
+                },
+                {
+                  "input": 17832,
+                  "cache": 17140,
+                  "output": 197,
+                  "reasoning": 87,
+                  "firstGeneratedMs": 1527.4261669999978,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1577.0279999999984,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "35878b082ab2259a",
+                      "name": "context_staging_read"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "d94e72dfa305b240",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 18071,
+                  "cache": 17780,
+                  "output": 162,
+                  "reasoning": 52,
+                  "firstGeneratedMs": 1332.7712500000052,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1445.8454590000038,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "7fe4d4b2d4104b4c",
+                      "name": "context_staging_read"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "35878b082ab2259a",
+                      "from": null,
+                      "to": "error"
+                    }
+                  ]
+                },
+                {
+                  "input": 18275,
+                  "cache": 18036,
+                  "output": 125,
+                  "reasoning": 34,
+                  "firstGeneratedMs": 1216.7034589999967,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 1216.7034589999967,
+                  "elapsedMs": 1412.688209,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "8bb08e897ce953cb",
+                      "name": "context_staging_read"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "7fe4d4b2d4104b4c",
+                      "from": null,
+                      "to": "error"
+                    }
+                  ]
+                },
+                {
+                  "input": 20065,
+                  "cache": 18164,
+                  "output": 178,
+                  "reasoning": 74,
+                  "firstGeneratedMs": 1609.307915999998,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1670.4015,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "85580d9578d693df",
+                      "name": "context_staging_read"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "8bb08e897ce953cb",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 20280,
+                  "cache": 19956,
+                  "output": 268,
+                  "reasoning": 177,
+                  "firstGeneratedMs": 2017.2622079999928,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 2076.172666999999,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "f4a6999846ac5889",
+                      "name": "context_staging_read"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "85580d9578d693df",
+                      "from": null,
+                      "to": "error"
+                    }
+                  ]
+                },
+                {
+                  "input": 20999,
+                  "cache": 20212,
+                  "output": 643,
+                  "reasoning": 461,
+                  "firstGeneratedMs": 3875.2723750000005,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 3944.0215000000026,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "8ecdd6750f1e6563",
+                      "name": "context_staging_phase"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "f4a6999846ac5889",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 21680,
+                  "cache": 20980,
+                  "output": 23,
+                  "reasoning": 6,
+                  "firstGeneratedMs": 1538.5870829999985,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 1538.5870829999985,
+                  "elapsedMs": 1589.0827499999941,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [],
+                  "transitions": [
+                    {
+                      "id": "8ecdd6750f1e6563",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "label": "handoff",
+              "correct": true,
+              "elapsedMs": 6773.162375,
+              "firstTextMs": 6731.599541999996,
+              "requests": [
+                {
+                  "input": 21730,
+                  "cache": 21620,
+                  "output": 521,
+                  "reasoning": 342,
+                  "firstGeneratedMs": 2479.149333000001,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 2772.2530419999966,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "a827f8c1d32b78a9",
+                      "name": "context_staging_read"
+                    },
+                    {
+                      "id": "1f6daa4e859b3c7c",
+                      "name": "context_staging_read"
+                    }
+                  ],
+                  "transitions": []
+                },
+                {
+                  "input": 22696,
+                  "cache": 21620,
+                  "output": 306,
+                  "reasoning": 15,
+                  "firstGeneratedMs": 1659.2790830000013,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1712.1416660000032,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "b3def950d7c20f2e",
+                      "name": "context_staging_phase"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "a827f8c1d32b78a9",
+                      "from": null,
+                      "to": "body"
+                    },
+                    {
+                      "id": "1f6daa4e859b3c7c",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 23040,
+                  "cache": 22644,
+                  "output": 4,
+                  "reasoning": 0,
+                  "firstGeneratedMs": 1525.1280840000036,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 1525.1280840000036,
+                  "elapsedMs": 1570.8662089999998,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [],
+                  "transitions": [
+                    {
+                      "id": "b3def950d7c20f2e",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "order": "reverse",
+      "manifestSha256": "157e003c68901d970738a1c46030ca4b7919337231d3cfd06315f92d4b824c10",
+      "rows": [
+        {
+          "name": "candidate",
+          "turns": [
+            {
+              "label": "inspect-1",
+              "correct": true,
+              "elapsedMs": 7738.013459,
+              "firstTextMs": 2740.3786250000003,
+              "requests": [
+                {
+                  "input": 13954,
+                  "cache": 4724,
+                  "output": 165,
+                  "reasoning": 98,
+                  "firstGeneratedMs": 1916.4488749999998,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 1916.4488749999998,
+                  "elapsedMs": 2064.9736249999996,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "1d4ebfa93895b870",
+                      "name": "glob"
+                    }
+                  ],
+                  "transitions": []
+                },
+                {
+                  "input": 14171,
+                  "cache": 13940,
+                  "output": 126,
+                  "reasoning": 17,
+                  "firstGeneratedMs": 982.5694579999995,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1127.0477079999996,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "4cd2a52f9aa0adb7",
+                      "name": "read"
+                    },
+                    {
+                      "id": "ae543751cb999780",
+                      "name": "read"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "1d4ebfa93895b870",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 17482,
+                  "cache": 14068,
+                  "output": 282,
+                  "reasoning": 208,
+                  "firstGeneratedMs": 1819.047958,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1899.6735829999998,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "ccdddabd5872cc22",
+                      "name": "grep"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "4cd2a52f9aa0adb7",
+                      "from": null,
+                      "to": "body"
+                    },
+                    {
+                      "id": "ae543751cb999780",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 18889,
+                  "cache": 17396,
+                  "output": 37,
+                  "reasoning": 13,
+                  "firstGeneratedMs": 1719.462208,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 1719.462208,
+                  "elapsedMs": 1766.8694999999998,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [],
+                  "transitions": [
+                    {
+                      "id": "ccdddabd5872cc22",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "label": "inspect-2",
+              "correct": true,
+              "elapsedMs": 7004.2001660000005,
+              "firstTextMs": 2700.1492500000004,
+              "requests": [
+                {
+                  "input": 15070,
+                  "cache": 14068,
+                  "output": 253,
+                  "reasoning": 174,
+                  "firstGeneratedMs": 1887.0548330000001,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 1887.0548330000001,
+                  "elapsedMs": 2074.4878329999992,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "5922687e2cd512ed",
+                      "name": "glob"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "4cd2a52f9aa0adb7",
+                      "from": "body",
+                      "to": "short"
+                    },
+                    {
+                      "id": "ae543751cb999780",
+                      "from": "body",
+                      "to": "short"
+                    },
+                    {
+                      "id": "ccdddabd5872cc22",
+                      "from": "body",
+                      "to": "short"
+                    }
+                  ]
+                },
+                {
+                  "input": 15368,
+                  "cache": 14964,
+                  "output": 221,
+                  "reasoning": 20,
+                  "firstGeneratedMs": 1791.8213749999995,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1835.9970830000002,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "84bbce0746e1f49c",
+                      "name": "read"
+                    },
+                    {
+                      "id": "2d15a9aa0738aac8",
+                      "name": "grep"
+                    },
+                    {
+                      "id": "938ee91cb32598b5",
+                      "name": "grep"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "5922687e2cd512ed",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 19542,
+                  "cache": 15348,
+                  "output": 56,
+                  "reasoning": 31,
+                  "firstGeneratedMs": 2278.065666999999,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 2278.065666999999,
+                  "elapsedMs": 2301.551125,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [],
+                  "transitions": [
+                    {
+                      "id": "84bbce0746e1f49c",
+                      "from": null,
+                      "to": "body"
+                    },
+                    {
+                      "id": "2d15a9aa0738aac8",
+                      "from": null,
+                      "to": "body"
+                    },
+                    {
+                      "id": "938ee91cb32598b5",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "label": "recover-observation",
+              "correct": true,
+              "elapsedMs": 36124.577042,
+              "firstTextMs": 7206.593833000001,
+              "requests": [
+                {
+                  "input": 15962,
+                  "cache": 15348,
+                  "output": 311,
+                  "reasoning": 264,
+                  "firstGeneratedMs": 2791.643583000001,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 2845.5385000000024,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "08dcc43932cbef88",
+                      "name": "context_staging_browse"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "84bbce0746e1f49c",
+                      "from": "body",
+                      "to": "short"
+                    },
+                    {
+                      "id": "2d15a9aa0738aac8",
+                      "from": "body",
+                      "to": "short"
+                    }
+                  ]
+                },
+                {
+                  "input": 16400,
+                  "cache": 15860,
+                  "output": 253,
+                  "reasoning": 138,
+                  "firstGeneratedMs": 1686.594167000003,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1733.5093750000015,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "b8dbd99fea9f5a6d",
+                      "name": "context_staging_browse"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "08dcc43932cbef88",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 17335,
+                  "cache": 16372,
+                  "output": 291,
+                  "reasoning": 102,
+                  "firstGeneratedMs": 1442.161750000003,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 1442.161750000003,
+                  "elapsedMs": 1968.8446250000015,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "8d1746d644c8535e",
+                      "name": "context_staging_read"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "b8dbd99fea9f5a6d",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 17668,
+                  "cache": 17268,
+                  "output": 130,
+                  "reasoning": 20,
+                  "firstGeneratedMs": 1153.841583999998,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1277.0969589999986,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "bd860d4ae6834ce4",
+                      "name": "context_staging_read"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "8d1746d644c8535e",
+                      "from": null,
+                      "to": "error"
+                    }
+                  ]
+                },
+                {
+                  "input": 17840,
+                  "cache": 17652,
+                  "output": 190,
+                  "reasoning": 75,
+                  "firstGeneratedMs": 1834.2305409999972,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1862.6298749999987,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "d329cb196442dddf",
+                      "name": "context_staging_browse"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "bd860d4ae6834ce4",
+                      "from": null,
+                      "to": "error"
+                    }
+                  ]
+                },
+                {
+                  "input": 18155,
+                  "cache": 17780,
+                  "output": 136,
+                  "reasoning": 19,
+                  "firstGeneratedMs": 1538.5322080000005,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1597.075249999998,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "03529cf7ad6ae84e",
+                      "name": "context_staging_browse"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "d329cb196442dddf",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 18615,
+                  "cache": 18036,
+                  "output": 265,
+                  "reasoning": 122,
+                  "firstGeneratedMs": 2186.1754999999976,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 2266.681708,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "9857f201bf2864bc",
+                      "name": "context_staging_browse"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "03529cf7ad6ae84e",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 18923,
+                  "cache": 18548,
+                  "output": 397,
+                  "reasoning": 255,
+                  "firstGeneratedMs": 2535.797957999999,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 2535.797957999999,
+                  "elapsedMs": 2922.9204580000005,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "9c762771c4456659",
+                      "name": "context_staging_read"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "9857f201bf2864bc",
+                      "from": null,
+                      "to": "error"
+                    }
+                  ]
+                },
+                {
+                  "input": 19362,
+                  "cache": 18804,
+                  "output": 162,
+                  "reasoning": 80,
+                  "firstGeneratedMs": 2032.939167000004,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 2042.9301669999986,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "c68e2e0d7126324b",
+                      "name": "context_staging_read"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "9c762771c4456659",
+                      "from": null,
+                      "to": "error"
+                    }
+                  ]
+                },
+                {
+                  "input": 19720,
+                  "cache": 19316,
+                  "output": 260,
+                  "reasoning": 164,
+                  "firstGeneratedMs": 1956.7177910000028,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 2071.724915999999,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "a8c0c53202283241",
+                      "name": "context_staging_read"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "c68e2e0d7126324b",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 21586,
+                  "cache": 19700,
+                  "output": 191,
+                  "reasoning": 44,
+                  "firstGeneratedMs": 1246.062708000005,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1530.1912080000038,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "ba5e91d14d3840a5",
+                      "name": "context_staging_read"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "a8c0c53202283241",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 21814,
+                  "cache": 21492,
+                  "output": 155,
+                  "reasoning": 59,
+                  "firstGeneratedMs": 1387.0011670000022,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1446.3902920000037,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "fe5e6b1e1823e2c2",
+                      "name": "context_staging_read"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "ba5e91d14d3840a5",
+                      "from": null,
+                      "to": "error"
+                    }
+                  ]
+                },
+                {
+                  "input": 22006,
+                  "cache": 21748,
+                  "output": 361,
+                  "reasoning": 199,
+                  "firstGeneratedMs": 2202.162666999997,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 2202.162666999997,
+                  "elapsedMs": 2561.668375000001,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "148c5bbdd50cf061",
+                      "name": "context_staging_read"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "fe5e6b1e1823e2c2",
+                      "from": null,
+                      "to": "error"
+                    }
+                  ]
+                },
+                {
+                  "input": 22647,
+                  "cache": 22004,
+                  "output": 790,
+                  "reasoning": 609,
+                  "firstGeneratedMs": 5261.772666999997,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 5376.792291999998,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "d25ad0aab9830aba",
+                      "name": "context_staging_phase"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "148c5bbdd50cf061",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 23475,
+                  "cache": 22644,
+                  "output": 22,
+                  "reasoning": 5,
+                  "firstGeneratedMs": 3637.7674999999945,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 3637.7674999999945,
+                  "elapsedMs": 3675.4857090000005,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [],
+                  "transitions": [
+                    {
+                      "id": "d25ad0aab9830aba",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "label": "handoff",
+              "correct": true,
+              "elapsedMs": 8752.763792000005,
+              "firstTextMs": 4643.283959,
+              "requests": [
+                {
+                  "input": 23525,
+                  "cache": 23412,
+                  "output": 618,
+                  "reasoning": 402,
+                  "firstGeneratedMs": 3453.343041,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 3453.343041,
+                  "elapsedMs": 3984.3532909999994,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "ba4fc991a7693b9c",
+                      "name": "context_staging_read"
+                    },
+                    {
+                      "id": "a3a4e6c6b687ae48",
+                      "name": "context_staging_read"
+                    }
+                  ],
+                  "transitions": []
+                },
+                {
+                  "input": 25608,
+                  "cache": 23412,
+                  "output": 536,
+                  "reasoning": 246,
+                  "firstGeneratedMs": 2640.2593750000015,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 2721.6746669999993,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "66a2b2059bb8a90e",
+                      "name": "context_staging_phase"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "ba4fc991a7693b9c",
+                      "from": null,
+                      "to": "body"
+                    },
+                    {
+                      "id": "a3a4e6c6b687ae48",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 26182,
+                  "cache": 25588,
+                  "output": 16,
+                  "reasoning": 6,
+                  "firstGeneratedMs": 1251.994083999998,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 1251.994083999998,
+                  "elapsedMs": 1293.1053339999999,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [],
+                  "transitions": [
+                    {
+                      "id": "66a2b2059bb8a90e",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "official",
+          "turns": [
+            {
+              "label": "inspect-1",
+              "correct": true,
+              "elapsedMs": 8703.336415999998,
+              "firstTextMs": 2104.1037080000024,
+              "requests": [
+                {
+                  "input": 12475,
+                  "cache": 11892,
+                  "output": 168,
+                  "reasoning": 98,
+                  "firstGeneratedMs": 1195.2094999999972,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 1195.2094999999972,
+                  "elapsedMs": 1349.8700000000026,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "72f962bce43c7ce9",
+                      "name": "glob"
+                    }
+                  ],
+                  "transitions": []
+                },
+                {
+                  "input": 12695,
+                  "cache": 12404,
+                  "output": 81,
+                  "reasoning": 28,
+                  "firstGeneratedMs": 1430.1995419999948,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1505.323249999994,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "b0ff9d645f3ebd3b",
+                      "name": "read"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "72f962bce43c7ce9",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 12913,
+                  "cache": 12660,
+                  "output": 62,
+                  "reasoning": 3,
+                  "firstGeneratedMs": 1464.2061250000042,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1512.697417000003,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "cb853069786e38a9",
+                      "name": "read"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "b0ff9d645f3ebd3b",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 16026,
+                  "cache": 12788,
+                  "output": 231,
+                  "reasoning": 157,
+                  "firstGeneratedMs": 1695.2843749999956,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1909.920124999997,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "aa865e8e5adddcac",
+                      "name": "grep"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "cb853069786e38a9",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 17382,
+                  "cache": 15988,
+                  "output": 52,
+                  "reasoning": 28,
+                  "firstGeneratedMs": 1444.1606249999895,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 1444.1606249999895,
+                  "elapsedMs": 1528.419332999998,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [],
+                  "transitions": [
+                    {
+                      "id": "aa865e8e5adddcac",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "label": "inspect-2",
+              "correct": true,
+              "elapsedMs": 5153.9128340000025,
+              "firstTextMs": 2049.451417000004,
+              "requests": [
+                {
+                  "input": 17450,
+                  "cache": 17268,
+                  "output": 175,
+                  "reasoning": 86,
+                  "firstGeneratedMs": 1271.8475420000032,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 1271.8475420000032,
+                  "elapsedMs": 1445.6515420000069,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "94aa220be7db79b3",
+                      "name": "read"
+                    }
+                  ],
+                  "transitions": []
+                },
+                {
+                  "input": 21203,
+                  "cache": 17396,
+                  "output": 86,
+                  "reasoning": 12,
+                  "firstGeneratedMs": 1345.6031249999942,
+                  "firstReasoningMs": null,
+                  "firstTextMs": null,
+                  "elapsedMs": 1895.508249999999,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [
+                    {
+                      "id": "f41e5aa82a9506c3",
+                      "name": "grep"
+                    }
+                  ],
+                  "transitions": [
+                    {
+                      "id": "94aa220be7db79b3",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                },
+                {
+                  "input": 21608,
+                  "cache": 21108,
+                  "output": 40,
+                  "reasoning": 15,
+                  "firstGeneratedMs": 1115.8377920000057,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 1115.8377920000057,
+                  "elapsedMs": 1120.3240420000075,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [],
+                  "transitions": [
+                    {
+                      "id": "f41e5aa82a9506c3",
+                      "from": null,
+                      "to": "body"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "label": "recover-observation",
+              "correct": true,
+              "elapsedMs": 1712.7957500000048,
+              "firstTextMs": 1676.374708000003,
+              "requests": [
+                {
+                  "input": 21671,
+                  "cache": 21492,
+                  "output": 75,
+                  "reasoning": 58,
+                  "firstGeneratedMs": 1044.1857920000039,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 1044.1857920000039,
+                  "elapsedMs": 1082.330375000005,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [],
+                  "transitions": []
+                }
+              ]
+            },
+            {
+              "label": "handoff",
+              "correct": true,
+              "elapsedMs": 2246.804833000002,
+              "firstTextMs": 2204.3354160000017,
+              "requests": [
+                {
+                  "input": 21721,
+                  "cache": 21620,
+                  "output": 41,
+                  "reasoning": 31,
+                  "firstGeneratedMs": 1546.0794170000008,
+                  "firstReasoningMs": null,
+                  "firstTextMs": 1546.0794170000008,
+                  "elapsedMs": 1586.1400839999988,
+                  "models": [
+                    "opencode-go/muse-ember-1.1-free"
+                  ],
+                  "tools": [],
+                  "transitions": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
