@@ -56,7 +56,8 @@ const server = createServer(async (request, response) => {
     }
     const step = summary ? -1 : run.step++
     if (summary) run.summaries++
-    const action = summary ? 'Native checkpoint for synthetic records.' : run.plan[step]
+    const planned = summary ? 'Native checkpoint for synthetic records.' : run.plan[step]
+    const action = typeof planned === 'function' ? planned(run.requests) : planned
     assert(action, `Unexpected model request ${run.label}/${step}`)
     const actions = Array.isArray(action) ? action : [action]
     const delta = typeof action === 'string' ? { role: 'assistant', content: action } : {
@@ -75,7 +76,7 @@ server.listen(0, '127.0.0.1')
 await once(server, 'listening')
 
 async function command(label, args, { fault, expectedSignal } = {}) {
-  const timed = process.platform === 'darwin' && process.argv.includes('--shared-read-window')
+  const timed = process.platform === 'darwin' && (process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement'))
   const child = spawn(timed ? '/usr/bin/time' : node, timed ? ['-l', node, cli, ...args] : [cli, ...args], { cwd, env: { ...env, ...(fault ? { STAGING_TEST_CRASH: fault } : {}) }, stdio: ['ignore', 'pipe', 'pipe'], timeout: 45000 })
   let stdout = '', stderr = ''
   child.stdout.setEncoding('utf8').on('data', text => { stdout += text })
@@ -93,7 +94,7 @@ async function command(label, args, { fault, expectedSignal } = {}) {
 }
 
 async function session(label, dir, plan, sessionId, config = {}, spill = false, fault, compaction) {
-  const { bounded = false, modelWindow = 65536, ...pluginConfig } = config
+  const { bounded = false, modelWindow = 65536, userPrompt = `User instruction ${label}.`, ...pluginConfig } = config
   const patch = join(root, `${label}.json`)
   const disabled = ['settings', 'llm-deepseek', 'llm-deepseek-account', 'session-title-llm', 'deepseek-auth',
     'web-search-deepseek', 'web-deepseek-api', 'llm-retry', 'tool-registry-ptc']
@@ -119,7 +120,7 @@ async function session(label, dir, plan, sessionId, config = {}, spill = false, 
   let stdout
   try {
     stdout = await command(label, ['--profile', 'headless', '--patch', patch, '--json',
-      ...(sessionId ? ['--session-id', sessionId] : []), `User instruction ${label}.`], fault ? { fault, expectedSignal: 'SIGKILL' } : {})
+      ...(sessionId ? ['--session-id', sessionId] : []), userPrompt], fault ? { fault, expectedSignal: 'SIGKILL' } : {})
   } finally {
     await writeFile(join(root, `${label}.requests.json`), JSON.stringify(run.requests, null, 2))
     await writeFile(join(root, `${label}.wire-bytes.json`), JSON.stringify(run.requestBytes))
@@ -292,6 +293,128 @@ async function checkSharedReadWindow() {
   })
   console.log(JSON.stringify({ sharedReadWindow: runs, processMeasurements, failures, measurement: 'HTTP request body bytes; CLI peak RSS from /usr/bin/time -l; token usage not measured', root }))
   assert.deepEqual(failures, [], 'Shared read window acceptance failures')
+}
+
+async function checkNavigationRetirement() {
+  const sources = Array.from({ length: 12 }, (_, index) => `retirement-source-${index}-` + 'z'.repeat(12000))
+  await writeFile(boundedFixture, [
+    "export const inject = ['tools']",
+    "export function apply(ctx) { ctx.tools.register({",
+    "name: 'staging_bounded_fixture', description: 'Return evidence.',",
+    "parameters: { type: 'object', properties: { index: { type: 'integer' } }, required: ['index'] },",
+    "output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },",
+    `execute({ index }) { return ${JSON.stringify(sources)}[index] },`,
+    "}) }",
+  ].join('\n'))
+  const fixture = { name: 'staging_bounded_fixture', args: {} }
+  const browse = args => ({ name: 'context_staging_browse', args })
+  const output = (requests, index, call) => JSON.parse(toolOutput(requests[index], call))
+  const prompt = 'Keep constraint NAV-CONSTRAINT-47. Unfinished item NAV-UNFINISHED-82 must remain unresolved.'
+  const modelWindow = 20000
+  // Installed DSH estimates a single text tool message as ceil(UTF-16 length / 4) + 8.
+  const sourceEstimate = sources.reduce((sum, source) => sum + Math.ceil(source.length / 4) + 8, 0)
+  assert(sourceEstimate > modelWindow, 'The captured leaf corpus exceeds the configured window under the DSH estimator')
+  const runs = []
+  for (const enabled of [true, false]) {
+  const mode = enabled ? 'enabled' : 'disabled'
+  const dir = join(home, `navigation-${mode}-evidence`)
+  const started = Date.now()
+  const inventory = []
+  let origin
+  let known = new Set()
+  for (let index = 0; index < 12; index++) {
+    const label = `navigation-${mode}-origin-${index}`
+    origin = await session(label, dir, [{ ...fixture, args: { index } }, conclusion], origin?.id,
+      { bounded: true, finalAnswerTools: [fixture.name] })
+    assert.equal(toolOutput(origin.requests[1], `${label}-0`), sources[index])
+    const files = (await readdir(dir)).filter(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name))
+    const added = files.filter(name => !known.has(name))
+    assert.equal(added.length, 1, `${label}: expected one new card`)
+    const card = JSON.parse(await readFile(join(dir, added[0]), 'utf8'))
+    inventory.push({ id: card.id, part: card.results[0].part, observation: card.results[0].seq })
+    known = new Set(files)
+  }
+  const label = `navigation-${mode}`
+  const result = await session(label, dir, [
+      browse({}),
+      requests => browse({ snapshot: output(requests, 1, `${label}-0`).snapshot, parent: 'tasks', retirePrevious: true }),
+      browse({}),
+      requests => browse({ snapshot: output(requests, 3, `${label}-2`).snapshot, parent: 'recent', limit: 2, retirePrevious: true }),
+      requests => {
+        const page = output(requests, 4, `${label}-3`)
+        assert(page.next, 'Wide directory must expose a continuation')
+        return browse({ ...page.next, retirePrevious: true })
+      },
+      requests => {
+        const leaves = output(requests, 5, `${label}-4`).entries
+        assert.equal(leaves.length, 2)
+        return leaves.map(leaf => ({ name: 'context_staging_read', args: { id: leaf.id, part: leaf.part, selection: { maxBytes: 100 } } }))
+      },
+      'Comparison remains unfinished.',
+    ], origin.id, { bounded: true, enabled, autoStage: false, modelWindow, userPrompt: prompt })
+    const before = toolOutput(result.requests[1], `${label}-0`)
+    const after = toolOutput(result.requests[2], `${label}-0`)
+    if (enabled) {
+      assert(before && after && before !== after && after.length < before.length, 'Completed root navigation must be shortened in the next model request')
+      assert.deepEqual(JSON.parse(after), { retired: true, reopen: { snapshot: JSON.parse(before).snapshot, parent: 'root' } })
+      const recent = JSON.parse(toolOutput(result.requests[4], `${label}-3`))
+      assert.deepEqual(JSON.parse(toolOutput(result.requests[5], `${label}-3`)),
+        { retired: true, reopen: { snapshot: recent.snapshot, parent: 'recent', limit: 2 } })
+    } else {
+      for (const [index, call] of [[0, 1], [2, 3], [3, 4]]) {
+        assert.equal(toolOutput(result.requests[call], `${label}-${index}`), toolOutput(result.requests[call + 1], `${label}-${index}`), `${label}: page must remain unchanged`)
+      }
+    }
+    assert.equal(toolOutput(result.requests[2], `${label}-1`), toolOutput(result.requests[3], `${label}-1`), 'A page remains unchanged without explicit retirement')
+    const finalRequest = result.requests[6]
+    const compared = []
+    const leaves = output(result.requests, 5, `${label}-4`).entries
+    for (const [position, sourceIndex] of [9, 8].entries()) {
+      const id = `${label}-5${position ? '-1' : ''}`
+      const expected = inventory[sourceIndex]
+      for (const key of ['id', 'part', 'observation']) assert.equal(leaves[position][key], expected[key])
+      const page = JSON.parse(toolOutput(finalRequest, id))
+      for (const key of ['id', 'part', 'observation']) assert.equal(page.origin[key], expected[key])
+      const text = page.pieces?.[0]?.text
+      assert.equal(text, sources[sourceIndex].slice(0, 100), `${id}: comparison evidence must match its source`)
+      compared.push(text)
+    }
+    assert.notEqual(compared[0], compared[1], 'Parallel comparison must preserve both distinct displays')
+    const messages = JSON.stringify(finalRequest.messages)
+    assert(messages.includes('NAV-CONSTRAINT-47') && messages.includes('NAV-UNFINISHED-82'))
+    const browseAndReadIds = new Set([0, 1, 2, 3, 4, 5, '5-1'].map(step => `${label}-${step}`))
+    const calls = finalRequest.messages.filter(message => message.role === 'assistant' &&
+      message.tool_calls?.some(call => browseAndReadIds.has(call.id)))
+    assert.equal(calls.length, 6)
+    assert(calls.every(message => message.content === 'I will inspect the evidence.'))
+    const callIds = calls.flatMap(message => message.tool_calls.map(call => call.id))
+    assert.deepEqual(callIds.sort(), [...browseAndReadIds].sort())
+    for (const id of callIds) {
+      assert.equal(finalRequest.messages.filter(message => message.role === 'tool' && message.tool_call_id === id).length, 1,
+        `Expected one paired result for ${id}`)
+    }
+    runs.push({ mode, elapsedMs: Date.now() - started, requestBytes: result.requestBytes, comparedSha256: compared.map(sha256), locators: [inventory[9], inventory[8]] })
+    if (enabled) {
+      const retired = [0, 2, 3].map(index => {
+        const id = `${label}-${index}`
+        const marker = JSON.parse(toolOutput(finalRequest, id))
+        assert.equal(marker.retired, true)
+        return { reopen: marker.reopen, prior: toolOutput(result.requests[index + 1], id) }
+      })
+      const replay = await session('navigation-reopen', dir, [retired.map(page => browse(page.reopen)), 'Navigation replayed.'],
+        origin.id, { bounded: true, autoStage: false, modelWindow })
+      for (const [index, page] of retired.entries()) {
+        const id = `navigation-reopen-0${index ? `-${index}` : ''}`
+        assert.equal(toolOutput(replay.requests[1], id), page.prior)
+      }
+    }
+    assert.deepEqual(new Set((await readdir(dir)).filter(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name))), known)
+  }
+  assert.deepEqual(runs[0].comparedSha256, runs[1].comparedSha256)
+  console.log(JSON.stringify({ root, sourceSha256: sources.map(sha256), sourceBytes: sources.map(source => Buffer.byteLength(source)),
+    totalLeafBytes: sources.reduce((sum, source) => sum + Buffer.byteLength(source), 0), sourceEstimate,
+    modelWindow, runs, processMeasurements, measurement: 'HTTP request body bytes and CLI peak RSS; model token usage not measured' }))
+  assert.equal(env.NODE_PATH, undefined)
 }
 
 async function checkSessionFiles() {
@@ -572,7 +695,7 @@ async function checkSessionFiles() {
 }
 
 try {
-  const isolatedBundle = process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') ? bundle : await crashBundle({
+  const isolatedBundle = process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') ? bundle : await crashBundle({
     'before-save': 'save(cardPath(session, id),',
     'before-arm': 'save(submissionPath(session, routes[0].id, attempt),',
     'before-replace': 'const appended = session.append(',
@@ -582,7 +705,8 @@ try {
   assert.equal(await realpath(join(home, 'profiles/headless/node_modules/dsh-context-staging')), await realpath(isolatedBundle))
   if (isolatedBundle === bundle) {
     assert.equal(env.NODE_PATH, undefined)
-    if (process.argv.includes('--shared-read-window')) await checkSharedReadWindow()
+    if (process.argv.includes('--navigation-retirement')) await checkNavigationRetirement()
+    else if (process.argv.includes('--shared-read-window')) await checkSharedReadWindow()
     else console.log(JSON.stringify(await checkBoundedReads()))
   } else await checkSessionFiles()
 } finally {
