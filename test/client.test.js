@@ -749,8 +749,13 @@ test('session storage dock displays the selected session usage', async () => {
   const props = { sessionId: 'session one', t: key => ({ dockStorage: '会话存储', dockUnknown: '未知' })[key] }
   client.runtime.render(client.dockView, props, 'dock')
   await settle()
-  assert.match(textOf(client.runtime.render(client.dockView, props, 'dock')), /会话存储.*1.*KiB/)
+  const dock = client.runtime.render(client.dockView, props, 'dock')
+  const trigger = findElements(dock, element => element.props['data-context-staging-storage'] === '')[0]
+  assert.equal(trigger.type, 'button')
+  assert.equal(trigger.props['aria-haspopup'], 'dialog')
+  assert.match(textOf(trigger), /会话存储.*1.*KiB/)
   assert.match(client.requests[0], /sessionId=session[+]one&refresh=1/)
+  assert.equal(client.requests.some(url => url.includes('detail=1')), false)
   client.runtime.unmount('dock')
 })
 

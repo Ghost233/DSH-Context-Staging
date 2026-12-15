@@ -61,6 +61,38 @@ async function inspectDock(label, expected, screenshot) {
   return state
 }
 
+async function inspectDialog(label, sessionId, expected, screenshot) {
+  const response = await abWait(browser, `fetch('/api/context-staging/session-storage?sessionId=' + encodeURIComponent(${JSON.stringify(sessionId)}) + '&detail=1').then(async r => ({ status: r.status, data: await r.json() }))`, { ...options, label: label + ' API' })
+  assert.equal(response.status, 200)
+  for (const [key, value] of Object.entries(expected)) assert.equal(key in response.data.current ? response.data.current[key] : response.data[key], value, label + ': ' + key)
+  const keys = Object.keys(expected).filter(key => key !== 'complete' && (key !== 'unclassifiedBytes' || expected[key] > 0))
+  const dialog = await abWait(browser, `(() => {
+    const trigger = document.querySelector('[data-context-staging-storage]');
+    if (!trigger || trigger.tagName !== 'BUTTON') return false;
+    if (!document.querySelector('dialog[data-context-staging-storage-dialog][open]')) trigger.click();
+    const dialog = document.querySelector('dialog[data-context-staging-storage-dialog][open]');
+    if (!dialog?.checkVisibility()) return false;
+    const values = Object.fromEntries([...dialog.querySelectorAll('[data-storage-value]')].map(node => [node.dataset.storageValue, node.textContent.trim()]));
+    if (${JSON.stringify(keys)}.some(key => !(key in values))) return false;
+    return { values, incomplete: !!dialog.querySelector('[data-storage-incomplete]'), width: dialog.getBoundingClientRect().width, viewport: innerWidth, background: getComputedStyle(dialog).backgroundColor, color: getComputedStyle(dialog).color };
+  })()`, { ...options, label })
+  for (const key of keys) assert.match(dialog.values[key], new RegExp(String(expected[key]) + '\\s*B'))
+  assert.equal(dialog.incomplete, expected.complete === false)
+  assert(dialog.width <= dialog.viewport, label + ': dialog exceeds viewport')
+  if (screenshot) browserCommand(['screenshot', join(artifacts, screenshot + '.png')])
+  report.checks.push({ label, api: response.data, dialog })
+}
+
+async function closeDialogWithEscape() {
+  browserCommand(['press', 'Escape'])
+  await abWait(browser, `(() => {
+    const dialog = document.querySelector('dialog[data-context-staging-storage-dialog]');
+    const trigger = document.querySelector('[data-context-staging-storage]');
+    return !dialog?.open && document.activeElement === trigger;
+  })()`, { ...options, label: 'Escape closes dialog and restores focus' })
+  report.checks.push({ label: 'Escape closes dialog and restores focus' })
+}
+
 try {
   const legacy = join(home, 'old.sqlite')
   const rows = baseOverlayRows(responder.baseURL, legacy)
@@ -136,12 +168,50 @@ try {
   browserCommand(['reload'])
   await selectSession('Storage fixture alpha')
   await inspectDock('alpha reconciled after reload', `${await bytes()} B`, 'alpha-reopened')
+  const betaCopy = join(evidenceDir, `${sha256(ids[1])}-copy-${'c'.repeat(64)}.json`)
+  await writeFile(betaCopy, 'beta fixture')
+  const alphaBytes = await bytes()
+  const betaBytes = (await stat(betaCopy)).size
+  const conclusionBytes = (await stat(conclusion)).size
+  const copyBytes = (await stat(copy)).size
+  const alphaExpected = { totalBytes: alphaBytes + betaBytes, unarchivedBytes: alphaBytes + betaBytes,
+    archivedBytes: 0, unclassifiedBytes: 0, bytes: alphaBytes, conclusionBytes,
+    snapshotBytes: copyBytes, copyBytes: 0, metadataBytes: 0, complete: true }
+  await selectSession('Storage fixture beta')
+  await selectSession('Storage fixture alpha')
+  await inspectDialog('alpha storage detail', ids[0], alphaExpected, 'dialog-alpha')
+  await closeDialogWithEscape()
+  browserCommand(['set', 'viewport', '390', '844'])
+  await inspectDialog('narrow storage detail', ids[0], alphaExpected, 'dialog-narrow')
+  await closeDialogWithEscape()
+  browserCommand(['set', 'viewport', '1365', '900'])
+  browserCommand(['set', 'media', 'dark'])
+  await inspectDialog('dark storage detail', ids[0], alphaExpected, 'dialog-dark')
+  await closeDialogWithEscape()
+  browserCommand(['set', 'media', 'light'])
+  await selectSession('Storage fixture beta')
+  const betaBox = await abWait(browser, `(() => { const row = [...document.querySelectorAll('[role=treeitem]')].find(x => x.textContent.includes('Storage fixture beta')); if (!row) return false; const r = row.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`, { ...options, label: 'beta row' })
+  browserCommand(['mouse', 'move', String(betaBox.x), String(betaBox.y)])
+  browserCommand(['mouse', 'down', 'right'])
+  browserCommand(['mouse', 'up', 'right'])
+  await abWait(browser, `(() => { const item = [...document.querySelectorAll('[role=menuitem]')].find(x => /^(归档|Archive)/i.test(x.textContent.trim())); if (!item) return false; item.click(); return true; })()`, { ...options, label: 'archive beta from context menu' })
+  await abWait(browser, `(() => { const b = [...document.querySelectorAll('button')].find(x => /^(撤销|Undo)$/.test(x.textContent.trim())); return !!b; })()`, { ...options, label: 'archive undo notification' })
+  await selectSession('Storage fixture alpha')
+  await inspectDialog('beta archived', ids[0], { ...alphaExpected, unarchivedBytes: alphaBytes, archivedBytes: betaBytes }, 'dialog-archived')
+  await closeDialogWithEscape()
+  await abWait(browser, `(() => { const b = [...document.querySelectorAll('button')].find(x => /^(撤销|Undo)$/.test(x.textContent.trim())); if (!b) return false; b.click(); return true; })()`, { ...options, label: 'restore beta via undo' })
+  await inspectDialog('beta restored', ids[0], alphaExpected, 'dialog-restored')
+  await closeDialogWithEscape()
   const offline = `${evidenceDir}-offline`
   await rename(evidenceDir, offline)
   try {
     browserCommand(['reload'])
     await selectSession('Storage fixture alpha')
     await inspectDock('missing storage displays unknown', ['未知', 'Unknown'], 'alpha-unknown')
+    await abWait(browser, `(() => { const trigger = document.querySelector('[data-context-staging-storage]'); if (!document.querySelector('dialog[data-context-staging-storage-dialog][open]')) trigger?.click(); const dialog = document.querySelector('dialog[data-context-staging-storage-dialog][open]'); return !!dialog?.querySelector('[data-storage-incomplete]'); })()`, { ...options, label: 'missing storage marks detail incomplete' })
+    browserCommand(['screenshot', join(artifacts, 'dialog-incomplete.png')])
+    report.checks.push({ label: 'missing storage marks detail incomplete' })
+    await closeDialogWithEscape()
   } finally { await rename(offline, evidenceDir) }
   report.modelRequestsWhileBrowsing = responder.requests.length - modelRequestsBefore
   assert.equal(report.modelRequestsWhileBrowsing, 0)

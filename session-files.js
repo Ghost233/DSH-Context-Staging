@@ -293,6 +293,7 @@ export function applyFiles(ctx, config, helpers) {
     return info
   }
   const directoryRevision = info => info && `${info.dev}:${info.ino}:${info.ctimeNs}:${info.mtimeNs}`
+  const ownsUsageInode = (names, nlink) => BigInt(names) === nlink
 
   function usageEntry(key, path) {
     const [base, name, index, extra] = path.split(sep)
@@ -337,7 +338,7 @@ export function applyFiles(ctx, config, helpers) {
     const previous = usage.files.get(path)
     const file = directoryStat(dirname(fullPath)) && fileStat(fullPath)
     const identity = file?.isFile() ? `${file.dev}:${file.ino}` : undefined
-    const contribution = group => group && BigInt(group.paths.size) === group.nlink ? group.size : 0n
+    const contribution = group => group && ownsUsageInode(group.paths.size, group.nlink) ? group.size : 0n
     if (previous !== undefined && previous !== identity) {
       const group = usage.inodes.get(previous)
       usage.bytes -= contribution(group)
@@ -445,6 +446,108 @@ export function applyFiles(ctx, config, helpers) {
     }
   }
 
+  function storageDetail(session, saved) {
+    const unknownCurrent = () => ({ bytes: null, conclusionBytes: null, snapshotBytes: null, copyBytes: null, metadataBytes: null })
+    const unknown = () => ({ totalBytes: null, unarchivedBytes: null, archivedBytes: null, unclassifiedBytes: null, current: unknownCurrent(), complete: false })
+    try {
+      const root = directoryStat(evidenceDir)
+      if (!root) return unknown()
+      const currentKey = saved ? keyFor(session) : undefined
+      const groups = new Map()
+      const visit = (key, path) => {
+        const kind = usageEntry(key, path)
+        if (kind === 'directory') {
+          const before = directoryStat(join(evidenceDir, path))
+          if (!before) return
+          for (const name of readdirSync(join(evidenceDir, path))) visit(key, join(path, name))
+          if (directoryRevision(before) !== directoryRevision(directoryStat(join(evidenceDir, path)))) throw new Error('Storage changed')
+        } else if (kind === 'file') {
+          const info = fileStat(join(evidenceDir, path))
+          if (!info?.isFile()) return
+          const inode = `${info.dev}:${info.ino}`
+          const group = groups.get(inode) ?? { size: info.size, nlink: info.nlink, paths: [] }
+          if (group.size !== info.size || group.nlink !== info.nlink) throw new Error('Storage changed')
+          group.paths.push({ key, path, mode: info.mode })
+          groups.set(inode, group)
+        }
+      }
+      for (const name of readdirSync(evidenceDir)) {
+        const key = name.slice(0, 64)
+        if (digestPattern.test(key) && usageEntry(key, name)) visit(key, name)
+      }
+      if (directoryRevision(root) !== directoryRevision(directoryStat(evidenceDir))) throw new Error('Storage changed')
+      const states = new Map()
+      let archivedIds
+      try {
+        const registry = ctx.get?.('workspaceRegistry')
+        const ids = registry.archivedSessionIds
+        if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string' || !id)) throw new Error('Registry unavailable')
+        archivedIds = ids
+      } catch { /* Archive state cannot be inferred from workspace membership alone. */ }
+      if (archivedIds) {
+        if (saved) states.set(currentKey, 'unarchived')
+        try {
+          const workspaces = ctx.get?.('workspaceRegistry')?.list()
+          if (!Array.isArray(workspaces)) throw new Error('Registry unavailable')
+          const members = []
+          for (const workspace of workspaces) {
+            if (!Array.isArray(workspace.sessionIds)) throw new Error('Registry unavailable')
+            for (const id of workspace.sessionIds) { if (typeof id !== 'string' || !id) throw new Error('Invalid session'); members.push(id) }
+          }
+          for (const id of members) states.set(hash(id), 'unarchived')
+        } catch { /* Keep independently confirmed archive and current-session facts. */ }
+        for (const id of archivedIds) states.set(hash(id), 'archived')
+      }
+      const totals = { totalBytes: 0n, unarchivedBytes: 0n, archivedBytes: 0n, unclassifiedBytes: 0n }
+      const current = { bytes: 0n, conclusionBytes: 0n, snapshotBytes: 0n, copyBytes: 0n, metadataBytes: 0n }
+      let currentAmbiguous = false
+      let currentOwnershipAmbiguous = false, hasUnclassified = false, hasUnverifiedLinks = false
+      const fallbackDigests = new Set()
+      for (const group of groups.values()) for (const { key, path } of group.paths) {
+        if (key !== currentKey || !path.startsWith(`${key}-cs-file-`)) continue
+        try {
+          const card = readRecord(join(evidenceDir, path))
+          if (card.sessionId !== session.id || !Array.isArray(card.results)) throw new Error('Invalid card')
+          for (const result of card.results) if (result.copy === true && digestPattern.test(result.digest)) fallbackDigests.add(result.digest)
+        } catch { currentAmbiguous = true }
+      }
+      for (const group of groups.values()) {
+        if (!ownsUsageInode(group.paths.length, group.nlink)) {
+          // A name outside the scanned plugin files may belong to other storage.
+          hasUnverifiedLinks = true
+          continue
+        }
+        totals.totalBytes += group.size
+        const statuses = new Set(group.paths.map(({ key }) => states.get(key) ?? 'unclassified'))
+        const status = statuses.size === 1 ? [...statuses][0] : 'unclassified'
+        if (status === 'unclassified') hasUnclassified = true
+        totals[`${status}Bytes`] += group.size
+        const own = group.paths.filter(({ key }) => key === currentKey)
+        if (!own.length) continue
+        if (own.length !== group.paths.length) { currentOwnershipAmbiguous = true; continue }
+        current.bytes += group.size
+        const categories = new Set(own.map(({ path, mode }) => {
+          const name = path.split(sep).at(-1)
+          if (/^(conclusion-|merge-)/.test(name)) return 'conclusionBytes'
+          if (name.startsWith(`${currentKey}-copy-`)) {
+            const digest = name.slice(currentKey.length + 6, -5)
+            return fallbackDigests.has(digest) || (mode & 0o222n) !== 0n ? 'snapshotBytes' : 'copyBytes'
+          }
+          return 'metadataBytes'
+        }))
+        if (categories.size === 1) current[[...categories][0]] += group.size
+        else currentAmbiguous = true
+      }
+      const number = value => value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : null
+      const result = Object.fromEntries(Object.entries(totals).map(([key, value]) => [key, number(value)]))
+      if (!archivedIds) result.archivedBytes = result.unarchivedBytes = null
+      result.current = saved ? Object.fromEntries(Object.entries(current).map(([key, value]) =>
+        [key, currentOwnershipAmbiguous || (key !== 'bytes' && currentAmbiguous) ? null : number(value)])) : unknownCurrent()
+      result.complete = !hasUnclassified && !hasUnverifiedLinks && Object.values(result).every(value => value !== null) && Object.values(result.current).every(value => value !== null)
+      return result
+    } catch { return unknown() }
+  }
+
   ctx.inject?.(['webServer'], child => child.effect(() => {
     const unregister = child.webServer.register({
       kind: 'exact', path: '/api/context-staging/session-storage', auth: 'required',
@@ -457,14 +560,16 @@ export function applyFiles(ctx, config, helpers) {
         const params = new URL(req.url, 'http://localhost').searchParams
         const ids = params.getAll('sessionId')
         const refresh = params.getAll('refresh')
+        const detail = params.getAll('detail')
         if (ids.length !== 1 || !ids[0] || refresh.length > 1 || (refresh.length && refresh[0] !== '1') ||
-            params.size !== ids.length + refresh.length) return reply(400, { error: 'session' })
+            detail.length > 1 || (detail.length && detail[0] !== '1') ||
+            params.size !== ids.length + refresh.length + detail.length) return reply(400, { error: 'session' })
         const id = ids[0]
         try {
           const live = ctx.sessions.get(id)
           const saved = live?.id === id || await ctx.get?.('sessionPersistence')?.stat?.(id)
-          return reply(200, { bytes: saved ? sessionStorageBytes({ id }, refresh.length === 1) : null })
-        } catch { return reply(200, { bytes: null }) }
+          return reply(200, detail.length ? storageDetail({ id }, Boolean(saved)) : { bytes: saved ? sessionStorageBytes({ id }, refresh.length === 1) : null })
+        } catch { return reply(200, detail.length ? storageDetail({ id }, false) : { bytes: null }) }
       },
     })
     return () => { stopUsageTracking(); unregister() }

@@ -1,13 +1,155 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
-import { link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises'
+import { chmod, link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises'
 import { registerHooks, syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 
 const config = { storageMode: 'files', finalAnswerTools: ['fixture'], finalAnswerRetain: { fixture: [] }, enabled: true, autoStage: true }
+test('storage detail preserves unknown ownership and archive totals', async t => {
+  const { root, mount } = await fixture(t)
+  const registry = { archivedSessionIds: ['archived'], list: () => [{ sessionIds: ['fixture-session', 'archived'] }] }
+  const current = mount(undefined, {}, { registry })
+  const cards = join(root, 'cards')
+  await mkdir(cards)
+  const key = id => createHash('sha256').update(id).digest('hex')
+  await writeFile(join(cards, `${key('fixture-session')}-copy-${'a'.repeat(64)}.json`), 'copy')
+  await chmod(join(cards, `${key('fixture-session')}-copy-${'a'.repeat(64)}.json`), 0o400)
+  await writeFile(join(cards, `${key('archived')}-copy-${'b'.repeat(64)}.json`), 'archive')
+  await writeFile(join(cards, `${key('unknown')}-copy-${'c'.repeat(64)}.json`), 'unknown')
+  const request = async () => {
+    let body
+    await current.storageRoute.handler({ method: 'GET', url: `${current.storageRoute.path}?sessionId=fixture-session&detail=1` }, { writeHead() {}, end(value) { body = JSON.parse(value) } })
+    return body
+  }
+  assert.deepEqual(await request(), { totalBytes: 18, unarchivedBytes: 4, archivedBytes: 7, unclassifiedBytes: 7, current: { bytes: 4, conclusionBytes: 0, snapshotBytes: 0, copyBytes: 4, metadataBytes: 0 }, complete: false })
+  registry.archivedSessionIds.push('fixture-session')
+  const archived = await request()
+  assert.equal(archived.totalBytes, 18)
+  assert.equal(archived.archivedBytes, 11)
+  assert.equal(archived.unarchivedBytes, 0)
+})
+
+test('storage detail classifies owned files and reports unavailable scope', async t => {
+  const { root, mount } = await fixture(t)
+  const registry = { archivedSessionIds: [], list: () => [{ sessionIds: ['fixture-session'] }] }
+  const mounted = mount(undefined, {}, { registry })
+  const request = async () => {
+    let result
+    await mounted.storageRoute.handler({ method: 'GET', url: `${mounted.storageRoute.path}?sessionId=fixture-session&detail=1` }, { writeHead() {}, end(body) { result = JSON.parse(body) } })
+    return result
+  }
+  assert.equal((await request()).totalBytes, null)
+  const cards = join(root, 'cards')
+  const key = createHash('sha256').update('fixture-session').digest('hex')
+  const observations = join(cards, `${key}-observations`)
+  await mkdir(observations, { recursive: true })
+  await writeFile(join(cards, `${key}-copy-${'a'.repeat(64)}.json`), 'snapshot')
+  await writeFile(join(observations, 'conclusion-1.json'), 'done')
+  await writeFile(join(observations, '1.json'), 'meta')
+  await writeFile(join(cards, 'old.sqlite'), 'excluded')
+  assert.deepEqual(await request(), { totalBytes: 16, unarchivedBytes: 16, archivedBytes: 0, unclassifiedBytes: 0, current: { bytes: 16, conclusionBytes: 4, snapshotBytes: 8, copyBytes: 0, metadataBytes: 4 }, complete: true })
+  registry.list = () => { throw new Error('unavailable') }
+  const unknown = await request()
+  assert.equal(unknown.totalBytes, 16)
+  assert.equal(unknown.unarchivedBytes, 16)
+  assert.equal(unknown.unclassifiedBytes, 0)
+  assert.equal(unknown.complete, true)
+})
+
+test('storage detail retains known totals with partial registry and damaged categories', async t => {
+  const { root, mount } = await fixture(t)
+  const registry = { archivedSessionIds: [], list: () => [] }
+  const mounted = mount(undefined, {}, { registry })
+  const cards = join(root, 'cards')
+  const key = id => createHash('sha256').update(id).digest('hex')
+  await mkdir(cards)
+  const card = join(cards, `${key('fixture-session')}-cs-file-11111111-1111-4111-8111-111111111111.json`)
+  await writeFile(card, 'broken')
+  const request = async () => {
+    let result
+    await mounted.storageRoute.handler({ method: 'GET', url: `${mounted.storageRoute.path}?sessionId=fixture-session&detail=1` }, { writeHead() {}, end(body) { result = JSON.parse(body) } })
+    return result
+  }
+  let result = await request()
+  assert.equal(result.current.bytes, 6)
+  assert.equal(result.current.metadataBytes, null)
+  assert.equal(result.unarchivedBytes, 6)
+  assert.equal(result.complete, false)
+  Object.defineProperty(registry, 'archivedSessionIds', { configurable: true, get() { throw new Error('unavailable') } })
+  result = await request()
+  assert.equal(result.totalBytes, 6)
+  assert.equal(result.unclassifiedBytes, 6)
+  assert.equal(result.archivedBytes, null)
+  assert.equal(result.unarchivedBytes, null)
+  Object.defineProperty(registry, 'archivedSessionIds', { configurable: true, value: ['fixture-session'] })
+  registry.list = () => { throw new Error('unavailable') }
+  result = await request()
+  assert.equal(result.archivedBytes, 6)
+  assert.equal(result.unclassifiedBytes, 0)
+  await unlink(card)
+  await writeFile(join(cards, `${key('unknown')}-copy-${'b'.repeat(64)}.json`), '')
+  result = await request()
+  assert.equal(result.unclassifiedBytes, 0)
+  assert.equal(result.complete, false)
+})
+
+test('cross-category hard links preserve current bytes', async t => {
+  const { root, mount } = await fixture(t)
+  const registry = { archivedSessionIds: [], list: () => [] }
+  const mounted = mount(undefined, {}, { registry })
+  const key = createHash('sha256').update('fixture-session').digest('hex')
+  const cards = join(root, 'cards')
+  const observations = join(cards, `${key}-observations`)
+  await mkdir(observations, { recursive: true })
+  const copy = join(cards, `${key}-copy-${'a'.repeat(64)}.json`)
+  await writeFile(copy, 'shared')
+  await link(copy, join(observations, 'conclusion-1.json'))
+  let result
+  await mounted.storageRoute.handler({ method: 'GET', url: `${mounted.storageRoute.path}?sessionId=fixture-session&detail=1` }, { writeHead() {}, end(body) { result = JSON.parse(body) } })
+  assert.equal(result.current.bytes, 6)
+  assert.equal(result.current.snapshotBytes, null)
+  assert.equal(result.complete, false)
+})
+
+test('read-only copy referenced by a card remains a necessary snapshot', async t => {
+  const { root, mount } = await fixture(t)
+  const registry = { archivedSessionIds: [], list: () => [{ sessionIds: ['fixture-session'] }] }
+  const mounted = mount(undefined, {}, { registry })
+  const cards = join(root, 'cards')
+  const key = createHash('sha256').update('fixture-session').digest('hex')
+  const digest = 'a'.repeat(64)
+  await mkdir(cards)
+  const copy = join(cards, `${key}-copy-${digest}.json`)
+  await writeFile(copy, 'saved')
+  await chmod(copy, 0o400)
+  await writeFile(join(cards, `${key}-cs-file-11111111-1111-4111-8111-111111111111.json`), JSON.stringify({ sessionId: 'fixture-session', results: [{ copy: true, digest }] }))
+  let result
+  await mounted.storageRoute.handler({ method: 'GET', url: `${mounted.storageRoute.path}?sessionId=fixture-session&detail=1` }, { writeHead() {}, end(body) { result = JSON.parse(body) } })
+  assert.equal(result.current.snapshotBytes, 5)
+  assert.equal(result.current.copyBytes, 0)
+  assert.equal(result.complete, true)
+})
+
+test('unverified hard links are excluded with an incomplete storage report', async t => {
+  const { root, mount } = await fixture(t)
+  const mounted = mount(undefined, {}, { registry: { archivedSessionIds: [], list: () => [] } })
+  const cards = join(root, 'cards')
+  const key = createHash('sha256').update(mounted.session.id).digest('hex')
+  await mkdir(cards)
+  await writeFile(join(cards, `${key}-copy-${'a'.repeat(64)}.json`), 'own')
+  const external = join(root, 'old.sqlite')
+  await writeFile(external, 'excluded')
+  await link(external, join(cards, `${key}-copy-${'b'.repeat(64)}.json`))
+  let result
+  await mounted.storageRoute.handler({ method: 'GET', url: `${mounted.storageRoute.path}?sessionId=${mounted.session.id}&detail=1` }, { writeHead() {}, end(body) { result = JSON.parse(body) } })
+  assert.equal(result.totalBytes, 3)
+  assert.equal(result.current.bytes, 3)
+  assert.equal(result.complete, false)
+})
+
 test('session storage counts owned logical files across mutations and reopen without reading messages', async t => {
   const { root, mount } = await fixture(t)
   const current = mount()
@@ -153,7 +295,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
       call.arguments = JSON.stringify({ file_path: join(root, chinese ? '中文资料.txt' : 'observed.txt') })
     }
   }
-  function mount(previous, overrides = {}, { id = 'fixture-session', offset = 0, storedId } = {}) {
+  function mount(previous, overrides = {}, { id = 'fixture-session', offset = 0, storedId, registry } = {}) {
     const listeners = new Map()
     const tools = new Map()
     const warnings = []
@@ -214,7 +356,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
     const routes = new Map()
     const ctx = {
       effect(fn) { fn() },
-      get(name) { return name === 'sessionPersistence' && { stat: async id => id === storedId ? { id } : undefined } },
+      get(name) { return name === 'workspaceRegistry' ? registry : name === 'sessionPersistence' && { stat: async id => id === storedId ? { id } : undefined } },
       inject(_services, callback) { callback({
         effect(fn) { t.after(fn()) },
         webServer: { register(route) { routes.set(route.path, route); return () => routes.delete(route.path) } },
