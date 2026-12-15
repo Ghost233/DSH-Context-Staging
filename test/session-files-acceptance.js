@@ -109,7 +109,7 @@ async function command(label, args, { fault, expectedSignal, expectedOutcome, fu
 
 async function session(label, dir, plan, sessionId, config = {}, spill = false, fault, compaction) {
   const { bounded = false, stopHost = false, fullDisk = false, expectedOutcome, modelWindow = 65536, userPrompt = `User instruction ${label}.`, ptc = false, finalAnswerTools = ['read'],
-    spillTokens, finalAnswerRetain = Object.fromEntries(finalAnswerTools.map(name => [name, []])), ...pluginConfig } = config
+    spillTokens, captureEvents = false, testFixture, finalAnswerRetain = Object.fromEntries(finalAnswerTools.map(name => [name, []])), ...pluginConfig } = config
   const patch = join(root, `${label}.json`)
   const disabled = ['settings', 'llm-deepseek', 'llm-deepseek-account', 'session-title-llm', 'deepseek-auth',
    'web-search-deepseek', 'web-deepseek-api', 'llm-retry', 'tool-registry-ptc']
@@ -121,6 +121,7 @@ async function session(label, dir, plan, sessionId, config = {}, spill = false, 
     ...(ptc ? [{ id: 'tool-registry-ptc', disabled: false }, { id: 'ptc-runtime', config: { maxOutputBytes: 8192 } },
       { id: 'sandbox-policy', config: { mode: 'danger-full-access', workspaceRoot: cwd } },
       { id: 'permission', config: { defaultPreset: 'danger-full-access' } }] : []),
+    ...(testFixture ? [{ insert: [{ id: 'long-session-fixture', name: testFixture.path, config: testFixture.config }] }] : []),
     ...(bounded ? [{ insert: [{ id: 'bounded-fixture', name: boundedFixture }] }] : []),
     { id: 'agent-default-model', config: { provider: 'gmd', model: 'fixture' } },
     { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions',
@@ -149,7 +150,8 @@ async function session(label, dir, plan, sessionId, config = {}, spill = false, 
   const identity = JSON.parse(stdout.split('\n').find(line => line.startsWith('{"type":"session"')) ?? '{}').sessionId
   assert(identity, 'Host did not publish a session ID')
   if (sessionId) assert.equal(identity, sessionId)
-  return { id: identity, requests: run.requests, requestBytes: run.requestBytes, summaries: run.summaries }
+  const events = captureEvents ? stdout.trim().split('\n').map(line => JSON.parse(line)) : undefined
+  return { id: identity, requests: run.requests, requestBytes: run.requestBytes, summaries: run.summaries, events }
 }
 
 const toolOutput = (request, label) => request.messages.find(message => message.role === 'tool' && message.tool_call_id === label)?.content
@@ -1370,7 +1372,8 @@ try {
   const nestedEvidenceMerge = process.argv.includes('--nested-evidence-merge')
   const conclusionCorrection = process.argv.includes('--conclusion-correction')
   const fixedTools = process.argv.includes('--fixed-tools')
-  const isolatedBundle = process.argv.includes('--default-install') || fixedTools || hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || conclusionCorrection || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
+  const longSession = process.argv.includes('--long-session-31')
+  const isolatedBundle = longSession || process.argv.includes('--default-install') || fixedTools || hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || conclusionCorrection || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
     'before-save': 'save(cardPath(session, id),',
     'before-arm': 'save(submissionPath(session, routes[0].id, attempt),',
     'before-replace': "const receipts = replaceResults(session, outputs, generation, 'replacement')",
@@ -1380,7 +1383,15 @@ try {
   assert.equal(await realpath(join(home, 'profiles/headless/node_modules/dsh-context-staging')), await realpath(isolatedBundle))
   if (isolatedBundle === bundle) {
     assert.equal(env.NODE_PATH, undefined)
-    if (process.argv.includes('--default-install')) await checkDefaultInstall()
+    if (longSession) {
+      const { checkLongSession } = await import('./long-session-31.js')
+      await checkLongSession({ root, cwd, evidenceDir, session(label, dir, plan, id, config) {
+        return session(label, dir, plan, id, { ...config, captureEvents: true })
+      } })
+      assert.deepEqual(nonChatRequests, [])
+      assert.deepEqual(await readFile(legacy), legacyStat)
+      console.log('long-session-31 completed')
+    } else if (process.argv.includes('--default-install')) await checkDefaultInstall()
     else if (fixedTools) await checkFixedTools()
     else if (hostPruneSpill) {
       await checkPtcDisplay()

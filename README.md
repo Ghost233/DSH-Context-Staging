@@ -110,6 +110,7 @@ env -u NODE_PATH node test/session-files-acceptance.js --host-prune-spill
 env -u NODE_PATH node test/session-files-acceptance.js --storage-retirement
 env -u NODE_PATH node test/session-files-acceptance.js --conclusion-correction
 env -u NODE_PATH node test/session-files-acceptance.js --nested-evidence-merge
+env -u NODE_PATH node test/session-files-acceptance.js --long-session-31
 env -u NODE_PATH node test/session-files-acceptance.js
 env -u NODE_PATH node test/release-lifecycle.js
 env -u NODE_PATH node test/session-storage-browser.js
@@ -120,6 +121,8 @@ env -u NODE_PATH RECALL_UI_CAPTURE="$archiveLog" node test/ui-silent-acceptance.
 ```
 
 SQLite 阶段提交、主动召回及手动清理脚本属于旧版本验收。旧候选保留独立运行入口，历史证据和成本报告保留原记录。新版直接验证默认文件安装、读回、宿主裁剪与外置、纠正、恢复和受控清理。
+
+31 轮连续任务的隔离环境、回放方式和原始请求核对方法见[验收记录](test/LONG-SESSION-31-EVIDENCE.md)。
 
 ### 旧版回归与新入口
 
