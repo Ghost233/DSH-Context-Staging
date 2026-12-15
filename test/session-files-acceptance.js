@@ -76,7 +76,7 @@ server.listen(0, '127.0.0.1')
 await once(server, 'listening')
 
 async function command(label, args, { fault, expectedSignal } = {}) {
-  const timed = process.platform === 'darwin' && (process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement'))
+  const timed = process.platform === 'darwin' && (process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement'))
   const child = spawn(timed ? '/usr/bin/time' : node, timed ? ['-l', node, cli, ...args] : [cli, ...args], { cwd, env: { ...env, ...(fault ? { STAGING_TEST_CRASH: fault } : {}) }, stdio: ['ignore', 'pipe', 'pipe'], timeout: 45000 })
   let stdout = '', stderr = ''
   child.stdout.setEncoding('utf8').on('data', text => { stdout += text })
@@ -417,6 +417,95 @@ async function checkNavigationRetirement() {
   assert.equal(env.NODE_PATH, undefined)
 }
 
+async function checkReadbackRetirement() {
+  const sources = ['PLAIN-SOURCE-39:' + 'a'.repeat(6000), 'RANGED-SOURCE-72:' + 'b'.repeat(12000)]
+  await writeFile(boundedFixture, [
+    "export const inject = ['tools']",
+    "export function apply(ctx) { ctx.tools.register({",
+    "name: 'staging_bounded_fixture', description: 'Return evidence.',",
+    "parameters: { type: 'object', properties: { index: { type: 'integer' } }, required: ['index'] },",
+    "output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },",
+    `execute({ index }) { return ${JSON.stringify(sources)}[index] },`,
+    "}) }",
+  ].join('\n'))
+  const dir = join(home, 'readback-retirement-evidence')
+  const config = { bounded: true, finalAnswerTools: ['staging_bounded_fixture'] }
+  const locators = []
+  let origin
+  let known = new Set()
+  for (let index = 0; index < sources.length; index++) {
+    const label = `retire-origin-${index}`
+    origin = await session(label, dir, [{ name: 'staging_bounded_fixture', args: { index } }, conclusion], origin?.id, config)
+    assert.equal(toolOutput(origin.requests[1], `${label}-0`), sources[index])
+    const files = (await readdir(dir)).filter(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name))
+    const added = files.filter(name => !known.has(name))
+    assert.equal(added.length, 1)
+    const card = JSON.parse(await readFile(join(dir, added[0]), 'utf8'))
+    locators.push({ id: card.id, part: card.results[0].part })
+    known = new Set(files)
+  }
+  const readback = args => ({ name: 'context_staging_read', args })
+  const prompt = 'Keep READBACK-CONSTRAINT-57, unresolved READBACK-QUESTION-94, and the explicitly retained excerpt.'
+  const answer = 'Comparison answer READBACK-ANSWER-26.'
+  const compared = await session('retire-compare', dir, [
+    [readback(locators[0]), readback({ ...locators[1], selection: { maxBytes: 3000 } }),
+      readback({ ...locators[0], selection: { maxBytes: 600 }, retain: true })],
+    requests => {
+      const page = JSON.parse(toolOutput(requests[1], 'retire-compare-0-1'))
+      assert(page.unread.next, 'Ranged evidence must have a continuation')
+      return readback(page.unread.next)
+    },
+    answer,
+  ], origin.id, { bounded: true, userPrompt: prompt })
+  const ids = ['retire-compare-0', 'retire-compare-0-1', 'retire-compare-1']
+  const delivered = ids.map((id, index) => toolOutput(compared.requests[index < 2 ? 1 : 2], id))
+  const retainedId = 'retire-compare-0-2'
+  const retained = toolOutput(compared.requests[2], retainedId)
+  assert.equal(JSON.parse(retained).pieces[0].text, sources[0].slice(0, 600))
+  assert.equal(JSON.parse(retained).unread.next.retain, true)
+  assert.equal(delivered[0], sources[0])
+  const firstPage = JSON.parse(delivered[1])
+  const nextPage = JSON.parse(delivered[2])
+  assert.equal(firstPage.pieces[0].text, sources[1].slice(0, 3000))
+  assert.equal(nextPage.pieces[0].text, sources[1].slice(3000, 6000))
+  for (const [index, id] of ids.entries()) assert.equal(toolOutput(compared.requests[2], id), delivered[index], 'Comparison evidence must remain until the normal answer')
+  const inventory = (await readdir(dir)).filter(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name) || name.includes('-copy-')).sort()
+  const checkRetired = request => ids.map((id, index) => {
+    const raw = toolOutput(request, id)
+    assert(raw?.startsWith('{'), `${id}: expected compact retired JSON`)
+    const result = JSON.parse(raw)
+    assert.equal(result.retired, true, `${id}: expected retired readback`)
+    assert.equal(result.reopen.id, locators[index === 0 ? 0 : 1].id)
+    assert.equal(result.reopen.part, locators[index === 0 ? 0 : 1].part)
+    assert(raw.length < delivered[index].length, `${id}: retirement must save space`)
+    assert(request.messages.some(message => message.role === 'assistant' && message.tool_calls?.some(call => call.id === id)))
+    return result.reopen
+  })
+  const after = await session('retire-after', dir, ['Next answer.'], origin.id, { bounded: true })
+  const reopen = checkRetired(after.requests[0])
+  assert.equal(toolOutput(after.requests[0], retainedId), retained, 'The user-designated excerpt must remain verbatim')
+  const messages = JSON.stringify(after.requests[0].messages)
+  for (const text of [prompt, answer, 'I will inspect the evidence.']) assert(messages.includes(text))
+  const replay = await session('retire-replay', dir, [reopen.map(readback), 'Replay complete.'], origin.id, { bounded: true })
+  for (const [index, text] of delivered.entries()) assert.equal(toolOutput(replay.requests[1], `retire-replay-0${index ? `-${index}` : ''}`), text)
+  assert(JSON.stringify(replay.requests[0].messages).includes('Next answer.'))
+  const again = await session('retire-again', dir, ['Checked again.'], origin.id, { bounded: true })
+  checkRetired(again.requests[0])
+  assert.equal(toolOutput(again.requests[0], retainedId), retained)
+  for (const [index, text] of delivered.entries()) {
+    const retired = JSON.parse(toolOutput(again.requests[0], `retire-replay-0${index ? `-${index}` : ''}`))
+    assert.equal(retired.retired, true)
+    assert(JSON.stringify(retired).length < text.length)
+  }
+  assert.deepEqual((await readdir(dir)).filter(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name) || name.includes('-copy-')).sort(), inventory)
+  const runs = { compared, after, replay, again }
+  for (const [label, result] of Object.entries(runs)) {
+    assert.equal(result.summaries, 0, `${label}: no summary requests expected`)
+    assert.equal(result.requests.length, label === 'compared' ? 3 : label === 'replay' ? 2 : 1)
+  }
+  console.log(JSON.stringify({ root, locators, deliveredSha256: delivered.map(sha256), requestBytes: Object.fromEntries(Object.entries(runs).map(([label, result]) => [label, result.requestBytes])), processMeasurements, measurement: 'HTTP request body bytes and CLI peak RSS; model token usage not measured' }))
+}
+
 async function checkSessionFiles() {
   const first = await session('initial', evidenceDir, [read, conclusion])
   const notice = 'Session history is available. Use context_staging_browse with no arguments to open the directory.'
@@ -695,17 +784,18 @@ async function checkSessionFiles() {
 }
 
 try {
-  const isolatedBundle = process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') ? bundle : await crashBundle({
+  const isolatedBundle = process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
     'before-save': 'save(cardPath(session, id),',
     'before-arm': 'save(submissionPath(session, routes[0].id, attempt),',
-    'before-replace': 'const appended = session.append(',
+    'before-replace': "const receipts = replaceResults(session, outputs, generation, 'replacement')",
     'before-register': 'for (const route of verified)',
   })
   await command('install', ['plugin', '--profile', 'headless', 'add', `link:${isolatedBundle}`, '--offline', '--ignore-scripts'])
   assert.equal(await realpath(join(home, 'profiles/headless/node_modules/dsh-context-staging')), await realpath(isolatedBundle))
   if (isolatedBundle === bundle) {
     assert.equal(env.NODE_PATH, undefined)
-    if (process.argv.includes('--navigation-retirement')) await checkNavigationRetirement()
+    if (process.argv.includes('--readback-retirement')) await checkReadbackRetirement()
+    else if (process.argv.includes('--navigation-retirement')) await checkNavigationRetirement()
     else if (process.argv.includes('--shared-read-window')) await checkSharedReadWindow()
     else console.log(JSON.stringify(await checkBoundedReads()))
   } else await checkSessionFiles()

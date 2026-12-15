@@ -67,6 +67,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
     const session = {
       id,
       receipts,
+      navigationEvents: previous?.navigationEvents,
       seq: previous?.seq ?? 0,
       surface: previous ? structuredClone(previous.surface) : { contentGeneration: 0, replaceGeneration: 0, nodes: [] },
       messages: previous ? structuredClone(previous.messages) : [],
@@ -81,6 +82,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
         if (start >= this.seq) return []
         const event = mountedEvents.find(event => event.seq === start && event.type === 'tool/result')
         assert(event)
+        if (this.sourceDenied) throw Object.assign(new Error('Revoked access'), { code: 'EACCES' })
         if (this.missingSource) return []
         if (!projected) return [event]
         return [{ ...event, data: { ...event.data, message: { ...result,
@@ -188,6 +190,42 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
         const args = typeof input === 'string' ? { id: input, part: 1 } : input
         return tools.get('context_staging_read').execute(args, { agent, signal })
       },
+      async readTurn(input, { delivered = true, outcome = 'completed', interrupted = false, steering = false } = {}) {
+        const live = session.navigationEvents ??= new Map()
+        let step = 1
+        const emit = (type, data, surfaceOp) => {
+          const event = { seq: session.seq++, type, data: { turn: 2, step, ...data }, surfaceOp }
+          live.set(event.seq, event)
+          if (surfaceOp) {
+            session.surface.nodes.push(event.seq)
+            session.surface.contentGeneration++
+            session.messages.push(data.message)
+          }
+          listeners.get('session/event')(session, event)
+          return event
+        }
+        emit('turn/start', {})
+        await this.enter([], 'enter', { turn: 2, step })
+        const callId = 'historical-call'
+        emit('assistant/message', { message: { role: 'assistant', content: [
+          { type: 'text', text: 'Explain the source before comparison.' },
+          { type: 'tool-call', id: callId, name: 'context_staging_read', arguments: JSON.stringify(input) },
+        ] } }, 'append')
+        const content = await tools.get('context_staging_read').execute(input, { agent, signal, callId })
+        const result = emit('tool/result', { interrupted, message: { id: callId, role: 'tool', source: { callId }, content, isError: false } }, 'append')
+        emit('step/end', {})
+        step++
+        emit('step/start', {})
+        listeners.get('llm/stream')?.({ sessionId: session.id, signal, messages: delivered ? session.messages : [] }, () => ({}))
+        emit('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'New conclusion.' }] },
+          stream: [{ chunk: { type: 'finish', reason: { kind: 'stop' } } }],
+        }, 'append')
+        emit('step/end', {})
+        await listeners.get('agent/turn-stopping')({ agent, signal, turn: 2 })
+        if (steering) emit('agent/inbox/spliced', { inserted: [{ id: 'new-user-request' }] })
+        emit('turn/end', { reason: { kind: outcome } })
+        return result
+      },
       async readBatch(calls, queued = []) {
         agent.inbox.nextStep = queued
         const step = 3
@@ -222,6 +260,53 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
   }
   return { mount, ranges, root }
 }
+
+test('retires served history only after a completed turn and replays the same page after reopen', async t => {
+  const { mount } = await fixture(t)
+  const first = mount()
+  const id = await first.publish()
+  const original = await first.readTurn({ id, part: 1, selection: { maxBytes: 400 } })
+  assert.equal(first.session.replacements.length, 1, 'the previous turn must settle before retirement')
+  const reopened = mount(first.session)
+  await reopened.enter([], 'enter', { turn: 3, step: 1 })
+  assert.equal(reopened.session.replacements.length, 1)
+  const receipt = JSON.parse(reopened.session.replacements[0].content[0].text)
+  assert.equal(receipt.retired, true)
+  assert.equal(reopened.session.replacements[0].source.callId, 'historical-call')
+  assert.deepEqual(await reopened.read(receipt.reopen), original.data.message.content)
+})
+
+test('keeps history when the readback is unserved, retained, interrupted, or cannot be safely replayed', async t => {
+  for (const [label, options] of [
+    ['not sent', { delivered: false }],
+    ['explicit retention', { retain: true }],
+    ['retained continuation', { retain: true, continueRead: true }],
+    ['interrupted result', { interrupted: true }],
+    ['steering after the stop hook', { steering: true }],
+    ['failed completion', { outcome: 'error' }],
+    ['cancelled completion', { outcome: 'aborted' }],
+    ['sticky token ceiling', { outcome: 'max-tokens' }],
+    ['source unavailable', { missingSource: true }],
+    ['source permission revoked', { sourceDenied: true }],
+  ]) await t.test(label, async t => {
+    const { mount } = await fixture(t)
+    const first = mount()
+    const id = await first.publish()
+    let args = { id, part: 1, selection: { maxBytes: 400 }, ...(options.retain ? { retain: true } : {}) }
+    if (options.continueRead) {
+      const [page] = await first.read(args)
+      args = JSON.parse(page.text).unread.next
+      assert.equal(args.retain, true)
+    }
+    const readback = await first.readTurn(args, options)
+    const reopened = mount(first.session)
+    reopened.session.missingSource = options.missingSource
+    reopened.session.sourceDenied = options.sourceDenied
+    await reopened.enter([], 'enter', { turn: 3, step: 1 })
+    assert.deepEqual(reopened.session.replacements, [])
+    assert(reopened.session.surface.nodes.includes(readback.seq))
+  })
+})
 
 test('restores a missing fixed history entry after compactions and reopen', async t => {
   const { mount, ranges } = await fixture(t, { projected: true })
