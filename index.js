@@ -938,10 +938,11 @@ function observeAnswer(turn, event, config, finalAnswerTools, ctx) {
         (!config.finalAnswerBatch && (turn.calls || calls.length !== 1))) return reject('unsupported assistant content or call group')
       turn.calls = new Map()
       for (const block of calls) {
-        const ptc = config.finalAnswerBatch && block.name === 'run_code'
+        const ptc = config.storageMode !== 'files' && config.finalAnswerBatch && block.name === 'run_code'
         if (typeof block.id !== 'string' || turn.calls.has(block.id) ||
           (!ptc && !finalAnswerTools.has(block.name))) return reject('unsupported or duplicate call')
-        turn.calls.set(block.id, { name: block.name, step, ptc })
+        turn.calls.set(block.id, { name: block.name, step, ptc,
+          readArguments: config.storageMode === 'files' && block.name === 'read' ? block.arguments : undefined })
       }
     }
   } else if (type === 'tool/result') {
@@ -952,7 +953,7 @@ function observeAnswer(turn, event, config, finalAnswerTools, ctx) {
       message.content[0].text !== call.dispatch.content[0].text + '\n')) return reject('PTC result does not match dispatch')
     turn.calls.delete(id)
     turn.sources ??= []
-    turn.sources.push({ event, name: call.dispatch?.name ?? call.name })
+    turn.sources.push({ event, name: call.dispatch?.name ?? call.name, readArguments: call.readArguments })
   } else return reject('unexpected surface event')
   turn.observed.push({ event, displayDigest: messageDigest(message) })
 }
