@@ -517,9 +517,28 @@ function matchesSurface(session, entries) {
     surface[start + index] === event.seq && messageDigest(session.deriveEventMessage(event)) === displayDigest)
 }
 
-function matchesCard(event, message, seq, expected) {
-  return event?.seq === seq && event.surfaceOp?.op === 'replace' && message?.content?.length === 1 &&
-    isText(message.content[0]) && message.content[0].text === expected
+// Keep each tool's own display next to its call. The full card and exact coordinates
+// stay in storage for explicit reads and later merges.
+function shortenedOutput(content, keep, id, part, total) {
+  const first = content[0].text
+  const head = displayedLines(first.slice(0, 240)).slice(0, 4).join('').replace(/[\uD800-\uDBFF]$/, '')
+  const pieces = [head]
+  for (let i = 0; i < keep.length; i += 2) {
+    const text = keep[i + 1].text
+    if (keep[i].text.includes('displayed block 1,') && head.includes(text)) continue
+    if (keep[i].text.includes('displayed block 1, lines 1–') && text.startsWith(head)) pieces[0] = text
+    else pieces.push(text)
+  }
+  return `${pieces.join('\n[...]\n')}\n[... omitted; context_staging_read ${id} ${part}/${total}]`
+}
+
+function matchesCard(event, message, id, saved, card, index) {
+  if (event?.seq !== saved.positions[index] || event.surfaceOp?.op !== 'replace' ||
+    message?.content?.length !== 1 || !isText(message.content[0])) return false
+  const text = message.content[0].text
+  if (saved.outputDigests) return digest(text) === saved.outputDigests[index]
+  // Previews were introduced after the shared reference format.
+  return text === (index === saved.positions.length - 1 ? surfaceCard(id, saved, card) : archiveLabel(id, saved))
 }
 
 async function readCardNodes(session, id, saved, card) {
@@ -528,8 +547,7 @@ async function readCardNodes(session, id, saved, card) {
   for (const [index, seq] of positions.entries()) {
     const [event] = await session.readEvents(seq, seq + 1)
     const message = event && session.deriveEventMessage(event)
-    const expected = index === positions.length - 1 ? surfaceCard(id, saved, card) : archiveLabel(id, saved)
-    if (!matchesCard(event, message, seq, expected)) return
+    if (!matchesCard(event, message, id, saved, card, index)) return
     nodes.push({ event, message, displayDigest: messageDigest(message) })
   }
   return nodes
@@ -891,8 +909,8 @@ export function apply(ctx, config = {}) {
   const retention = config.finalAnswerRetain ?? {}
   if (typeof retention !== 'object' || Array.isArray(retention)) throw new Error('finalAnswerRetain must map tools to ranges')
   const retainByTool = new Map(Object.entries(retention))
-  if (config.finalAnswerBatch !== undefined && typeof config.finalAnswerBatch !== 'boolean') {
-    throw new Error('finalAnswerBatch must be boolean')
+  for (const key of ['finalAnswerBatch', 'finalAnswerKeepFirst']) {
+    if (config[key] !== undefined && typeof config[key] !== 'boolean') throw new Error(`${key} must be boolean`)
   }
   for (const [name, selections] of retainByTool) {
     if (!finalAnswerTools.has(name) || !Array.isArray(selections) || selections.some(s => !s ||
@@ -2621,14 +2639,15 @@ export function apply(ctx, config = {}) {
       recordStatsEffect(effect, prune.tokens !== null && after !== null ? prune.tokens - after : null)
       return
     }
-    const id = /^Context staging card (cs-[a-f0-9-]+)\n/.exec(text)?.[1]
+    const id = /\[\.\.\. omitted; context_staging_read (cs-[a-f0-9-]+) \d+\/\d+\]$/.exec(text)?.[1] ??
+      /^Context staging card (cs-[a-f0-9-]+)\n/.exec(text)?.[1]
     if (!id || !database) return
     const row = database.prepare('SELECT card, content FROM snapshots WHERE session_id = ? AND id = ?').get(session.id, id)
     if (!row) return
     const saved = JSON.parse(row.content)
     // Position and exact payload bind this event to the plugin’s save. Parents
     // can replace existing cards without emitting a separate prune marker.
-    if (saved.positions?.at(-1) !== event.seq || text !== surfaceCard(id, saved, row.card)) return
+    if (!saved.positions?.length || !matchesCard(event, message, id, saved, row.card, saved.positions.length - 1)) return
     if (type === 'tool/result' && (!message.source?.callId || (!paired && saved.kind !== 'parent'))) return
     if (type === 'user/message' && message.source?.kind !== 'context-staging') return
     recordStatsEffect(stats.compression, saved.benefit?.saved)
@@ -3058,9 +3077,8 @@ export function apply(ctx, config = {}) {
               }
               const [event] = await session.readEvents(seq, seq + 1)
               if (event?.seq !== seq) continue
-              const expected = index === seqs.length - 1 ? surfaceCard(id, saved, card) : archiveLabel(id, saved)
               const message = session.deriveEventMessage(event)
-              if (matchesCard(event, message, seq, expected)) matched++
+              if (matchesCard(event, message, id, saved, card, index)) matched++
               else if (event.surfaceOp?.op !== 'replace' || message) absent++
             }
             if (matched === seqs.length) status = undefined
@@ -3908,7 +3926,8 @@ export function apply(ctx, config = {}) {
 
   // Only explicitly designated tools. Observe the current turn in order, never scan history.
   function observeAnswer(turn, event) {
-    if (!turn || turn.ended || turn.ineligible || !finalAnswerTools.size) return
+    if (!turn || turn.ended || turn.ineligible || !finalAnswerTools.size ||
+      (config.finalAnswerKeepFirst && turn.id === 1)) return
     const { type, data, surfaceOp } = event
     const reject = () => {
       turn.ineligible = true
@@ -4138,24 +4157,26 @@ export function apply(ctx, config = {}) {
     const matches = () => matchesSurface(session, observed) && outputs.every(({ event }) =>
       state.candidates.has(event.seq) && event.seq < state.readSeq && !state.pendingSources.has(event.seq))
     if (!matches() || check()) throw new Error('The requested evidence is no longer eligible')
-    const excerpts = []
+    const excerpts = [], retained = []
     for (const { event, message, name } of outputs) {
       if (!answerTool) continue
       const keep = extractDisplay(event.seq, message.content, retainByTool.get(name) ?? [])
       if (!keep) return // Never drop a required line because a source format changed.
+      retained.push(keep)
       for (let i = 0; i < keep.length; i += 2) excerpts.push([keep[i].text, keep[i + 1].text])
     }
     const fingerprint = digest(JSON.stringify([conclusion, task, carry, outputs.map(o => [o.event.seq, messageDigest(o.message)])]))
     const id = archiveId(state, seq, fingerprint)
     const card = cardWithExcerpts(cardText(id, conclusion, carry), excerpts)
-    const metadata = answerTool ? { answerTool, excerpts } : {}
+    const metadata = answerTool ? { answerTool, excerpts, outputDigests: [] } : {}
     let before = 0
     let after = 0
     const positions = [], ranges = [], entries = [], replacements = []
     const nextSeq = session.seq
-    for (const { event, message } of outputs) {
+    for (const [index, { event, message }] of outputs.entries()) {
       const at = event.seq
-      const text = event === outputs.at(-1).event ? surfaceCard(id, metadata, card) : archiveLabel(id, metadata)
+      const text = answerTool ? shortenedOutput(message.content, retained[index], id, index + 1, outputs.length) : card
+      if (answerTool) metadata.outputDigests.push(digest(text))
       const replacement = { ...message, content: [{ type: 'text', text }] }
       const shadowedTokenCount = ctx.tokenMeter.estimateMessage(message)
       before += shadowedTokenCount

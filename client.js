@@ -555,10 +555,11 @@ window.__ModuleLoader__.load({
         if (Array.isArray(content) && content[0]?.type === 'text') text = content[0].text
         if (!text) return null
       } else return null
-      const cardId = extractCardId(text)
+      const preview = event.type === 'tool/result' && /\[\.\.\. omitted; context_staging_read (cs-[a-f0-9-]{36}) (\d+)\/(\d+)\]$/.exec(text)
+      const cardId = preview ? preview[1] : extractCardId(text)
       if (!cardId) return null
-      const full = text.startsWith(`Context staging card ${cardId}`)
-      const parent = full && text.includes('\nChild cards: ')
+      const full = preview ? preview[2] === preview[3] : text.startsWith(`Context staging card ${cardId}`)
+      const parent = !preview && full && text.includes('\nChild cards: ')
       return {
         cardId, full, parent, replacement: event.seq,
         targetSeq: Number.isSafeInteger(op.startSeq) ? op.startSeq : event.seq,

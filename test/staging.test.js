@@ -1517,9 +1517,8 @@ test('a designated native result reuses the final answer once and preserves its 
     assert.equal(replacement.type, 'tool/result')
     assert.deepEqual(replacement.sourceEventSeqs, [b])
     const text = replacement.data.message.content[0].text
-    assert.match(text, /ledger/)
-    assert(!text.includes(answer))
-    const id = text.match(/^Context staging card (cs-[a-f0-9-]+)/)[1]
+    assert(!text.includes(answer) && !text.includes('See the reply'))
+    const id = text.match(/context_staging_read (cs-[a-f0-9-]+) 1\/1\]$/)[1]
     h.reopen(true)
     assert.deepEqual(await h.read(id), original)
     assert((await h.readCard(id))[0].text.includes(answer))
@@ -1528,8 +1527,26 @@ test('a designated native result reuses the final answer once and preserves its 
   }
 })
 
+test('keeping the first turn is opt-in and survives a restart without scanning prior tools', async t => {
+  const h = phaseFixture(t, { finalAnswerTools: ['ledger'], finalAnswerKeepFirst: true })
+  for (const turn of [1, 2]) {
+    h.append('turn/start', { turn }, {})
+    const step = h.session.seq
+    h.append('assistant/message', { turn, step, message: { role: 'assistant', content: [
+      { type: 'tool-call', name: 'ledger', id: 'lookup', arguments: '{}' },
+    ] } })
+    const source = h.append('tool/result', { turn, step, message: { role: 'tool', source: { callId: 'lookup' }, content: original } })
+    h.append('assistant/message', { turn, step: step + 1, stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: 'stop' } } }],
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] } })
+    await h.turnStopping(turn, new AbortController().signal)
+    h.append('turn/end', { turn, reason: { kind: 'completed' } }, {})
+    assert.equal(h.session.surface.nodes.includes(source), turn === 1)
+    h.reopen(true)
+  }
+})
+
 test('approved multi-tool turns keep the calls, one reply and exact evidence through reopen and merge', async t => {
-  for (const variant of ['serial', 'parallel', 'ptc', 'mixed', 'unlisted', 'unpaired', 'failed', 'interrupted', 'bad-range', 'stale', 'not-opted-in']) {
+  for (const variant of ['serial', 'parallel', 'ptc', 'legacy', 'mixed', 'unlisted', 'unpaired', 'failed', 'interrupted', 'bad-range', 'stale', 'not-opted-in']) {
     const h = phaseFixture(t, { finalAnswerTools: ['ledger', 'stock'], finalAnswerBatch: variant !== 'not-opted-in',
       finalAnswerRetain: { ledger: [{ block: 1, startLine: variant === 'bad-range' ? 99 : 1, endLine: variant === 'bad-range' ? 99 : 1 }] } })
     const { append, result, session, log } = h
@@ -1555,7 +1572,7 @@ test('approved multi-tool turns keep the calls, one reply and exact evidence thr
     if (variant === 'stale') session.surface.nodes.splice(session.surface.nodes.indexOf(b), 1)
     await stopping
     append('turn/end', { turn: 1, reason: { kind: 'completed' } }, {})
-    if (!['serial', 'parallel', 'ptc'].includes(variant)) {
+    if (!['serial', 'parallel', 'ptc', 'legacy'].includes(variant)) {
       if (variant !== 'stale') assert(session.surface.nodes.includes(b), variant)
       if (d !== null) assert(session.surface.nodes.includes(d), variant)
       continue
@@ -1564,9 +1581,26 @@ test('approved multi-tool turns keep the calls, one reply and exact evidence thr
     for (const seq of [a, c, final]) assert(session.surface.nodes.includes(seq))
     const refs = session.surface.nodes.map(seq => log[seq]).filter(e => e.surfaceOp?.op === 'replace')
     assert.deepEqual(refs.map(e => e.data.message.source.callId), ['first', 'second'])
-    const text = refs[1].data.message.content[0].text
-    assert(text.includes(line) && !text.includes(answer) && !text.includes('stock raw'))
-    const id = text.match(/^Context staging card (cs-[a-f0-9-]+)/)[1]
+    const [ledger, stock] = refs.map(e => e.data.message.content[0].text)
+    assert(ledger.startsWith(line) && !ledger.includes('stock raw'))
+    assert(stock.startsWith('stock raw ') && !stock.includes(line))
+    assert(!stock.includes(answer) && !stock.includes('See the reply'))
+    const id = stock.match(/context_staging_read (cs-[a-f0-9-]+) 2\/2\]$/)[1]
+    assert(ledger.endsWith(`context_staging_read ${id} 1/2]`))
+    if (variant === 'legacy') {
+      const db = new DatabaseSync(h.snapshotPath)
+      try {
+        const saved = JSON.parse(db.prepare('SELECT content FROM snapshots WHERE id = ?').get(id).content)
+        delete saved.outputDigests
+        db.prepare('UPDATE snapshots SET content = ? WHERE id = ?').run(JSON.stringify(saved), id)
+        refs[0].data.message.content[0].text = `Tool evidence archived with ${id}.`
+        refs[1].data.message.content[0].text = [
+          `Context staging card ${id}`,
+          'Historical ledger, stock result only. See the reply below. For new inputs call ledger, stock again. For this result use context_staging_read.',
+          'Retained excerpts (displayed coordinates, other text may be omitted):', ...saved.excerpts.flat(),
+        ].join('\n')
+      } finally { db.close() }
+    }
     h.reopen(true)
     assert((await h.readCard(id))[0].text.includes(answer))
     for (const seq of [b, d]) assert.equal((await h.read(id, session, { sourceSeq: seq, block: 1 })).at(-1).text, log[seq].data.message.content[0].text)
@@ -1577,7 +1611,13 @@ test('approved multi-tool turns keep the calls, one reply and exact evidence thr
     const extra = batchPhase(h, 'extra', 4500)
     const next = await h.phase({ action: 'submit', startSeq: extra.startSeq, endSeq: extra.endSeq, retainSeqs: [], conclusion: 'Complete. '.repeat(80) })
     assert.equal(next.status, 'committed', JSON.stringify(next))
-    const parent = await h.merge({ action: 'submit', childIds: [id, next.committed[0].id], conclusion: 'Final.' })
+    const merge = () => h.merge({ action: 'submit', childIds: [id, next.committed[0].id], conclusion: 'Final.' })
+    const firstDisplay = refs[0].data.message.content[0]
+    const before = firstDisplay.text
+    firstDisplay.text = 'Changed ' + before
+    await assert.rejects(merge(), /Card changed/)
+    firstDisplay.text = before
+    const parent = await merge()
     assert((await h.readCard(parent.id))[0].text.includes(line))
   }
 })

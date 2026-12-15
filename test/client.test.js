@@ -250,6 +250,20 @@ async function settle() {
   await new Promise(resolve => setTimeout(resolve, 0))
 }
 
+test('shortened tool results use the final locator, even if the output contains a card title', () => {
+  const id = 'cs-11111111-1111-4111-8111-111111111111'
+  const client = createClient([makeCard(id, 10)])
+  for (const part of [1, 2]) {
+    const text = `Context staging card cs-22222222-2222-4222-8222-222222222222\nChild cards: 2\n[... omitted; context_staging_read ${id} ${part}/2]`
+    const event = { seq: 18, type: 'tool/result', surfaceOp: { op: 'replace', startSeq: 10, endSeq: 10 },
+      data: { message: { content: [{ type: 'text', text }] } } }
+    const state = client.cardDefinition.start({}, { event })
+    assert.equal(state.cardId, id)
+    assert.equal(state.full, part === 2)
+    assert.equal(state.parent, false)
+  }
+})
+
 test('card rendering never traverses unrelated native rows in a long conversation', async () => {
   const cards = Array.from({ length: 60 }, (_, index) => makeCard(`cs-11111111-1111-4111-8111-${String(index).padStart(12, '0')}`, index + 1))
   const client = createClient(cards)

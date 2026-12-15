@@ -106,23 +106,25 @@ const server = createServer(async (req, res) => {
     const i = requests.length
     requests.push(messages)
     if (!long && i === 2) {
-      const card = messages.flatMap(m => m.role === 'tool' ? [{ text: m.content }] : []).find(b => b.text?.startsWith('Context staging card '))
-      cardId = card?.text.split('\n')[0].split(' ').at(-1)
+      const results = messages.filter(m => m.role === 'tool')
+      cardId = results[0]?.content.match(/context_staging_read (cs-[a-f0-9-]+) 1\/\d+\]$/)?.[1]
       assert(cardId, 'Expected a durable reference at reopen')
       assert.equal(JSON.stringify(messages).split(reply).length, 2)
       assert(messages.some(m => m.tool_calls?.some(c => c.function.name === 'staging_fixture')))
       if (multi) {
         assert.equal(messages.filter(m => m.role === 'tool' && m.content.includes(cardId)).length, 2)
-        assert(card.text.includes('SHA-256') && card.text.includes('record 0 temperature stable'))
+        assert(results[0].content.startsWith('record 0 temperature stable'))
+        assert(results[1].content.startsWith('fixture-nested-plain'))
+        assert(!results[1].content.includes('record 0 temperature stable'))
         assert(!JSON.stringify(messages).includes('02e98a7dd4b06f2c'))
       }
     }
     if (long && i % 2 === 0) {
       const tools = messages.filter(m => m.role === 'tool')
       assert.equal(tools.length, i)
-      assert.equal(tools.filter(m => m.content.startsWith('Context staging card ')).length, i / 2)
+      assert.equal(tools.filter(m => m.content.endsWith(' 2/2]')).length, i / 2)
       assert(!tools.some(m => m.content.includes('02e98a7dd4b06f2c')))
-      assert.equal(tools.filter(m => m.content.includes('SHA-256')).length, i / 2)
+      assert(tools.every(m => m.content.startsWith('record 0 temperature stable') && m.content.includes('context_staging_read cs-')))
     }
     const tool = long ? (i < 20 && i % 2 === 0 ? 'staging_fixture' : undefined)
       : i === 0 ? 'staging_fixture' : i === 2 ? 'context_staging_read' : undefined
