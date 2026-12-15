@@ -1,13 +1,13 @@
 import { existsSync, readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdir, mkdtemp, readFile, readdir, realpath, stat, unlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { copyBundleFiles } from './bundle-copy.js'
-import { parsePairedManifest, verifyPairedRequest } from './paired-variants.js'
+import { createPairedManifest, parsePairedManifest, verifyPairedRequest } from './paired-variants.js'
 
 assert(process.env.DSH_INSTALL_DIR, 'Set DSH_INSTALL_DIR to the installed DSH CLI package')
 const cli = resolve(process.env.DSH_INSTALL_DIR, 'lib/bin.js')
@@ -17,6 +17,13 @@ const pairedIndex = process.argv.indexOf('--paired-arm')
 const pairedRoot = pairedIndex === -1 ? undefined : process.argv[pairedIndex + 1]
 if (pairedIndex !== -1) assert(pairedRoot, 'Missing paired arm directory')
 const pairedManifest = pairedRoot ? parsePairedManifest(readFileSync(0, 'utf8')) : undefined
+const archiveIndex = process.argv.indexOf('--archive-failure-verdicts')
+const archiveSeed = archiveIndex === -1 ? undefined : process.argv[archiveIndex + 1]
+if (archiveIndex !== -1) {
+  assert(archiveSeed && !archiveSeed.startsWith('--'), 'Expected a failure archive seed')
+  assert(!pairedRoot && process.argv.includes('--version-fidelity-five-stages'), 'Use the failure archive with a single version-fidelity run')
+}
+const archiveManifest = archiveSeed && createPairedManifest(archiveSeed)
 const root = pairedRoot ?? await mkdtemp(join(import.meta.dirname, '.acceptance-session-files-'))
 const home = join(root, 'home')
 const cwd = join(root, 'workspace')
@@ -56,7 +63,8 @@ const server = createServer(async (request, response) => {
     const body = JSON.parse(wire)
     run.requestBytes.push(wire.length)
     run.requests.push(body)
-    if (pairedManifest) verifyPairedRequest(wire.toString('utf8'), pairedManifest)
+    const manifest = pairedManifest || archiveManifest
+    if (manifest) verifyPairedRequest(wire.toString('utf8'), manifest)
     const summary = JSON.stringify(body.messages.at(-1)?.content).includes('Output only the checkpoint text')
     if (!summary && run.overflow) {
       run.overflow = false
@@ -163,6 +171,47 @@ async function session(label, dir, plan, sessionId, config = {}, spill = false, 
 }
 
 const toolOutput = (request, label) => request.messages.find(message => message.role === 'tool' && message.tool_call_id === label)?.content
+
+async function archiveFailureVerdicts(cases) {
+  const { writeFailureArchive } = await import('./failure-verdict-replay.js')
+  const { version: dsh } = JSON.parse(await readFile(resolve(process.env.DSH_INSTALL_DIR, 'package.json'), 'utf8'))
+  const { version } = JSON.parse(await readFile(join(bundle, 'package.json'), 'utf8'))
+  const implementation = await Promise.all(['index.js', 'session-files.js', 'session-daily-check.js', 'cordis.patch.yml']
+    .map(async file => sha256(await readFile(join(bundle, file)))))
+  const receipt = async label => {
+    try {
+      const { code, signal } = JSON.parse(await readFile(join(root, `${label}.process.json`), 'utf8'))
+      return { code, signal }
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+      return null
+    }
+  }
+  for (const item of cases) {
+    item.parameters.hostExit = await receipt(item.position.label)
+    if (item.parameters.following) item.parameters.followingHostExit = await receipt(item.parameters.following)
+  }
+  const file = join(root, 'failure-verdict-archive.json')
+  await writeFailureArchive(file, { manifest: archiveManifest, cases, versions: { dsh,
+    node: execFileSync(node, ['--version'], { encoding: 'utf8', env }).trim(), plugin: `${version}+sha256.${sha256(implementation.join(''))}` } })
+  console.log(`Failure verdict archive: ${file}`)
+}
+
+async function scenarioFailure(error, label) {
+  const { projectFixtureAssertion: project } = await import('./failure-verdict-replay.js')
+  const requests = run?.label === label ? run.requests : []
+  const request = requests.at(-1)
+  const callIds = request?.messages.findLast(message => message.tool_calls)?.tool_calls.map(call => call.id) ?? []
+  const detail = Object.hasOwn(error, 'expected') && Object.hasOwn(error, 'actual')
+  const [, source, line] = String(error.stack).match(/(version-fidelity-five-stages\.js|session-files-acceptance\.js):(\d+):\d+/) ?? []
+  return { id: 'scenario-error', origin: 'observed', category: 'uncovered',
+    position: { label, requestIndex: Math.max(0, requests.length - 1), callIds },
+    parameters: { requestObserved: Boolean(request), model: request?.model ?? 'fixture', contextWindow: 65536, outputLimit: 2048,
+      diagnostic: project(error.message), diagnosticSha256: sha256(String(error)), ...(source && { source, line: Number(line) }),
+      ...(detail && { operator: project(error.operator) }) },
+    expected: { completed: true, ...(detail && { detail: project(error.expected) }) },
+    actual: { completed: false, ...(detail && { detail: project(error.actual) }) } }
+}
 const read = { name: 'read', args: { file_path: input } }
 const conclusion = 'The humidity records are documented.'
 
@@ -1397,11 +1446,32 @@ try {
       const [scenario, check] = longSession
         ? ['long-session-31', (await import('./long-session-31.js')).checkLongSession]
         : ['version-fidelity-five-stages', (await import('./version-fidelity-five-stages.js')).checkVersionFidelity]
-      const sessionId = await check({ root, cwd, evidenceDir, material: pairedManifest?.scenarios[scenario], session(label, dir, plan, id, config) {
-        return session(label, dir, plan, id, { ...config, captureEvents: true })
-      } })
-      assert.deepEqual(nonChatRequests, [])
-      assert.deepEqual(await readFile(legacy), legacyStat)
+      const manifest = pairedManifest || archiveManifest
+      let latestLabel = 'install'
+      let scenarioError, sessionId
+      const failureCases = []
+      try {
+        sessionId = await check({ root, cwd, evidenceDir, material: manifest?.scenarios[scenario],
+          archiveCases: archiveManifest ? failureCases : undefined, session(label, dir, plan, id, config) {
+            latestLabel = label
+            return session(label, dir, plan, id, { ...config, captureEvents: true })
+          } })
+        assert.deepEqual(nonChatRequests, [])
+        assert.deepEqual(await readFile(legacy), legacyStat)
+      } catch (error) {
+        scenarioError = error
+        throw error
+      } finally {
+        if (archiveManifest) {
+          try {
+            if (scenarioError) failureCases.push(await scenarioFailure(scenarioError, latestLabel))
+            await archiveFailureVerdicts(failureCases)
+          } catch (error) {
+            if (!scenarioError) throw error
+            console.error('Failed to archive version-fidelity verdicts:', error)
+          }
+        }
+      }
       if (pairedManifest) await writeFile(join(root, 'paired-arm.json'), JSON.stringify({ root, sessionId, materialSha256: pairedManifest.sha256 }))
       console.log(`${scenario} completed`)
     } else if (process.argv.includes('--default-install')) await checkDefaultInstall()

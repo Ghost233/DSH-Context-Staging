@@ -1,0 +1,194 @@
+{
+  "format": 1,
+  "archive": {
+    "manifest": {
+      "generatorVersion": 1,
+      "seed": null,
+      "sha256": "c4c10d66eaee019c93fda6954111ae75bd84c5636621eb6a03fa8a073786fb5d"
+    },
+    "cases": [
+      {
+        "id": "native-bash-seatbelt",
+        "category": "environment",
+        "origin": "observed",
+        "position": {
+          "label": "long-31-turn-31",
+          "requestIndex": 3,
+          "callIds": [
+            "long-31-turn-31-0",
+            "long-31-turn-31-1",
+            "long-31-turn-31-2"
+          ]
+        },
+        "parameters": {
+          "model": "fixture",
+          "contextWindow": 65536,
+          "outputLimit": 2048,
+          "temperature": null,
+          "topP": null,
+          "maxTokens": null,
+          "reasoningEffort": null,
+          "historyRun": "g5w8PU",
+          "requests": 4,
+          "requestSha256": "bf0e260f6d41fa6c72d6c673ef6d29b3635957aedf6b69759fdd7d4d53790a0b",
+          "receiptSha256": "86980bf0704c858e95df6e298ec5fbe84a0cd848b130e2c6fa4f97732120f200",
+          "diagnosticSha256": "21e84d0917607e2a187113267b03c30086c46e0309c497bca7746202f87716dc",
+          "processSha256": "2c475a66ebfd43621a93b57cd7c92d7da4fef45a24189f6dfc02c9ee020d5d36",
+          "diagnostic": "Actual configuration behavior must use updated values",
+          "toolNames": [
+            "write",
+            "read",
+            "bash"
+          ]
+        },
+        "expected": {
+          "outcome": {
+            "code": 0,
+            "signal": null,
+            "final": "completed"
+          },
+          "toolStatus": [
+            "completed",
+            "completed",
+            "completed"
+          ],
+          "sandboxError": null
+        },
+        "actual": {
+          "outcome": {
+            "code": 1,
+            "signal": null,
+            "final": "error"
+          },
+          "toolStatus": [
+            "completed",
+            "completed",
+            "error"
+          ],
+          "sandboxError": "SandboxUnavailableError"
+        }
+      },
+      {
+        "id": "text-block-parser",
+        "category": "scoring",
+        "origin": "observed",
+        "position": {
+          "label": "long-31-turn-28",
+          "requestIndex": 0,
+          "callIds": []
+        },
+        "parameters": {
+          "model": "fixture",
+          "contextWindow": 65536,
+          "outputLimit": 2048,
+          "temperature": null,
+          "topP": null,
+          "maxTokens": null,
+          "reasoningEffort": null,
+          "historyRun": "XpoJZV",
+          "requests": 1,
+          "requestSha256": "fa127d5e3009eab5aa45efb0c2d17728e6038f80ad33c361d555f3e740e1d83f",
+          "receiptSha256": "9b28590d30ef10631fa150c5fc261350bfbfeace57272298e15c9083684b0735",
+          "diagnosticSha256": "df6d25d0350d66fbab29b41ff7782b5a86dd313db3a87ce633c05ccd4920457f",
+          "processSha256": "c099949cf102aabe05e3474253d3285447b5fc9be547a93e28104a4aad98b0d3",
+          "diagnostic": "missing user constraint region=eu",
+          "userContent": [
+            {
+              "type": "text",
+              "text": "region=eu"
+            }
+          ],
+          "requiredConstraint": "region=eu"
+        },
+        "expected": {
+          "outcome": {
+            "code": 0,
+            "signal": null,
+            "final": "completed"
+          },
+          "constraintDelivered": true,
+          "scorerAccepted": true
+        },
+        "actual": {
+          "outcome": {
+            "code": 1,
+            "signal": null,
+            "final": "error"
+          }
+        },
+        "kind": "long-session-user-constraint"
+      }
+    ],
+    "versions": {
+      "dsh": "0.3.0-rc.2",
+      "node": "v24.22.3",
+      "plugin": "0.1.0+sha256.7bdbd45e268f8771b3078bdc537a95bf64e5207b5a922be960df9841079ec079"
+    }
+  },
+  "original": {
+    "version": 1,
+    "cases": [
+      {
+        "id": "native-bash-seatbelt",
+        "origin": "observed",
+        "category": "environment",
+        "passed": false,
+        "differences": [
+          {
+            "path": "outcome.code",
+            "expected": 0,
+            "actual": 1
+          },
+          {
+            "path": "outcome.final",
+            "expected": "completed",
+            "actual": "error"
+          },
+          {
+            "path": "toolStatus",
+            "expected": [
+              "completed",
+              "completed",
+              "completed"
+            ],
+            "actual": [
+              "completed",
+              "completed",
+              "error"
+            ]
+          },
+          {
+            "path": "sandboxError",
+            "expected": null,
+            "actual": "SandboxUnavailableError"
+          }
+        ]
+      },
+      {
+        "id": "text-block-parser",
+        "origin": "observed",
+        "category": "scoring",
+        "passed": false,
+        "differences": [
+          {
+            "path": "outcome.code",
+            "expected": 0,
+            "actual": 1
+          },
+          {
+            "path": "outcome.final",
+            "expected": "completed",
+            "actual": "error"
+          },
+          {
+            "path": "scorerAccepted",
+            "expected": true,
+            "actual": false
+          }
+        ]
+      }
+    ],
+    "passed": false
+  },
+  "sha256": "3262c4da176af706a4a04cdb72e98689bcad374400ba66b8e5609597139e354b"
+}

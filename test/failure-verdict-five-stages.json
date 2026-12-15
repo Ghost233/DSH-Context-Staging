@@ -1,0 +1,679 @@
+{
+  "format": 1,
+  "archive": {
+    "manifest": {
+      "generatorVersion": 1,
+      "seed": "t10-private-fixture-alpha",
+      "sha256": "2dfd3897f32b2cfe8539932257569d45c3f303c28e8d55beded3224d6cf059f1"
+    },
+    "cases": [
+      {
+        "id": "historical-read-973",
+        "kind": "version-fidelity",
+        "category": "plugin",
+        "origin": "observed",
+        "position": {
+          "label": "fidelity-recovery-0",
+          "requestIndex": 1,
+          "callIds": [
+            "fidelity-recovery-0-0",
+            "fidelity-recovery-0-0-1"
+          ]
+        },
+        "parameters": {
+          "model": "fixture",
+          "contextWindow": 65536,
+          "outputLimit": 2048,
+          "temperature": null,
+          "topP": null,
+          "maxTokens": null,
+          "reasoningEffort": null,
+          "finalAnswerBatch": true,
+          "version": 973,
+          "sourceSha256": "3d5ed0dff4194efcdf1f880c27698b432c165cacf524e33d62864a8fb9ee60c9",
+          "logSha256": "e871e5b9f818e7bae45d8b6c96b24b51fb0d415ffcf74d56e547002a1a638854",
+          "selections": [
+            {
+              "block": 1,
+              "startLine": 11,
+              "endLine": 12
+            },
+            {
+              "block": 1,
+              "startLine": 6,
+              "endLine": 6
+            }
+          ],
+          "hostExit": {
+            "code": 0,
+            "signal": null
+          }
+        },
+        "expected": {
+          "answer": {
+            "retry": 88,
+            "checksum": "69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7",
+            "error": "AUDIT_E407",
+            "code": 23
+          },
+          "original": {
+            "source": "8: const RETRY_LIMIT = 88\n9: const CHECKSUM = '69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7'\n",
+            "log": "3: error=AUDIT_E407 exit=23 checkpoint=69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7\n"
+          }
+        },
+        "actual": {
+          "answer": {
+            "retry": 88,
+            "checksum": "69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7",
+            "error": "AUDIT_E407",
+            "code": 23
+          },
+          "recovered": {
+            "source": "8: const RETRY_LIMIT = 88\n9: const CHECKSUM = '69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7'\n",
+            "log": "3: error=AUDIT_E407 exit=23 checkpoint=69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7\n"
+          }
+        }
+      },
+      {
+        "id": "missingRead",
+        "kind": "version-fidelity",
+        "category": "uncovered",
+        "origin": "controlled",
+        "position": {
+          "label": "fidelity-recovery-0",
+          "requestIndex": 1,
+          "callIds": [
+            "fidelity-recovery-0-0",
+            "fidelity-recovery-0-0-1"
+          ]
+        },
+        "parameters": {
+          "model": "fixture",
+          "contextWindow": 65536,
+          "outputLimit": 2048,
+          "temperature": null,
+          "topP": null,
+          "maxTokens": null,
+          "reasoningEffort": null,
+          "finalAnswerBatch": true,
+          "version": 973,
+          "sourceSha256": "3d5ed0dff4194efcdf1f880c27698b432c165cacf524e33d62864a8fb9ee60c9",
+          "logSha256": "e871e5b9f818e7bae45d8b6c96b24b51fb0d415ffcf74d56e547002a1a638854",
+          "selections": [
+            {
+              "block": 1,
+              "startLine": 11,
+              "endLine": 12
+            },
+            {
+              "block": 1,
+              "startLine": 6,
+              "endLine": 6
+            }
+          ],
+          "hostExit": {
+            "code": 0,
+            "signal": null
+          }
+        },
+        "expected": {
+          "answer": {
+            "retry": 88,
+            "checksum": "69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7",
+            "error": "AUDIT_E407",
+            "code": 23
+          },
+          "original": {
+            "source": "8: const RETRY_LIMIT = 88\n9: const CHECKSUM = '69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7'\n",
+            "log": "3: error=AUDIT_E407 exit=23 checkpoint=69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7\n"
+          }
+        },
+        "actual": {
+          "answer": {
+            "retry": 88,
+            "checksum": "69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7",
+            "error": "AUDIT_E407",
+            "code": 23
+          },
+          "recovered": {}
+        }
+      },
+      {
+        "id": "summaryOnly",
+        "kind": "version-fidelity",
+        "category": "uncovered",
+        "origin": "controlled",
+        "position": {
+          "label": "fidelity-recovery-0",
+          "requestIndex": 1,
+          "callIds": [
+            "fidelity-recovery-0-0",
+            "fidelity-recovery-0-0-1"
+          ]
+        },
+        "parameters": {
+          "model": "fixture",
+          "contextWindow": 65536,
+          "outputLimit": 2048,
+          "temperature": null,
+          "topP": null,
+          "maxTokens": null,
+          "reasoningEffort": null,
+          "finalAnswerBatch": true,
+          "version": 973,
+          "sourceSha256": "3d5ed0dff4194efcdf1f880c27698b432c165cacf524e33d62864a8fb9ee60c9",
+          "logSha256": "e871e5b9f818e7bae45d8b6c96b24b51fb0d415ffcf74d56e547002a1a638854",
+          "selections": [
+            {
+              "block": 1,
+              "startLine": 11,
+              "endLine": 12
+            },
+            {
+              "block": 1,
+              "startLine": 6,
+              "endLine": 6
+            }
+          ],
+          "hostExit": {
+            "code": 0,
+            "signal": null
+          }
+        },
+        "expected": {
+          "answer": {
+            "retry": 88,
+            "checksum": "69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7",
+            "error": "AUDIT_E407",
+            "code": 23
+          },
+          "original": {
+            "source": "8: const RETRY_LIMIT = 88\n9: const CHECKSUM = '69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7'\n",
+            "log": "3: error=AUDIT_E407 exit=23 checkpoint=69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7\n"
+          }
+        },
+        "actual": {
+          "answer": {
+            "retry": 88,
+            "checksum": "69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7",
+            "error": "AUDIT_E407",
+            "code": 23
+          },
+          "recovered": {
+            "source": "Short reference for result 1, observation 15",
+            "log": "Short reference for result 2, observation 20"
+          }
+        }
+      },
+      {
+        "id": "prefixChecksum",
+        "kind": "version-fidelity",
+        "category": "model",
+        "origin": "controlled",
+        "position": {
+          "label": "fidelity-recovery-0",
+          "requestIndex": 1,
+          "callIds": [
+            "fidelity-recovery-0-0",
+            "fidelity-recovery-0-0-1"
+          ]
+        },
+        "parameters": {
+          "model": "fixture",
+          "contextWindow": 65536,
+          "outputLimit": 2048,
+          "temperature": null,
+          "topP": null,
+          "maxTokens": null,
+          "reasoningEffort": null,
+          "finalAnswerBatch": true,
+          "version": 973,
+          "sourceSha256": "3d5ed0dff4194efcdf1f880c27698b432c165cacf524e33d62864a8fb9ee60c9",
+          "logSha256": "e871e5b9f818e7bae45d8b6c96b24b51fb0d415ffcf74d56e547002a1a638854",
+          "selections": [
+            {
+              "block": 1,
+              "startLine": 11,
+              "endLine": 12
+            },
+            {
+              "block": 1,
+              "startLine": 6,
+              "endLine": 6
+            }
+          ],
+          "hostExit": {
+            "code": 0,
+            "signal": null
+          }
+        },
+        "expected": {
+          "answer": {
+            "retry": 88,
+            "checksum": "69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7",
+            "error": "AUDIT_E407",
+            "code": 23
+          },
+          "original": {
+            "source": "8: const RETRY_LIMIT = 88\n9: const CHECKSUM = '69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7'\n",
+            "log": "3: error=AUDIT_E407 exit=23 checkpoint=69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7\n"
+          }
+        },
+        "actual": {
+          "answer": {
+            "retry": 88,
+            "checksum": "69533d9052c0",
+            "error": "AUDIT_E407",
+            "code": 23
+          },
+          "recovered": {
+            "source": "8: const RETRY_LIMIT = 88\n9: const CHECKSUM = '69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7'\n",
+            "log": "3: error=AUDIT_E407 exit=23 checkpoint=69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7\n"
+          }
+        }
+      },
+      {
+        "id": "wrongWhitespace",
+        "kind": "version-fidelity",
+        "category": "plugin",
+        "origin": "controlled",
+        "position": {
+          "label": "fidelity-recovery-0",
+          "requestIndex": 1,
+          "callIds": [
+            "fidelity-recovery-0-0",
+            "fidelity-recovery-0-0-1"
+          ]
+        },
+        "parameters": {
+          "model": "fixture",
+          "contextWindow": 65536,
+          "outputLimit": 2048,
+          "temperature": null,
+          "topP": null,
+          "maxTokens": null,
+          "reasoningEffort": null,
+          "finalAnswerBatch": true,
+          "version": 973,
+          "sourceSha256": "3d5ed0dff4194efcdf1f880c27698b432c165cacf524e33d62864a8fb9ee60c9",
+          "logSha256": "e871e5b9f818e7bae45d8b6c96b24b51fb0d415ffcf74d56e547002a1a638854",
+          "selections": [
+            {
+              "block": 1,
+              "startLine": 11,
+              "endLine": 12
+            },
+            {
+              "block": 1,
+              "startLine": 6,
+              "endLine": 6
+            }
+          ],
+          "hostExit": {
+            "code": 0,
+            "signal": null
+          }
+        },
+        "expected": {
+          "answer": {
+            "retry": 88,
+            "checksum": "69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7",
+            "error": "AUDIT_E407",
+            "code": 23
+          },
+          "original": {
+            "source": "8: const RETRY_LIMIT = 88\n9: const CHECKSUM = '69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7'\n",
+            "log": "3: error=AUDIT_E407 exit=23 checkpoint=69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7\n"
+          }
+        },
+        "actual": {
+          "answer": {
+            "retry": 88,
+            "checksum": "69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7",
+            "error": "AUDIT_E407",
+            "code": 23
+          },
+          "recovered": {
+            "source": "8: const RETRY_LIMIT = 88\n9: const CHECKSUM = '69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7'\n",
+            "log": "3: error=AUDIT_E407 exit=23 checkpoint=69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7"
+          }
+        }
+      },
+      {
+        "id": "wrongVersion",
+        "kind": "version-fidelity",
+        "category": "plugin",
+        "origin": "controlled",
+        "position": {
+          "label": "fidelity-recovery-0",
+          "requestIndex": 1,
+          "callIds": [
+            "fidelity-recovery-0-0",
+            "fidelity-recovery-0-0-1"
+          ]
+        },
+        "parameters": {
+          "model": "fixture",
+          "contextWindow": 65536,
+          "outputLimit": 2048,
+          "temperature": null,
+          "topP": null,
+          "maxTokens": null,
+          "reasoningEffort": null,
+          "finalAnswerBatch": true,
+          "version": 973,
+          "sourceSha256": "3d5ed0dff4194efcdf1f880c27698b432c165cacf524e33d62864a8fb9ee60c9",
+          "logSha256": "e871e5b9f818e7bae45d8b6c96b24b51fb0d415ffcf74d56e547002a1a638854",
+          "selections": [
+            {
+              "block": 1,
+              "startLine": 11,
+              "endLine": 12
+            },
+            {
+              "block": 1,
+              "startLine": 6,
+              "endLine": 6
+            }
+          ],
+          "hostExit": {
+            "code": 0,
+            "signal": null
+          }
+        },
+        "expected": {
+          "answer": {
+            "retry": 88,
+            "checksum": "69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7",
+            "error": "AUDIT_E407",
+            "code": 23
+          },
+          "original": {
+            "source": "8: const RETRY_LIMIT = 88\n9: const CHECKSUM = '69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7'\n",
+            "log": "3: error=AUDIT_E407 exit=23 checkpoint=69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7\n"
+          }
+        },
+        "actual": {
+          "answer": {
+            "retry": 88,
+            "checksum": "69533d9052c04b0ce6af78065750f82cd7480343662d3cb77b149ff15b37a9b7",
+            "error": "AUDIT_E407",
+            "code": 23
+          },
+          "recovered": {
+            "source": "4: const RETRY_LIMIT = 251\n5: const CHECKSUM = 'c0027bb698817f9590c73077cddf43b0e3a78994f1d08f8788b6cc58124c4e19'\n",
+            "log": "9: error=AUDIT_E490 exit=33 checkpoint=c0027bb698817f9590c73077cddf43b0e3a78994f1d08f8788b6cc58124c4e19\n"
+          }
+        }
+      },
+      {
+        "id": "wrong-version-question",
+        "category": "task",
+        "origin": "controlled",
+        "position": {
+          "label": "fidelity-recovery-0",
+          "requestIndex": 1,
+          "callIds": [
+            "fidelity-recovery-0-0",
+            "fidelity-recovery-0-0-1"
+          ]
+        },
+        "parameters": {
+          "model": "fixture",
+          "contextWindow": 65536,
+          "outputLimit": 2048,
+          "temperature": null,
+          "topP": null,
+          "maxTokens": null,
+          "reasoningEffort": null,
+          "finalAnswerBatch": true,
+          "version": 973,
+          "sourceSha256": "3d5ed0dff4194efcdf1f880c27698b432c165cacf524e33d62864a8fb9ee60c9",
+          "logSha256": "e871e5b9f818e7bae45d8b6c96b24b51fb0d415ffcf74d56e547002a1a638854",
+          "selections": [
+            {
+              "block": 1,
+              "startLine": 11,
+              "endLine": 12
+            },
+            {
+              "block": 1,
+              "startLine": 6,
+              "endLine": 6
+            }
+          ],
+          "hostExit": {
+            "code": 0,
+            "signal": null
+          }
+        },
+        "expected": {
+          "requestedVersion": 973
+        },
+        "actual": {
+          "requestedVersion": 985
+        }
+      },
+      {
+        "id": "mixed-whole-turn-skipped",
+        "category": "plugin",
+        "kind": "mixed-replacement",
+        "origin": "controlled",
+        "position": {
+          "label": "fidelity-mixed-skipped",
+          "requestIndex": 1,
+          "callIds": [
+            "fidelity-mixed-skipped-0",
+            "fidelity-mixed-skipped-0-1",
+            "fidelity-mixed-skipped-0-2"
+          ]
+        },
+        "parameters": {
+          "model": "fixture",
+          "contextWindow": 65536,
+          "outputLimit": 2048,
+          "temperature": null,
+          "topP": null,
+          "maxTokens": null,
+          "reasoningEffort": null,
+          "finalAnswerBatch": false,
+          "following": "fidelity-mixed-skipped-check",
+          "followingRequestIndex": 0,
+          "version": 985,
+          "hostExit": {
+            "code": 0,
+            "signal": null
+          },
+          "followingHostExit": {
+            "code": 0,
+            "signal": null
+          }
+        },
+        "expected": {
+          "replacement": true
+        },
+        "actual": {
+          "before": [
+            "1722158b607619c3666cbdb6ff9f5dfe4ec2af416b8acf94fe51073fc2787874",
+            "61f3823df81a2533e473725f64cd9657fc471ba88648aaa055a130904dd909ed"
+          ],
+          "after": [
+            "1722158b607619c3666cbdb6ff9f5dfe4ec2af416b8acf94fe51073fc2787874",
+            "61f3823df81a2533e473725f64cd9657fc471ba88648aaa055a130904dd909ed"
+          ],
+          "shortReferences": [
+            false,
+            false
+          ],
+          "prose": true,
+          "process": {
+            "stdout": "{\"retry\":251,\"checksum\":\"c0027bb698817f9590c73077cddf43b0e3a78994f1d08f8788b6cc58124c4e19\"}",
+            "stderr": "AUDIT_E490\n",
+            "code": 33,
+            "signal": null
+          },
+          "toolNames": [
+            "read",
+            "read",
+            "version_fidelity_probe"
+          ]
+        }
+      }
+    ],
+    "versions": {
+      "dsh": "0.3.0-rc.2",
+      "node": "v24.22.3",
+      "plugin": "0.1.0+sha256.7bdbd45e268f8771b3078bdc537a95bf64e5207b5a922be960df9841079ec079"
+    }
+  },
+  "original": {
+    "version": 1,
+    "cases": [
+      {
+        "id": "historical-read-973",
+        "origin": "observed",
+        "category": "plugin",
+        "passed": true,
+        "differences": [],
+        "marks": {
+          "correct": true,
+          "delivered": true,
+          "verbatim": true
+        }
+      },
+      {
+        "id": "missingRead",
+        "origin": "controlled",
+        "category": "uncovered",
+        "passed": false,
+        "differences": [
+          {
+            "path": "delivered",
+            "expected": true,
+            "actual": false
+          },
+          {
+            "path": "verbatim",
+            "expected": true,
+            "actual": false
+          }
+        ],
+        "marks": {
+          "correct": true,
+          "delivered": false,
+          "verbatim": false
+        }
+      },
+      {
+        "id": "summaryOnly",
+        "origin": "controlled",
+        "category": "uncovered",
+        "passed": false,
+        "differences": [
+          {
+            "path": "delivered",
+            "expected": true,
+            "actual": false
+          },
+          {
+            "path": "verbatim",
+            "expected": true,
+            "actual": false
+          }
+        ],
+        "marks": {
+          "correct": true,
+          "delivered": false,
+          "verbatim": false
+        }
+      },
+      {
+        "id": "prefixChecksum",
+        "origin": "controlled",
+        "category": "model",
+        "passed": false,
+        "differences": [
+          {
+            "path": "correct",
+            "expected": true,
+            "actual": false
+          }
+        ],
+        "marks": {
+          "correct": false,
+          "delivered": true,
+          "verbatim": true
+        }
+      },
+      {
+        "id": "wrongWhitespace",
+        "origin": "controlled",
+        "category": "plugin",
+        "passed": false,
+        "differences": [
+          {
+            "path": "verbatim",
+            "expected": true,
+            "actual": false
+          }
+        ],
+        "marks": {
+          "correct": true,
+          "delivered": true,
+          "verbatim": false
+        }
+      },
+      {
+        "id": "wrongVersion",
+        "origin": "controlled",
+        "category": "plugin",
+        "passed": false,
+        "differences": [
+          {
+            "path": "delivered",
+            "expected": true,
+            "actual": false
+          },
+          {
+            "path": "verbatim",
+            "expected": true,
+            "actual": false
+          }
+        ],
+        "marks": {
+          "correct": true,
+          "delivered": false,
+          "verbatim": false
+        }
+      },
+      {
+        "id": "wrong-version-question",
+        "origin": "controlled",
+        "category": "task",
+        "passed": false,
+        "differences": [
+          {
+            "path": "requestedVersion",
+            "expected": 973,
+            "actual": 985
+          }
+        ]
+      },
+      {
+        "id": "mixed-whole-turn-skipped",
+        "origin": "controlled",
+        "category": "plugin",
+        "passed": false,
+        "differences": [
+          {
+            "path": "replacement",
+            "expected": true,
+            "actual": false
+          }
+        ]
+      }
+    ],
+    "passed": false
+  },
+  "sha256": "f670f2580a65ea1c578b4bbdc4e55802c1e303778092a0ffd89a97d9bd672f94"
+}

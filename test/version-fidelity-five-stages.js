@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { scoreVersionFidelity as score } from './failure-verdict-replay.js'
 
 const sha256 = text => createHash('sha256').update(text).digest('hex')
 const text = value => typeof value === 'string' ? value : (value ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n')
@@ -52,24 +53,13 @@ export function makeVersionFidelityMaterial(random) {
     versions: Array.from({ length: 13 }, (_, index) => makeVersion(index, firstVersion + index, random)) }
 }
 
-function score(expected, answer, original, recovered = {}) {
-  return {
-    correct: answer?.retry === expected.retry && answer.checksum === expected.checksum &&
-      answer.error === expected.error && answer.code === expected.code,
-    delivered: recovered.source?.includes(`const RETRY_LIMIT = ${expected.retry}\n`) === true &&
-      recovered.source.includes(expected.checksum) &&
-      recovered.log?.includes(`error=${expected.error} exit=${expected.code} checkpoint=${expected.checksum}`) === true,
-    verbatim: recovered.source === original.source && recovered.log === original.log,
-  }
-}
-
-export async function checkVersionFidelity({ root, cwd, evidenceDir, session, material = makeVersionFidelityMaterial() }) {
+export async function checkVersionFidelity({ root, cwd, evidenceDir, session, material = makeVersionFidelityMaterial(), archiveCases }) {
   const inputs = join(root, 'version-fidelity-inputs')
   const prepared = []
   let scenarioFailed = false
   let summary
   try {
-    summary = await runVersionFidelity({ root, cwd, evidenceDir, session, material, prepared })
+    summary = await runVersionFidelity({ root, cwd, evidenceDir, session, material, prepared, archiveCases })
   } catch (error) {
     scenarioFailed = true
     throw error
@@ -92,7 +82,7 @@ export async function checkVersionFidelity({ root, cwd, evidenceDir, session, ma
   return summary.sessionId
 }
 
-async function runVersionFidelity({ root, cwd, evidenceDir, session, material, prepared }) {
+async function runVersionFidelity({ root, cwd, evidenceDir, session, material, prepared, archiveCases }) {
   const sourcePath = join(cwd, material.sourceName)
   const logPath = join(cwd, material.logName)
   const options = {
@@ -208,7 +198,7 @@ async function runVersionFidelity({ root, cwd, evidenceDir, session, material, p
     }
   }
 
-  const history = await verifyHistory(run, observations)
+  const history = await verifyHistory(run, observations, archiveCases)
   const mixedLabel = 'fidelity-mixed-skipped'
   const mixedPlan = [[readSource, readLog, probe]]
   const skipped = await run(mixedLabel, [...mixedPlan, requests => JSON.stringify(audit(requests, mixedLabel, mixedPlan))],
@@ -218,6 +208,20 @@ async function runVersionFidelity({ root, cwd, evidenceDir, session, material, p
   const assistant = skipped.requests[1].messages.find(message => message.tool_calls?.some(call => call.id === callId(mixedLabel, 0)))
   assert(text(assistant.content).trim(), 'Mixed control must include assistant prose')
   const calls = [callId(mixedLabel, 0, 0), callId(mixedLabel, 0, 1)]
+  if (archiveCases) {
+    const probeId = callId(mixedLabel, 0, 2)
+    const process = JSON.parse(output(skipped.requests[1], probeId))
+    const displays = request => calls.map(id => sha256(output(request, id)))
+    archiveCases.push({ id: 'mixed-whole-turn-skipped', category: 'plugin', kind: 'mixed-replacement', origin: 'controlled',
+      position: { label: mixedLabel, requestIndex: 1, callIds: [...calls, probeId] },
+      parameters: { ...requestParameters(skipped.requests[1]), finalAnswerBatch: false, following: 'fidelity-mixed-skipped-check',
+        followingRequestIndex: 0, version: material.versions.at(-1).version },
+      expected: { replacement: true },
+      actual: { before: displays(skipped.requests[1]), after: displays(successor.requests[0]),
+        shortReferences: calls.map(id => reference.test(output(successor.requests[0], id))),
+        prose: Boolean(text(assistant?.content).trim()), process, toolNames: assistant.tool_calls.map(call => call.function.name) },
+    })
+  }
   for (const id of calls) {
     const before = output(skipped.requests[1], id)
     assert(before.length > 0 && !reference.test(before))
@@ -236,6 +240,12 @@ async function runVersionFidelity({ root, cwd, evidenceDir, session, material, p
 
 function currentPrompt(request) {
   return text(request.messages.filter(message => message.role === 'user').at(-1)?.content)
+}
+
+function requestParameters(request) {
+  return { model: request.model, contextWindow: 65536, outputLimit: 2048,
+    temperature: request.temperature ?? null, topP: request.top_p ?? null, maxTokens: request.max_tokens ?? null,
+    reasoningEffort: request.reasoning_effort ?? null }
 }
 
 function readFromPrompt(request, index) {
@@ -283,7 +293,7 @@ function readFacts({ source, log }) {
   return { retry, checksum, error, code: Number(code) }
 }
 
-async function verifyHistory(run, observations) {
+async function verifyHistory(run, observations, archiveCases) {
   const scores = []
   const readInstructions = items => items.map(item => {
     const [source, log] = item.observed.map(entry => entry.selection)
@@ -300,11 +310,20 @@ async function verifyHistory(run, observations) {
     for (const [step, item] of versions.entries()) {
       const original = { source: item.observed[0].original, log: item.observed[1].original }
       const recovered = recoveredPair(result.requests, label, step)
-      assert.deepEqual(selectedEvidence(result.requests, label, step), item.observed.map(entry => entry.citation))
       const marks = score(item.answer, answers[step], original, recovered)
-      assert.deepEqual(marks, { correct: true, delivered: true, verbatim: true }, `${label} version ${item.version}`)
       scores.push({ version: item.version, label, requestIndex: step + 1,
         calls: [callId(label, step, 0), callId(label, step, 1)], ...marks })
+      if (archiveCases && ((index === 0 && step === 0) || !Object.values(marks).every(Boolean))) {
+        const category = Object.values(marks).every(Boolean) ? 'plugin' : 'uncovered'
+        archiveCases.push({ id: `historical-read-${item.version}`, kind: 'version-fidelity', category, origin: 'observed',
+          position: { label, requestIndex: step + 1, callIds: scores.at(-1).calls },
+          parameters: { ...requestParameters(result.requests[step + 1]), finalAnswerBatch: true, version: item.version,
+            sourceSha256: item.sourceSha256, logSha256: item.logSha256, selections: item.observed.map(entry => entry.selection) },
+          expected: { answer: item.answer, original }, actual: { answer: answers[step], recovered },
+        })
+      }
+      assert.deepEqual(selectedEvidence(result.requests, label, step), item.observed.map(entry => entry.citation))
+      assert.deepEqual(marks, { correct: true, delivered: true, verbatim: true }, `${label} version ${item.version}`)
     }
   }
 
@@ -345,12 +364,26 @@ async function verifyHistory(run, observations) {
 
   const original = { source: initial.observed[0].original, log: initial.observed[1].original }
   const summary = { source: initial.observed[0].replacement, log: initial.observed[1].replacement }
-  const controls = {
-    missingRead: score(initial.answer, initial.answer, original),
-    summaryOnly: score(initial.answer, initial.answer, original, summary),
-    prefixChecksum: score(initial.answer, { ...initial.answer, checksum: initial.answer.checksum.slice(0, 12) }, original, original),
-    wrongWhitespace: score(initial.answer, initial.answer, original, { ...original, log: original.log.trimEnd() }),
-    wrongVersion: score(initial.answer, initial.answer, original, { source: current.observed[0].original, log: current.observed[1].original }),
+  const controlsInputs = {
+    missingRead: { category: 'uncovered', answer: initial.answer, recovered: {} },
+    summaryOnly: { category: 'uncovered', answer: initial.answer, recovered: summary },
+    prefixChecksum: { category: 'model', answer: { ...initial.answer, checksum: initial.answer.checksum.slice(0, 12) }, recovered: original },
+    wrongWhitespace: { category: 'plugin', answer: initial.answer, recovered: { ...original, log: original.log.trimEnd() } },
+    wrongVersion: { category: 'plugin', answer: initial.answer, recovered: { source: current.observed[0].original, log: current.observed[1].original } },
+  }
+  const controls = Object.fromEntries(Object.entries(controlsInputs).map(([id, { answer, recovered }]) =>
+    [id, score(initial.answer, answer, original, recovered)]))
+  if (archiveCases) {
+    const baseline = archiveCases[0]
+    for (const [id, { category, answer, recovered }] of Object.entries(controlsInputs)) {
+      const projection = id === 'summaryOnly' ? Object.fromEntries(Object.entries(recovered).map(([kind, value]) => {
+        const [, , part, observation] = value.match(reference)
+        return [kind, `Short reference for result ${part}, observation ${observation}`]
+      })) : recovered
+      archiveCases.push({ ...baseline, id, category, origin: 'controlled', actual: { answer, recovered: projection } })
+    }
+    archiveCases.push({ id: 'wrong-version-question', category: 'task', origin: 'controlled', position: baseline.position,
+      parameters: baseline.parameters, expected: { requestedVersion: initial.version }, actual: { requestedVersion: current.version } })
   }
   assert.deepEqual(controls.missingRead, { correct: true, delivered: false, verbatim: false })
   assert.deepEqual(controls.summaryOnly, controls.missingRead)
