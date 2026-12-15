@@ -303,6 +303,7 @@ async function checkPausedConclusion() {
 
 async function checkNestedEvidenceMerge() {
   const dir = join(home, 'nested-evidence-merge')
+  const correcting = process.argv.includes('--conclusion-correction')
   const config = { finalAnswerBatch: true }
   const browse = args => ({ name: 'context_staging_browse', args })
   const readback = ({ id, part, selection }, retain = false) => ({ name: 'context_staging_read', args: { id, part, selection, retain } })
@@ -338,6 +339,9 @@ async function checkNestedEvidenceMerge() {
     { label: 'merge-task-new', prompt: 'Keep NEW-CONSTRAINT-64 and verify the revised observation.', pending: 'New date remains open.', selected: [changed] },
     { label: 'merge-task-independent', prompt: 'Keep INDEPENDENT-CONSTRAINT-91 and corroborate the original.', pending: 'Independent corroboration remains open.', selected: [independent] },
   ]
+  const answerFor = task => correcting && task === tasks[0]
+    ? `The records show ${marker} as the marker for record 57.`
+    : `Completed investigation ${task.label}.`
   let retained
   for (const task of tasks) {
     await session(task.label, dir, [task.selected.map(({ citation }, index) => readback(citation, task === tasks[0] && index === 0)),
@@ -351,7 +355,7 @@ async function checkNestedEvidenceMerge() {
         return { name: 'context_staging_phase', args: { action: 'record', citations: task.selected.map(({ citation }) => citation), openItems: [task.pending] } }
       }, requests => {
         assert.equal(output(requests, 2, `${task.label}-1`).status, 'registered')
-        return `Completed investigation ${task.label}.`
+        return answerFor(task)
       },
     ], old.id, { ...config, userPrompt: task.prompt })
   }
@@ -390,13 +394,13 @@ async function checkNestedEvidenceMerge() {
     return 'Two parent cards published.'
   }], old.id, config)
 
-  let independentLink
+  let independentLink, outerLinks
   const replay = await session('merge-reopen', dir, [browse({}), requests => {
     assert.equal(toolOutput(requests[0], 'merge-task-old-0'), retained)
     const messages = JSON.stringify(requests[0].messages)
     for (const task of tasks) {
       assert(messages.includes(task.prompt))
-      assert.equal(requests[0].messages.filter(message => message.content === `Completed investigation ${task.label}.`).length, 1)
+      assert.equal(requests[0].messages.filter(message => message.content === answerFor(task)).length, 1)
     }
     const { snapshot, entries } = output(requests, 1, 'merge-reopen-0')
     assert(entries.some(entry => entry.path === 'merges'))
@@ -416,6 +420,7 @@ async function checkNestedEvidenceMerge() {
     const { snapshot, entries } = output(requests, 4, 'merge-reopen-3')
     assert.equal(entries.length, 1)
     independentLink = entries[0]
+    outerLinks = [...output(requests, 3, 'merge-reopen-2').entries, independentLink]
     return parentOf(snapshot, `merges/${inner.id}`)
   }, requests => {
     const { snapshot, entries } = output(requests, 5, 'merge-reopen-4')
@@ -446,6 +451,56 @@ async function checkNestedEvidenceMerge() {
     assert.deepEqual(output(requests, 8, 'merge-reopen-7').entries, [originalCards[0]])
     return 'Historical display ranges verified.'
   }], old.id, config)
+  if (correcting) {
+    const target = originalCards[0]
+    const correction = { corrects: target.id, change: `Record 57 uses ${marker} in the original display and ${revisedMarker} in the revised display.` }
+    const answer = `The revised records show ${revisedMarker} as the marker for record 57.`
+    await session('correction-publish', dir, [browse({}), requests => {
+      return parentOf(output(requests, 1, 'correction-publish-0').snapshot, 'conclusions')
+    }, requests => {
+      assert.deepEqual(output(requests, 2, 'correction-publish-1').entries, [...originalCards].reverse())
+      return [readback(first.citation), readback(changed.citation)]
+    }, requests => {
+      assert.equal(output(requests, 3, 'correction-publish-2').pieces[0].text, first.text)
+      assert.equal(output(requests, 3, 'correction-publish-2-1').pieces[0].text, changed.text)
+      return { name: 'context_staging_phase', args: { action: 'record', citations: [first.citation, changed.citation],
+        openItems: ['Correction timing remains open.'], correction } }
+    }, requests => {
+      assert.equal(output(requests, 4, 'correction-publish-3').status, 'registered')
+      return answer
+    }], old.id, { ...config, userPrompt: 'Correct the old finding using both historical versions.' })
+    let corrected
+    for (const [iteration, order] of [[0, [target.id, outer.id]], [1, [outer.id, target.id]]]) {
+      const label = `correction-reopen-${iteration}`
+      await session(label, dir, [browse({}), requests => browse({ snapshot: output(requests, 1, `${label}-0`).snapshot, parent: 'conclusions' }), requests => {
+        const page = output(requests, 2, `${label}-1`)
+        assert.equal(page.entries.length, originalCards.length + 1, 'A completed correction must publish exactly one new conclusion')
+        corrected = page.entries[0]
+        assert.deepEqual(page.entries.slice(1), [...originalCards].reverse())
+        assert(target.answer.seq < corrected.requirement && corrected.requirement < corrected.answer.seq)
+        assert.deepEqual(corrected.correction, correction)
+        assert.deepEqual(corrected.citations, [first.citation, changed.citation])
+        assert.deepEqual(corrected.openItems, ['Correction timing remains open.'])
+        assert.notEqual(corrected.id, target.id)
+        assert.deepEqual(page.entries.find(card => card.id === target.id), target)
+        assert.equal(requests[0].messages.filter(message => message.content === answerFor(tasks[0])).length, 1)
+        assert.equal(requests[0].messages.filter(message => message.content === answer).length, 1)
+        return order.map(id => browse({ snapshot: page.snapshot, parent: `${id === outer.id ? 'merges' : 'conclusions'}/${id}` }))
+      }, requests => {
+        const pages = order.map((_, index) => output(requests, 3, `${label}-2${index ? `-${index}` : ''}`))
+        assert.deepEqual(pages[order.indexOf(target.id)].entries, [target])
+        assert.deepEqual(pages[order.indexOf(outer.id)].entries, outerLinks)
+        return [readback(corrected.citations[1]), readback(corrected.citations[0])]
+      }, requests => {
+        assert.equal(output(requests, 4, `${label}-3`).pieces[0].text, changed.text)
+        assert.equal(output(requests, 4, `${label}-3-1`).pieces[0].text, first.text)
+        return 'Correction and historical references verified.'
+      }], old.id, config)
+    }
+    console.log(JSON.stringify({ scenario: 'conclusion-correction', root, sessionId: old.id, old: target.id, corrected: corrected.id,
+      requirements: [target.requirement, corrected.requirement], answers: [target.answer.seq, corrected.answer.seq],
+      citations: corrected.citations, merge: outer.id }))
+  }
   assert.deepEqual(await cardFiles(), inventory)
   assert.deepEqual(await Promise.all(untouched.map(async path => sha256(await readFile(path)))), fingerprints)
   assert.deepEqual(await readFile(legacy), legacyStat)
@@ -1182,7 +1237,8 @@ try {
   const citedConclusion = process.argv.includes('--cited-conclusion')
   const pausedConclusion = process.argv.includes('--paused-conclusion')
   const nestedEvidenceMerge = process.argv.includes('--nested-evidence-merge')
-  const isolatedBundle = hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
+  const conclusionCorrection = process.argv.includes('--conclusion-correction')
+  const isolatedBundle = hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || conclusionCorrection || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
     'before-save': 'save(cardPath(session, id),',
     'before-arm': 'save(submissionPath(session, routes[0].id, attempt),',
     'before-replace': "const receipts = replaceResults(session, outputs, generation, 'replacement')",
@@ -1197,7 +1253,7 @@ try {
       await checkDisabledHistory()
     } else if (citedConclusion) await checkCitedConclusion()
     else if (pausedConclusion) await checkPausedConclusion()
-    else if (nestedEvidenceMerge) await checkNestedEvidenceMerge()
+    else if (nestedEvidenceMerge || conclusionCorrection) await checkNestedEvidenceMerge()
     else if (process.argv.includes('--readback-retirement')) await checkReadbackRetirement()
     else if (process.argv.includes('--navigation-retirement')) await checkNavigationRetirement()
     else if (process.argv.includes('--shared-read-window')) await checkSharedReadWindow()
