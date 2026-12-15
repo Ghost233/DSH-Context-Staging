@@ -39,7 +39,7 @@ function visibleCardsExpression() {
   return "JSON.stringify([...document.querySelectorAll('[data-context-staging-card]')].map(el=>({id:el.dataset.contextStagingCard,node:el.dataset.contextStagingNode,kind:el.dataset.cardKind||null,text:el.innerText.replace(/\\s+/g,' ').slice(0,200)})))"
 }
 function panelStateExpression() {
-  return "JSON.stringify({panel:!!document.querySelector('[data-context-staging-panel]'),text:(document.querySelector('[data-context-staging-panel]')?.innerText||'').slice(0,1800),range:(document.querySelector('p.cs-panel-rangeinfo')?.textContent||''),evidenceSource:(document.querySelector('.cs-panel-detail')?.innerText.match(/证据来源[\\s\\S]{0,100}/)||[''])[0],evidenceHead:(document.querySelector('.cs-panel-evidence-text')?.textContent||'').slice(0,180),evidenceTail:(document.querySelector('.cs-panel-evidence-text')?.textContent||'').slice(-180),officialNotice:document.querySelector('.cs-panel-detail')?.innerText.includes('官方临时全文')||false,detailButtons:[...document.querySelectorAll('.cs-panel-detail button')].map(b=>b.textContent.trim()),panelButtons:[...document.querySelectorAll('[data-context-staging-panel] button')].map(b=>b.textContent.trim()).slice(0,20)})"
+  return "JSON.stringify({panel:!!document.querySelector('[data-context-staging-panel]'),text:(document.querySelector('[data-context-staging-panel]')?.innerText||'').slice(0,1800),range:(document.querySelector('p.cs-panel-rangeinfo')?.textContent||''),evidenceSource:(document.querySelector('.cs-panel-detail')?.innerText.match(/证据来源[\\s\\S]{0,100}/)||[''])[0],evidenceHead:(document.querySelector('.cs-panel-evidence-text')?.textContent||'').slice(0,180),evidenceTail:(document.querySelector('.cs-panel-evidence-text')?.textContent||'').slice(-180),unverifiedNotice:document.querySelector('.cs-panel-detail')?.innerText.includes('来源未核实')||false,detailButtons:[...document.querySelectorAll('.cs-panel-detail button')].map(b=>b.textContent.trim()),panelButtons:[...document.querySelectorAll('[data-context-staging-panel] button')].map(b=>b.textContent.trim()).slice(0,20)})"
 }
 function panelClickButtonExpression(text, area) {
   const scope = area === 'detail' ? '.cs-panel-detail' : '[data-context-staging-panel]'
@@ -216,7 +216,8 @@ try {
   assert.equal(result, 'clicked')
   await abWait(browseSession, "document.querySelector('p.cs-panel-rangeinfo')?.textContent.includes('1–80') && document.querySelector('.cs-panel-evidence-text')?.textContent.includes('synthetic log line 001')", { cwd, timeout: 20000, label: 'long log first range' })
   stamps.panelInitial = abEval(browseSession, panelStateExpression(), { cwd })
-  assert(stamps.panelInitial.officialNotice)
+  assert(stamps.panelInitial.unverifiedNotice)
+  assert(!stamps.panelInitial.detailButtons.some(label => label.includes('复制官方')))
   result = abEval(browseSession, panelClickButtonExpression('下一段', 'detail'), { cwd })
   assert.equal(result, 'clicked')
   await abWait(browseSession, "document.querySelector('p.cs-panel-rangeinfo')?.textContent.includes('81–141') && document.querySelector('.cs-panel-evidence-text')?.textContent.includes('synthetic log line 081')", { cwd, timeout: 20000, label: 'long log next range' })

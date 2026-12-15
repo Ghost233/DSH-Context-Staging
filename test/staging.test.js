@@ -2281,7 +2281,7 @@ test('Sidebar search finds cards in the current session by keyword and filters w
   assert.doesNotMatch(JSON.stringify(all), /original output|unique-visible-marker/)
 })
 
-test('Sidebar evidence loads a requested line range of a display snapshot and labels official temporary full text', async t => {
+test('Sidebar evidence loads a requested line range of a display snapshot without asserting an official origin for matching text', async t => {
   const harness = phaseFixture(t)
   const { session, call, result, stage, evidence, snapshotPath } = harness
   const lines = Array.from({ length: 200 }, (_, index) => `display line ${index + 1} marker ${index * 7}\n`)
@@ -2309,14 +2309,16 @@ test('Sidebar evidence loads a requested line range of a display snapshot and la
   assert.equal(range.body.startLine, 51)
   assert.equal(range.body.endLine, 70)
   assert.equal(range.body.text, lines.slice(50, 70).join(''))
-  assert.equal(range.body.officialNotice, notice.trim())
+  assert.equal(range.body.hasUnverifiedNotice, true)
+  assert.doesNotMatch(JSON.stringify(range.body), /opaque-spill|officialNotice/)
   assert.doesNotMatch(range.body.text, /display line 1 marker|second displayed block/)
   const secondBlock = await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id) + '&block=2')
   assert.equal(secondBlock.status, 200)
   assert.equal(secondBlock.body.block, 2)
   assert.equal(secondBlock.body.totalBlocks, 2)
   assert.equal(secondBlock.body.text, 'second displayed block only\n')
-  assert.equal(secondBlock.body.officialNotice, notice.trim())
+  assert.equal(secondBlock.body.hasUnverifiedNotice, true)
+  assert.doesNotMatch(JSON.stringify(secondBlock.body), /opaque-spill|officialNotice/)
   assert.equal((await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id) + '&block=3')).status, 400)
   assert.equal((await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id) + '&startLine=0')).status, 400)
   assert.equal((await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id) + '&lines=201')).status, 400)
@@ -3521,6 +3523,27 @@ test('existing storage usage migrates once and receives incremental index bytes 
   env.reopen(true)
   assert.equal((await env.storage()).body.totalBytes, after.totalBytes)
   assert.equal((await env.search({ id: 'legacy-storage' })).total, 1)
+})
+
+test('Sidebar filters before loading snapshots and keeps title, substring and legacy matches', async t => {
+  const { session, call, result, stage, cards, snapshotPath } = phaseFixture(t)
+  const ids = []
+  for (let i = 0; i < 12; i++) {
+    const name = `scope-${i}`
+    const sourceSeq = result(call(name), name)
+    call(`stage-${name}`)
+    ids.push((await stage({ sourceSeq, task: name, title: `Ä计量样本${i}`, conclusion: `CoolingSensor-${i}.` })).id)
+  }
+  const query = q => cards(`?sessionId=${session.id}&${q}`)
+  for (const q of ['q=ä计量样本8', 'q=计量样本8', 'q=lingsensor-8', 'task=scope-8', `q=${ids[8]}`]) {
+    const { value, queries } = await withSqlTrace(() => query(q))
+    assert.deepEqual(value.body.cards.map(card => card.id), [ids[8]])
+    const reads = queries.filter(({ sql }) => /FROM snapshots/i.test(sql))
+    assert.ok(reads.every(row => row.rows <= 1), JSON.stringify(reads))
+  }
+  const db = new DatabaseSync(snapshotPath)
+  try { db.prepare('DELETE FROM card_index WHERE id = ?').run(ids[8]) } finally { db.close() }
+  assert.deepEqual((await query('q=计量样本8')).body.cards.map(card => card.id), [ids[8]])
 })
 
 async function withSqlTrace(run) {

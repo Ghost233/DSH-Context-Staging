@@ -1573,6 +1573,7 @@ export function apply(ctx, config = {}) {
     mkdirSync(dirname(snapshotPath), { recursive: true, mode: 0o700 })
     const connection = new DatabaseSync(snapshotPath, { allowExtension: true })
     try {
+      connection.function('staging_fold', { deterministic: true, directOnly: true }, value => String(value ?? '').normalize('NFKC').toLowerCase())
       connection.exec(`
         PRAGMA busy_timeout = 5000;
         PRAGMA synchronous = FULL;
@@ -2210,29 +2211,63 @@ export function apply(ctx, config = {}) {
     }))
   })
 
-  function listCards(sessionId) {
+  function listCards(sessionId, { kind, task, tokens = [], ids } = {}) {
     if (typeof sessionId !== 'string' || !sessionId) return []
     if (!database && (!snapshotPath || !existsSync(snapshotPath))) return []
     const connection = db()
-    const rows = connection.prepare(`
-      SELECT snapshots.id AS id, snapshots.source_seq AS source_seq, snapshots.content AS content,
-        snapshots.card AS card, submissions.status AS status
-      FROM snapshots
-      LEFT JOIN submissions
-        ON submissions.session_id = snapshots.session_id AND submissions.id = snapshots.id
-      WHERE snapshots.session_id = ? ORDER BY snapshots.rowid
-    `).all(sessionId)
+    const select = `SELECT s.id, s.source_seq, s.content, s.card, p.status
+      FROM snapshots s LEFT JOIN submissions p ON p.session_id = s.session_id AND p.id = s.id`
+    const sessionWhere = `WHERE s.session_id = ?`
+    let rows
+    if (ids) {
+      rows = connection.prepare(`${select} ${sessionWhere} AND s.id IN (SELECT value FROM json_each(?))`)
+        .all(sessionId, JSON.stringify(ids))
+    } else if (kind || task !== undefined || tokens.length) {
+      // Panel queries preserve substring and child-ID matches. Use the same indexed
+      // text as search, plus the display title. Never repair indexes during browsing.
+      const conditions = []
+      const params = [sessionId]
+      if (kind) {
+        conditions.push(kind === 'output' ? "i.kind IN ('stage', 'correction')" : 'i.kind = ?')
+        if (kind !== 'output') params.push(kind)
+      }
+      if (task !== undefined) { conditions.push('i.task = ?'); params.push(task) }
+      if (tokens.length) {
+        conditions.push(`NOT EXISTS (SELECT 1 FROM json_each(?) q
+          WHERE instr(i.search_text, q.value) = 0 AND instr(i.id, q.value) = 0
+            AND instr(i.refs, q.value) = 0 AND instr(CASE WHEN i.kind IN ('stage','correction') THEN 'output' ELSE i.kind END, q.value) = 0
+            AND instr(staging_fold(json_extract(s.content, '$.title')), q.value) = 0)`)
+        params.push(JSON.stringify(tokens.map(token => token.normalize('NFKC').toLowerCase())))
+      }
+      try {
+        rows = connection.prepare(`${select} LEFT JOIN card_index i ON i.session_id = s.session_id AND i.id = s.id
+          ${sessionWhere} AND (i.id IS NULL OR (${conditions.join(' AND ')})) ORDER BY s.rowid`).all(...params)
+      } catch (error) {
+        ctx.logger?.warn('Sidebar metadata lookup failed; using saved cards', error)
+      }
+    }
+    rows ??= connection.prepare(`${select} ${sessionWhere} ORDER BY s.rowid`).all(sessionId)
     const records = new Map()
-    for (const row of rows) {
+    function remember(row) {
       let saved
-      try { saved = JSON.parse(row.content) } catch { continue }
-      if (!saved || typeof saved !== 'object' || Array.isArray(saved)) continue
-      records.set(row.id, { row, saved })
+      try { saved = JSON.parse(row.content) } catch { return }
+      if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return
+      const record = { row, saved }
+      records.set(row.id, record)
+      return record
+    }
+    for (const row of rows) remember(row)
+    const selected = [...records.keys()]
+    let childLookup
+    function loadChild(id) {
+      childLookup ??= connection.prepare(`${select} ${sessionWhere} AND s.id = ?`)
+      const row = childLookup.get(sessionId, id)
+      if (row) return remember(row)
     }
     const evidenceCache = new Map()
     function evidence(id, stack = new Set()) {
       if (evidenceCache.has(id)) return evidenceCache.get(id)
-      const record = records.get(id)
+      const record = records.get(id) ?? loadChild(id)
       if (!record || stack.has(id)) return { entries: [], ranges: [] }
       stack.add(id)
       const { row, saved } = record
@@ -2266,7 +2301,8 @@ export function apply(ctx, config = {}) {
       return result
     }
     const cards = []
-    for (const [id, { row, saved }] of records) {
+    for (const id of selected) {
+      const { row, saved } = records.get(id)
       const children = Array.isArray(saved.children) ? saved.children.filter(child => typeof child === 'string') : []
       const kind = saved.kind === 'parent' || saved.kind === 'phase' || saved.kind === 'output'
         ? saved.kind : children.length ? 'parent' : Array.isArray(saved.entries) ? 'phase' : 'output'
@@ -2317,7 +2353,7 @@ export function apply(ctx, config = {}) {
         const task = taskValues[0]
         const query = (params.get('q') ?? '').trim().toLowerCase()
         const tokens = query ? query.split(/\s+/).filter(Boolean) : []
-        let cards = listCards(ids[0])
+        let cards = listCards(ids[0], { kind, task, tokens })
         if (kind) cards = cards.filter(card => card.kind === kind)
         if (task !== undefined) cards = cards.filter(card => card.task === task)
         if (tokens.length) {
@@ -2413,7 +2449,7 @@ export function apply(ctx, config = {}) {
           block: blockNumber, totalBlocks: blocks.length, blockType,
           startLine, endLine, totalLines,
           text: blockLines.slice(startLine - 1, endLine).join(''),
-          officialNotice: officialSpillNotice(blocks),
+          hasUnverifiedNotice: hasUnverifiedNotice(blocks),
         })
       } catch (error) {
         if (error?.code === 'snapshot-missing' || error?.code === 'reference-unavailable') {
@@ -2628,16 +2664,10 @@ export function apply(ctx, config = {}) {
     return (await restoreEvidence(session?.id, session, seq, type, saved)).content
   }
 
-  function officialSpillNotice(blocks) {
-    for (const block of blocks) {
-      if (!block || block.type !== 'text' || typeof block.text !== 'string') continue
-      for (const line of block.text.split(/\r\n|\r|\n/)) {
-        if (/Full (?:formatted |sorted |grep )?result stored at: .*Use read with offset\/limit, or grep this path to search within it\./.test(line)) {
-          return line.trim()
-        }
-      }
-    }
-    return null
+  // A matching line is not proof of provenance. Never copy text from outside the requested page.
+  function hasUnverifiedNotice(blocks) {
+    const pattern = /Full (?:formatted |sorted |grep )?result stored at: .*Use read with offset\/limit, or grep this path to search within it\./
+    return blocks.some(block => isText(block) && pattern.test(block.text))
   }
 
   function latestCorrection(session, id) {
@@ -3587,7 +3617,7 @@ export function apply(ctx, config = {}) {
       })
       if (estimatedSaved <= 0) throw new Error('The parent must use less context than the selected cards')
       if (isCompressionPaused()) throw new Error(PAUSED_REASON)
-      const childCards = new Map(listCards(session.id).map(card => [card.id, card]))
+      const childCards = new Map(listCards(session.id, { ids: children }).map(card => [card.id, card]))
       const childRanges = selected.flatMap(({ id, saved, sourceSeq }) => childCards.get(id)?.ranges ?? (Array.isArray(saved.ranges) ? saved.ranges : [{ startSeq: sourceSeq, endSeq: sourceSeq }]))
       const childEntries = selected.flatMap(({ id, saved, sourceSeq }) => childCards.get(id)?.entries ?? (Array.isArray(saved.entries)
         ? saved.entries.filter(entry => Number.isSafeInteger(entry.seq)).map(entry => ({ seq: entry.seq, type: entry.type }))
