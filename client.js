@@ -4,7 +4,8 @@ window.__ModuleLoader__.load({
     const { Fragment, createElement: h, useCallback, useEffect, useId, useRef, useState } = require('react')
     const slot = 'settings.general.group.data.item'
     const locale = 'context-staging.storage'
-    const endpoint = '/api/context-staging/storage'
+   const endpoint = '/api/context-staging/storage'
+    const sessionStorageEndpoint = '/api/context-staging/session-storage'
     const settingsEndpoint = '/api/context-staging/settings'
     const settingsGroups = {
       compressionSettings: ['enabled', 'autoStage', 'batchRatio', 'batchMinTokens', 'batchMaxTokens', 'nativePressureRatio'],
@@ -13,6 +14,13 @@ window.__ModuleLoader__.load({
     const dictionaries = {
       en: {
         dockStorage: 'Session storage', dockUnknown: 'Unknown',
+        storageDialog: 'Session storage usage', storageScope: 'Plugin files in this storage location',
+        storageCurrent: 'Current session', storageClose: 'Close',
+        storageTotal: 'Total usage', storageUnarchived: 'Unarchived', storageArchived: 'Archived',
+        storageUnclassified: 'Archive status unknown',
+        storageConclusions: 'Conclusions and summaries', storageSnapshots: 'Required snapshots',
+        storageCopies: 'Read-only temporary copies', storageMetadata: 'Metadata',
+        storageIncomplete: 'Usage is incomplete. Amounts include only confirmed plugin files and classifications.',
         title: 'Context staging storage', refresh: 'Refresh', total: 'Total', session: 'Session ID', usage: 'Usage', action: 'Action',
         cardBytes: 'Cards and references', snapshotBytes: 'Display snapshots',
         empty: 'No saved context staging data.', loading: 'Loading storage usage…', deleting: 'Deleting session plugin data…', loadError: 'Could not load storage usage.',
@@ -58,6 +66,13 @@ window.__ModuleLoader__.load({
       },
       zh: {
         dockStorage: '会话存储', dockUnknown: '未知',
+        storageDialog: '会话存储用量', storageScope: '同一存储位置的插件文件',
+        storageCurrent: '本会话', storageClose: '关闭',
+        storageTotal: '总用量', storageUnarchived: '未归档', storageArchived: '已归档',
+        storageUnclassified: '归档状态未知',
+        storageConclusions: '结论与摘要', storageSnapshots: '必要快照',
+        storageCopies: '只读临时副本', storageMetadata: '元数据',
+        storageIncomplete: '用量明细不完整。已显示的数值仅计入可确认的插件文件和分类。',
         title: '上下文暂存占用', refresh: '刷新', total: '总占用', session: '会话 ID', usage: '占用明细', action: '操作',
         cardBytes: '卡片与引用', snapshotBytes: '展示快照',
         empty: '暂无已保存的上下文暂存数据。', loading: '正在读取存储占用…', deleting: '正在删除该会话的插件数据…', loadError: '无法读取存储占用。',
@@ -1361,8 +1376,102 @@ window.__ModuleLoader__.load({
             h('table', null, h('thead', null, h('tr', null, ...headers)), h('tbody', null, ...rows)))))
     }
 
+    function validStorageBytes(value) {
+      return Number.isSafeInteger(value) && value >= 0
+    }
+
+    function formatStorageBytes(bytes, t) {
+      if (!validStorageBytes(bytes)) return t('dockUnknown')
+      if (bytes < 1024) return `${bytes} B`
+      const [divisor, unit] = bytes < 1048576 ? [1024, 'KiB'] : [1048576, 'MiB']
+      return `${(bytes / divisor).toFixed(1).replace(/\.0$/, '')} ${unit}`
+    }
+
+    const storageDialogStyles = `
+      [data-context-staging-storage-dialog] {
+        box-sizing: border-box; inline-size: min(28rem, calc(100% - 24px)); max-block-size: calc(100% - 24px);
+        margin: auto; padding: 16px; overflow: auto; overscroll-behavior: contain;
+        border: 1px solid var(--dsw-alias-border-l2); border-radius: 14px;
+        background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary);
+        font: inherit; font-size: 14px;
+      }
+      [data-context-staging-storage-dialog]::backdrop { background: rgb(0 0 0 / .32); }
+      [data-context-staging-storage-dialog] header { display: flex; justify-content: space-between; align-items: start; gap: 12px; }
+      [data-context-staging-storage-dialog] :is(h2, h3) { margin: 0; font-weight: 600; }
+      [data-context-staging-storage-dialog] h2 { font-size: 16px; }
+      [data-context-staging-storage-dialog] h3 { display: flex; justify-content: space-between; gap: 8px; font-size: 14px; }
+      [data-context-staging-storage-dialog] p { margin: 4px 0; color: var(--dsw-alias-label-secondary); }
+      [data-context-staging-storage-dialog] button {
+        font: inherit; color: inherit; background: var(--dsw-alias-bg-layer-2); cursor: pointer;
+        border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; padding: 4px 10px;
+      }
+      [data-context-staging-storage-dialog] section { margin-block-start: 12px; }
+      [data-context-staging-storage-dialog] dl { margin: 4px 0 0; }
+      [data-context-staging-storage-dialog] dl div {
+        display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; padding: 4px 0;
+      }
+      [data-context-staging-storage-dialog] dd { margin: 0; font-variant-numeric: tabular-nums; }
+      [data-context-staging-storage-dialog] .cs-storage-total {
+        padding: 8px 10px; border-radius: 8px; background: var(--dsw-alias-bg-layer-2); font-weight: 600;
+      }
+      [data-context-staging-storage-dialog] .cs-storage-total dd { font-size: 20px; }
+    `
+
+    function SessionStorageDialog({ sessionId, t, trigger, onClose }) {
+      const dialog = useRef(null)
+      const titleId = useId()
+      const [result, setResult] = useState(null)
+      useEffect(() => {
+        const controller = new AbortController()
+        const element = dialog.current
+        element.showModal()
+        async function load() {
+          try {
+            const params = new URLSearchParams({ sessionId, detail: '1' })
+            const response = await fetch(`${sessionStorageEndpoint}?${params}`, { cache: 'no-store', signal: controller.signal })
+            if (!response.ok) throw new Error('Storage unavailable')
+            const data = await response.json()
+            if (!controller.signal.aborted) setResult({ data: data ?? {} })
+          } catch {
+            if (!controller.signal.aborted) setResult({ error: true })
+          }
+        }
+        void load()
+        return () => controller.abort()
+      }, [sessionId])
+
+      const data = result?.data
+      const reading = (tag, key, values) => {
+        const bytes = values?.[key]
+        return h(tag, { 'data-storage-value': key, title: validStorageBytes(bytes) ? `${bytes} B` : undefined }, formatStorageBytes(bytes, t))
+      }
+      const row = (label, key, values) => h('div', { className: key === 'totalBytes' ? 'cs-storage-total' : undefined },
+        h('dt', null, t(label)), reading('dd', key, values))
+      return require('react-dom').createPortal(h('dialog', {
+        ref: dialog, 'data-context-staging-storage-dialog': '', 'aria-labelledby': titleId,
+        onClose: () => {
+          if (trigger.isConnected) trigger.focus()
+          onClose()
+        },
+      },
+      h('style', null, storageDialogStyles),
+      h('header', null, h('div', null, h('h2', { id: titleId }, t('storageDialog')), h('p', null, t('storageScope'))),
+        h('form', { method: 'dialog' }, h('button', { type: 'submit' }, t('storageClose')))),
+      !result || result.error ? h('p', { role: 'status' }, t(result?.error ? 'loadError' : 'loading')) : h(Fragment, null,
+        h('section', null,
+          h('dl', null, row('storageTotal', 'totalBytes', data), row('storageUnarchived', 'unarchivedBytes', data),
+            row('storageArchived', 'archivedBytes', data), data.unclassifiedBytes > 0 && row('storageUnclassified', 'unclassifiedBytes', data)),
+          data.complete !== true && h('p', { role: 'status', 'data-storage-incomplete': '' }, t('storageIncomplete'))),
+        h('section', null,
+          h('h3', null, t('storageCurrent'), reading('span', 'bytes', data.current)),
+          h('dl', null, row('storageConclusions', 'conclusionBytes', data.current),
+            row('storageSnapshots', 'snapshotBytes', data.current), row('storageCopies', 'copyBytes', data.current),
+            row('storageMetadata', 'metadataBytes', data.current))))), trigger.ownerDocument.body)
+    }
+
     function SessionStorageDock({ sessionId, t }) {
       const [reading, setReading] = useState(null)
+      const [opening, setOpening] = useState(null)
       useEffect(() => {
         if (!sessionId) return
         let active = true
@@ -1374,7 +1483,7 @@ window.__ModuleLoader__.load({
           try {
             const params = new URLSearchParams({ sessionId })
             if (reconcile) params.set('refresh', '1')
-            const response = await fetch(`/api/context-staging/session-storage?${params}`, { cache: 'no-store', signal: controller.signal })
+            const response = await fetch(`${sessionStorageEndpoint}?${params}`, { cache: 'no-store', signal: controller.signal })
             if (response.status === 404) {
               legacy = true
               clearInterval(timer)
@@ -1383,7 +1492,7 @@ window.__ModuleLoader__.load({
             }
             if (!response.ok) throw new Error('Storage unavailable')
             const data = await response.json()
-            const bytes = Number.isSafeInteger(data?.bytes) && data.bytes >= 0 ? data.bytes : null
+            const bytes = validStorageBytes(data?.bytes) ? data.bytes : null
             if (active) setReading({ sessionId, bytes })
           } catch {
             if (active) setReading({ sessionId, bytes: null })
@@ -1402,6 +1511,7 @@ window.__ModuleLoader__.load({
         }
         const focus = () => { if (document.visibilityState !== 'hidden') refresh(true) }
         setReading(null)
+        setOpening(null)
         refresh(true)
         visibility()
         document.addEventListener('visibilitychange', visibility)
@@ -1415,9 +1525,17 @@ window.__ModuleLoader__.load({
         }
       }, [sessionId])
       if (!sessionId || !reading || reading.sessionId !== sessionId || reading.hidden) return null
-      const bytes = reading.bytes
-      const value = bytes === null ? t('dockUnknown') : bytes < 1024 ? bytes + ' B' : bytes < 1048576 ? (bytes / 1024).toFixed(1).replace(/\.0$/, '') + ' KiB' : (bytes / 1048576).toFixed(1).replace(/\.0$/, '') + ' MiB'
-      return h('span', { 'data-context-staging-storage': '', title: t('dockStorage') + ': ' + value, style: { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, t('dockStorage') + ' · ' + value)
+      const value = formatStorageBytes(reading.bytes, t)
+      const open = opening?.sessionId === sessionId
+      return h(Fragment, null, h('button', {
+        type: 'button', 'data-context-staging-storage': '', 'aria-haspopup': 'dialog', 'aria-expanded': open,
+        title: `${t('dockStorage')}: ${value}`,
+        onClick: event => setOpening({ sessionId, trigger: event.currentTarget }),
+        style: { color: 'var(--dsw-alias-label-secondary)', font: 'inherit', fontSize: '12px',
+          background: 'transparent', border: 0, borderRadius: '6px', padding: '2px 4px', cursor: 'pointer',
+          minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+      }, `${t('dockStorage')} · ${value}`),
+      open && h(SessionStorageDialog, { key: sessionId, sessionId, t, trigger: opening.trigger, onClose: () => setOpening(null) }))
     }
 
     return {
