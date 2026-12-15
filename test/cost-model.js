@@ -38,6 +38,7 @@ export async function measureModel(bytes, expected) {
   let firstTextMs = null
   let usage = null
   let timings = null
+  let finishReason = null
   let output = ''
   let complete = false
   let status
@@ -62,6 +63,7 @@ export async function measureModel(bytes, expected) {
         assert(!frame.error, 'Gateway returned a streaming error')
         usage = frame.usage ?? usage
         timings = frame.timings ?? timings
+        finishReason = frame.choices?.[0]?.finish_reason ?? finishReason
         const delta = frame.choices?.[0]?.delta
         if (delta?.content || delta?.reasoning_content || delta?.tool_calls?.length) firstTokenMs ??= performance.now() - start
         if (delta?.content) {
@@ -77,7 +79,7 @@ export async function measureModel(bytes, expected) {
   } finally {
     upstream?.destroy()
   }
-  return { status, inputTokens: usage?.prompt_tokens ?? null, outputTokens: usage?.completion_tokens ?? null,
+  return { status, finishReason, inputTokens: usage?.prompt_tokens ?? null, outputTokens: usage?.completion_tokens ?? null,
     cachedInputTokens: usage?.prompt_tokens_details?.cached_tokens ?? null, prefillMs: timings?.prompt_ms ?? null,
     firstTokenMs, firstTextMs, totalMs: performance.now() - start, correct: output.trim() === expected }
 }

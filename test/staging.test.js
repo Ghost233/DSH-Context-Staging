@@ -93,8 +93,8 @@ function fixture(t, config = {}) {
     { conclusion: 'The fixture confirms the expected shape.', ...args },
     { agent: { session: owner }, signal },
   )
-  const read = (id, owner = session, selection, view) => tools.get('context_staging_read').execute(
-    { id, selection, view }, { agent: { session: owner } },
+  const read = (id, owner = session, selection, view, callId, part) => tools.get('context_staging_read').execute(
+    { id, selection, view, part }, { agent: { session: owner }, callId },
   )
   function seen() {
     observe(event)
@@ -125,8 +125,8 @@ function fixture(t, config = {}) {
     agent: { session: owner }, signal: new AbortController().signal,
   })
   const readCard = id => tools.get('context_staging_read').execute({ id, view: 'card' }, { agent: { session } })
-  const search = (args = {}, owner = session) => tools.get('context_staging_search').execute(args, {
-    agent: { session: owner }, signal: new AbortController().signal,
+  const search = (args = {}, owner = session, callId) => tools.get('context_staging_search').execute(args, {
+    agent: { session: owner }, callId, signal: new AbortController().signal,
   })
   const backfill = (args = {}, owner = session) => tools.get('context_staging_backfill').execute(args, {
     agent: { session: owner }, signal: new AbortController().signal,
@@ -565,6 +565,30 @@ test('raw-equivalent output reads its exact Session event and rejects an altered
   assert.equal(calls, 1)
   session.readEvents = async () => [{ ...event, data: { message: { ...event.data.message, content: [{ type: 'text', text: 'different content' }] } } }]
   await assert.rejects(read(id), /original session output is unavailable/i)
+})
+
+test('a canceled retry must revalidate its saved Session reference', async t => {
+  const { session, stage, readCard, seen, event, meter } = fixture(t)
+  seen()
+  const controller = new AbortController()
+  const estimate = meter.estimateMessage
+  meter.estimateMessage = message => {
+    queueMicrotask(() => controller.abort())
+    return estimate(message)
+  }
+  let id
+  await assert.rejects(stage({}, session, controller.signal), error => {
+    id = error.message.match(/Saved output (cs-[a-f0-9-]+)/)?.[1]
+    return Boolean(id) && /stopped/.test(error.message)
+  })
+  meter.estimateMessage = estimate
+  let reads = 0
+  session.readEvents = async () => ++reads === 1 ? [event] : [{
+    ...event, data: { message: { ...event.data.message, content: [{ type: 'text', text: 'different stored content' }] } },
+  }]
+  await assert.rejects(stage(), /no longer recoverable/)
+  assert.deepEqual(session.surface.nodes, [event.seq])
+  assert.match((await readCard(id))[1].text, /not submitted/)
 })
 
 test('a projection that differs from its raw event is preserved as the displayed blocks', async t => {
@@ -1426,6 +1450,468 @@ test('model reasoning in an otherwise complete PTC group is recoverable', async 
   assert((await read(receipt.committed[0].id)).some(block => block.text.includes('reasoning-probe')))
 })
 
+test('completed management pairs leave the surface together without swallowing mixed work or changing the journal', async t => {
+  for (const variant of ['pure', 'id-only', 'mixed', 'extra', 'error', 'interrupted', 'user', 'changed', 'parallel', 'stopped', 'removed', 'uncertain']) {
+    const h = phaseFixture(t)
+    const { session, call, result, append, log, preStep, readCard } = h
+    const startSeq = call('source')
+    const endSeq = result(startSeq, 'source')
+    const a = call('manage', ...(variant === 'parallel' ? ['other'] : []))
+    const args = { action: 'submit', startSeq, endSeq, conclusion: 'Verified the original.', retainSeqs: [] }
+    if (variant === 'uncertain') h.services.sessions.flush = async () => false
+    const receipt = await h.phase(args)
+    const id = receipt.committed[0].id
+    const data = { rootCallId: 'manage', parentCallId: 'manage', subCallId: 'nested', name: 'context_staging_phase', arguments: args, isError: false, content: [{ type: 'text', text: JSON.stringify(receipt) }] }
+    if (variant === 'mixed') append('tool/ptc-dispatch', { ...data, name: 'read', subCallId: 'different' }, {})
+    append('tool/ptc-dispatch', data, {})
+    if (variant === 'user') append('user/message', { role: 'user', content: [{ type: 'text', text: 'Keep this' }] })
+    const printed = variant === 'id-only' ? id : JSON.stringify(receipt)
+    const b = result(a, 'manage', variant === 'error', [{ type: 'text', text: printed + (variant === 'extra' ? '\nimportant' : '\n') }])
+    const original = JSON.stringify(log)
+    await preStep()
+    assert(session.surface.nodes.includes(b), 'first response keeps the receipt')
+    await preStep()
+    assert(session.surface.nodes.includes(b), 'a retry without a new assistant step must keep the receipt')
+    if (variant === 'interrupted') h.observe({ type: 'agent/inbox/spliced', seq: 100, data: { inserted: [{}] } })
+    if (variant === 'changed') {
+      const derive = session.deriveEventMessage
+      session.deriveEventMessage = e => e.seq === b ? { ...derive(e), content: [{ type: 'text', text: 'changed' }] } : derive(e)
+    }
+    if (variant === 'removed') session.surface.nodes.splice(session.surface.nodes.indexOf(b), 1)
+    call('next')
+    await preStep(undefined, { signal: variant === 'stopped' ? AbortSignal.abort() : new AbortController().signal })
+    const kept = !['pure', 'id-only'].includes(variant)
+    assert.equal(session.surface.nodes.includes(a), kept, variant)
+    assert.equal(session.surface.nodes.includes(b), kept && variant !== 'removed', variant)
+    assert.equal(JSON.stringify(log.slice(0, b + 1)), original)
+    assert.match((await readCard(id))[0].text, /Verified the original/)
+  }
+})
+
+test('a designated native result reuses the final answer once and preserves its original after reopen', async t => {
+  for (const mode of ['ok', 'disabled', 'unlisted', 'error', 'mixed', 'interrupted', 'changed', 'abort', 'new-input', 'unfinished']) {
+    const h = phaseFixture(t, { finalAnswerTools: mode === 'unlisted' ? [] : ['ledger'], autoStage: mode !== 'disabled' })
+    const { append, result, session, log } = h
+    append('turn/start', { turn: 1 }, {})
+    const a = append('assistant/message', { turn: 1, step: session.seq, message: { role: 'assistant', content: [
+      { type: 'reasoning', text: 'analysis' }, { type: 'tool-call', id: 'trace', name: 'ledger', arguments: '{}' },
+    ] } })
+    const b = result(a, 'trace', mode === 'error')
+    if (mode === 'mixed') result(h.call('other'), 'other')
+    const answer = 'Checked three invoices. One remains unpaid.'
+    const final = append('assistant/message', { turn: 1, stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: mode === 'unfinished' ? 'max-tokens' : 'stop' } } }], interrupted: mode === 'interrupted', message: { role: 'assistant', content: [
+      { type: 'reasoning', text: 'private' }, { type: 'text', text: answer },
+    ] } })
+    const stop = new AbortController()
+    const stopping = h.turnStopping(1, stop.signal)
+    if (mode === 'abort') stop.abort()
+    if (mode === 'new-input') append('user/message', { role: 'user', content: [{ type: 'text', text: 'Wait' }] })
+    if (mode === 'changed') session.surface.nodes.pop()
+    await stopping
+    append('turn/end', { turn: 1, reason: { kind: mode === 'unfinished' ? 'max-tokens' : 'completed' } }, {})
+    if (mode !== 'ok') { assert(session.surface.nodes.includes(b), mode); continue }
+    assert(!session.surface.nodes.includes(b))
+    assert.equal(session.surface.nodes.at(-1), final)
+    assert(session.surface.nodes.includes(a))
+    const replacement = log[session.surface.nodes[1]]
+    assert.equal(replacement.type, 'tool/result')
+    assert.deepEqual(replacement.sourceEventSeqs, [b])
+    const text = replacement.data.message.content[0].text
+    assert(!text.includes(answer) && !text.includes('See the reply'))
+    const id = text.match(/context_staging_read (cs-[a-f0-9-]+) 1\/1\]$/)[1]
+    h.reopen(true)
+    assert.deepEqual(await h.read(id), original)
+    assert((await h.readCard(id))[0].text.includes(answer))
+    assert(!(await h.readCard(id))[0].text.includes('private'))
+    assert.equal((await h.search({ query: 'invoices' })).results[0].id, id)
+  }
+})
+
+test('rolling answer retention keeps the newest matching tool set through restart and ignores failed turns', async t => {
+  const h = phaseFixture(t, { finalAnswerTools: ['ledger', 'stock'], finalAnswerKeepLatest: true })
+  const { session, append, log } = h
+  async function query(turn, name, failed = false) {
+    append('turn/start', { turn }, {})
+    const step = session.seq
+    const id = name + turn
+    append('assistant/message', { turn, step, message: { role: 'assistant', content: [
+      { type: 'tool-call', id, name, arguments: JSON.stringify({ turn }) },
+    ] } })
+    const seq = append('tool/result', { turn, step, message: { role: 'tool', source: { callId: id }, isError: failed,
+      content: [{ type: 'text', text: `${name}-${turn}\n` + 'data '.repeat(500) }] } })
+    append('assistant/message', { turn, step: step + 1, stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: 'stop' } } }],
+      message: { role: 'assistant', content: [{ type: 'text', text: `Checked ${id}` }] } })
+    await h.turnStopping(turn, new AbortController().signal)
+    append('turn/end', { turn, reason: { kind: 'completed' } }, {})
+    assert(session.surface.nodes.includes(seq), 'current result must remain complete')
+    h.reopen(true)
+    await h.openSession()
+    return seq
+  }
+  const first = await query(1, 'ledger')
+  const other = await query(2, 'stock')
+  const failed = await query(3, 'ledger', true)
+  assert(session.surface.nodes.includes(first))
+  const second = await query(4, 'ledger')
+  assert(!session.surface.nodes.includes(first))
+  assert(session.surface.nodes.includes(other) && session.surface.nodes.includes(failed))
+  const preview = log.find(e => e.surfaceOp?.startSeq === first)
+  const id = preview.data.message.content[0].text.match(/context_staging_read (cs-[a-f0-9-]+)/)[1]
+  assert.deepEqual(await h.read(id), log[first].data.message.content)
+  assert((await h.readCard(id))[0].text.includes('Checked ledger1'))
+  log[second].data.message.content[0].text = 'Changed source'
+  await query(5, 'ledger')
+  assert(session.surface.nodes.includes(second))
+  await query(6, 'stock')
+  assert(!session.surface.nodes.includes(other))
+  const last = await query(7, 'ledger')
+  const database = new DatabaseSync(h.snapshotPath, { readOnly: true })
+  try {
+    const pointers = () => database.prepare('SELECT pointer FROM recent_answers WHERE session_id = ?').all(session.id)
+    assert.equal(pointers().length, 2)
+    assert.doesNotMatch(JSON.stringify(pointers()), /Checked ledger|data data/)
+    const cleared = await h.storage('DELETE', `?sessionId=${session.id}&scope=evidence`, { 'x-context-staging-confirm': 'delete-evidence' })
+    assert.equal(cleared.status, 200)
+    assert.deepEqual(pointers(), [])
+  } finally { database.close() }
+  const afterCleanup = await query(8, 'ledger')
+  assert(session.surface.nodes.includes(last), 'cleared candidates are not resubmitted')
+  h.reopen(true, { finalAnswerBatch: true, finalAnswerKeepFirst: true })
+  await query(9, 'ledger')
+  assert(session.surface.nodes.includes(afterCleanup), 'a change of eligibility rules must not reuse the earlier cursor')
+})
+
+test('keeping the first turn is opt-in and survives a restart without scanning prior tools', async t => {
+  const h = phaseFixture(t, { finalAnswerTools: ['ledger'], finalAnswerKeepFirst: true })
+  for (const turn of [1, 2]) {
+    h.append('turn/start', { turn }, {})
+    const step = h.session.seq
+    h.append('assistant/message', { turn, step, message: { role: 'assistant', content: [
+      { type: 'tool-call', name: 'ledger', id: 'lookup', arguments: '{}' },
+    ] } })
+    const source = h.append('tool/result', { turn, step, message: { role: 'tool', source: { callId: 'lookup' }, content: original } })
+    h.append('assistant/message', { turn, step: step + 1, stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: 'stop' } } }],
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] } })
+    await h.turnStopping(turn, new AbortController().signal)
+    h.append('turn/end', { turn, reason: { kind: 'completed' } }, {})
+    assert.equal(h.session.surface.nodes.includes(source), turn === 1)
+    h.reopen(true)
+  }
+})
+
+test('approved multi-tool turns keep the calls, one reply and exact evidence through reopen and merge', async t => {
+  for (const variant of ['serial', 'parallel', 'ptc', 'legacy', 'mixed', 'unlisted', 'unpaired', 'failed', 'interrupted', 'bad-range', 'stale', 'not-opted-in']) {
+    const h = phaseFixture(t, { finalAnswerTools: ['ledger', 'stock'], finalAnswerBatch: variant !== 'not-opted-in',
+      finalAnswerRetain: { ledger: [{ block: 1, startLine: variant === 'bad-range' ? 99 : 1, endLine: variant === 'bad-range' ? 99 : 1 }] } })
+    const { append, result, session, log } = h
+    append('turn/start', { turn: 1 }, {})
+    const tool = (id, name) => ({ type: 'tool-call', name: variant === 'ptc' ? 'run_code' : name, id, arguments: '{}' })
+    const ask = (...content) => append('assistant/message', { turn: 1, step: session.seq, message: { role: 'assistant', content } })
+    const first = tool('first', 'ledger'), second = tool('second', variant === 'unlisted' ? 'write' : 'stock')
+    const a = variant === 'parallel' ? ask(first, second) : ask(first)
+    const respond = (step, id, name, text) => {
+      const content = [{ type: 'text', text }]
+      if (variant === 'ptc') append('tool/ptc-dispatch', { parentCallId: id, name, content, isError: false }, {})
+      return result(step, id, variant === 'failed' && id === 'second', [{ type: 'text', text: text + (variant === 'ptc' ? '\n' : '') }])
+    }
+    const line = '  outstanding: 71.00  \r\n'
+    const b = respond(a, 'first', 'ledger', line + 'old raw '.repeat(300))
+    if (variant === 'interrupted') append('user/message', { role: 'user', content: [{ type: 'text', text: 'Correction.' }] })
+    const c = variant === 'parallel' ? a : variant === 'mixed' ? ask({ type: 'text', text: 'Keep this note' }, second) : ask(second)
+    const d = variant === 'unpaired' ? null : respond(c, 'second', 'stock', 'stock raw '.repeat(300))
+    const answer = 'Verified the current stock; the invoice is outstanding.'
+    const final = append('assistant/message', { turn: 1, stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: 'stop' } } }],
+      message: { role: 'assistant', content: [{ type: 'text', text: answer }] } })
+    const stopping = h.turnStopping(1, new AbortController().signal)
+    if (variant === 'stale') session.surface.nodes.splice(session.surface.nodes.indexOf(b), 1)
+    await stopping
+    append('turn/end', { turn: 1, reason: { kind: 'completed' } }, {})
+    if (!['serial', 'parallel', 'ptc', 'legacy'].includes(variant)) {
+      if (variant !== 'stale') assert(session.surface.nodes.includes(b), variant)
+      if (d !== null) assert(session.surface.nodes.includes(d), variant)
+      continue
+    }
+    assert(!session.surface.nodes.includes(b) && !session.surface.nodes.includes(d), variant)
+    for (const seq of [a, c, final]) assert(session.surface.nodes.includes(seq))
+    const refs = session.surface.nodes.map(seq => log[seq]).filter(e => e.surfaceOp?.op === 'replace')
+    assert.deepEqual(refs.map(e => e.data.message.source.callId), ['first', 'second'])
+    const [ledger, stock] = refs.map(e => e.data.message.content[0].text)
+    assert(ledger.startsWith(line) && !ledger.includes('stock raw'))
+    assert(stock.startsWith('stock raw ') && !stock.includes(line))
+    assert(!stock.includes(answer) && !stock.includes('See the reply'))
+    const id = stock.match(/context_staging_read (cs-[a-f0-9-]+) 2\/2\]$/)[1]
+    assert(ledger.endsWith(`context_staging_read ${id} 1/2]`))
+    if (variant === 'legacy') {
+      const db = new DatabaseSync(h.snapshotPath)
+      try {
+        const saved = JSON.parse(db.prepare('SELECT content FROM snapshots WHERE id = ?').get(id).content)
+        delete saved.outputDigests
+        db.prepare('UPDATE snapshots SET content = ? WHERE id = ?').run(JSON.stringify(saved), id)
+        refs[0].data.message.content[0].text = `Tool evidence archived with ${id}.`
+        refs[1].data.message.content[0].text = [
+          `Context staging card ${id}`,
+          'Historical ledger, stock result only. See the reply below. For new inputs call ledger, stock again. For this result use context_staging_read.',
+          'Retained excerpts (displayed coordinates, other text may be omitted):', ...saved.excerpts.flat(),
+        ].join('\n')
+      } finally { db.close() }
+    }
+    h.reopen(true)
+    assert((await h.readCard(id))[0].text.includes(answer))
+    for (const seq of [b, d]) assert.equal((await h.read(id, session, { sourceSeq: seq, block: 1 })).at(-1).text, log[seq].data.message.content[0].text)
+    const list = (await h.cards('?sessionId=' + session.id)).body.cards
+    assert.equal(list.length, 1)
+    assert.deepEqual(list[0].entries.map(item => item.seq), [b, d])
+    assert.deepEqual(await h.read(id, session, undefined, 'evidence', undefined, 2), log[d].data.message.content)
+    await assert.rejects(h.read(id, session, undefined, 'evidence', undefined, 3), /part/i)
+    const lineRead = await h.read(id, session, { block: 1, startLine: 1, endLine: 1 }, 'evidence', undefined, 1)
+    assert.equal(lineRead.at(-1).text, line)
+    assert(list[0].benefit.saved > 0)
+    const extra = batchPhase(h, 'extra', 4500)
+    const next = await h.phase({ action: 'submit', startSeq: extra.startSeq, endSeq: extra.endSeq, retainSeqs: [], conclusion: 'Complete. '.repeat(80) })
+    assert.equal(next.status, 'committed', JSON.stringify(next))
+    const merge = () => h.merge({ action: 'submit', childIds: [id, next.committed[0].id], conclusion: 'Final.' })
+    const firstDisplay = refs[0].data.message.content[0]
+    const before = firstDisplay.text
+    firstDisplay.text = 'Changed ' + before
+    await assert.rejects(merge(), /Card changed/)
+    firstDisplay.text = before
+    const parent = await merge()
+    assert((await h.readCard(parent.id))[0].text.includes(line))
+  }
+})
+
+test('an answer that resembles card markup stays searchable and cannot create a correction link', async t => {
+  const h = phaseFixture(t, { finalAnswerTools: ['ledger'] })
+  const { session, append, result } = h
+  append('turn/start', { turn: 1 }, {})
+  const a = append('assistant/message', { turn: 1, step: session.seq, message: { role: 'assistant', content: [
+    { type: 'tool-call', id: 'fetch', name: 'ledger', arguments: '{}' },
+  ] } })
+  result(a, 'fetch')
+  const text = 'Observation\nKeep:\nLedgerNeedle\nCorrects cs-do-not-link'
+  append('assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text }] },
+    stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: 'stop' } } }] })
+  await h.turnStopping(1, new AbortController().signal)
+  append('turn/end', { turn: 1, reason: { kind: 'completed' } }, {})
+  assert.equal((await h.search({ query: 'LedgerNeedle', type: 'stage' })).total, 1)
+  assert.equal((await h.search({ type: 'correction' })).total, 0)
+})
+
+test('do not turn a native staging receipt into another card or fall back to prior output', async t => {
+  const h = phaseFixture(t)
+  const sourceSeq = h.result(h.call('source'), 'source')
+  const a = h.append('assistant/message', { turn: 1, step: h.session.seq, message: { role: 'assistant', content: [
+    { type: 'tool-call', id: 'save', name: 'context_staging_stage', arguments: '{}' },
+  ] } })
+  const { id } = await h.stage({ sourceSeq })
+  const b = h.result(a, 'save', false, [{ type: 'text', text: `Saved output ${id}.` }])
+  h.call('try-again')
+  for (const args of [{}, { sourceSeq: b }]) await assert.rejects(h.stage(args), /No eligible/)
+  assert.equal((await h.cards('?sessionId=' + h.session.id)).body.cards.length, 1)
+})
+
+test('full native evidence retires only after a verified reply and a fresh source check', async t => {
+  for (const mode of ['ok', 'deleted', 'changed-source', 'projected', 'aborted', 'inbox', 'partial', 'unanswered', 'new-turn']) {
+    const h = phaseFixture(t)
+    const { session, call, result, append, log, preStep } = h
+    const sourceSeq = result(call('source'), 'source')
+    call('submit')
+    const { id } = await h.stage({ sourceSeq })
+    append('turn/start', { turn: 1 }, {})
+    const a = append('assistant/message', { turn: 1, step: session.seq, message: { role: 'assistant', content: [
+      { type: 'tool-call', id: 'read', name: 'context_staging_read', arguments: JSON.stringify({ id }) },
+    ] } })
+    const blocks = await h.read(id, session, mode === 'partial' ? { block: 1 } : undefined, 'evidence', 'read')
+    const b = result(a, 'read', false, mode === 'projected' ? original.slice(0, 1) : blocks)
+    await preStep()
+    assert(session.surface.nodes.includes(b))
+    if (mode !== 'unanswered') append('assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Checked the receipt.' }] } })
+    if (mode === 'deleted') assert.equal((await h.storage('DELETE', `?sessionId=${session.id}&scope=card&cardId=${id}`, { 'x-context-staging-confirm': 'delete-card' })).status, 200)
+    if (mode === 'changed-source') log[sourceSeq].data.message.content = [{ type: 'text', text: 'changed' }]
+    h.turnStopping(1, new AbortController().signal)
+    append('turn/end', { turn: 1, reason: { kind: mode === 'aborted' ? 'aborted' : 'completed' } }, {})
+    if (mode === 'inbox') append('agent/inbox/spliced', { inserted: [{}] }, {})
+    if (mode === 'new-turn') append('turn/start', { turn: 2 }, {})
+    await new Promise(resolve => setImmediate(resolve))
+    const retained = mode !== 'ok' && mode !== 'partial'
+    assert.equal(session.surface.nodes.includes(a), retained, mode)
+    assert.equal(session.surface.nodes.includes(b), retained, mode)
+    if (mode === 'ok') assert.deepEqual(await h.read(id), original)
+  }
+})
+
+test('native parallel readbacks retire atomically after the answer, with selected lookups and no new cards', async t => {
+  for (const mode of ['ok', 'failure', 'mixed', 'missing', 'changed', 'inbox', 'projected', 'partial', 'aborted', 'retain', 'retain-line', 'unselected', 'stopped', 'cancelled']) {
+    const h = phaseFixture(t)
+    const { append, call, result, session, log } = h
+    const ids = [], seqs = []
+    for (const key of ['alpha', 'beta']) {
+      const seq = result(call(key), key, false, [{ type: 'text', text: (key + ' evidence\n').repeat(140) }])
+      seqs.push(seq)
+      call('save-' + key)
+      ids.push((await h.stage({ sourceSeq: seq, conclusion: key + ' confirmed' })).id)
+    }
+    append('turn/start', { turn: 1 }, {})
+    async function pair(kind) {
+      const step = session.seq
+      const calls = ids.map((id, i) => ({ type: 'tool-call', id: kind + i, arguments: JSON.stringify({ id }),
+        name: kind === 'find' ? 'context_staging_search' : mode === 'mixed' && kind === 'read' && i ? 'other' : 'context_staging_read' }))
+      const entries = [append('assistant/message', { turn: 1, step, message: { role: 'assistant', content: calls } })]
+      for (const i of [1, 0]) {
+        const key = calls[i].id
+        if (mode === 'missing' && kind === 'read' && !i) continue
+        const content = kind === 'find' ? [{ type: 'text', text: JSON.stringify(await h.search({ id: ids[i] }, session, key)) }]
+          : await h.read(ids[i], session, mode === 'partial' && kind === 'read' ? { block: 1, startLine: 1, endLine: 45 } : undefined,
+            kind === 'info' ? 'card' : 'evidence', key)
+        if (mode === 'projected' && kind === 'read' && i) content[0] = { type: 'text', text: 'Other output' }
+        entries.push(result(step, key, mode === 'failure' && kind === 'read' && !i, content))
+      }
+      return entries
+    }
+    const lookup = [...await pair('find'), ...await pair('info')]
+    const reads = mode === 'unselected' ? [] : await pair('read')
+    if (mode === 'retain' || mode === 'retain-line') {
+      call('keep')
+      await h.phase({ action: 'submit', conclusion: 'Keep for later.', startSeq: reads[0], endSeq: reads.at(-1),
+        retainSeqs: mode === 'retain' ? [reads[1]] : [],
+        retain: mode === 'retain-line' ? [{ sourceSeq: reads[1], block: 1, startLine: 1, endLine: 1 }] : [] })
+    }
+    if (mode === 'changed') log[seqs[0]].data.message.content = [{ type: 'text', text: 'Updated' }]
+    if (mode === 'inbox') append('agent/inbox/spliced', { inserted: [{}] }, {})
+    assert([...lookup, ...reads].every(seq => session.surface.nodes.includes(seq)))
+    const stream = ['stopped', 'cancelled'].includes(mode) ? [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: 'stop' } } }] : []
+    const reply = append('assistant/message', { turn: 1, stream, message: { role: 'assistant', content: [{ type: 'text', text: 'New finding.' }] } })
+    const controller = new AbortController()
+    const completing = h.turnStopping(1, controller.signal)
+    if (mode === 'cancelled') controller.abort()
+    await completing
+    append('turn/end', { turn: 1, reason: { kind: mode === 'aborted' ? 'aborted' : 'completed' } }, {})
+    await new Promise(resolve => setImmediate(resolve))
+    if (mode === 'stopped') {
+      assert(session.surface.nodes.includes(reads[0]))
+      for (const s of reads.slice(1)) {
+        const e = log.find(x => x.surfaceOp?.startSeq === s)
+        assert.equal(e.type, 'tool/result')
+        assert.equal(e.data.message.source.callId, log[s].data.message.source.callId)
+        assert.match(e.data.message.content[0].text, /Original omitted/)
+      }
+      assert(lookup.every(s => !session.surface.nodes.includes(s)))
+      continue
+    }
+    const retired = mode === 'ok' || mode === 'partial'
+    for (const seq of [...lookup, ...reads]) assert.equal(session.surface.nodes.includes(seq), !retired, `${mode} #${seq}`)
+    assert(session.surface.nodes.includes(reply))
+    if (retired) {
+      const marker = log.find(e => e.surfaceOp?.startSeq === reads[0])
+      assert.deepEqual(marker.sourceEventSeqs, reads)
+      assert(ids.every(id => marker.data.content[0].text.includes(id)))
+      assert.match(marker.data.content[0].text, /context_staging_read/)
+      h.reopen(true)
+      assert.equal((await h.cards('?sessionId=' + session.id)).body.cards.length, 2)
+      for (const [i, id] of ids.entries()) assert.deepEqual(await h.read(id), log[seqs[i]].data.message.content)
+    }
+  }
+})
+
+test('repeated full readbacks release every verified copy at each completed turn', async t => {
+  const h = phaseFixture(t)
+  const { append, call, result, session } = h
+  const sourceSeq = result(call('source-repeat'), 'source-repeat')
+  call('save-repeat')
+  const { id } = await h.stage({ sourceSeq })
+  const openAndAnswer = async turn => {
+    append('turn/start', { turn }, {})
+    const callId = `read-${turn}`
+    const start = append('assistant/message', { turn, step: session.seq, message: { role: 'assistant', content: [
+      { type: 'tool-call', id: callId, name: 'context_staging_read', arguments: JSON.stringify({ id }) },
+    ] } })
+    const blocks = await h.read(id, session, undefined, 'evidence', callId)
+    assert.deepEqual(blocks, original)
+    const seq = append('tool/result', { turn, step: start, message: {
+      role: 'tool', source: { callId }, toolCallId: callId, content: blocks,
+    } })
+    await h.preStep()
+    append('assistant/message', { turn, message: { role: 'assistant', content: [{ type: 'text', text: 'Evidence checked.' }] } })
+    await h.turnStopping(turn, new AbortController().signal)
+    append('turn/end', { turn, reason: { kind: 'completed' } }, {})
+    await new Promise(resolve => setImmediate(resolve))
+    return seq
+  }
+  for (const turn of [1, 2, 3]) assert.equal(session.surface.nodes.includes(await openAndAnswer(turn)), false)
+})
+
+test('only a standalone PTC readback displaying the exact archived block may retire', async t => {
+  for (const mode of ['exact', 'extra-tool', 'extra-output', 'wrong-id']) {
+    const h = phaseFixture(t)
+    const { append, session, call, result } = h
+    const sourceSeq = result(call('source'), 'source', false, [original[0]])
+    call('save')
+    const { id } = await h.stage({ sourceSeq })
+    append('turn/start', { turn: 1 }, {})
+    const a = call('outer')
+    const content = await h.read(id, session, undefined, 'evidence', 'inner')
+    const dispatch = { parentCallId: 'outer', subCallId: mode === 'wrong-id' ? 'other' : 'inner', name: 'context_staging_read', content, isError: false }
+    append('tool/ptc-dispatch', dispatch, {})
+    if (mode === 'extra-tool') append('tool/ptc-dispatch', { ...dispatch, name: 'other' }, {})
+    const b = result(a, 'outer', false, [{ type: 'text', text: content[0].text + (mode === 'extra-output' ? 'more' : '\n') }])
+    append('assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] } })
+    await h.turnStopping(1, new AbortController().signal)
+    append('turn/end', { turn: 1, reason: { kind: 'completed' } }, {})
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(session.surface.nodes.includes(a), mode !== 'exact', mode)
+    assert.equal(session.surface.nodes.includes(b), mode !== 'exact', mode)
+    assert.deepEqual(await h.read(id), content)
+  }
+})
+
+test('native staging leaves a marginal result intact when the receipt would consume its savings', async t => {
+  const h = phaseFixture(t)
+  const seq = h.result(h.call('source'), 'source')
+  const step = h.session.seq
+  h.append('assistant/message', { turn: 1, step, message: { role: 'assistant', content: [
+    { type: 'tool-call', id: 'save', name: 'context_staging_stage', arguments: '{}' },
+  ] } })
+  const before = [...h.session.surface.nodes]
+  h.meter.estimateMessage = message => message.role === 'user' ? 8 : message.content === original ? 100 : 95
+  await assert.rejects(h.stage({ sourceSeq: seq }), /less context/)
+  assert.deepEqual(h.session.surface.nodes, before)
+  assert.deepEqual((await h.cards('?sessionId=' + h.session.id)).body.cards, [])
+})
+
+test('a completed final reply retires a native save with reasoning before reopening, but never user-visible prose or interrupted work', async t => {
+  for (const mode of ['normal', 'plain', 'prose', 'stopped', 'failed', 'new-input', 'native-prune', 'retry', 'unconfirmed']) {
+    const h = phaseFixture(t)
+    const { session, append, log, call, result } = h
+    append('turn/start', { turn: 1 }, {})
+    const seq = result(call('source'), 'source')
+    const content = [{ type: 'tool-call', id: 'stage', name: 'context_staging_stage', arguments: '{}' }]
+    if (mode !== 'plain') content.unshift({ type: 'reasoning', text: 'internal' })
+    if (mode === 'prose') content.unshift({ type: 'text', text: 'Keep my explanation.' })
+    const a = append('assistant/message', { turn: 1, step: session.seq, message: { role: 'assistant', content } })
+    if (mode === 'unconfirmed') h.services.sessions.flush = async () => false
+    const { id } = await h.stage({ sourceSeq: seq })
+    const b = result(a, 'stage', false, [{ type: 'text', text: `Saved output ${id}.` }])
+    await h.preStep()
+    assert(session.surface.nodes.includes(b))
+    const final = mode !== 'retry' && append('assistant/message', { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'Finished.' }] } })
+    const originalLog = JSON.stringify(log)
+    const controller = new AbortController()
+    h.turnStopping(1, controller.signal)
+    append('turn/end', { turn: 1, reason: { kind: mode === 'failed' ? 'error' : 'completed' } }, {})
+    if (mode === 'new-input') append('user/message', { role: 'user', content: [{ type: 'text', text: 'Change task.' }] })
+    if (mode === 'stopped') controller.abort()
+    if (mode === 'native-prune') append('compaction/start', { compactionId: 'host' }, {})
+    await new Promise(resolve => setImmediate(resolve))
+    const keep = !['normal', 'plain'].includes(mode)
+    assert.equal(session.surface.nodes.includes(a), keep, mode)
+    assert.equal(session.surface.nodes.includes(b), keep, mode)
+    if (final) assert(session.surface.nodes.includes(final))
+    assert.equal(JSON.stringify(log.slice(0, (final || b) + 1)), originalLog)
+    h.reopen(true)
+    assert.deepEqual(await h.read(id), original)
+  }
+})
+
 test('a rejected batch preserves both sides of a user message and can be resubmitted', async t => {
   const { session, append, call, result, phase, log } = phaseFixture(t)
   const first = call('before')
@@ -1438,13 +1924,14 @@ test('a rejected batch preserves both sides of a user message and can be resubmi
   const originalAppend = session.append
   const args = { action: 'submit', startSeq: first, conclusion: 'Evidence confirmed.', retainSeqs: [] }
   session.append = () => { throw new Error('Rejected by fixture') }
-  assert.match((await phase(args)).reason, /session rejected/i)
+  const rejected = await phase(args)
+  assert.match(rejected.reason, /session rejected/i)
   assert.deepEqual(session.surface.nodes, originalSurface)
   session.append = originalAppend
   const receipt = await phase(args)
   assert.equal(receipt.status, 'committed')
   assert.deepEqual(receipt.committed.map(item => item.startSeq), [first, second])
-  assert.equal(new Set(receipt.committed.map(item => item.id)).size, 1)
+  assert.deepEqual([...new Set(receipt.committed.map(item => item.id))], rejected.savedIds)
   assert.equal(session.surface.nodes[1], user)
   assert.equal(session.surface.nodes.filter(seq => log[seq].data.content?.[0]?.text.includes(args.conclusion)).length, 1)
 })
@@ -1638,6 +2125,25 @@ function batchPhase(harness, name, netTokens) {
   return { startSeq, endSeq, submit: (options = {}) => phase({ ...options, action: 'submit', startSeq, endSeq, conclusion, retainSeqs: [] }) }
 }
 
+test('parent surfaces omit the child directory but explicit readback preserves it across reopen', async t => {
+  const h = phaseFixture(t)
+  const childIds = []
+  for (const label of ['one', 'two', 'three']) {
+    const phase = batchPhase(h, label, 500)
+    const receipt = await h.phase({ action: 'submit', startSeq: phase.startSeq, endSeq: phase.endSeq,
+      conclusion: `${label} findings. `.repeat(12), retainSeqs: [] })
+    childIds.push(receipt.committed[0].id)
+  }
+  const parent = await h.merge({ action: 'submit', childIds, conclusion: 'Combined findings.' })
+  const text = h.log.at(-1).data.content[0].text
+  assert.match(text, /Child cards: 3/)
+  for (const id of childIds) assert(!text.includes(id))
+  h.reopen(true)
+  const full = (await h.readCard(parent.id))[0].text
+  assert(full.includes(childIds.join(', ')))
+  assert.match(full, /Combined findings/)
+})
+
 test('a recorded phase waits for batch savings and keeps its excerpts and task metadata', async t => {
   const harness = phaseFixture(t, { batchMinTokens: 2000, batchMaxTokens: 2000 })
   const { session, append, call, result, phase, merge, log } = harness
@@ -1698,11 +2204,13 @@ test('phase batching accumulates to the default minimum and gives independent ta
 })
 
 test('a batch preserves excerpt costs and every phase position for parent merges', async t => {
-  const { call, result, phase, merge, log, session } = phaseFixture(t, {})
+  const harness = phaseFixture(t, {})
+  const { call, result, phase, merge, log, session, readCard } = harness
   const task = 'fixture investigation'
+  const excerpt = 'first retained line  \r\n'
   function addRange(name, size) {
     const startSeq = call(name)
-    const endSeq = result(startSeq, name, false, [{ type: 'text', text: `${name} retained line\n${'x'.repeat(size)}` }])
+    const endSeq = result(startSeq, name, false, [{ type: 'text', text: `${name === 'first' ? excerpt : name + '\n'}${'x'.repeat(size)}` }])
     call('submit')
     return { startSeq, endSeq }
   }
@@ -1733,6 +2241,50 @@ test('a batch preserves excerpt costs and every phase position for parent merges
   assert.deepEqual(parent.children, childIds)
   assert(session.surface.nodes.every(seq => ![reference.seq, mainCard.seq, otherCard.seq].includes(seq)))
   assert.match(log.at(-1).data.content[0].text, /Retain the calibration constraint/)
+  const exact = mainCard.data.content[0].text.split('\n').find(line => line.startsWith(`Session event ${first.endSeq}, displayed block 1, lines 1–1 of 2; SHA-256 `)) + '\n' + excerpt
+  assert((await readCard(parent.id))[0].text.includes(exact))
+
+  const next = await batchPhase(harness, 'fourth', 2100).submit({ task })
+  const grandparent = await merge({ action: 'submit', childIds: [parent.id, next.committed[0].id], conclusion: 'The evidence agrees.' })
+  const current = log.at(-1).data.content[0].text
+  assert.equal(current.split(exact).length, 2)
+  const expanded = (await readCard(grandparent.id))[0].text
+  assert.equal(expanded.split(exact).length, 2)
+  assert(expanded.includes(grandparent.children.join(', ')))
+  assert(!current.includes(parent.id))
+})
+
+test('legacy phase excerpts can be inherited but legacy parents with uncertain retention remain live', async t => {
+  const harness = phaseFixture(t)
+  const { call, result, phase, merge, session, snapshotPath, readCard } = harness
+  const task = 'legacy merge'
+  const startSeq = call('legacy')
+  const text = 'Retain this exactly.  \r\n'
+  const endSeq = result(startSeq, 'legacy', false, [{ type: 'text', text: text + 'x'.repeat(850) }])
+  call('submit')
+  const first = await phase({ action: 'submit', startSeq, endSeq, retainSeqs: [], task,
+    retain: [{ sourceSeq: endSeq, block: 1, startLine: 1, endLine: 1 }], conclusion: 'The first investigation verified a distinct prerequisite. '.repeat(2) })
+  const id = first.committed[0].id
+  const legacy = id => {
+    const connection = new DatabaseSync(snapshotPath)
+    try {
+      connection.prepare("UPDATE snapshots SET content = json_remove(content, '$.excerpts') WHERE session_id = ? AND id = ?").run(session.id, id)
+    } finally { connection.close() }
+  }
+  legacy(id)
+  const second = await batchPhase(harness, 'second', 600).submit({ task })
+  const childIds = [id, second.committed[0].id]
+  const before = [...session.surface.nodes]
+  await assert.rejects(merge({ action: 'submit', childIds, conclusion: 'The findings agree and are consistent with the investigation. '.repeat(3) }), /use less context/)
+  assert.deepEqual(session.surface.nodes, before)
+  const parent = await merge({ action: 'submit', childIds, conclusion: 'Agreed.' })
+  assert((await readCard(parent.id))[0].text.includes(text))
+  legacy(parent.id)
+  const next = await batchPhase(harness, 'next', 600).submit({ task })
+  const surface = [...session.surface.nodes]
+  assert(!(await merge({ action: 'recommend', task })).candidates.some(item => item.id === parent.id))
+  await assert.rejects(merge({ action: 'submit', childIds: [parent.id, next.committed[0].id], conclusion: 'The findings agree.' }), /retained excerpts/)
+  assert.deepEqual(session.surface.nodes, surface)
 })
 
 test('the effective route window sets the ratio threshold within both configured bounds', async t => {
@@ -2281,7 +2833,7 @@ test('Sidebar search finds cards in the current session by keyword and filters w
   assert.doesNotMatch(JSON.stringify(all), /original output|unique-visible-marker/)
 })
 
-test('Sidebar evidence loads a requested line range of a display snapshot and labels official temporary full text', async t => {
+test('Sidebar evidence loads a requested line range of a display snapshot without asserting an official origin for matching text', async t => {
   const harness = phaseFixture(t)
   const { session, call, result, stage, evidence, snapshotPath } = harness
   const lines = Array.from({ length: 200 }, (_, index) => `display line ${index + 1} marker ${index * 7}\n`)
@@ -2309,14 +2861,16 @@ test('Sidebar evidence loads a requested line range of a display snapshot and la
   assert.equal(range.body.startLine, 51)
   assert.equal(range.body.endLine, 70)
   assert.equal(range.body.text, lines.slice(50, 70).join(''))
-  assert.equal(range.body.officialNotice, notice.trim())
+  assert.equal(range.body.hasUnverifiedNotice, true)
+  assert.doesNotMatch(JSON.stringify(range.body), /opaque-spill|officialNotice/)
   assert.doesNotMatch(range.body.text, /display line 1 marker|second displayed block/)
   const secondBlock = await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id) + '&block=2')
   assert.equal(secondBlock.status, 200)
   assert.equal(secondBlock.body.block, 2)
   assert.equal(secondBlock.body.totalBlocks, 2)
   assert.equal(secondBlock.body.text, 'second displayed block only\n')
-  assert.equal(secondBlock.body.officialNotice, notice.trim())
+  assert.equal(secondBlock.body.hasUnverifiedNotice, true)
+  assert.doesNotMatch(JSON.stringify(secondBlock.body), /opaque-spill|officialNotice/)
   assert.equal((await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id) + '&block=3')).status, 400)
   assert.equal((await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id) + '&startLine=0')).status, 400)
   assert.equal((await evidence('?sessionId=' + encodeURIComponent(session.id) + '&id=' + encodeURIComponent(id) + '&lines=201')).status, 400)
@@ -2785,8 +3339,8 @@ test('late retry after evidence cleanup cannot recreate released display evidenc
   assert(session.surface.nodes.includes(sourceSeq))
   await assert.rejects(read(savedId), /original display snapshot is missing/i)
   assert.match((await readCard(savedId))[0].text, /The owned display was summarized/)
-  const retried = await stage({ sourceSeq, conclusion: 'The owned display was summarized.' })
-  assert.equal(retried.id, savedId)
+  await assert.rejects(stage({ sourceSeq, conclusion: 'The owned display was summarized.' }), /original output remains|recoverable/i)
+  assert(session.surface.nodes.includes(sourceSeq))
   await assert.rejects(read(savedId), /original display snapshot is missing/i)
   const bodies = new DatabaseSync(snapshotPath)
   try {
@@ -2838,6 +3392,28 @@ test('late retry after deleting a saved card cannot recreate its evidence', asyn
     assert.equal(bodies.prepare('SELECT count(*) AS count FROM snapshots WHERE session_id = ?').get(session.id).count, 0)
     assert.equal(bodies.prepare('SELECT count(*) AS count FROM snapshot_bodies WHERE session_id = ?').get(session.id).count, 0)
   } finally { bodies.close() }
+})
+
+test('a released pending phase cannot block unrelated stages or restore removed evidence', async t => {
+  const h = phaseFixture(t)
+  const { session, storage } = h
+  const first = batchPhase(h, 'archived', 200)
+  const derive = session.deriveEventMessage
+  session.deriveEventMessage = event => event.seq === first.endSeq && event.surfaceOp === 'append'
+    ? { ...derive(event), content: [{ type: 'text', text: 'owned '.repeat(90) }] } : derive(event)
+  const append = session.append
+  session.append = () => { throw new Error('Host rejected publication') }
+  const rejected = await first.submit()
+  session.append = append
+  assert.equal(rejected.status, 'skipped')
+  assert.equal((await storage('DELETE', `?sessionId=${session.id}&scope=evidence`, { 'x-context-staging-confirm': 'delete-evidence' })).status, 200)
+  assert.equal((await first.submit()).status, 'skipped')
+  const next = await batchPhase(h, 'independent', 400).submit()
+  assert.equal(next.status, 'committed', JSON.stringify(next))
+  assert.equal(next.committed.length, 1)
+  assert(session.surface.nodes.includes(first.endSeq))
+  await assert.rejects(h.read(rejected.savedIds[0]), /missing/i)
+  assert.equal((await storage()).body.sessions[0].snapshotBytes, 0)
 })
 
 test('canceled batch retry reuses snapshot body and keeps storage accounting stable', async t => {
@@ -3521,6 +4097,27 @@ test('existing storage usage migrates once and receives incremental index bytes 
   env.reopen(true)
   assert.equal((await env.storage()).body.totalBytes, after.totalBytes)
   assert.equal((await env.search({ id: 'legacy-storage' })).total, 1)
+})
+
+test('Sidebar filters before loading snapshots and keeps title, substring and legacy matches', async t => {
+  const { session, call, result, stage, cards, snapshotPath } = phaseFixture(t)
+  const ids = []
+  for (let i = 0; i < 12; i++) {
+    const name = `scope-${i}`
+    const sourceSeq = result(call(name), name)
+    call(`stage-${name}`)
+    ids.push((await stage({ sourceSeq, task: name, title: `Ä计量样本${i}`, conclusion: `CoolingSensor-${i}.` })).id)
+  }
+  const query = q => cards(`?sessionId=${session.id}&${q}`)
+  for (const q of ['q=ä计量样本8', 'q=计量样本8', 'q=lingsensor-8', 'task=scope-8', `q=${ids[8]}`]) {
+    const { value, queries } = await withSqlTrace(() => query(q))
+    assert.deepEqual(value.body.cards.map(card => card.id), [ids[8]])
+    const reads = queries.filter(({ sql }) => /FROM snapshots/i.test(sql))
+    assert.ok(reads.every(row => row.rows <= 1), JSON.stringify(reads))
+  }
+  const db = new DatabaseSync(snapshotPath)
+  try { db.prepare('DELETE FROM card_index WHERE id = ?').run(ids[8]) } finally { db.close() }
+  assert.deepEqual((await query('q=计量样本8')).body.cards.map(card => card.id), [ids[8]])
 })
 
 async function withSqlTrace(run) {
@@ -5348,6 +5945,65 @@ test('auto recall injects only compact high-relevance clues for meaningful curre
   assert.equal(foreignResult.messages.length, 1)
 })
 
+test('recall and keyword search rank a matching task ahead of an incidental mention', async t => {
+  const h = recallHarness(t, { recallTokenBudget: 400 })
+  const taskCard = await h.card('task-anchored', 'Use the verified reference procedure.', 'Atlas Calibration')
+  const incidental = await h.card('incidental', 'Atlas Calibration appears in this unrelated report.', 'Quarterly inventory')
+  const recalled = (await h.step('Atlas Calibration')).messages[1]
+  assert.deepEqual(recalled.source.recall.clues.map(clue => clue.id), [taskCard, incidental])
+  assert.match(recalled.content[0].text, /same task/i)
+  const searched = await h.search({ query: 'Atlas Calibration', maxTokens: 10000 })
+  assert.deepEqual(searched.results.map(item => item.id), [taskCard, incidental])
+})
+
+test('auto recall emits one inherited clue across a nested parent chain', async t => {
+  const h = recallHarness(t, { recallMaxResults: 5, recallTokenBudget: 1000 })
+  const carry = ['Restart marker persists after a warm reload.']
+  const source = async (name, notes = []) => {
+    const startSeq = h.call(name)
+    const endSeq = h.result(startSeq, name)
+    h.call('submit-' + name)
+    const receipt = await h.phase({ action: 'submit', startSeq, endSeq, conclusion: `${name} findings.`, retainSeqs: [], carry: notes })
+    assert.equal(receipt.status, 'committed')
+    return receipt.committed[0].id
+  }
+  const child = await source('Child', carry)
+  const sibling = await source('Sibling')
+  const other = await source('Other')
+  const parent = await h.merge({ action: 'submit', childIds: [child, sibling], conclusion: 'Parent findings.' })
+  await h.merge({ action: 'submit', childIds: [parent.id, other], conclusion: 'Root findings.' })
+  const hint = (await h.step('restart marker')).messages[1]
+  assert.deepEqual(hint.source.recall.clues.length, 1)
+  assert.match(hint.content[0].text, /persists after a warm reload/)
+})
+
+test('a historical keyword recalls the latest confirmed correction before stale evidence', async t => {
+  const h = recallHarness(t, { recallTokenBudget: 600 })
+  const historical = await h.card('historical', 'Atlas valve threshold was 80.', 'Atlas valve')
+  assert.equal((await h.step('threshold', { turn: 1 })).messages[1].source.recall.clues[0].id, historical)
+  const currentSeq = h.result(h.call('current'), 'current', false, [{ type: 'text', text: 'New verified measurement 96.' }])
+  h.call('confirm-current')
+  const corrected = await h.review({ id: historical, currentSeq, correction: { conclusion: 'Use the verified value 96.', change: 'Atlas valve was measured again.' } })
+  const hint = (await h.step('threshold', { turn: 2 })).messages[1]
+  assert.deepEqual(hint.source.recall.clues.map(clue => clue.id), [corrected.correctionId])
+  assert.match(hint.content[0].text, /confirmed correction/i)
+  assert.match(hint.content[0].text, /Use the verified value 96/)
+  assert.doesNotMatch(hint.content[0].text, /threshold was 80/)
+  const searched = await h.search({ query: 'Atlas valve', maxTokens: 10000 })
+  assert.deepEqual(searched.results.map(item => item.id), [corrected.correctionId, historical])
+  assert.equal(searched.results[1].correctionId, corrected.correctionId)
+})
+
+test('auto recall skips a recently injected clue across turns and can recall it again after a gap', async t => {
+  const h = recallHarness(t, { recallTokenBudget: 400 })
+  const id = await h.card('prior', 'Atlas Calibration succeeded.', 'Atlas Calibration')
+  const ask = turn => h.step('Atlas Calibration', { turn })
+  assert.equal((await ask(1)).messages[1].source.recall.clues[0].id, id)
+  assert.equal((await ask(2)).messages.length, 1)
+  assert.equal((await ask(3)).messages.length, 1)
+  assert.equal((await ask(4)).messages[1].source.recall.clues[0].id, id)
+})
+
 test('auto recall skips duplicate clues within one turn and applies count and token budgets', async t => {
   const h = recallHarness(t, { recallTimeoutMs: 100, recallMaxResults: 2, recallTokenBudget: 320 })
   for (let index = 0; index < 5; index++) {
@@ -5384,8 +6040,7 @@ test('auto recall silent mode still supplies clues while marked silent for the f
   const gate = await h.step('继续', { turn: 2, id: 'ack-gate' })
   assert.equal(gate.messages.length, 1)
   const afterAck = await h.step('温度传感器校准', { turn: 2, id: 'after-ack' })
-  assert.equal(afterAck.messages.length, 2, 'a new turn still recalls after an acknowledgement')
-  assert(afterAck.messages[1].content[0].text.includes(id))
+  assert.equal(afterAck.messages.length, 1, 'acknowledgements do not reset the recent clue window')
 })
 
 test('auto recall follows global and workspace switches independently from compression', async t => {
@@ -5488,18 +6143,47 @@ test('auto recall cools down a repeatedly failing provider and recovers after th
   assert(first.messages[1].content[0].text.includes(id))
   const second = await h.step('温度传感器校准', { turn: 2 })
   assert.equal(calls, 2)
-  assert.equal(second.messages.length, 2)
-  const cooling = await h.step('温度传感器校准', { turn: 3 })
+  assert.equal(second.messages.length, 1)
+  const cooling = await h.step('温度传感器校准', { turn: 4 })
   assert.equal(calls, 2, 'provider in cooldown is skipped')
   assert.equal(cooling.messages.length, 2, 'keyword recall still works while embedding cools down')
   await new Promise(resolve => setTimeout(resolve, 120))
-  const retry = await h.step('温度传感器校准', { turn: 4 })
+  const retry = await h.step('温度传感器校准', { turn: 7 })
   assert.equal(calls, 3, 'provider retries after cooldown')
   assert.equal(retry.messages.length, 2)
   await new Promise(resolve => setTimeout(resolve, 120))
-  const ack = await h.step('继续', { turn: 5 })
+  const ack = await h.step('继续', { turn: 8 })
   assert.equal(ack.messages.length, 1)
   assert.equal(calls, 3)
+})
+
+test('automatic keyword and semantic recall exclude every unsettled submission', async t => {
+  const server = await startToggleEmbeddingServer(t, () => [1, 0, 0, 0])
+  server.setOnline(true)
+  const h = recallHarness(t, {
+    recallTimeoutMs: 250, recallTokenBudget: 1000,
+    embeddingBaseUrl: server.url, embeddingModel: 'embed-test',
+  })
+  const committed = await h.card('committed', 'Reticulated calibration verified.')
+  const statuses = new Map()
+  for (const status of ['pending', 'unsubmitted', 'unknown']) {
+    statuses.set(await h.card(status, `Reticulated calibration ${status}.`), status)
+  }
+  await waitFor(() => embeddingMapCount(h.snapshotPath, h.session.id) === 4)
+  const connection = new DatabaseSync(h.snapshotPath)
+  try {
+    const statement = connection.prepare('INSERT INTO submissions (session_id, id, status) VALUES (?, ?, ?)')
+    for (const [id, status] of statuses) statement.run(h.session.id, id, status)
+  } finally { connection.close() }
+
+  const keyword = await h.step('Reticulated calibration', { turn: 1 })
+  assert.deepEqual(keyword.messages[1]?.source.recall.clues.map(clue => clue.id), [committed])
+  const semantic = await h.step('thermal instrument readings', { turn: 4 })
+  assert.deepEqual(semantic.messages[1]?.source.recall.clues.map(clue => clue.id), [committed])
+  for (const id of statuses.keys()) {
+    assert.match((await h.readCard(id))[0].text, /Reticulated calibration/)
+    assert.deepEqual(await h.read(id), original)
+  }
 })
 
 test('auto recall ignores aborted pre-step calls and never calls remote embedding services', async t => {
@@ -5731,7 +6415,7 @@ test('auto recall bounds keyword and vector candidates without repairing or rebu
   assert(vector, 'automatic vector query uses bounded k')
   assert.equal(vector.args[1], 16, 'automatic k is bounded instead of using the 4096 full-search cap')
   assert(vector.rows <= 16)
-  assert.equal(traced.some(query => /DROP TABLE|CREATE VIRTUAL TABLE|DELETE FROM card_vectors|NOT EXISTS/i.test(query.sql)), false,
+  assert.equal(traced.some(query => /DROP TABLE|CREATE VIRTUAL TABLE|DELETE FROM card_vectors/i.test(query.sql)), false,
     'automatic recall does not repair, reset or rebuild indexes')
   const raw = new DatabaseSync(h.snapshotPath)
   try {
@@ -5764,7 +6448,7 @@ test('auto recall cools down a failing keyword source without repairing its inde
   assert.equal(Number(keyword.failures), 1)
   assert.equal(Number(keyword.cooldown_until), 0)
   const second = await h.step('温度传感器校准', { turn: 2, id: 'keyword-fail-2' })
-  assert.equal(second.messages.length, 2)
+  assert.equal(second.messages.length, 1)
   rows = recallHealthRows(h.snapshotPath, h.session.id)
   keyword = rows.find(row => row.provider === 'keyword')
   assert.equal(Number(keyword.failures), 2)
@@ -5776,7 +6460,7 @@ test('auto recall cools down a failing keyword source without repairing its inde
     return originalPrepare.call(this, sql)
   }
   let third
-  try { third = await h.step('温度传感器校准', { turn: 3, id: 'keyword-fail-3' }) } finally { DatabaseSync.prototype.prepare = originalPrepare }
+  try { third = await h.step('温度传感器校准', { turn: 4, id: 'keyword-fail-3' }) } finally { DatabaseSync.prototype.prepare = originalPrepare }
   assert.equal(third.messages.length, 2, 'semantic source still works while keyword is cooling down')
   assert.equal(traced.some(sql => /card_fts/i.test(sql)), false, 'cooling keyword source is not queried')
   const rawAfter = new DatabaseSync(h.snapshotPath)

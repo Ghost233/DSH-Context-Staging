@@ -1,3 +1,4 @@
+import { savedIds } from './saved-ids.js'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -119,7 +120,6 @@ await writeFile(patch, JSON.stringify([
 const toolMessages = request => request.messages.filter(message => message.role === 'tool')
 const probeReports = request => toolMessages(request).filter(message => typeof message.content === 'string' && message.content.startsWith(prefix))
   .map(message => JSON.parse(message.content.slice(prefix.length)))
-const savedIds = request => toolMessages(request).map(message => /^Saved output (cs-[a-f0-9-]+)\.$/.exec(message.content)?.[1]).filter(Boolean)
 const sha256 = async path => createHash('sha256').update(await readFile(path)).digest('hex')
 
 async function run(name, steps, { sessionId, prompt } = {}) {
@@ -196,7 +196,7 @@ try {
     await assertSentinels('real')
   } else {
     const readId = requests => {
-      const id = JSON.stringify(requests.at(-1).messages).match(/Saved output (cs-[a-f0-9-]+)/)?.[1]
+      const id = savedIds(requests.at(-1)).at(-1)
       assert(id, 'Saved card ID was not published')
       return [['context_staging_read', { id }]]
     }

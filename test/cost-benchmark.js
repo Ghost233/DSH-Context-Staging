@@ -5,7 +5,7 @@ import { once } from 'node:events'
 import { mkdir, mkdtemp, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path'
-import { summarize } from './cost-report.js'
+import { summarize, quality } from './cost-report.js'
 import { measureModel, model, preflight } from './cost-model.js'
 
 const task = 'What is the release word in the tool evidence? Reply with the word alone, or WAIT before evidence appears.'
@@ -27,7 +27,12 @@ async function main() {
   if (mode === '--verify') {
     const report = JSON.parse(await readFile(process.argv[3], 'utf8'))
     assert(!report.failure && report.cases.length > 0, 'Evidence has no completed run')
-    for (const row of report.cases) assert.deepEqual(compare(row.groups), row.savedInputTokens)
+    for (const row of report.cases) {
+      assert.deepEqual(compare(row.groups), row.savedInputTokens)
+      const observed = row.groups.map(quality)
+      if (row.quality) assert.deepEqual(observed, row.quality)
+      if (report.mode === 'real') console.log(JSON.stringify({ case: row.name, quality: observed }))
+    }
     console.log(JSON.stringify({ mode: report.mode, comparisons: report.cases.length, verified: true }))
     return
   }
@@ -39,21 +44,31 @@ async function main() {
   const root = await mkdtemp(join(import.meta.dirname, '.acceptance-cost-'))
   const selection = process.argv.find(arg => arg.startsWith('--case='))?.slice(7)
   assert(!selection || Object.hasOwn(configurations, selection), 'Unknown workload case')
-  const report = { mode: mode.slice(2), dshVersion: manifest.version, startedAt: new Date().toISOString(), cases: [] }
+  const maxTokens = Number(process.argv.find(arg => arg.startsWith('--max-tokens='))?.slice(13) ?? 512)
+  const repeats = Number(process.argv.find(arg => arg.startsWith('--repeats='))?.slice(10) ?? 1)
+  assert(Number.isSafeInteger(maxTokens) && maxTokens >= 1 && maxTokens <= 65536, 'Invalid --max-tokens')
+  assert(Number.isSafeInteger(repeats) && repeats >= 1 && repeats <= 100, 'Invalid --repeats')
+  const report = { maxTokens, repeats, mode: mode.slice(2), dshVersion: manifest.version, startedAt: new Date().toISOString(), cases: [] }
   console.log(`Evidence directory: ${root}`)
   try {
     if (mode === '--real') await preflight()
     for (const [name, workload] of Object.entries(configurations)) {
       if (selection && selection !== name) continue
-      const row = { name, workload, groups: [] }
+      for (let trial = 1; trial <= repeats; trial++) {
+        await sample(name, workload, trial)
+      }
+    }
+    async function sample(name, workload, trial) {
+      const row = { name, workload, trial, groups: [] }
       report.cases.push(row)
       for (const group of ['A', 'B', 'C']) {
-        row.groups.push(await runGroup({ group, workload, dir: join(root, name, group), cli, node }))
+        row.groups.push(await runGroup({ group, workload, dir: join(root, name, String(trial), group), cli, node, maxTokens }))
         await save()
       }
       row.savedInputTokens = compare(row.groups)
+      row.quality = row.groups.map(quality)
       await save()
-      console.log(JSON.stringify({ case: name, savedInputTokens: row.savedInputTokens, groups: row.groups.map(({ name, requests, spillFiles }) => ({ name, requests: requests.length, spillFiles })) }))
+      console.log(JSON.stringify({ case: name, trial, quality: row.quality, savedInputTokens: row.savedInputTokens, groups: row.groups.map(({ name, requests, spillFiles }) => ({ name, requests: requests.length, spillFiles })) }))
     }
   } catch (error) {
     report.failure = error.message
@@ -127,7 +142,7 @@ function accounting(stderr) {
     readBytes: null, writeBytes: null }
 }
 
-async function runGroup({ group, workload, dir, cli, node }) {
+async function runGroup({ group, workload, dir, cli, node, maxTokens }) {
   const home = join(dir, 'home')
   const cwd = join(dir, 'workspace')
   await mkdir(home, { recursive: true })
@@ -247,7 +262,7 @@ async function runGroup({ group, workload, dir, cli, node }) {
       { id: 'sandbox-policy', config: { mode: 'danger-full-access', workspaceRoot: cwd } },
       { id: 'ptc-runtime', config: { maxOutputBytes: 9000 } },
       { id: 'agent-default-model', config: { provider: 'gmd', model } },
-      { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions', baseURL, headers: { Authorization: 'Bearer loopback-fixture' }, models: [{ id: model, contextWindow: 65536, maxTokens: 64 }] } } } },
+      { id: 'llm-pi-ai', config: { providers: { gmd: { api: 'openai-completions', baseURL, headers: { Authorization: 'Bearer loopback-fixture' }, models: [{ id: model, contextWindow: 65536, maxTokens }] } } } },
       { insert: [{ id: 'cost-fixture', name: join(import.meta.dirname, 'cost-fixture.js'), config: { tracePath, historyBytes: workload.historyBytes ?? 0 } }] },
       { id: 'context-staging', config: { enabled: group === 'C', autoRecall: false, batchMinTokens: 1, batchMaxTokens: 1, snapshotPath: join(storage, 'snapshots.sqlite') } },
       ...(group === 'A' ? [] : [

@@ -88,3 +88,9 @@ A 保持官方 Spill 默认配置。B 显式设置单结果 270 Token 预算并�
 | `node test/cost-benchmark.js --verify test/cost-benchmark-results.json` | 0 | 复验 5 组对照 |
 
 验收工具记录的后台作业均已结束。隔离宿主及重开进程由驱动等待退出，环回监听器由驱动关闭。当前工作区沙箱拒绝 `/bin/ps`，系统级孙进程状态未独立核验。
+
+## 审查后的采样与评分
+
+新采样默认允许 512 个输出 Token。使用 `node test/cost-benchmark.js --real --case=base --max-tokens=512 --repeats=3` 在同一配置下独立执行三轮，仅连接预检通过的本地 GMD。需要复现历史 64 Token 上限时显式使用 `--max-tokens=64`。主流程与重开最后一次回答分别记录为 `final` 和 `reopenedFinal`，并单列无可见正文数、明确因长度结束的次数和输入减缓存。未记录 `finish_reason` 的旧报告无法判断是否截断，保留空值。
+
+复核 `cost-rc-real.json` 的旧样本，A/B/C 主流程末次严格匹配分别为 3/5、5/5、2/5，重开末次为 3/5、3/5、4/5。全请求无可见正文分别为 37/63、39/63、37/63。每种场景只有一次，不能从这些比率判断因果。固定计划下模型只回答采样问题，工具路径对照可另用 `node test/acceptance.js --real` 验证。

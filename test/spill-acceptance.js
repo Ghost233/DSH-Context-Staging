@@ -42,7 +42,7 @@ async function crashBundle(group) {
   await mkdir(target, { recursive: true })
   for (const file of ['package.json', 'cordis.patch.yml', 'locale', 'icon.svg']) await cp(join(bundle, file), join(target, file), { recursive: true })
   const source = await readFile(join(bundle, 'index.js'), 'utf8')
-  const saved = "      const canceled = checkBeforeAppend(session, check, nextSeq, generation, matches)"
+  const saved = '      await yieldToHost()\n      let reason = check()'
   const [anchor, fault] = {
     'snapshot-write': [
       "      connection.exec('COMMIT')\n    } catch (error) {\n      connection.exec('ROLLBACK')\n      throw error\n    }\n  }\n\n  function settle",

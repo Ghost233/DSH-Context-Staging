@@ -90,10 +90,10 @@ const sequenceRange = { startSeq: sequence, endSeq: sequence }
 const isSequence = seq => Number.isSafeInteger(seq) && seq >= 0
 const isText = block => block.type === 'text'
 const selectionProperties = {
-  sourceSeq: { ...sequence, description: 'Original Session tool result event sequence.' },
-  block: { ...sequence, description: 'One-based displayed text block number. Line numbers restart in each block.' },
-  startLine: { ...sequence, description: 'One-based inclusive displayed line. Supply both line bounds or omit both to select the whole block.' },
-  endLine: { ...sequence, description: 'One-based inclusive displayed line.' },
+  sourceSeq: { ...sequence, description: 'Original tool result event seq.' },
+  block: { ...sequence, description: 'Displayed block (1-based). Lines restart per block.' },
+  startLine: { ...sequence, description: 'Inclusive, 1-based. Give both bounds or neither.' },
+  endLine: { ...sequence, description: 'Inclusive, 1-based.' },
 }
 const selectionSchema = {
   type: 'object', required: ['sourceSeq', 'block'], additionalProperties: false, properties: selectionProperties,
@@ -136,6 +136,11 @@ function textTokens(text) {
 
 function searchTokens(text) {
   return textTokens(text).join(' ')
+}
+
+function taskMatchesQuery(task, normalizedQuery) {
+  const normalizedTask = task ? searchTokens(task) : ''
+  return Boolean(normalizedTask && normalizedQuery.includes(` ${normalizedTask} `))
 }
 
 function queryTerms(query) {
@@ -239,23 +244,18 @@ function recallScoreRow(row, features, minScore) {
   return { score, matched }
 }
 
-function recallSummary(row, matched, terms) {
-  const segments = [row.conclusion, ...recallCarry(row)]
+function segmentSnippets(segments, terms, width) {
   const seen = new Set()
   const snippets = []
   for (const segment of segments) {
     if (typeof segment !== 'string' || !segment.trim()) continue
-    const normalized = segment.normalize('NFKC').toLowerCase()
-    if (matched.length && !matched.some(term => normalized.includes(term))) continue
     const flat = segment.replace(/\s+/g, ' ').trim()
     const key = flat.normalize('NFKC').toLowerCase()
-    if (seen.has(key)) continue
+    if (seen.has(key) || !terms.some(term => key.includes(term))) continue
     seen.add(key)
-    snippets.push(excerptAround(flat, matched.length ? matched : terms, 80))
-    if (snippets.length === 2) break
+    snippets.push({ key, text: excerptAround(flat, terms, width) })
   }
-  if (!snippets.length) snippets.push(excerptAround(String(row.conclusion || row.task || row.title || ''), terms, 100))
-  return clipText(snippets.join(' … '), 120)
+  return snippets
 }
 
 function recallFtsQuery(features) {
@@ -277,10 +277,14 @@ function recallVectorCandidateLimit(settings) {
   return Math.min(64, Math.max(16, settings.recallMaxResults * 4))
 }
 
+function submittedOnly(alias, idColumn = 'id') {
+  return `NOT EXISTS (SELECT 1 FROM submissions AS s WHERE s.session_id = ${alias}.session_id AND s.id = ${alias}.${idColumn})`
+}
+
 function searchRecord(id, saved, card) {
-  const lines = card.split(/\r?\n/)
+  const lines = saved.answerTool ? [] : card.split(/\r?\n/)
   const conclusionLines = []
-  const retained = []
+  const retained = saved.answerTool ? (saved.excerpts ?? []).map(pair => pair[1]) : []
   const carry = Array.isArray(saved.carry) ? saved.carry.filter(item => typeof item === 'string') : []
   let section = 'conclusion'
   for (let index = 1; index < lines.length; index++) {
@@ -294,9 +298,9 @@ function searchRecord(id, saved, card) {
     if (section === 'conclusion') conclusionLines.push(line)
     else if (section === 'retained' && !line.startsWith('Session event ')) retained.push(line)
   }
-  const conclusion = conclusionLines.join('\n').trim()
+  const conclusion = saved.answerTool ? saved.conclusion : conclusionLines.join('\n').trim()
   const children = Array.isArray(saved.children) ? saved.children.filter(item => typeof item === 'string') : []
-  const corrects = card.match(/^Corrects (cs-[A-Za-z0-9-]+)/m)?.[1] ?? null
+  const corrects = saved.answerTool ? null : card.match(/^Corrects (cs-[A-Za-z0-9-]+)/m)?.[1] ?? null
   const kind = children.length ? 'parent' : Array.isArray(saved.entries) ? 'phase' : corrects ? 'correction' : 'stage'
   const source = kind === 'parent' ? 'merge' : kind === 'phase' ? 'phase' : kind === 'correction' ? 'review' : 'tool'
   const task = typeof saved.task === 'string' && saved.task.trim() ? saved.task : null
@@ -430,11 +434,14 @@ function extractDisplay(sourceSeq, content, selections) {
 }
 
 const cardFields = {
-  title: { type: 'string', description: 'Short display title for the card in the chat interface.' },
-  task: { type: 'string', description: 'Shared task name for cards that may be combined.' },
-  carry: { type: 'array', items: { type: 'string' }, description: 'Effective constraints, failures, applicability, unfinished work and verification gaps to keep verbatim in parent cards.' },
+  title: { type: 'string', description: 'Short card title.' },
+  task: { type: 'string', description: 'Shared task for merging.' },
+  carry: { type: 'array', items: { type: 'string' }, description: 'Verbatim constraints, failures, scope, open work and verification gaps.' },
 }
-const archiveLabel = id => `PTC evidence archived with ${id}.`
+const answerReference = (id, tool) => `Context staging card ${id}\nHistorical ${tool} result only. See the reply below. For new inputs call ${tool} again. For this result use context_staging_read.`
+const surfaceCard = (id, saved, card) => saved.answerTool
+  ? cardWithExcerpts(answerReference(id, saved.answerTool), saved.excerpts ?? []) : card
+const archiveLabel = (id, saved) => `${saved?.answerTool ? 'Tool' : 'PTC'} evidence archived with ${id}.`
 
 function cardBenefit(before, after) {
   const saved = before - after
@@ -452,13 +459,46 @@ function legacyCardText(card, id) {
   return conclusion.join('\n').trim()
 }
 
-function cardText(id, conclusion, carry, childIds) {
+function cardText(id, conclusion, carry, childIds, directory = false) {
   return [
     `Context staging card ${id}`, conclusion,
     ...(carry.length ? ['Keep:', ...carry.map(fact => `- ${fact}`)] : []),
-    ...(childIds ? [`Child cards: ${childIds.join(', ')}. Read individually with context_staging_read.`]
+    ...(childIds ? [directory
+      ? `Child cards: ${childIds.join(', ')}. Read individually with context_staging_read.`
+      : `Child cards: ${childIds.length}. List IDs with context_staging_read (view: card).`]
       : ['Read original with context_staging_read.']),
   ].join('\n')
+}
+
+const retainedExcerptHeading = 'Retained excerpts (displayed coordinates, other text may be omitted):'
+
+function cardWithExcerpts(card, excerpts) {
+  return excerpts.length ? [card, retainedExcerptHeading, ...excerpts.flat()].join('\n') : card
+}
+
+function retainedCardExcerpts(id, saved, card) {
+  if (typeof saved.conclusion !== 'string' || !Array.isArray(saved.carry)) return
+  const base = cardText(id, saved.conclusion, saved.carry, saved.children)
+  const excerpts = saved.excerpts
+  if (excerpts === undefined) {
+    // Only a leaf can account for its retained text using its original card.
+    if (saved.children) return
+    if (base === card) return []
+    const prefix = `${base}\n${retainedExcerptHeading}\n`
+    if (saved.kind !== 'phase' || !card.startsWith(prefix)) return
+    const retained = card.slice(prefix.length)
+    const markerEnd = retained.indexOf('\n')
+    if (markerEnd < 0) return
+    const coordinates = retained.slice(0, markerEnd)
+    if (/^Session event \d+, displayed block \d+, lines \d+–\d+ of \d+; SHA-256 [a-f0-9]{64}$/.test(coordinates)) {
+      // Keep the original section intact because its body can contain marker-like lines.
+      return [[coordinates, retained.slice(markerEnd + 1)]]
+    }
+    return
+  }
+  if (Array.isArray(excerpts) && excerpts.every(pair => Array.isArray(pair) && pair.length === 2 &&
+    pair.every(part => typeof part === 'string')) && (cardWithExcerpts(base, excerpts) === card ||
+      (saved.children && cardWithExcerpts(cardText(id, saved.conclusion, saved.carry, saved.children, true), excerpts) === card))) return excerpts
 }
 
 function replaceAt(seq) {
@@ -477,18 +517,37 @@ function matchesSurface(session, entries) {
     surface[start + index] === event.seq && messageDigest(session.deriveEventMessage(event)) === displayDigest)
 }
 
-function matchesCard(event, message, seq, expected) {
-  return event?.seq === seq && event.surfaceOp?.op === 'replace' && message?.content?.length === 1 &&
-    isText(message.content[0]) && message.content[0].text === expected
+// Keep each tool's own display next to its call. The full card and exact coordinates
+// stay in storage for explicit reads and later merges.
+function shortenedOutput(content, keep, id, part, total) {
+  const first = content[0].text
+  const head = displayedLines(first.slice(0, 240)).slice(0, 4).join('').replace(/[\uD800-\uDBFF]$/, '')
+  const pieces = [head]
+  for (let i = 0; i < keep.length; i += 2) {
+    const text = keep[i + 1].text
+    if (keep[i].text.includes('displayed block 1,') && head.includes(text)) continue
+    if (keep[i].text.includes('displayed block 1, lines 1–') && text.startsWith(head)) pieces[0] = text
+    else pieces.push(text)
+  }
+  return `${pieces.join('\n[...]\n')}\n[... omitted; context_staging_read ${id} ${part}/${total}]`
 }
 
-async function readCardNodes(session, id, positions, card) {
+function matchesCard(event, message, id, saved, card, index) {
+  if (event?.seq !== saved.positions[index] || event.surfaceOp?.op !== 'replace' ||
+    message?.content?.length !== 1 || !isText(message.content[0])) return false
+  const text = message.content[0].text
+  if (saved.outputDigests) return digest(text) === saved.outputDigests[index]
+  // Previews were introduced after the shared reference format.
+  return text === (index === saved.positions.length - 1 ? surfaceCard(id, saved, card) : archiveLabel(id, saved))
+}
+
+async function readCardNodes(session, id, saved, card) {
+  const { positions } = saved
   const nodes = []
   for (const [index, seq] of positions.entries()) {
     const [event] = await session.readEvents(seq, seq + 1)
     const message = event && session.deriveEventMessage(event)
-    const expected = index === positions.length - 1 ? card : archiveLabel(id)
-    if (!matchesCard(event, message, seq, expected)) return
+    if (!matchesCard(event, message, id, saved, card, index)) return
     nodes.push({ event, message, displayDigest: messageDigest(message) })
   }
   return nodes
@@ -543,6 +602,7 @@ function selectPhase(session, events, readSeq, retainSeqs, retainBySeq, pendingS
       || (pending.size ? 'Incomplete PTC call group' : undefined)
       || (last >= readSeq ? 'PTC results have not been read by a later assistant step' : undefined)
       || (entries.some(({ event }) => retainSeqs.has(event.seq)) ? 'Requested original retention' : undefined)
+      || (entries.some(({ event }) => pendingSources.get(event.seq) === null) ? 'The display evidence was released' : undefined)
       || (entries.some(({ event }) => pendingSources.has(event.seq)) ? 'PTC group is already registered in a pending phase' : undefined)
     if (ineligible) skip(first, last, ineligible)
     else if (!current) skip(first, last, 'PTC group changed on the current request surface')
@@ -761,6 +821,9 @@ const defaults = {
   recallTimeoutMs: 300, recallMaxResults: 3, recallTokenBudget: 200, recallMinScore: 0.3,
   recallCooldownMs: 30000, recallFailureThreshold: 2, recallSilent: false,
 }
+const embeddingDefaults = {
+  embeddingBaseUrl: '', embeddingModel: '', embeddingTimeoutMs: 2000, backfillBatchSize: 8, backfillConcurrency: 2,
+}
 
 function validateSettings({ enabled, autoRecall, autoStage, recallSilent, batchRatio, batchMinTokens, batchMaxTokens,
   nativePressureRatio, searchPageSize, searchTokenBudget, recallTimeoutMs, recallMaxResults, recallTokenBudget,
@@ -820,27 +883,52 @@ export function resolveSettings(config = {}) {
   return session => workspaces.get(session?.header?.cwd) ?? inherited
 }
 
-export function apply(ctx, config = {}) {
-  const { snapshotPath } = config
-  const settingsFor = resolveSettings(config)
-  const backfillBatchSize = config.backfillBatchSize ?? 8
-  const backfillConcurrency = config.backfillConcurrency ?? 2
+function resolveBackfillConfig(config) {
+  const backfillBatchSize = config.backfillBatchSize ?? embeddingDefaults.backfillBatchSize
+  const backfillConcurrency = config.backfillConcurrency ?? embeddingDefaults.backfillConcurrency
   if (!Number.isSafeInteger(backfillBatchSize) || backfillBatchSize < 1 || backfillBatchSize > 1000) {
     throw new Error('Invalid context staging backfill batch size')
   }
   if (!Number.isSafeInteger(backfillConcurrency) || backfillConcurrency < 1 || backfillConcurrency > 32) {
     throw new Error('Invalid context staging backfill concurrency')
   }
-  const embedding = resolveEmbeddingConfig({
-    embeddingBaseUrl: config.embeddingBaseUrl, embeddingModel: config.embeddingModel,
-    embeddingTimeoutMs: config.embeddingTimeoutMs, sqliteVecPath: config.sqliteVecPath,
-  })
+  return { backfillBatchSize, backfillConcurrency }
+}
+
+export function apply(ctx, config = {}) {
+  const { snapshotPath, toolSet = 'full' } = config
+  // Keep the registered tool definitions fixed for this plugin mount.
+  if (toolSet !== 'full' && toolSet !== 'minimal') throw new Error('Context staging toolSet must be full or minimal')
+  const settingsFor = resolveSettings(config)
+  const names = config.finalAnswerTools ?? []
+  if (!Array.isArray(names) || names.some(name => typeof name !== 'string' || !name.trim() ||
+    name !== name.trim() || /[\r\n]/.test(name) || name === 'run_code' || name.startsWith('context_staging_'))) {
+    throw new Error('Specify exact native source tool names for finalAnswerTools')
+  }
+  const finalAnswerTools = new Set(names)
+  const retention = config.finalAnswerRetain ?? {}
+  if (typeof retention !== 'object' || Array.isArray(retention)) throw new Error('finalAnswerRetain must map tools to ranges')
+  const retainByTool = new Map(Object.entries(retention))
+  for (const key of ['finalAnswerBatch', 'finalAnswerKeepFirst', 'finalAnswerKeepLatest']) {
+    if (config[key] !== undefined && typeof config[key] !== 'boolean') throw new Error(`${key} must be boolean`)
+  }
+  for (const [name, selections] of retainByTool) {
+    if (!finalAnswerTools.has(name) || !Array.isArray(selections) || selections.some(s => !s ||
+      Object.keys(s).some(k => !['block', 'startLine', 'endLine'].includes(k)) || !isSequence(s.block) || s.block < 1 ||
+      ((s.startLine !== undefined || s.endLine !== undefined) &&
+        (!isSequence(s.startLine) || s.startLine < 1 || !isSequence(s.endLine) || s.endLine < s.startLine)))) {
+      throw new Error('finalAnswerRetain requires approved tool names and valid displayed ranges')
+    }
+  }
+  const { backfillBatchSize, backfillConcurrency } = resolveBackfillConfig(config)
+  const embedding = resolveEmbeddingConfig(config)
   let active = true
   let sessions = new WeakMap()
   const recoveries = new WeakMap()
   const configDefaults = configuredStoragePolicy(config)
   const activity = new Map()
   const observedArchives = new Map()
+  const sessionStats = new Map()
   let archiveTicks = 0
   let checkingStorage = false
  let database
@@ -1275,14 +1363,15 @@ export function apply(ctx, config = {}) {
     }
     return { status: scheduled ? 'scheduled' : 'idle', scheduled }
   }
-  function semanticVectorRows(connection, sessionId, vector, chunk, limit = sqliteVecMaxK) {
+  function semanticVectorRows(connection, sessionId, vector, chunk, limit = sqliteVecMaxK, autoRecall = false) {
     const rangeClause = chunk ? 'AND card_rowid BETWEEN ? AND ?' : ''
     const sql = `
       WITH knn AS (
         SELECT rowid AS card_rowid, distance FROM card_vectors
         WHERE embedding MATCH ? AND k = ?
         AND rowid IN (SELECT card_rowid FROM card_embedding_map
-          WHERE session_id = ? AND model = ? ${rangeClause})
+          WHERE session_id = ? AND model = ? ${rangeClause}
+          ${autoRecall ? `AND ${submittedOnly('card_embedding_map', 'card_id')}` : ''})
       )
       SELECT card_index.rowid AS idx_rowid, card_index.*, knn.distance AS semantic_distance
       FROM knn
@@ -1349,7 +1438,8 @@ export function apply(ctx, config = {}) {
     if (autoRecall) {
       // Read-only preflight: automatic recall must not embed a query when this
       // session/model has no vector rows to search.
-      const mapped = connection.prepare('SELECT 1 AS ok FROM card_embedding_map WHERE session_id = ? AND model = ? LIMIT 1')
+      const mapped = connection.prepare(`SELECT 1 AS ok FROM card_embedding_map
+        WHERE session_id = ? AND model = ? AND ${submittedOnly('card_embedding_map', 'card_id')} LIMIT 1`)
         .get(sessionId, embedding.model)
       if (!mapped) return { status: 'unavailable', reason: 'no indexed card vectors available' }
     }
@@ -1384,7 +1474,7 @@ export function apply(ctx, config = {}) {
       if (autoRecall) {
         const limit = Number.isSafeInteger(options.maxCandidates) && options.maxCandidates > 0
           ? Math.min(sqliteVecMaxK, options.maxCandidates) : recallVectorCandidateLimit(defaults)
-        rows = semanticVectorRows(connection, sessionId, vector, undefined, limit)
+        rows = semanticVectorRows(connection, sessionId, vector, undefined, limit, true)
       } else {
         rows = semanticVectorRows(connection, sessionId, vector)
       }
@@ -1573,6 +1663,7 @@ export function apply(ctx, config = {}) {
     mkdirSync(dirname(snapshotPath), { recursive: true, mode: 0o700 })
     const connection = new DatabaseSync(snapshotPath, { allowExtension: true })
     try {
+      connection.function('staging_fold', { deterministic: true, directOnly: true }, value => String(value ?? '').normalize('NFKC').toLowerCase())
       connection.exec(`
         PRAGMA busy_timeout = 5000;
         PRAGMA synchronous = FULL;
@@ -1601,9 +1692,14 @@ export function apply(ctx, config = {}) {
         CREATE TABLE IF NOT EXISTS session_meta (
           session_id TEXT PRIMARY KEY, last_used INTEGER NOT NULL DEFAULT 0, archived_at INTEGER
         ) STRICT, WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS recent_answers (
+          session_id TEXT NOT NULL, tool_group TEXT NOT NULL, pointer TEXT NOT NULL,
+          PRIMARY KEY (session_id, tool_group)
+        ) STRICT, WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS submissions (
           session_id TEXT NOT NULL, id TEXT NOT NULL,
           status TEXT NOT NULL CHECK (status IN ('pending', 'unsubmitted', 'unknown')),
+          preserve_evidence INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY (session_id, id)
         ) STRICT;
         CREATE INDEX IF NOT EXISTS pending_submissions ON submissions (session_id) WHERE status = 'pending';
@@ -1611,6 +1707,9 @@ export function apply(ctx, config = {}) {
       if (!connection.prepare('PRAGMA table_info(snapshots)').all().some(column => column.name === 'created_at')) {
         // Legacy cards keep an unknown creation time instead of inheriting the upgrade time.
         connection.exec('ALTER TABLE snapshots ADD COLUMN created_at INTEGER')
+      }
+      if (!connection.prepare('PRAGMA table_info(submissions)').all().some(column => column.name === 'preserve_evidence')) {
+        connection.exec('ALTER TABLE submissions ADD COLUMN preserve_evidence INTEGER NOT NULL DEFAULT 0')
       }
       try {
         ensureSearchSchema(connection)
@@ -1634,6 +1733,7 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => () => {
     active = false
     disposed = true
+    sessionStats.clear()
     for (const controller of activeEmbeddingRequests) controller.abort()
     cardEmbeddingQueue.length = 0
     for (const job of cardEmbeddingJobs.values()) job.resolve({ ok: false, reason: 'context staging is closed' })
@@ -1647,7 +1747,7 @@ export function apply(ctx, config = {}) {
     if (!state) {
       state = {
         candidates: new Set(), readSeq: -1, firstSeq, archivedAttempts: new Map(),
-        pendingPhases: new Set(), pendingSources: new Map(), pendingTokens: 0,
+        pendingPhases: new Set(), pendingSources: new Map(), pendingTokens: 0, receipts: [],
       }
       sessions.set(session, state)
     }
@@ -1695,6 +1795,17 @@ export function apply(ctx, config = {}) {
   function releaseSession(sessionId) {
     const session = ctx.sessions.get(sessionId)
     if (session) sessions.delete(session)
+  }
+
+  function retireActivity(sessionId) {
+    const lastUsed = activity.get(sessionId)
+    activity.delete(sessionId)
+    if (lastUsed === undefined || (!database && (!snapshotPath || !existsSync(snapshotPath)))) return
+    try {
+      db().prepare('UPDATE session_meta SET last_used = max(last_used, ?) WHERE session_id = ?').run(lastUsed, sessionId)
+    } catch (error) {
+      ctx.logger?.warn('Context staging activity could not be saved', error)
+    }
   }
 
   function agentsService() {
@@ -1872,11 +1983,13 @@ export function apply(ctx, config = {}) {
           connection.prepare('DELETE FROM snapshot_bodies WHERE session_id = ?').run(sessionId)
         } else {
           deleteSearchRows(connection, sessionId)
+          connection.prepare('DELETE FROM recent_answers WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM snapshots WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM corrections WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM submissions WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM snapshot_bodies WHERE session_id = ?').run(sessionId)
           releaseSession(sessionId)
+          activity.delete(sessionId)
         }
         const afterRow = connection.prepare(`
           SELECT card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes, index_bytes AS indexBytes,
@@ -1918,20 +2031,7 @@ export function apply(ctx, config = {}) {
       connection.exec('BEGIN IMMEDIATE')
       try {
         const policy = effectiveStoragePolicy(connection)
-        const rows = connection.prepare(`
-          SELECT session_id AS sessionId, card_bytes AS cardBytes, snapshot_bytes AS snapshotBytes,
-            index_bytes AS indexBytes, vector_bytes AS vectorBytes FROM storage_usage
-        `).all()
-        const usageIds = new Set(rows.map(row => row.sessionId))
-        for (const sessionId of usageIds) {
-          connection.prepare('INSERT OR IGNORE INTO session_meta (session_id, last_used) VALUES (?, 0)').run(sessionId)
-        }
-        for (const [sessionId, lastUsed] of activity) {
-          if (usageIds.has(sessionId)) touchSessionMeta(connection, sessionId, lastUsed)
-        }
-        const lastUsed = new Map(connection.prepare('SELECT session_id AS sessionId, last_used AS lastUsed FROM session_meta')
-          .all().map(row => [row.sessionId, row.lastUsed]))
-        let total = rows.reduce((sum, row) => sum + row.cardBytes + row.snapshotBytes + row.indexBytes + row.vectorBytes, 0)
+        let total = usageTotal(connection)
         const now = Date.now()
         const previousLevel = Number(readState(connection, 'alertLevel') ?? 0) || 0
         let level = thresholdLevel(total, policy)
@@ -1948,6 +2048,10 @@ export function apply(ctx, config = {}) {
           const targetBytes = policy.quotaBytes * policy.reclaimTargetRatio
           const archived = archivedOrder(connection)
           const archivedSet = new Set(archived)
+          const lastUsed = new Map(connection.prepare(`
+            SELECT usage.session_id AS sessionId, coalesce(meta.last_used, 0) AS lastUsed
+            FROM storage_usage AS usage LEFT JOIN session_meta AS meta USING (session_id)
+          `).all().map(row => [row.sessionId, Math.max(row.lastUsed, activity.get(row.sessionId) ?? 0)]))
           const actions = []
           for (const stage of policy.stages) {
             if (!stage.enabled || total <= targetBytes) continue
@@ -1995,10 +2099,10 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  function runStorageCheck() {
+  function runStorageCheck(options) {
     if (!active) return
     try {
-      return checkStorage()
+      return checkStorage(options)
     } catch (error) {
       ctx.logger?.warn('Context staging quota check failed', error)
     }
@@ -2028,6 +2132,7 @@ export function apply(ctx, config = {}) {
   }
 
   function clearEvidence(connection, sessionId) {
+    connection.prepare('DELETE FROM recent_answers WHERE session_id = ?').run(sessionId)
     const updates = []
     for (const row of connection.prepare('SELECT rowid, id, source_seq, content, card, created_at FROM snapshots WHERE session_id = ?').iterate(sessionId)) {
       // Inline snapshots from older versions and hash references share the
@@ -2047,14 +2152,24 @@ export function apply(ctx, config = {}) {
       remove.run(row.rowid)
       insert.run(row.rowid, sessionId, row.id, row.source_seq, row.content, row.card, row.created_at)
     }
+    // Retire released retries without retaining their payload or blocking independent phases.
+    const state = sessions.get(ctx.sessions.get(sessionId))
+    if (state?.pendingPhases.size && updates.length) {
+      const releasedIds = new Set(updates.map(row => row.id))
+      for (const phase of state.pendingPhases) {
+        if (!releasedIds.has(phase.id)) continue
+        removePhase(state, phase)
+        for (const { seq } of phase.saved) state.pendingSources.set(seq, null)
+      }
+    }
   }
 
-  function deleteCard(connection, sessionId, cardId) {
+  function deleteCard(connection, sessionId, cardId, { pruneReferences = true } = {}) {
     const row = connection.prepare('DELETE FROM snapshots WHERE session_id = ? AND id = ? RETURNING content').get(sessionId, cardId)
     if (!row) return false
     deleteSearchRows(connection, sessionId, cardId)
     connection.prepare('DELETE FROM corrections WHERE session_id = ? AND (card_id = ? OR correction_id = ?)').run(sessionId, cardId, cardId)
-    pruneSearchReferences(connection, sessionId, cardId)
+    if (pruneReferences) pruneSearchReferences(connection, sessionId, cardId)
     connection.prepare('DELETE FROM submissions WHERE session_id = ? AND id = ?').run(sessionId, cardId)
     const saved = JSON.parse(row.content)
     const evidence = Array.isArray(saved.entries) ? saved.entries.map(entry => entry.content) : [saved.output]
@@ -2087,12 +2202,14 @@ export function apply(ctx, config = {}) {
         if (scope === 'evidence') clearEvidence(connection, sessionId)
         else {
           deleteSearchRows(connection, sessionId)
+          connection.prepare('DELETE FROM recent_answers WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM snapshots WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM corrections WHERE session_id = ?').run(sessionId)
           connection.prepare('DELETE FROM submissions WHERE session_id = ?').run(sessionId)
           try { connection.prepare('DELETE FROM recall_health WHERE session_id = ?').run(sessionId) } catch (error) {
             ctx.logger?.warn('Context staging recall health cleanup failed', error)
           }
+          connection.prepare('DELETE FROM session_meta WHERE session_id = ?').run(sessionId)
         }
         connection.prepare('DELETE FROM snapshot_bodies WHERE session_id = ?').run(sessionId)
       }
@@ -2105,6 +2222,10 @@ export function apply(ctx, config = {}) {
     // retry cannot recreate cleaned records. Releasing display evidence only
     // marks persisted records, which a retry must preserve as released.
     if (scope !== 'evidence') releaseSession(sessionId)
+    if (scope === 'session') {
+      activity.delete(sessionId)
+      observedArchives.delete(sessionId)
+    }
     return deleted
   }
 
@@ -2113,9 +2234,15 @@ export function apply(ctx, config = {}) {
     recoveries.set(session, recovery)
     return recovery
   })
-  ctx.on('session/disposed', session => { sessions.delete(session) })
+  ctx.on('session/disposed', session => {
+    sessions.delete(session)
+    if (getSessionStats(session)) clearSessionStats(session.id)
+    retireActivity(session.id)
+  })
   ctx.on('workspace/session-archived', ({ sessionId }) => {
     releaseSession(sessionId)
+    clearSessionStats(sessionId)
+    retireActivity(sessionId)
     markArchived(sessionId)
   })
   ctx.on('workspace/session-unarchiving', ({ sessionId }) => { unmarkArchived(sessionId) })
@@ -2132,29 +2259,148 @@ export function apply(ctx, config = {}) {
     return value
   }
 
+  // The Session Store only knows live Sessions, and disposal also fires for normal closes.
+  function knownSession(sessionId, agents) {
+    return ctx.sessions.get(sessionId) || isRunning(agents, sessionId) ||
+      ctx.get?.('workspaceRegistry')?.archivedSessionIds?.includes(sessionId) || observedArchives.has(sessionId)
+  }
+
+  async function orphanStatus(sessionId, agents) {
+    try {
+      if (knownSession(sessionId, agents)) return 'present'
+      const persistence = ctx.get?.('sessionPersistence')
+      if (typeof persistence?.stat !== 'function') return 'unknown'
+      const stored = await persistence.stat(sessionId)
+      if (stored !== undefined || knownSession(sessionId, agents)) return 'present'
+      // JSONL stat also returns undefined for malformed headers. Check artifact existence
+      // via the public backend API, without opening or migrating a host log.
+      if (typeof persistence.hasStoredJsonl !== 'function') return 'unknown'
+      const exists = await persistence.hasStoredJsonl(sessionId)
+      if (exists === true || knownSession(sessionId, agents)) return 'present'
+      if (exists !== false) return 'unknown'
+      return await persistence.stat(sessionId) === undefined && !knownSession(sessionId, agents) ? 'orphan' : 'present'
+    } catch (error) {
+      ctx.logger?.warn('Context staging could not verify the stored session', error)
+      return 'unknown'
+    }
+  }
+
+  function settingsView(canSave) {
+    const registry = ctx.get?.('workspaceRegistry')
+    const workspaces = new Map((registry?.list?.() ?? []).map(({ path, title }) => [path, { path, title, overrides: {} }]))
+    for (const [path, overrides] of Object.entries(config.workspaceOverrides ?? {})) {
+      workspaces.set(path, { path, title: workspaces.get(path)?.title ?? path, overrides })
+    }
+    const global = Object.fromEntries(Object.entries({ ...defaults, ...embeddingDefaults }).map(([key, value]) => [key, config[key] ?? value]))
+    if (!resolveEmbeddingConfig({ embeddingBaseUrl: global.embeddingBaseUrl, embeddingModel: 'validate' }).enabled) {
+      global.embeddingBaseUrl = ''
+    }
+    return { global, workspaces: [...workspaces.values()], canSave, toolSet }
+  }
+
+  function updateSettings(current, { workspace, values }) {
+    const next = { ...current }
+    if (workspace === undefined) Object.assign(next, values)
+    else {
+      const overrides = { ...current.workspaceOverrides?.[workspace] }
+      for (const [key, value] of Object.entries(values)) {
+        if (value === null) delete overrides[key]
+        else overrides[key] = value
+      }
+      next.workspaceOverrides = { ...current.workspaceOverrides, [workspace]: overrides }
+      if (!Object.keys(overrides).length) delete next.workspaceOverrides[workspace]
+    }
+    resolveSettings(next)
+    resolveBackfillConfig(next)
+    resolveEmbeddingConfig(next)
+    if (Object.hasOwn(values, 'embeddingBaseUrl') && values.embeddingBaseUrl.trim()) {
+      // Check a newly entered address even when the model field is still empty.
+      const candidate = resolveEmbeddingConfig({ embeddingBaseUrl: values.embeddingBaseUrl, embeddingModel: 'validate' })
+      if (!candidate.enabled) throw new Error(candidate.reason)
+    }
+    return next
+  }
+
   ctx.inject(['webServer', 'agents'], child => {
     child.effect(() => child.webServer.register({
+      kind: 'exact', path: '/api/context-staging/settings', auth: 'required',
+      async handler(req, res) {
+        const reply = (status, body) => {
+          res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+          res.end(JSON.stringify(body))
+        }
+        const editor = ctx.get?.('configEditor')
+        const entry = ctx.fiber?.entry
+        const canSave = Boolean(entry && typeof editor?.edit === 'function')
+        if (req.method === 'GET') return reply(200, settingsView(canSave))
+        if (req.method !== 'PUT') return reply(405, { error: 'method' })
+        if (!canSave) return reply(503, { error: 'settings-unavailable' })
+        let patch
+        try {
+          patch = await readStorageSettingsBody(req)
+          const { workspace, values } = patch
+          if (Object.keys(patch).some(key => key !== 'values' && key !== 'workspace') ||
+            !values || typeof values !== 'object' || Array.isArray(values) || !Object.keys(values).length ||
+            (workspace !== undefined && (typeof workspace !== 'string' || !isAbsolute(workspace)))) {
+            return reply(400, { error: 'settings-invalid' })
+          }
+          for (const [key, value] of Object.entries(values)) {
+            const defaultValue = Object.hasOwn(defaults, key) ? defaults[key] :
+              workspace === undefined && Object.hasOwn(embeddingDefaults, key) ? embeddingDefaults[key] : undefined
+            if (defaultValue === undefined || (typeof value !== typeof defaultValue && !(workspace !== undefined && value === null))) {
+              return reply(400, { error: 'settings-invalid' })
+            }
+          }
+          updateSettings(config, patch)
+        } catch (error) {
+          return reply(400, { error: 'settings-invalid' })
+        }
+        try {
+          await editor.edit(entry, current => updateSettings(current, patch))
+          return reply(200, { saved: true })
+        } catch (error) {
+          ctx.logger?.warn('Context staging settings could not be saved', error)
+          return reply(409, { error: 'settings-rejected' })
+        }
+      },
+    }))
+    child.effect(() => child.webServer.register({
       kind: 'exact', path: '/api/context-staging/storage', auth: 'required',
-      handler(req, res) {
+      async handler(req, res) {
         const reply = (status, body) => {
           res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
           res.end(JSON.stringify(body))
         }
         try {
+          const params = new URL(req.url, 'http://localhost').searchParams
           if (req.method === 'DELETE') {
-            const params = new URL(req.url, 'http://localhost').searchParams
             const ids = params.getAll('sessionId')
             const cards = params.getAll('cardId')
             const scope = params.get('scope') ?? 'session'
             if (ids.length !== 1 || !ids[0] || params.getAll('scope').length > 1 ||
-              !['session', 'evidence', 'card'].includes(scope) || req.headers['x-context-staging-confirm'] !== `delete-${scope}` ||
+              !['session', 'evidence', 'card', 'orphan'].includes(scope) || req.headers['x-context-staging-confirm'] !== `delete-${scope}` ||
               (scope === 'card' ? cards.length !== 1 || !cards[0] : cards.length !== 0)) {
               return reply(400, { error: 'confirmation' })
             }
             if (isRunning(child.agents, ids[0])) return reply(409, { error: 'running' })
-            if (!deleteStorage(ids[0], scope, cards[0])) return reply(404, { error: 'card' })
-            runStorageCheck()
+            if (scope === 'orphan' && (await orphanStatus(ids[0], child.agents) !== 'orphan' || !active || knownSession(ids[0], child.agents))) {
+              return reply(409, { error: 'orphan-status-changed' })
+            }
+            if (!deleteStorage(ids[0], scope === 'orphan' ? 'session' : scope, cards[0])) return reply(404, { error: 'card' })
+            if (scope === 'orphan') runStorageCheck({ reclaim: false })
+            else runStorageCheck()
           } else if (req.method !== 'GET') return reply(405, { error: 'method' })
+          else if (params.get('check') === 'orphaned') {
+            const orphans = []
+            let unknown = 0
+            for (const { sessionId } of storageUsage(child.agents).sessions) {
+              if (!active) return reply(503, { error: 'unavailable' })
+              const status = await orphanStatus(sessionId, child.agents)
+              if (status === 'orphan') orphans.push(sessionId)
+              if (status === 'unknown') unknown++
+            }
+            return reply(200, { orphans, unknown })
+          }
           return reply(200, storageUsage(child.agents))
         } catch (error) {
           ctx.logger?.warn('Context staging storage request failed', error)
@@ -2210,29 +2456,63 @@ export function apply(ctx, config = {}) {
     }))
   })
 
-  function listCards(sessionId) {
+  function listCards(sessionId, { kind, task, tokens = [], ids } = {}) {
     if (typeof sessionId !== 'string' || !sessionId) return []
     if (!database && (!snapshotPath || !existsSync(snapshotPath))) return []
     const connection = db()
-    const rows = connection.prepare(`
-      SELECT snapshots.id AS id, snapshots.source_seq AS source_seq, snapshots.content AS content,
-        snapshots.card AS card, submissions.status AS status
-      FROM snapshots
-      LEFT JOIN submissions
-        ON submissions.session_id = snapshots.session_id AND submissions.id = snapshots.id
-      WHERE snapshots.session_id = ? ORDER BY snapshots.rowid
-    `).all(sessionId)
+    const select = `SELECT s.id, s.source_seq, s.content, s.card, p.status
+      FROM snapshots s LEFT JOIN submissions p ON p.session_id = s.session_id AND p.id = s.id`
+    const sessionWhere = `WHERE s.session_id = ?`
+    let rows
+    if (ids) {
+      rows = connection.prepare(`${select} ${sessionWhere} AND s.id IN (SELECT value FROM json_each(?))`)
+        .all(sessionId, JSON.stringify(ids))
+    } else if (kind || task !== undefined || tokens.length) {
+      // Panel queries preserve substring and child-ID matches. Use the same indexed
+      // text as search, plus the display title. Never repair indexes during browsing.
+      const conditions = []
+      const params = [sessionId]
+      if (kind) {
+        conditions.push(kind === 'output' ? "i.kind IN ('stage', 'correction')" : 'i.kind = ?')
+        if (kind !== 'output') params.push(kind)
+      }
+      if (task !== undefined) { conditions.push('i.task = ?'); params.push(task) }
+      if (tokens.length) {
+        conditions.push(`NOT EXISTS (SELECT 1 FROM json_each(?) q
+          WHERE instr(i.search_text, q.value) = 0 AND instr(i.id, q.value) = 0
+            AND instr(i.refs, q.value) = 0 AND instr(CASE WHEN i.kind IN ('stage','correction') THEN 'output' ELSE i.kind END, q.value) = 0
+            AND instr(staging_fold(json_extract(s.content, '$.title')), q.value) = 0)`)
+        params.push(JSON.stringify(tokens.map(token => token.normalize('NFKC').toLowerCase())))
+      }
+      try {
+        rows = connection.prepare(`${select} LEFT JOIN card_index i ON i.session_id = s.session_id AND i.id = s.id
+          ${sessionWhere} AND (i.id IS NULL OR (${conditions.join(' AND ')})) ORDER BY s.rowid`).all(...params)
+      } catch (error) {
+        ctx.logger?.warn('Sidebar metadata lookup failed; using saved cards', error)
+      }
+    }
+    rows ??= connection.prepare(`${select} ${sessionWhere} ORDER BY s.rowid`).all(sessionId)
     const records = new Map()
-    for (const row of rows) {
+    function remember(row) {
       let saved
-      try { saved = JSON.parse(row.content) } catch { continue }
-      if (!saved || typeof saved !== 'object' || Array.isArray(saved)) continue
-      records.set(row.id, { row, saved })
+      try { saved = JSON.parse(row.content) } catch { return }
+      if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return
+      const record = { row, saved }
+      records.set(row.id, record)
+      return record
+    }
+    for (const row of rows) remember(row)
+    const selected = [...records.keys()]
+    let childLookup
+    function loadChild(id) {
+      childLookup ??= connection.prepare(`${select} ${sessionWhere} AND s.id = ?`)
+      const row = childLookup.get(sessionId, id)
+      if (row) return remember(row)
     }
     const evidenceCache = new Map()
     function evidence(id, stack = new Set()) {
       if (evidenceCache.has(id)) return evidenceCache.get(id)
-      const record = records.get(id)
+      const record = records.get(id) ?? loadChild(id)
       if (!record || stack.has(id)) return { entries: [], ranges: [] }
       stack.add(id)
       const { row, saved } = record
@@ -2266,7 +2546,8 @@ export function apply(ctx, config = {}) {
       return result
     }
     const cards = []
-    for (const [id, { row, saved }] of records) {
+    for (const id of selected) {
+      const { row, saved } = records.get(id)
       const children = Array.isArray(saved.children) ? saved.children.filter(child => typeof child === 'string') : []
       const kind = saved.kind === 'parent' || saved.kind === 'phase' || saved.kind === 'output'
         ? saved.kind : children.length ? 'parent' : Array.isArray(saved.entries) ? 'phase' : 'output'
@@ -2296,6 +2577,171 @@ export function apply(ctx, config = {}) {
     return cards
   }
 
+  const tokenCount = value => Number.isSafeInteger(value) && value >= 0 ? value : null
+  const statsMetric = () => ({ count: 0, sum: 0, peak: null })
+  const statsEffect = () => ({ count: 0, estimatedTokens: 0, measured: 0 })
+
+  function clearSessionStats(sessionId) {
+    sessionStats.delete(sessionId)
+  }
+
+  function getSessionStats(session) {
+    const stats = sessionStats.get(session.id)
+    return stats?.owner.deref() === session ? stats : undefined
+  }
+
+  function modelInputUsage(data) {
+    let usage = data.usage
+    if (!usage && Array.isArray(data.stream)) {
+      // Usage remains a raw record in the public compact stream format.
+      for (let i = data.stream.length - 1; i >= 0; i--) {
+        const record = data.stream[i]
+        if (record?.type === 'chunk' && record.chunk?.type === 'usage') {
+          usage = record.chunk.usage
+          break
+        }
+      }
+    }
+    const uncached = tokenCount(usage?.inputTokens)
+    const cacheRead = tokenCount(usage?.cacheReadTokens)
+    const cacheWrite = tokenCount(usage?.cacheWriteTokens)
+    const total = tokenCount(usage?.totalTokens)
+    const output = tokenCount(usage?.outputTokens)
+    const splitCache = cacheRead !== null && cacheWrite !== null ? tokenCount(cacheRead + cacheWrite) : null
+    const reportedInput = total !== null && output !== null ? tokenCount(total - output) : null
+    const splitInput = uncached !== null && splitCache !== null ? tokenCount(uncached + splitCache) : null
+    const consistent = reportedInput === null || (splitInput === null || splitInput === reportedInput) &&
+      (uncached ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0) <= reportedInput
+    const input = consistent ? reportedInput ?? splitInput : null
+    const cached = consistent && input !== null && uncached !== null ? input - uncached : splitCache
+    return { input, uncached, cached, cacheRead, cacheWrite }
+  }
+
+  function recordStatsEffect(effect, estimate) {
+    effect.count++
+    if (Number.isSafeInteger(estimate)) {
+      effect.estimatedTokens += estimate
+      effect.measured++
+    }
+  }
+
+  function statsMessageTokens(message) {
+    try { return tokenCount(ctx.tokenMeter.estimateMessage(message)) } catch { return null }
+  }
+
+  function recordNestedReadback(session, message) {
+    const stats = getSessionStats(session)
+    if (stats) recordStatsEffect(stats.readbackAdded, statsMessageTokens(message))
+  }
+
+  function observeStagingReplacement(session, event, stats, prune) {
+    const { data, type, surfaceOp } = event
+    const message = type === 'tool/result' ? data.message : data
+    const text = message?.content?.length === 1 && isText(message.content[0]) ? message.content[0].text : ''
+    const paired = prune?.seq === event.seq - 1 && prune.startSeq === surfaceOp.startSeq && prune.endSeq === surfaceOp.endSeq
+    if (type === 'tool/result' && paired && message.source?.callId && /^\[Evidence read: cs-[a-f0-9-]+\. Original omitted\.\]$/.test(text)) {
+      const after = statsMessageTokens(message)
+      recordStatsEffect(stats.readback, prune.tokens !== null && after !== null ? prune.tokens - after : null)
+      return
+    }
+    if (type === 'user/message' && message?.source?.kind === 'context-staging' && message.id?.startsWith('cs-receipt-')) {
+      if (!paired) return
+      const effect = text.startsWith('Evidence read: ') ? stats.readback : stats.management
+      const after = statsMessageTokens(message)
+      recordStatsEffect(effect, prune.tokens !== null && after !== null ? prune.tokens - after : null)
+      return
+    }
+    const id = /\[\.\.\. omitted; context_staging_read (cs-[a-f0-9-]+) \d+\/\d+\]$/.exec(text)?.[1] ??
+      /^Context staging card (cs-[a-f0-9-]+)\n/.exec(text)?.[1]
+    if (!id || !database) return
+    const row = database.prepare('SELECT card, content FROM snapshots WHERE session_id = ? AND id = ?').get(session.id, id)
+    if (!row) return
+    const saved = JSON.parse(row.content)
+    // Position and exact payload bind this event to the plugin’s save. Parents
+    // can replace existing cards without emitting a separate prune marker.
+    if (!saved.positions?.length || !matchesCard(event, message, id, saved, row.card, saved.positions.length - 1)) return
+    if (type === 'tool/result' && (!message.source?.callId || (!paired && saved.kind !== 'parent'))) return
+    if (type === 'user/message' && message.source?.kind !== 'context-staging') return
+    recordStatsEffect(stats.compression, saved.benefit?.saved)
+  }
+
+  function observeSessionStats(session, event) {
+    if (!active || ctx.sessions.get?.(session.id) !== session || observedArchives.has(session.id)) return
+    const { seq, type, data, surfaceOp } = event
+    if (!Number.isSafeInteger(seq) || !data) return
+    const request = type === 'assistant/attempt' || (type === 'assistant/message' && surfaceOp === 'append')
+    const pruning = type === 'compaction/prune'
+    const replacement = surfaceOp?.op === 'replace' && (type === 'user/message' || type === 'tool/result')
+    const recall = type === 'user/message' && surfaceOp === 'append' && data.source?.kind === 'context-staging' &&
+      data.id?.startsWith('cs-recall-') && data.source.recall
+    let stats = getSessionStats(session)
+    const readCall = type === 'tool/call' && data.name === 'context_staging_read' && typeof data.callId === 'string'
+    const resultCallId = type === 'tool/result' && surfaceOp === 'append' && data.message?.source?.callId
+    const readCallEvent = resultCallId && stats?.readCalls.get(resultCallId)
+    if (!request && !pruning && !replacement && !recall && !readCall && !readCallEvent) return
+    if (stats && seq <= stats.lastSeq) return
+    if (!stats) {
+      stats = { owner: new WeakRef(session), requests: 0, attempts: 0, metrics: {}, trend: [], readCalls: new Map(),
+        compression: statsEffect(), management: statsEffect(), readback: statsEffect(),
+        readbackAdded: statsEffect(), recall: statsEffect() }
+    }
+    sessionStats.delete(session.id)
+    sessionStats.set(session.id, stats)
+    if (sessionStats.size > 128) sessionStats.delete(sessionStats.keys().next().value)
+    stats.lastSeq = seq
+    const prune = stats.prune
+    stats.prune = undefined
+    if (request) {
+      const values = modelInputUsage(data)
+      stats.requests++
+      if (type === 'assistant/attempt') stats.attempts++
+      for (const [field, value] of Object.entries(values)) {
+        const metric = stats.metrics[field] ??= statsMetric()
+        if (value === null) continue
+        metric.count++
+        metric.sum += value
+        metric.peak = Math.max(metric.peak ?? 0, value)
+      }
+      stats.trend.push({ request: stats.requests, input: values.input })
+      if (stats.trend.length > 12) stats.trend.shift()
+    } else if (pruning) {
+      stats.prune = { seq, startSeq: data.shadowedRange?.start, endSeq: data.shadowedRange?.end,
+        tokens: tokenCount(data.shadowedTokenCount) }
+    } else if (recall) {
+      recordStatsEffect(stats.recall, tokenCount(recall.usedTokens))
+    } else if (readCall) {
+      stats.readCalls.set(data.callId, { turn: data.turn, step: data.step })
+      if (stats.readCalls.size > 32) stats.readCalls.delete(stats.readCalls.keys().next().value)
+    } else if (readCallEvent) {
+      stats.readCalls.delete(resultCallId)
+      if (!data.error && !data.message.isError && data.turn === readCallEvent.turn && data.step === readCallEvent.step) {
+        recordStatsEffect(stats.readbackAdded, statsMessageTokens(data.message))
+      }
+    } else {
+      // Measurement must never interfere with a committed Session event.
+      try { observeStagingReplacement(session, event, stats, prune) } catch { /* Missing or unavailable estimate. */ }
+    }
+  }
+
+  ctx.inject(['webServer'], child => child.effect(() => child.webServer.register({
+    kind: 'exact', path: '/api/context-staging/stats', auth: 'required',
+    handler(req, res) {
+      const reply = (status, body) => {
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+        res.end(JSON.stringify(body))
+      }
+      if (req.method !== 'GET') return reply(405, { error: 'method' })
+      const ids = new URL(req.url, 'http://localhost').searchParams.getAll('sessionId')
+      if (ids.length !== 1 || !ids[0]) return reply(400, { error: 'session' })
+      const session = ctx.sessions.get(ids[0])
+      const record = session && getSessionStats(session)
+      if (!record) return reply(200, { stats: null })
+      const { requests, attempts, metrics, trend, compression, management, readback, readbackAdded, recall } = record
+      const pendingTokens = sessions.get(session)?.pendingTokens ?? 0
+      return reply(200, { stats: { requests, attempts, pendingTokens, metrics, trend, compression, management, readback, readbackAdded, recall } })
+    },
+  })))
+
   ctx.inject(['webServer'], child => child.effect(() => child.webServer.register({
     kind: 'exact', path: '/api/context-staging/cards', auth: 'required',
     handler(req, res) {
@@ -2317,7 +2763,7 @@ export function apply(ctx, config = {}) {
         const task = taskValues[0]
         const query = (params.get('q') ?? '').trim().toLowerCase()
         const tokens = query ? query.split(/\s+/).filter(Boolean) : []
-        let cards = listCards(ids[0])
+        let cards = listCards(ids[0], { kind, task, tokens })
         if (kind) cards = cards.filter(card => card.kind === kind)
         if (task !== undefined) cards = cards.filter(card => card.task === task)
         if (tokens.length) {
@@ -2413,7 +2859,7 @@ export function apply(ctx, config = {}) {
           block: blockNumber, totalBlocks: blocks.length, blockType,
           startLine, endLine, totalLines,
           text: blockLines.slice(startLine - 1, endLine).join(''),
-          officialNotice: officialSpillNotice(blocks),
+          hasUnverifiedNotice: hasUnverifiedNotice(blocks),
         })
       } catch (error) {
         if (error?.code === 'snapshot-missing' || error?.code === 'reference-unavailable') {
@@ -2446,9 +2892,13 @@ export function apply(ctx, config = {}) {
     connection.exec('SAVEPOINT save_card')
     try {
       const markPending = () => {
-        if (trackSubmission) connection.prepare(
-          "INSERT INTO submissions (session_id, id, status) VALUES (?, ?, 'pending') ON CONFLICT(session_id, id) DO UPDATE SET status = excluded.status",
-        ).run(session.id, id)
+        if (!trackSubmission) return
+        const receipt = connection.prepare(`
+          INSERT INTO submissions (session_id, id, status) VALUES (?, ?, 'pending')
+          ON CONFLICT(session_id, id) DO UPDATE SET status = excluded.status, preserve_evidence = 1
+          WHERE submissions.status = 'unsubmitted'
+        `).run(session.id, id)
+        if (!receipt.changes) throw new Error('An earlier staging submission is still unresolved')
       }
       const existing = connection.prepare('SELECT rowid, content, card, created_at FROM snapshots WHERE session_id = ? AND id = ?')
         .get(session.id, id)
@@ -2466,7 +2916,7 @@ export function apply(ctx, config = {}) {
         touchSessionMeta(connection, session.id, sessions.get(session)?.lastUsed ?? Date.now())
         markPending()
         connection.exec('RELEASE save_card')
-        return
+        return true
       }
       const record = mapStoredEvidence(saved, content => saveBody(connection, session.id, content))
       const createdAt = Date.now()
@@ -2528,29 +2978,107 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  function cancelSaved(session, ids) {
+  function cancelSaved(session, ids, status = 'unsubmitted') {
     try {
-      settle(session, ids, 'unsubmitted')
+      settle(session, ids, status)
     } catch (error) {
       ctx.logger?.warn('Context staging could not register cancellation', error)
+    }
+  }
+
+  async function verifySavedEvidence(session, ids, reused) {
+    const connection = db()
+    const lookup = connection.prepare('SELECT source_seq, content FROM snapshots WHERE session_id = ? AND id = ?')
+    const body = connection.prepare('SELECT content FROM snapshot_bodies WHERE session_id = ? AND sha256 = ?')
+    const records = new Map()
+    const bodies = new Set()
+    async function verify(id) {
+      if (records.has(id)) return
+      const row = lookup.get(session.id, id)
+      if (!row) throw unavailableContent('snapshot-missing')
+      records.set(id, row.content)
+      const saved = JSON.parse(row.content)
+      if (Array.isArray(saved.children) && saved.children.length) {
+        for (const child of saved.children) await verify(child)
+        return
+      }
+      const entries = Array.isArray(saved.entries) ? saved.entries
+        : [{ seq: row.source_seq, type: 'tool/result', content: saved.output ?? saved }]
+      if (!entries.length) throw unavailableContent('snapshot-missing')
+      for (const { seq, type, content } of entries) {
+        if (Array.isArray(content)) continue
+        if (content?.released) throw unavailableContent('snapshot-missing')
+        if (content?.snapshotHash) bodies.add(content.snapshotHash)
+        else if (reused.has(id)) await restoreEvidence(session.id, session, seq, type, content)
+        else if (!/^[a-f0-9]{64}$/.test(content?.sha256)) throw unavailableContent('reference-unavailable')
+      }
+    }
+    for (const id of ids) await verify(id)
+    return () => {
+      for (const [id, content] of records) {
+        if (lookup.get(session.id, id)?.content !== content) throw unavailableContent('snapshot-missing')
+      }
+      for (const hash of bodies) {
+        const row = body.get(session.id, hash)
+        if (!row || digest(row.content) !== hash || !Array.isArray(JSON.parse(row.content))) {
+          throw unavailableContent('snapshot-missing')
+        }
+      }
+    }
+  }
+
+  async function finishSubmission(session, ids, check, replacements, reused = new Set()) {
+    try {
+      await yieldToHost()
+      let reason = check()
+      if (!reason) {
+        try {
+          const confirm = await verifySavedEvidence(session, ids, reused)
+          reason = check()
+          if (!reason) confirm()
+        } catch (error) {
+          ctx.logger?.warn('Context staging evidence verification failed', error)
+          reason = check() || 'Saved evidence is no longer recoverable. The original output remains in context.'
+        }
+      }
+      if (reason) {
+        cancelSaved(session, ids)
+        return { reason }
+      }
+      const seq = session.seq
+      const generation = session.surface.contentGeneration
+      try {
+        session.append(replacements)
+      } catch (error) {
+        const partial = session.seq !== seq || session.surface.contentGeneration !== generation
+        cancelSaved(session, ids, partial ? 'unknown' : 'unsubmitted')
+        return { error }
+      }
+      await settleAfterAppend(session, ids)
+      return {}
+    } finally {
+      runStorageCheck()
     }
   }
 
   async function recover(session) {
     const boundary = session.seq
     const retained = []
+    const confirmed = []
     try {
       if (!snapshotPath || !existsSync(snapshotPath)) return
       const pending = db().prepare(`
-        SELECT s.id, s.card, json_extract(s.content, '$.positions') AS positions
+        SELECT s.id, s.card, s.source_seq AS sourceSeq, s.content, p.preserve_evidence AS preserveEvidence
         FROM submissions AS p JOIN snapshots AS s USING (session_id, id)
         WHERE p.session_id = ? AND p.status = 'pending'
       `).all(session.id)
-      for (const { id, card, positions } of pending) {
+      let durableBoundary
+      for (const { id, card, sourceSeq, content, preserveEvidence } of pending) {
         if (!active) return
         let status = 'unknown'
         try {
-          const seqs = JSON.parse(positions)
+          const saved = JSON.parse(content)
+          const seqs = saved.positions
           if (Array.isArray(seqs) && seqs.length && seqs.every(isSequence)) {
             let matched = 0
             let absent = 0
@@ -2561,12 +3089,28 @@ export function apply(ctx, config = {}) {
               }
               const [event] = await session.readEvents(seq, seq + 1)
               if (event?.seq !== seq) continue
-              const expected = index === seqs.length - 1 ? card : archiveLabel(id)
-              if (matchesCard(event, session.deriveEventMessage(event), seq, expected)) matched++
-              else absent++
+              const message = session.deriveEventMessage(event)
+              if (matchesCard(event, message, id, saved, card, index)) matched++
+              else if (event.surfaceOp?.op !== 'replace' || message) absent++
             }
             if (matched === seqs.length) status = undefined
-            else if (absent === seqs.length) status = 'unsubmitted'
+            else if (absent === seqs.length) {
+              status = 'unsubmitted'
+              if (!preserveEvidence) {
+                const persistence = ctx.get?.('sessionPersistence')
+                if (typeof persistence?.stat === 'function') {
+                  durableBoundary ??= persistence.stat(session.id)
+                  const stored = await durableBoundary
+                  if (!active) return
+                  const durablePrefix = stored?.eventCount ??
+                    (stored?.location?.kind === 'jsonl' && stored.formatStatus === 'current' ? session.firstLifecycleSeq : undefined)
+                  if (stored?.header?.id === session.id && durablePrefix === boundary &&
+                    await usesOnlyAvailableReferences(session, saved, sourceSeq)) {
+                    confirmed.push({ id, content })
+                  }
+                }
+              }
+            }
           }
         } catch (error) {
           ctx.logger?.warn('Context staging could not verify an in-flight replacement', error)
@@ -2574,10 +3118,55 @@ export function apply(ctx, config = {}) {
         settle(session, [id], status)
         if (status) retained.push({ id, status })
       }
+      if (confirmed.length && active && session.seq === boundary && ctx.sessions.get(session.id) === session) {
+        const removed = reclaimUnsubmitted(session.id, confirmed)
+        return retained.filter(item => !removed.has(item.id))
+      }
     } catch (error) {
       ctx.logger?.warn('Context staging recovery could not access storage', error)
     }
     return retained
+  }
+
+  async function usesOnlyAvailableReferences(session, saved, sourceSeq) {
+    const entries = saved.entries ?? [{ seq: sourceSeq, type: 'tool/result', content: saved.output }]
+    if (!Array.isArray(entries) || !entries.length || entries.some(entry =>
+      !entry || !isSequence(entry.seq) || typeof entry.content?.sha256 !== 'string')) return false
+    // A plugin snapshot may be the only exact display copy, even when no replacement happened.
+    for (const entry of entries) {
+      try {
+        const { content } = await restoreEvidence(session.id, session, entry.seq, entry.type, entry.content)
+        if (hasUnverifiedNotice(content)) return false
+      } catch { return false }
+    }
+    return true
+  }
+
+  function reclaimUnsubmitted(sessionId, confirmed) {
+    const connection = db()
+    const removed = new Set()
+    transaction(() => {
+      const missingIndex = connection.prepare(`
+        SELECT 1 FROM snapshots AS s WHERE s.session_id = ? AND NOT EXISTS (
+          SELECT 1 FROM card_index AS i WHERE i.session_id = s.session_id AND i.id = s.id
+        ) LIMIT 1
+      `).get(sessionId)
+      if (missingIndex) return
+      const referenced = new Set(connection.prepare(`
+        SELECT ref.value AS id FROM card_index AS i, json_each(i.refs) AS ref WHERE i.session_id = ?
+        UNION SELECT card_id FROM corrections WHERE session_id = ?
+        UNION SELECT correction_id FROM corrections WHERE session_id = ?
+      `).all(sessionId, sessionId, sessionId).map(row => row.id))
+      const current = connection.prepare(`
+        SELECT s.content FROM submissions AS p JOIN snapshots AS s USING (session_id, id)
+        WHERE p.session_id = ? AND p.id = ? AND p.status = 'unsubmitted' AND p.preserve_evidence = 0
+      `)
+      for (const { id, content } of confirmed) {
+        if (!referenced.has(id) && current.get(sessionId, id)?.content === content &&
+          deleteCard(connection, sessionId, id, { pruneReferences: false })) removed.add(id)
+      }
+    })
+    return removed
   }
 
   function unavailableContent(code) {
@@ -2628,16 +3217,10 @@ export function apply(ctx, config = {}) {
     return (await restoreEvidence(session?.id, session, seq, type, saved)).content
   }
 
-  function officialSpillNotice(blocks) {
-    for (const block of blocks) {
-      if (!block || block.type !== 'text' || typeof block.text !== 'string') continue
-      for (const line of block.text.split(/\r\n|\r|\n/)) {
-        if (/Full (?:formatted |sorted |grep )?result stored at: .*Use read with offset\/limit, or grep this path to search within it\./.test(line)) {
-          return line.trim()
-        }
-      }
-    }
-    return null
+  // A matching line is not proof of provenance. Never copy text from outside the requested page.
+  function hasUnverifiedNotice(blocks) {
+    const pattern = /Full (?:formatted |sorted |grep )?result stored at: .*Use read with offset\/limit, or grep this path to search within it\./
+    return blocks.some(block => isText(block) && pattern.test(block.text))
   }
 
   function latestCorrection(session, id) {
@@ -2679,6 +3262,7 @@ export function apply(ctx, config = {}) {
     if (beforeSave) return { status: 'skipped', reason: beforeSave, skipped }
     state.committing = true
     try {
+      const reused = new Set()
       try {
         transaction(() => {
           let nextSeq = seq
@@ -2688,12 +3272,13 @@ export function apply(ctx, config = {}) {
               if (type === 'user/message') positions.push(nextSeq)
               nextSeq++
             }
-            save(session, pending.id, pending.saved[0].seq, {
-              entries: pending.saved, positions, task: pending.task, carry: pending.carry,
+            const reusedEvidence = save(session, pending.id, pending.saved[0].seq, {
+              entries: pending.saved, positions, task: pending.task, carry: pending.carry, excerpts: pending.excerpts,
               kind: 'phase', title: pending.title, conclusion: pending.conclusion,
               ranges: pending.committed.map(({ startSeq, endSeq }) => ({ startSeq, endSeq })),
               benefit: pending.benefit,
             }, pending.card)
+            if (reusedEvidence) reused.add(pending.id)
           }
         })
       } catch (error) {
@@ -2701,27 +3286,18 @@ export function apply(ctx, config = {}) {
         ctx.logger?.warn('Context staging phase snapshot save failed', error)
         return { status: 'skipped', reason: 'Could not save the snapshot. The original phase remains in context.', skipped }
       }
-      // Acknowledge new input after storage and check again in the same turn as append.
-      await yieldToHost()
-      const canceled = checkBeforeAppend(session, check, seq, generation, matches)
       const savedIds = batch.map(pending => pending.id)
-      if (canceled) {
-        cancelSaved(session, savedIds)
-        runStorageCheck()
-        return { status: 'skipped', reason: canceled, skipped, savedIds }
-      }
-      try {
-        session.append(batch.flatMap(pending => pending.replacements))
-      } catch (error) {
+      const { reason, error } = await finishSubmission(session, savedIds,
+        () => checkBeforeAppend(session, check, seq, generation, matches), batch.flatMap(pending => pending.replacements), reused)
+      if (reason) return { status: 'skipped', reason, skipped, savedIds }
+      if (error) {
         ctx.logger?.warn('Context staging phase replacement failed', error)
-        cancelSaved(session, savedIds)
-        runStorageCheck()
-        return { status: 'skipped', reason: 'The Session rejected the phase replacement', skipped }
-      } finally {
-        for (const pending of batch) removePhase(state, pending)
+        return { status: 'skipped', reason: 'The Session rejected the phase replacement', skipped, savedIds }
       }
-      await settleAfterAppend(session, savedIds)
-      runStorageCheck()
+      for (const pending of batch) {
+        if (pending.registration) state.receipts.push(pending.registration)
+        removePhase(state, pending)
+      }
       return { status: 'committed', committed: batch.flatMap(pending => pending.committed), skipped, estimatedSaved }
     } finally {
       state.committing = false
@@ -2754,6 +3330,7 @@ export function apply(ctx, config = {}) {
         JOIN card_index ON card_index.rowid = card_fts.rowid
         JOIN snapshots ON snapshots.session_id = card_index.session_id AND snapshots.id = card_index.id
         WHERE card_fts MATCH ? AND card_index.session_id = ?
+          AND ${submittedOnly('card_index')}
         ORDER BY bm25(card_fts), card_index.created_at DESC, card_index.rowid DESC
         LIMIT ?
       `).all(expression, session.id, recallFtsCandidateLimit(settings))
@@ -2844,7 +3421,11 @@ export function apply(ctx, config = {}) {
   }
 
   function buildRecallMessage(list, settings) {
-    const body = list.map(clue => '- ' + clue.id + ' [' + clue.kind + '] ' + clue.title + ': ' + clue.summary).join('\n')
+    const body = list.map(({ id, kind, title, summary, sameTask, corrects }) => {
+      const label = corrects ? 'confirmed correction' : kind
+      const text = corrects ? `${summary} (corrects ${corrects})` : `${title}: ${summary}`
+      return `- ${id} [${label}${sameTask ? ', same task' : ''}] ${text}`
+    }).join('\n')
     const messageId = 'cs-recall-' + randomUUID()
     const compose = used => ({
       id: messageId,
@@ -2869,11 +3450,11 @@ export function apply(ctx, config = {}) {
 
   async function planRecall({ session, state, messages, turn, settings, signal }) {
     if (!active || disposed) return undefined
-    state.recall ??= { turn: undefined, injected: new Set(), seenMessages: new Set(), providers: new Map() }
-    if (turn !== undefined && turn !== state.recall.turn) {
-      state.recall.turn = turn
-      state.recall.injected = new Set()
-    }
+    state.recall ??= { turn: 0, injected: new Map(), seenMessages: new Set(), providers: new Map() }
+    const recallTurn = turn ?? state.recall.turn
+    state.recall.turn = recallTurn
+    const recent = state.recall.injected
+    for (const [key, lastTurn] of recent) if (recallTurn - lastTurn > 2) recent.delete(key)
     if (!Array.isArray(messages) || !messages.length) return undefined
     const candidates = []
     for (const message of messages) {
@@ -2899,6 +3480,7 @@ export function apply(ctx, config = {}) {
       if (!db().prepare('SELECT 1 AS ok FROM snapshots WHERE session_id = ? LIMIT 1').get(session.id)) return undefined
     } catch { return undefined }
     const queryText = candidates.map(candidate => candidate.text).join('\n')
+    const normalizedQuery = ` ${searchTokens(queryText)} `
     const featureMap = new Map()
     for (const feature of candidates.flatMap(candidate => candidate.features)) {
       const previous = featureMap.get(feature.term)
@@ -2936,7 +3518,7 @@ export function apply(ctx, config = {}) {
     if (embedding.enabled && ready('semantic')) tasks.push({ name: 'semantic', run: runSignal => semanticRecallProvider(session, queryText, settings, runSignal, deadline, vectorLimit) })
     if (!tasks.length) return undefined
     const { results, aborted } = await collectRecall(tasks, deadline, signal)
-    if (aborted || signal.aborted || disposed || !active || sessions.get(session) !== state) return undefined
+    if (aborted || signal.aborted || disposed || !active || sessions.get(session) !== state || state.recall.turn !== recallTurn) return undefined
     for (const [index, task] of tasks.entries()) {
       const result = results[index]
       const previous = readHealth(task.name)
@@ -2962,42 +3544,336 @@ export function apply(ctx, config = {}) {
         }
       }
     }
-    const excluded = state.recall.injected
-    const ranked = [...byId.values()].filter(hit => !excluded.has(hit.id)).sort((left, right) =>
-      right.score - left.score || ((right.row?.created_at ?? 0) - (left.row?.created_at ?? 0)) || left.id.localeCompare(right.id))
+    const ranked = [...byId.values()].map(hit => {
+      const sameTask = taskMatchesQuery(hit.row?.task, normalizedQuery)
+      return { ...hit, sameTask, rank: hit.score + (sameTask ? 0.15 : 0) }
+    }).sort((left, right) => right.rank - left.rank ||
+      ((right.row?.created_at ?? 0) - (left.row?.created_at ?? 0)) || left.id.localeCompare(right.id))
     if (!ranked.length) return undefined
     let connection
     try { connection = db() } catch (error) {
       ctx.logger?.warn('Context staging recall index unavailable', error)
       return undefined
     }
-    const lookup = connection.prepare('SELECT rowid, id, kind, source, task, title, conclusion, carry, created_at FROM card_index WHERE session_id = ? AND id = ?')
+    const lookup = connection.prepare(`
+      SELECT i.id, i.kind, i.title, i.conclusion, i.task, i.carry, i.refs, i.corrects,
+        c.correction_id FROM card_index AS i
+      JOIN snapshots AS card ON card.session_id = i.session_id AND card.id = i.id
+      LEFT JOIN corrections AS c ON c.session_id = i.session_id AND c.card_id = i.id
+      WHERE i.session_id = ? AND i.id = ? AND ${submittedOnly('i')}
+    `)
+    const rows = new Map()
+    let relationReads = 0
+    const loadRow = id => {
+      if (rows.has(id)) return rows.get(id)
+      if (!byId.has(id) && ++relationReads > 160) return undefined
+      const row = lookup.get(session.id, id)
+      rows.set(id, row)
+      return row
+    }
+    const descendants = new Map()
+    const childrenOf = row => {
+      if (row?.kind !== 'parent') return []
+      return JSON.parse(row.refs)
+    }
+    const descendantsOf = row => {
+      if (descendants.has(row.id)) return descendants.get(row.id)
+      const seen = new Set([row.id])
+      const stack = [...childrenOf(row)]
+      // Traverse referenced cards by ID within a shared bound. Unrelated index rows are never visited.
+      while (stack.length && seen.size < 160) {
+        const id = stack.pop()
+        if (seen.has(id)) continue
+        seen.add(id)
+        stack.push(...childrenOf(loadRow(id)))
+      }
+      descendants.set(row.id, seen)
+      return seen
+    }
+    const currentRow = row => {
+      const seen = new Set()
+      // Review records stay readable. Automatic hints follow the confirmed current conclusion.
+      if (row.corrects) {
+        const target = loadRow(row.corrects)
+        if (target?.correction_id) row = target
+      }
+      while (row?.correction_id) {
+        if (seen.has(row.id)) return undefined
+        seen.add(row.id)
+        row = loadRow(row.correction_id)
+      }
+      return row
+    }
     const clues = []
-    for (const hit of ranked.slice(0, Math.max(settings.recallMaxResults * 3, settings.recallMaxResults))) {
-      let row = hit.row
-      if (!row) {
-        const raw = lookup.get(session.id, hit.id)
-        if (!raw) continue
-        row = raw
+    const terms = features.map(feature => feature.term)
+    for (const hit of ranked) {
+      const historical = loadRow(hit.id)
+      if (!historical) continue
+      const row = currentRow(historical)
+      if (!row || recent.has(row.id) || clues.some(clue => clue.id === row.id)) continue
+      if (row.corrects) {
+        const current = row.conclusion.split('\nCorrects ')[0]
+        clues.push({ id: row.id, kind: row.kind, title: clipText(current, 60), summary: clipText(current, 120),
+          sameTask: hit.sameTask, corrects: row.corrects, keys: new Set(), row })
+        if (clues.length === settings.recallMaxResults) break
+        continue
       }
       const matched = [...hit.matched]
-      const summary = matched.length
-        ? recallSummary(row, matched, features.map(feature => feature.term))
-        : clipText(row.conclusion || row.task || row.title || '', 90)
-      clues.push({ id: row.id, kind: row.kind, title: clipText(row.title || row.task || row.id, 60), summary })
+      const fallback = row.conclusion || row.task || row.title || ''
+      const matches = segmentSnippets([row.conclusion, ...recallCarry(row)], matched, 80)
+      if (!matches.length) matches.push({
+        key: fallback.replace(/\s+/g, ' ').trim().normalize('NFKC').toLowerCase(),
+        text: matched.length ? excerptAround(fallback, terms, 100) : clipText(fallback, 90),
+      })
+      const stale = new Set()
+      if (row.kind === 'parent') {
+        for (const id of descendantsOf(row)) {
+          if (id === row.id) continue
+          const child = rows.get(id)
+          if (!child?.correction_id) continue
+          for (const { key } of segmentSnippets(recallCarry(child), matched, 80)) stale.add(key)
+        }
+      }
+      const unique = matches.filter(({ key }) => !stale.has(key) && !recent.has(`text:${digest(key)}`) &&
+        !clues.some(clue => clue.keys.has(key) &&
+          (descendantsOf(row).has(clue.id) || descendantsOf(clue.row).has(row.id))))
+      if (!unique.length) continue
+      const summary = clipText(unique.slice(0, 2).map(match => match.text).join(' … '), 120)
+      clues.push({ id: row.id, kind: row.kind, title: clipText(row.title || row.task || row.id, 60), summary,
+        sameTask: hit.sameTask, keys: new Set(unique.slice(0, 2).map(match => match.key)), row })
+      if (clues.length === settings.recallMaxResults) break
     }
     if (!clues.length) return undefined
     for (let count = Math.min(clues.length, settings.recallMaxResults); count >= 1; count--) {
       const list = clues.slice(0, count)
       const message = buildRecallMessage(list, settings)
       if (estimateRecallTokens(message) <= settings.recallTokenBudget) {
-        for (const clue of list) state.recall.injected.add(clue.id)
+        for (const clue of list) {
+          recent.set(clue.id, recallTurn)
+          for (const key of clue.keys) recent.set(`text:${digest(key)}`, recallTurn)
+        }
+        while (recent.size > 640) recent.delete(recent.keys().next().value)
         return message
       }
     }
     return undefined
   }
 
+  // Match the plugin's actual return value, never card-like text from another tool.
+  function trackLookup(exec, name, blocks, ids, evidence = false) {
+    const group = sessions.get(exec.agent?.session)?.management
+    const slot = group?.lookups?.get(exec.callId)
+    if (slot?.name === name && !slot.expected) slot.expected = { ids, evidence, digest: messageDigest(blocks) }
+    else if (evidence && exec.callId && group?.call?.name === 'run_code') {
+      group.read = { id: ids[0], callId: exec.callId, digest: messageDigest(blocks) }
+    }
+  }
+
+  function observeLookupResult(state, group, event) {
+    const { message, turn, step, error, interrupted } = event.data
+    const id = message.source?.callId
+    const expected = group.lookups.get(id)?.expected
+    if (!expected || error || interrupted || message.isError || message.role !== 'tool' ||
+      turn !== group.event.data.turn || step !== group.event.data.step || (message.toolCallId && message.toolCallId !== id) ||
+      messageDigest(message.content) !== expected.digest) {
+      state.management = undefined
+      return
+    }
+    group.lookups.delete(id)
+    group.entries.push({ event, displayDigest: messageDigest(message), cardId: expected.ids[0] })
+    for (const ref of expected.ids) (expected.evidence ? group.evidence : group.hints).add(ref)
+    if (group.lookups.size) return
+    state.management = undefined
+    if (!state.turn || state.turn.id !== turn || state.turn.ended) return
+    const ids = [...new Set([...group.evidence, ...group.hints])]
+    state.turn.readbacks ??= []
+    state.turn.readbacks.push({ entries: group.entries, ids, readback: true, hints: group.hints, evidence: group.evidence })
+  }
+
+  // Only collapse a complete call/result group. A nested dispatch alone is log-only,
+  // and a run_code program can also print unrelated evidence or run other tools.
+  function observeManagement(session, state, event) {
+    const { type, data, surfaceOp } = event
+    if (type === 'assistant/message' && surfaceOp === 'append') {
+      state.management = undefined
+      // Never discard visible assistant text. Track lookup IDs even in mixed groups.
+      const blocks = data.message?.content?.filter(block => block.type !== 'reasoning')
+      const lookups = new Map()
+      for (const block of blocks ?? []) {
+        if (block.type === 'tool-call' && typeof block.id === 'string' && block.id &&
+          (block.name === 'context_staging_read' || block.name === 'context_staging_search')) {
+          lookups.set(block.id, { name: block.name })
+        }
+      }
+      state.lookupIds = lookups.size ? new Set(lookups.keys()) : undefined
+      if (state.turn && state.turn.id === data.turn) {
+        const finish = data.stream?.at(-1)?.chunk
+        state.turn.answered = !data.interrupted && !data.error && (finish?.type !== 'finish' || finish.reason?.kind === 'stop') &&
+          blocks?.some(block => isText(block) && block.text.trim()) && !blocks.some(block => block.type === 'tool-call')
+        state.turn.stopped = state.turn.answered && finish?.type === 'finish' && finish.reason?.kind === 'stop'
+      }
+      if (!data.interrupted && lookups.size && lookups.size === blocks.length) {
+        state.management = { event, lookups, evidence: new Set(), hints: new Set(),
+          entries: [{ event, displayDigest: messageDigest(data.message) }] }
+        return
+      }
+      const call = blocks?.length === 1 && blocks[0]
+      if (!data.interrupted && call?.type === 'tool-call' && typeof call.id === 'string' &&
+        ['run_code', 'context_staging_stage', 'context_staging_phase', 'context_staging_merge'].includes(call.name)) {
+        state.management = { event, call, dispatches: 0 }
+      }
+      return
+    }
+    const group = state.management
+    if (!group) return
+    if (group.lookups) {
+      if (type === 'tool/result' && surfaceOp === 'append') observeLookupResult(state, group, event)
+      return
+    }
+    const { call, event: start } = group
+    if (type === 'tool/ptc-dispatch' && data.parentCallId === call.id) {
+      group.dispatches++
+      if (data.name?.startsWith('context_staging_')) group.dispatch = data
+      return
+    }
+    if (type !== 'tool/result' || surfaceOp !== 'append') return
+    state.management = undefined
+    const message = data.message
+    if (data.error || message.role !== 'tool' || message.isError || message.source?.callId !== call.id || data.turn !== start.data.turn ||
+      data.step !== start.data.step) return
+    if (group.read) {
+      const sub = group.dispatch
+      const exact = group.dispatches === 1 && sub?.name === 'context_staging_read' && !sub.isError &&
+        sub.subCallId === group.read.callId && sub.content?.length === 1 && isText(sub.content[0]) &&
+        group.read.digest === messageDigest(sub.content) && message.content.length === 1 &&
+        isText(message.content[0]) && message.content[0].text === sub.content[0].text + '\n'
+      if (exact) recordNestedReadback(session, message)
+      if (exact && state.turn) {
+        const entries = [start, event].map(e => ({ event: e, displayDigest: messageDigest(e.data.message) }))
+        state.turn.readbacks ??= []
+        state.turn.readbacks.push({ entries, ids: [group.read.id], readback: true })
+      }
+      return
+    }
+    if (message.content.length !== 1 || !isText(message.content[0])) return
+    const text = message.content[0].text.trim()
+    const nested = call.name === 'run_code'
+    const sub = group.dispatch
+    if (nested && (group.dispatches !== 1 || !sub || sub.isError || sub.content?.length !== 1 || !isText(sub.content[0]))) return
+    const name = nested ? sub.name : call.name
+    if (!['context_staging_stage', 'context_staging_phase', 'context_staging_merge'].includes(name)) return
+    const rendered = nested ? sub.content[0].text : text
+    const entries = [start, event].map(e => ({ event: e, displayDigest: messageDigest(e.data.message) }))
+    let ids, merge = false
+    if (name === 'context_staging_stage') {
+      const id = /^Saved output (cs-[a-f0-9-]+)\.$/.exec(rendered)?.[1]
+      if (!id || (text !== rendered && text !== id && text !== JSON.stringify({ id }))) return
+      ids = [id]
+    } else {
+      if (!rendered.startsWith('{')) return
+      let receipt
+      try { receipt = JSON.parse(rendered) } catch { return }
+      if (receipt.skipped?.length !== 0) return
+      if (name === 'context_staging_merge') {
+        if (!receipt.id || !receipt.children?.length) return
+        ids = [receipt.id]
+        merge = true
+      } else if (receipt.status === 'registered') {
+        if (text !== rendered) return
+        const candidate = state.pendingSources.get(receipt.pending?.[0]?.startSeq)
+        if (candidate) candidate.registration = { entries, ids: [candidate.id] }
+        return
+      } else if (receipt.status === 'committed' && receipt.committed?.length) {
+        ids = [...new Set(receipt.committed.map(item => item.id))]
+      } else return
+      if (text !== rendered && !(ids.length === 1 && text === ids[0])) return
+    }
+    // Only the parent card can immediately stand in for the merge receipt.
+    state.receipts.push({ entries, ids, merge })
+  }
+
+  function managementMarker(mergeId, readId) {
+    const text = readId
+      ? `Evidence read: ${readId}. See context_staging_read.`
+      : mergeId ? `Merged ${mergeId}.` : 'Staged.'
+    return { role: 'user', id: `cs-receipt-${randomUUID()}`, source: { kind: 'context-staging' }, content: [{ type: 'text', text }] }
+  }
+
+  // While the turn is open, keep the native read calls as examples and replace
+  // only their bulky results. The original call IDs still have one result each.
+  function shortenNativeEvidence(session, item) {
+    const updates = []
+    for (const { event, cardId } of item.entries.slice(1)) {
+      const { seq, data } = event
+      const message = { ...data.message, content: [{ type: 'text', text: `[Evidence read: ${cardId}. Original omitted.]` }] }
+      const shadowedTokenCount = ctx.tokenMeter.estimateMessage(data.message)
+      if (shadowedTokenCount <= ctx.tokenMeter.estimateMessage(message)) continue
+      updates.push(['compaction/prune', { shadowedRange: { start: seq, end: seq }, shadowedSeqs: [seq], shadowedTokenCount }],
+        ['tool/result', { ...data, message }, replaceAt(seq)])
+    }
+    if (updates.length) session.append(updates)
+  }
+
+  async function retireReadbacks(session, state, turn, current) {
+    const reads = turn.readbacks
+    turn.readbacks = undefined
+    const guard = submissionGuard(session, state, turn.signal, turn.agent)
+    const selected = new Set()
+    // Walk backwards. A lookup can retire only if all hits led to verified evidence.
+    for (const item of reads.reverse()) {
+      if (!current() || guard()) return
+      if (item.hints && [...item.hints].some(id => !selected.has(id))) continue
+      try {
+        const confirm = await verifySavedEvidence(session, item.ids, new Set(item.ids))
+        if (!current() || guard()) return
+        confirm()
+        if (state.committing || state.nativeCompleted || state.nativeCompaction ||
+          !matchesSurface(session, item.entries) || item.ids.some(id => latestCorrection(session, id))) continue
+        const openNative = !turn.ended && item.evidence?.size && !item.hints.size
+        if (!compactManagement(session, state, [item], openNative)) continue
+        for (const id of item.evidence ?? item.ids) selected.add(id)
+      } catch (error) {
+        ctx.logger?.warn('Context staging kept the displayed readback', error)
+      }
+    }
+  }
+
+  function tryCompactManagement(session, state) {
+    if (state.committing || state.nativeCompleted || state.nativeCompaction) return
+    try { compactManagement(session, state) } catch (error) {
+      ctx.logger?.warn('Context staging could not shorten management receipts', error)
+    }
+  }
+
+  function compactManagement(session, state, readbacks, openNative = false) {
+    const receipts = readbacks ?? state.receipts
+    if (!receipts.length) return
+    if (!readbacks) state.receipts = []
+    if (!database) return
+    const confirmed = database.prepare(`SELECT 1 FROM snapshots AS c WHERE session_id = ? AND id = ? AND ${submittedOnly('c')}`)
+    const updates = []
+    for (const item of receipts) {
+      const { entries, ids, merge } = item
+      if (!merge && state.readSeq <= entries.at(-1).event.seq) {
+        if (!item.readback) state.receipts.push(item)
+        continue
+      }
+      if (!matchesSurface(session, entries) || !ids.every(id => confirmed.get(session.id, id))) continue
+      if (openNative) {
+        shortenNativeEvidence(session, item)
+        return true
+      }
+      const seqs = entries.map(e => e.event.seq)
+      const startSeq = seqs[0], endSeq = seqs.at(-1)
+      const message = managementMarker(merge ? ids[0] : undefined, item.readback ? ids.join(', ') : undefined)
+      const shadowedTokenCount = entries.reduce((sum, e) => sum + ctx.tokenMeter.estimateMessage(e.event.data.message), 0)
+      if (shadowedTokenCount <= ctx.tokenMeter.estimateMessage(message)) continue
+      updates.push(['compaction/prune', { shadowedRange: { start: startSeq, end: endSeq }, shadowedSeqs: seqs, shadowedTokenCount }],
+        ['user/message', message, { surfaceOp: { op: 'replace', startSeq, endSeq }, sourceEventSeqs: seqs }])
+    }
+    if (updates.length) session.append(updates)
+    return updates.length > 0
+  }
 
   ctx.on('agent/pre-step', async (payload, next) => {
     const { agent, signal, modelSelection, messages = [], turn } = payload
@@ -3009,6 +3885,7 @@ export function apply(ctx, config = {}) {
     // Basic compaction runs its pressure/pruning logic before invoking next().
     let decision = await next()
     if (decision.kind !== 'enter' || check()) return decision
+    if (settings.enabled) tryCompactManagement(session, state)
     const recovery = recoveries.get(session)
     if (recovery) {
       const retained = await recovery
@@ -3086,20 +3963,159 @@ export function apply(ctx, config = {}) {
     return decision
   })
 
+  // Only explicitly designated tools. Observe the current turn in order, never scan history.
+  function observeAnswer(turn, event) {
+    if (!turn || turn.ended || turn.ineligible || !finalAnswerTools.size ||
+      (config.finalAnswerKeepFirst && turn.id === 1)) return
+    const { type, data, surfaceOp } = event
+    const reject = () => {
+      turn.ineligible = true
+      turn.calls = turn.sources = turn.reply = turn.observed = undefined
+    }
+    if (type === 'compaction/start' || (type === 'agent/inbox/spliced' && turn.calls)) return reject()
+    if (type === 'tool/ptc-dispatch' && turn.calls) {
+      const call = turn.calls.get(data.parentCallId)
+      if (!call?.ptc || call.dispatch || data.isError || !finalAnswerTools.has(data.name) ||
+        data.content?.length !== 1 || !isText(data.content[0])) return reject()
+      call.dispatch = data
+      return
+    }
+    if (!surfaceOp) return
+    if (!turn.calls && type !== 'assistant/message') return
+    const { message, interrupted, step } = data
+    if (surfaceOp !== 'append' || interrupted || data.error || message?.isError || data.turn !== turn.id || turn.reply) return reject()
+    turn.observed ??= []
+    if (type === 'assistant/message') {
+      if (turn.calls?.size) return reject()
+      const blocks = message.content.filter(block => block.type !== 'reasoning')
+      const finish = data.stream?.at(-1)?.chunk
+      if (turn.sources?.length && blocks.length === 1 && isText(blocks[0]) && blocks[0].text.trim() &&
+        finish?.type === 'finish' && finish.reason?.kind === 'stop') {
+        turn.reply = event
+      } else {
+        if (!blocks.length || (!config.finalAnswerBatch && (turn.calls || blocks.length !== 1))) return reject()
+        turn.calls = new Map()
+        for (const block of blocks) {
+          const ptc = config.finalAnswerBatch && block.name === 'run_code'
+          if (block.type !== 'tool-call' || typeof block.id !== 'string' || turn.calls.has(block.id) ||
+            (!ptc && !finalAnswerTools.has(block.name))) return reject()
+          turn.calls.set(block.id, { name: block.name, step, ptc })
+        }
+      }
+    } else if (type === 'tool/result') {
+      const id = message.source?.callId
+      const call = turn.calls.get(id)
+      if (!call || step !== call.step || message.role !== 'tool' || !message.content.length || !message.content.every(isText)) return reject()
+      if (call.ptc && (!call.dispatch || message.content.length !== 1 ||
+        message.content[0].text !== call.dispatch.content[0].text + '\n')) return reject()
+      turn.calls.delete(id)
+      turn.sources ??= []
+      turn.sources.push({ event, name: call.dispatch?.name ?? call.name })
+    } else return reject()
+    turn.observed.push({ event, displayDigest: messageDigest(message) })
+  }
+
+  // Only completed, approved turns can leave a cursor. It holds event coordinates and
+  // a digest, never tool arguments, tool output or assistant text.
+  function answerCursor(observed, sources) {
+    const tools = sources.map(source => source.name)
+    const group = [...new Set(tools)].sort()
+    const key = digest(JSON.stringify(group))
+    const seqs = observed.map(({ event }) => event.seq)
+    const hash = digest(JSON.stringify([config.finalAnswerBatch, config.finalAnswerKeepFirst,
+      group.map(name => retainByTool.get(name)), tools, observed.map(({ displayDigest }) => displayDigest)]))
+    return { key, value: JSON.stringify({ seqs, tools, hash }) }
+  }
+
+  async function previousAnswer(session, cursor, turn, check) {
+    const row = db().prepare('SELECT pointer FROM recent_answers WHERE session_id = ? AND tool_group = ?').get(session.id, cursor.key)
+    if (!row) return
+    const { seqs, tools } = JSON.parse(row.pointer)
+    if (!seqs.length || !tools.length || !tools.every(name => finalAnswerTools.has(name)) ||
+      seqs.at(-1) >= turn.observed[0].event.seq || !seqs.every(isSequence)) return
+    const observed = [], sources = []
+    for (const seq of seqs) {
+      if (check() || surfacePosition(session, session.surface.nodes, seq) < 0) return
+      const [event] = await session.readEvents(seq, seq + 1)
+      if (check() || event?.seq !== seq || event.surfaceOp !== 'append') return
+      const message = session.deriveEventMessage(event)
+      if (!message) return
+      const displayDigest = messageDigest(message)
+      if (message !== event.data.message && displayDigest !== messageDigest(event.data.message)) return
+      observed.push({ event, displayDigest })
+      if (event.type === 'tool/result') sources.push({ event, name: tools[sources.length] })
+    }
+    const prior = answerCursor(observed, sources)
+    if (prior.key !== cursor.key || prior.value !== row.pointer || !matchesSurface(session, observed)) return
+    return { observed, sources, reply: observed.at(-1).event }
+  }
+
+  function rememberAnswer(session, turn) {
+    const recent = turn.recent
+    try {
+      if (turn.signal?.aborted || !matchesSurface(session, recent.observed)) return
+      db().prepare(`INSERT INTO recent_answers (session_id, tool_group, pointer) VALUES (?, ?, ?) ON CONFLICT(session_id, tool_group)
+        DO UPDATE SET pointer = excluded.pointer`).run(session.id, recent.key, recent.value)
+    } catch (error) { ctx.logger?.warn('Could not remember recent tool results', error) }
+  }
+
+  async function reuseAnswer(session, turn, current) {
+    const { agent, signal } = turn
+    const state = sessions.get(session)
+    const guard = submissionGuard(session, state, signal, agent)
+    const check = () => guard() || (!current() ? 'The turn changed before submission' : undefined)
+    if (check() || !matchesSurface(session, turn.observed)) return
+    let target = turn
+    if (config.finalAnswerKeepLatest) {
+      if (isCompressionPaused()) return
+      const cursor = answerCursor(turn.observed, turn.sources)
+      turn.recent = { ...cursor, observed: turn.observed }
+      target = await previousAnswer(session, cursor, turn, check)
+      if (!target || check() || !matchesSurface(session, turn.observed)) return
+    }
+    const { observed, sources, reply } = target
+    const conclusion = reply.data.message.content.find(isText).text
+    const outputs = sources.map(({ event, name }) => ({ event, name, message: event.data.message }))
+    const answerTool = [...new Set(outputs.map(item => item.name))].join(', ')
+    return submitOutputs(session, state, outputs, { conclusion, answerTool, prior: target !== turn }, check, observed)
+  }
+
   ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
     if (!settingsFor(agent.session).autoStage) return
-    const recordedTurn = sessions.get(agent.session)?.turn
-    if (recordedTurn?.id === turn) Object.assign(recordedTurn, { agent, signal })
+    const state = sessions.get(agent.session)
+    const pending = state?.turn
+    if (!pending || pending.id !== turn) return
+    Object.assign(pending, { agent, signal })
+    // A tool/result replacement requires an open turn. Wait for an explicit stop
+    // frame, and let the host await publication before writing turn/end.
+    if (pending.stopped && pending.readbacks?.length && !pending.recorded?.length) {
+      const current = () => state.turn === pending && !pending.ended && pending.stopped && !signal?.aborted
+      return retireReadbacks(agent.session, state, pending, current)
+    }
+    if (pending.reply && !pending.ineligible && !pending.recorded?.length) {
+      const current = () => state.turn === pending && !pending.ended && !pending.ineligible
+      return reuseAnswer(agent.session, pending, current).catch(error => {
+        ctx.logger?.warn('Context staging retained the original result', error)
+      })
+    }
   })
 
   ctx.on('session/event', (session, event) => {
+    observeSessionStats(session, event)
     const { enabled, autoStage } = settingsFor(session)
     if (!active || !enabled) return
     const state = observeSession(session, event.seq)
     if (Number.isFinite(event.time)) state.lastUsed = Math.max(state.lastUsed ?? 0, event.time)
     else state.lastUsed ??= Date.now()
     activity.set(session.id, state.lastUsed)
+    observeAnswer(state.turn, event)
+    const group = state.management
+    observeManagement(session, state, event)
     if (event.type === 'compaction/start') {
+      state.receipts.length = 0
+      state.management = undefined
+      if (state.turn) state.turn.readbacks = state.turn.recent = undefined
+      for (const pending of state.pendingPhases) pending.registration = undefined
       state.nativeCompaction = { id: event.data.compactionId, replaced: false }
     } else if (event.type === 'compaction/end' && state.nativeCompaction && state.nativeCompaction.id === event.data.compactionId) {
       if (!event.data.error && state.nativeCompaction.replaced) {
@@ -3114,19 +4130,36 @@ export function apply(ctx, config = {}) {
     if ((event.type === 'user/message' && event.surfaceOp === 'append') ||
       (event.type === 'agent/inbox/spliced' && event.data.inserted?.length)) {
       state.userSeq = event.seq
-      if (state.turn) state.turn.recorded = undefined
+      state.management = undefined
+      state.receipts.length = 0
+      if (state.turn) {
+        state.turn.recorded = undefined
+        state.turn.recent = undefined
+        state.turn.readbacks = undefined
+        state.turn.answered = false
+      }
     }
     const turn = state.turn
     if (event.type === 'turn/end' && turn?.id === event.data.turn && !turn.ended) {
       const recorded = turn.recorded
       turn.ended = true
+      if (turn.recent && autoStage && event.data.reason.kind === 'completed') rememberAnswer(session, turn)
+      turn.recent = undefined
       turn.recorded = undefined
-      if (recorded?.length && event.data.reason.kind === 'completed') {
+      turn.calls = turn.sources = turn.observed = turn.reply = undefined
+      const retire = autoStage && turn.answered && !recorded?.length && event.data.reason.kind === 'completed' && turn.readbacks?.length
+      if (!retire) turn.readbacks = undefined
+      if ((retire || recorded?.length || state.receipts.length) && event.data.reason.kind === 'completed') {
         const { userSeq } = state
         const current = () => active && sessions.get(session) === state &&
           state.userSeq === userSeq && state.turn === turn && !turn.signal?.aborted
         queueMicrotask(async () => {
-          for (const phase of recorded) {
+          // A final answer has no following pre-step in this process. Finish the
+          // receipt pair through the same surface checks before the host closes.
+          if (!current() || submissionGuard(session, state, turn.signal, turn.agent)()) return
+          tryCompactManagement(session, state)
+          if (retire) await retireReadbacks(session, state, turn, current)
+          for (const phase of recorded ?? []) {
             if (!current()) break
             try {
               await submitPhase(session, state, phase, { current, signal: turn.signal, agent: turn.agent })
@@ -3140,6 +4173,11 @@ export function apply(ctx, config = {}) {
     if (event.type === 'tool/result' && event.surfaceOp === 'append') {
       const { message } = event.data
       if (message.isError || !message.content.length || message.content.some(block => block.type !== 'text')) return
+      if (state.lookupIds?.has(message.source?.callId) ||
+        (group?.call && group.call.id === message.source?.callId && group.call.name.startsWith('context_staging_'))) {
+        state.latest = undefined
+        return
+      }
       state.candidates.add(event.seq)
       state.latest = event.seq
     } else if (event.type === 'assistant/message' && !event.data.interrupted) {
@@ -3153,6 +4191,7 @@ export function apply(ctx, config = {}) {
       for (const seq of event.sourceEventSeqs) {
         const candidate = state.pendingSources.get(seq)
         const archived = state.archivedAttempts.has(seq)
+        if (candidate === null && !surface.includes(seq)) state.pendingSources.delete(seq)
         if (!candidate && !state.candidates.has(seq) && !archived) continue
         // Source citations may include nodes that are still on the surface.
         if (archived ? surface.includes(seq) : surfacePosition(session, surface, seq) >= 0) continue
@@ -3163,99 +4202,123 @@ export function apply(ctx, config = {}) {
     }
   })
 
-  ctx.tools.register({
+  if (toolSet === 'full') ctx.tools.register({
     name: 'context_staging_stage',
-    description: 'Save and replace one successful text tool output after reaching a conclusion about it. Use only for the intended result.',
+    description: finalAnswerTools.size
+      ? `${config.finalAnswerBatch ? 'Approved results' : 'A single result'} from ${[...finalAnswerTools].join(' / ')} can use your final reply automatically. Do not stage separately. Archive other settled results only if worthwhile.`
+      : 'Archive a settled text result only when worthwhile. Skip small results.',
     parameters: {
       type: 'object', required: ['conclusion'], additionalProperties: false,
       properties: {
         ...cardFields,
-        conclusion: { type: 'string', description: 'Short conclusion that should remain in context.' },
-        sourceSeq: { type: 'integer', description: 'Session event sequence of the intended result. Omit only to select the most recent observed successful text tool result.' },
+        conclusion: { type: 'string', description: 'Brief outcomes, verified subtotals and exceptions. Avoid duplicating carry.' },
+        sourceSeq: { type: 'integer', description: 'Result event seq. Omit only for latest successful text result.' },
       },
     },
     output: {
       schema: { type: 'object', required: ['id'], properties: { id: { type: 'string' } } },
       render: (_args, { id }) => [{ type: 'text', text: `Saved output ${id}.` }],
     },
-    async execute({ conclusion, sourceSeq, task, carry = [], title }, exec) {
-      const session = exec.agent?.session
-      if (!active || !settingsFor(session).enabled) throw new Error('Context staging is disabled')
-      if (isCompressionPaused()) throw new Error(PAUSED_REASON)
-      if (typeof conclusion !== 'string' || !conclusion.trim()) throw new Error('A conclusion is required')
-      const state = session && sessions.get(session)
-      const check = submissionGuard(session, state, exec.signal, exec.agent)
-      const initial = state && check()
-      if (initial) throw new Error(initial)
-      const seq = sourceSeq ?? state?.latest
-      if (!state?.candidates.has(seq) || seq >= state.readSeq) throw new Error('No eligible tool output has been read')
-      exec.signal.throwIfAborted()
-      const generation = session.surface.contentGeneration
-      const [event] = await session.readEvents(seq, seq + 1)
-      const reason = check()
-      if (reason) throw new Error(reason)
-      if (!state.candidates.has(seq) || event?.seq !== seq || event.type !== 'tool/result' ||
-        session.surface.contentGeneration !== generation ||
-        surfacePosition(session, session.surface.nodes, seq) < 0) {
-        throw new Error('Tool output is no longer on the current surface')
-      }
-      const original = session.deriveEventMessage(event)
-      if (original?.role !== 'tool' || !original.content.length || original.content.some(block => block.type !== 'text')) {
-        throw new Error('Tool output cannot be restored as text')
-      }
-      const entries = [{ event, displayDigest: messageDigest(original) }]
-      const fingerprint = digest(JSON.stringify([conclusion, task, carry, entries[0].displayDigest]))
-      const id = archiveId(state, seq, fingerprint)
-      const card = cardText(id, conclusion, carry)
-      const content = [{ type: 'text', text: card }]
-      const replacement = { ...original, content }
-      const shadowedTokenCount = ctx.tokenMeter.estimateMessage(original)
-      const replacementTokens = ctx.tokenMeter.estimateMessage(replacement)
-      if (replacementTokens >= shadowedTokenCount) {
-        throw new Error('The card must use less context than the original output')
-      }
-      if (isCompressionPaused()) throw new Error(PAUSED_REASON)
-      const nextSeq = session.seq
-      const matches = () => matchesSurface(session, entries)
-      const beforeSave = checkBeforeAppend(session, check, nextSeq, generation, matches)
-      if (beforeSave) throw new Error(beforeSave)
-      try {
-        const recovered = recoveryContent(event, original.content)
-        const saved = Array.isArray(recovered) ? { output: recovered } : recovered
-        // The prune receipt precedes the replacement in the same synchronous append.
-        transaction(() => save(session, id, seq, {
-          ...saved, positions: [nextSeq + 1], task, carry, kind: 'output',
-          title: typeof title === 'string' && title.trim() ? title.trim() : null,
-          conclusion, ranges: [{ startSeq: seq, endSeq: seq }],
-          benefit: cardBenefit(shadowedTokenCount, replacementTokens),
-        }, card))
-        state.archivedAttempts.set(seq, { id, fingerprint })
-      } catch (error) {
-        ctx.logger?.warn('Context staging snapshot save failed', error)
-        throw new Error('Could not save the snapshot. The original output remains in context.')
-      }
-      await yieldToHost()
-      const canceled = checkBeforeAppend(session, check, nextSeq, generation, matches)
-      if (canceled) {
-        cancelSaved(session, [id])
-        runStorageCheck()
-        throw new Error(`${canceled}. Saved output ${id} remains available.`)
-      }
-      try {
-        session.append([
-          ['compaction/prune', { shadowedRange: { start: seq, end: seq }, shadowedSeqs: [seq], shadowedTokenCount }],
-          ['tool/result', { ...event.data, message: replacement }, replaceAt(seq)],
-        ])
-      } catch (error) {
-        cancelSaved(session, [id])
-        runStorageCheck()
-        throw error
-      }
-      await settleAfterAppend(session, [id])
-      runStorageCheck()
-      return { id }
-    },
+    execute: (args, exec) => stageOutput(args, exec),
   })
+
+  async function stageOutput({ conclusion, sourceSeq, task, carry = [], title }, exec) {
+    const session = exec.agent?.session
+    if (!active || !settingsFor(session).enabled) throw new Error('Context staging is disabled')
+    if (isCompressionPaused()) throw new Error(PAUSED_REASON)
+    if (typeof conclusion !== 'string' || !conclusion.trim()) throw new Error('A conclusion is required')
+    const state = session && sessions.get(session)
+    const check = submissionGuard(session, state, exec.signal, exec.agent)
+    const initial = state && check()
+    if (initial) throw new Error(initial)
+    const seq = sourceSeq ?? state?.latest
+    if (!state?.candidates.has(seq) || seq >= state.readSeq) throw new Error('No eligible tool output has been read')
+    exec.signal.throwIfAborted()
+    const generation = session.surface.contentGeneration
+    const [event] = await session.readEvents(seq, seq + 1)
+    const reason = check()
+    if (reason) throw new Error(reason)
+    if (!state.candidates.has(seq) || event?.seq !== seq || event.type !== 'tool/result' ||
+      session.surface.contentGeneration !== generation ||
+      surfacePosition(session, session.surface.nodes, seq) < 0) {
+      throw new Error('Tool output is no longer on the current surface')
+    }
+    const original = session.deriveEventMessage(event)
+    if (original?.role !== 'tool' || !original.content.length || original.content.some(block => block.type !== 'text')) {
+      throw new Error('Tool output cannot be restored as text')
+    }
+    return submitOutputs(session, state, [{ event, message: original }], { conclusion, task, carry, title }, check,
+      [{ event, displayDigest: messageDigest(original) }])
+  }
+
+  async function submitOutputs(session, state, outputs, { conclusion, task, carry = [], title, answerTool, prior }, check, observed) {
+    const generation = session.surface.contentGeneration
+    const seq = outputs[0].event.seq
+    const matches = () => matchesSurface(session, observed) && outputs.every(({ event }) =>
+      (prior || state.candidates.has(event.seq)) && event.seq < state.readSeq && !state.pendingSources.has(event.seq))
+    if (!matches() || check()) throw new Error('The requested evidence is no longer eligible')
+    const excerpts = [], retained = []
+    for (const { event, message, name } of outputs) {
+      if (!answerTool) continue
+      const keep = extractDisplay(event.seq, message.content, retainByTool.get(name) ?? [])
+      if (!keep) return // Never drop a required line because a source format changed.
+      retained.push(keep)
+      for (let i = 0; i < keep.length; i += 2) excerpts.push([keep[i].text, keep[i + 1].text])
+    }
+    const fingerprint = digest(JSON.stringify([conclusion, task, carry, outputs.map(o => [o.event.seq, messageDigest(o.message)])]))
+    const id = archiveId(state, seq, fingerprint)
+    const card = cardWithExcerpts(cardText(id, conclusion, carry), excerpts)
+    const metadata = answerTool ? { answerTool, excerpts, outputDigests: [] } : {}
+    let before = 0
+    let after = 0
+    const positions = [], ranges = [], entries = [], replacements = []
+    const nextSeq = session.seq
+    for (const [index, { event, message }] of outputs.entries()) {
+      const at = event.seq
+      const text = answerTool ? shortenedOutput(message.content, retained[index], id, index + 1, outputs.length) : card
+      if (answerTool) metadata.outputDigests.push(digest(text))
+      const replacement = { ...message, content: [{ type: 'text', text }] }
+      const shadowedTokenCount = ctx.tokenMeter.estimateMessage(message)
+      before += shadowedTokenCount
+      after += ctx.tokenMeter.estimateMessage(replacement)
+      entries.push({ seq: at, type: event.type, content: recoveryContent(event, message.content) })
+      positions.push(nextSeq + replacements.length + 1)
+      ranges.push({ startSeq: at, endSeq: at })
+      replacements.push(
+        ['compaction/prune', { shadowedRange: { start: at, end: at }, shadowedSeqs: [at], shadowedTokenCount }],
+        ['tool/result', { ...event.data, message: replacement }, replaceAt(at)],
+      )
+    }
+    if (state.management?.call?.name === 'context_staging_stage') after += ctx.tokenMeter.estimateMessage(managementMarker())
+    if (after >= before) {
+      if (answerTool) return
+      throw new Error('The card must use less context than the original output')
+    }
+    if (isCompressionPaused()) throw new Error(PAUSED_REASON)
+    const verify = () => checkBeforeAppend(session, check, nextSeq, generation, matches)
+    const reason = verify()
+    if (reason) throw new Error(reason)
+    const reused = new Set()
+    try {
+      const first = entries[0].content
+      const saved = entries.length > 1 ? { entries } : Array.isArray(first) ? { output: first } : first
+      transaction(() => {
+        if (save(session, id, seq, {
+          ...saved, ...metadata, positions, task, carry, kind: entries.length > 1 ? 'phase' : 'output',
+          title: typeof title === 'string' && title.trim() ? title.trim() : null,
+          conclusion, ranges, benefit: cardBenefit(before, after),
+        }, card)) reused.add(id)
+      })
+      state.archivedAttempts.set(seq, { id, fingerprint })
+    } catch (error) {
+      ctx.logger?.warn('Context staging snapshot save failed', error)
+      throw new Error('Could not save the snapshot. The original output remains in context.')
+    }
+    const { reason: canceled, error } = await finishSubmission(session, [id], verify, replacements, reused)
+    if (canceled) throw new Error(`${canceled}. Saved output ${id} remains recorded if it was not removed.`)
+    if (error) throw error
+    return { id }
+  }
 
   async function submitPhase(session, state, { action, conclusion, retainSeqs, retain = [], startSeq, endSeq, ranges, task, carry = [], title }, { signal, agent, current = () => true }) {
     const guard = submissionGuard(session, state, signal, agent)
@@ -3324,6 +4387,11 @@ export function apply(ctx, config = {}) {
     const runs = []
     const skipped = []
     const retained = new Set(retainSeqs)
+    // Explicit retention protects the entire tool group, including parallel siblings.
+    if (state.turn?.readbacks?.length && (retained.size || retainBySeq.size)) {
+      state.turn.readbacks = state.turn.readbacks.filter(({ entries }) =>
+        !entries.some(({ event }) => retained.has(event.seq) || retainBySeq.has(event.seq)))
+    }
     for (const seq of retained) {
       const pending = state.pendingSources.get(seq)
       if (pending && ordered.some(range => observed(range) && inside(seq, range))) {
@@ -3363,18 +4431,18 @@ export function apply(ctx, config = {}) {
     if (!runs.length) {
       // A canceled batch can be retried by submitting a phase already in it.
       if (!state.committing && state.pendingTokens >= threshold && selections.some(({ events }) =>
-        events?.some(event => state.pendingSources.has(event.seq)))) {
+        events?.some(event => state.pendingSources.get(event.seq)))) {
         revalidate(session, state, skipped)
         if (state.pendingTokens >= threshold) return { ...await commitBatch(session, state, skipped, check), threshold }
       }
       return { status: 'skipped', reason: 'No complete eligible PTC groups', skipped }
     }
     const id = `cs-${randomUUID()}`
-    const excerpts = runs.flatMap(run => run.excerpts ?? [])
-    const card = [
-      ...cardText(id, conclusion, carry).split('\n'),
-      ...(excerpts.length ? ['Retained excerpts (displayed coordinates, other text may be omitted):', ...excerpts.map(block => block.text)] : []),
-    ].join('\n')
+    const excerpts = []
+    for (const { excerpts: blocks = [] } of runs) {
+      for (let i = 0; i < blocks.length; i += 2) excerpts.push([blocks[i].text, blocks[i + 1].text])
+    }
+    const card = cardWithExcerpts(cardText(id, conclusion, carry), excerpts)
     const saved = []
     const committed = []
     let estimatedSaved = 0
@@ -3405,7 +4473,7 @@ export function apply(ctx, config = {}) {
     })
     if (estimatedSaved <= 0) return { status: 'skipped', reason: 'The card must use less context than the original phase', skipped }
     const candidate = {
-      id, saved, card, committed, replacements, estimatedSaved, runs, task, carry,
+      id, saved, card, committed, replacements, estimatedSaved, runs, task, carry, excerpts,
       title: typeof title === 'string' && title.trim() ? title.trim() : null,
       conclusion, benefit: cardBenefit(tokensBefore, tokensAfter),
     }
@@ -3435,22 +4503,22 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register({
     name: 'context_staging_phase',
-    description: 'Mark a future phase, submit a settled phase, or record one for normal turn end. Select already-read, complete run_code interactions. Eligible phases are staged together once net savings reach the batch threshold. Keep effective constraints, important operations, necessary evidence and unresolved work in context.',
+    description: 'Mark, submit, or record for normal turn end. Batch only complete, already-read run_code groups at net savings threshold. Preserve constraints, evidence and open work.',
     parameters: {
       type: 'object', required: ['action'], additionalProperties: false,
       properties: {
         ...cardFields,
         action: { type: 'string', enum: ['mark', 'submit', 'record'] },
-        startSeq: { ...sequence, description: 'Inclusive start. Defaults to the marked start, then the next event after the previous submitted phase, then the first observed event.' },
-        endSeq: { ...sequence, description: 'Inclusive end. Defaults to just before the latest completed assistant message.' },
+        startSeq: { ...sequence, description: 'Inclusive. Defaults to mark, next after submission, then first observed.' },
+        endSeq: { ...sequence, description: 'Inclusive. Defaults to before latest completed assistant message.' },
         ranges: {
           type: 'array',
-          description: 'Disjoint inclusive intervals. Required for record with omitted retainSeqs. For record, only select explicitly approved groups and leave unresolved work and necessary evidence outside these intervals or in retainSeqs. Use instead of startSeq and endSeq.',
+          description: 'Disjoint inclusive ranges instead of endpoints. Required for record without retainSeqs. Only explicitly approved groups. Exclude or retain unresolved work and required evidence.',
           items: { type: 'object', required: ['startSeq', 'endSeq'], additionalProperties: false, properties: sequenceRange },
         },
-        conclusion: { type: 'string', description: 'Required for submit and record. Include the settled conclusion and any effective constraints, operations performed and necessary evidence that would otherwise be removed.' },
-        retainSeqs: { type: 'array', items: sequence, description: 'Required for submit. For record, omit to authorize only the explicitly selected safe ranges. Use [] to confirm no additional groups need retention. The listed events preserve their entire call group.' },
-        retain: { type: 'array', items: selectionSchema, description: 'Keep exact excerpts from selected tool results in the phase card.' },
+        conclusion: { type: 'string', description: 'Required for submit/record. Preserve settled facts, constraints, actions and evidence.' },
+        retainSeqs: { type: 'array', items: sequence, description: 'Preserve whole groups by event. Required for submit ([] confirms none). Record may omit only with approved ranges.' },
+        retain: { type: 'array', items: selectionSchema, description: 'Exact displayed excerpts to keep.' },
       },
     },
     output: {
@@ -3479,16 +4547,16 @@ export function apply(ctx, config = {}) {
     },
   })
 
-  ctx.tools.register({
+  if (toolSet === 'full') ctx.tools.register({
     name: 'context_staging_merge',
-    description: 'Recommend current cards for one task, or explicitly confirm selected IDs and replace their bodies with a parent conclusion. Read a card before confirming what should carry forward.',
+    description: 'Recommend by task or merge confirmed cards. Read before selecting facts to carry forward.',
     parameters: {
       type: 'object', required: ['action'], additionalProperties: false,
       properties: {
         ...cardFields,
         action: { type: 'string', enum: ['recommend', 'submit'] },
-        childIds: { type: 'array', items: { type: 'string' }, description: 'For submit, explicitly select at least two distinct card IDs.' },
-        conclusion: { type: 'string', description: 'For submit, provide the new settled conclusion.' },
+        childIds: { type: 'array', items: { type: 'string' }, description: 'Submit at least two distinct IDs.' },
+        conclusion: { type: 'string', description: 'Settled parent conclusion for submit.' },
       },
     },
     output: {
@@ -3510,14 +4578,15 @@ export function apply(ctx, config = {}) {
       if (action === 'recommend') {
         if (!task?.trim()) throw new Error('Specify a task for recommendations')
         const rows = db().prepare(`
-          SELECT id, card, json_extract(content, '$.positions') AS positions FROM snapshots
+          SELECT id, card, content FROM snapshots
           WHERE session_id = ? AND json_extract(content, '$.task') = ? ORDER BY rowid DESC
         `).iterate(session.id, task)
         const candidates = []
         for (const row of rows) {
-          const seqs = JSON.parse(row.positions)
-          if (!current(seqs)) continue
-          const nodes = await readCardNodes(session, row.id, seqs, row.card)
+          const saved = JSON.parse(row.content)
+          const seqs = saved.positions
+          if (!current(seqs) || !retainedCardExcerpts(row.id, saved, row.card)) continue
+          const nodes = await readCardNodes(session, row.id, saved, row.card)
           if (!active) return { candidates: [] }
           exec.signal.throwIfAborted()
           if (generation !== session.surface.contentGeneration) return { candidates: [] }
@@ -3544,10 +4613,15 @@ export function apply(ctx, config = {}) {
           skipped.push({ id, reason: 'Card is unavailable on the current request surface' })
           continue
         }
-        const nodes = await readCardNodes(session, id, saved.positions, row.card)
+        const excerpts = retainedCardExcerpts(id, saved, row.card)
+        if (!excerpts) {
+          skipped.push({ id, reason: 'Exact retained excerpts could not be confirmed for this card' })
+          continue
+        }
+        const nodes = await readCardNodes(session, id, saved, row.card)
         const canceled = check()
         if (canceled) throw new Error(canceled)
-        if (nodes) selected.push({ id, saved, nodes, sourceSeq: row.source_seq })
+        if (nodes) selected.push({ id, saved, nodes, excerpts, sourceSeq: row.source_seq })
         else skipped.push({ id, reason: 'Card changed on the current request surface' })
       }
       const finalReason = check()
@@ -3566,11 +4640,12 @@ export function apply(ctx, config = {}) {
       }
       const children = selected.map(item => item.id)
       const inherited = [...new Set([...selected.flatMap(item => item.saved.carry), ...carry])]
+      const excerpts = [...new Map(selected.flatMap(item => item.excerpts).map(pair => [JSON.stringify(pair), pair])).values()]
       const nodes = selected.flatMap(item => item.nodes).sort((a, b) => positions.get(a.event.seq) - positions.get(b.event.seq))
       const anchor = nodes[0].event.seq
       const fingerprint = digest(JSON.stringify([conclusion, children, inherited, nodes.map(node => node.displayDigest)]))
       const id = archiveId(state, anchor, fingerprint)
-      const card = cardText(id, conclusion, inherited, children)
+      const card = cardWithExcerpts(cardText(id, conclusion, inherited, children), excerpts)
       let estimatedSaved = 0
       let tokensBefore = 0
       let tokensAfter = 0
@@ -3587,7 +4662,7 @@ export function apply(ctx, config = {}) {
       })
       if (estimatedSaved <= 0) throw new Error('The parent must use less context than the selected cards')
       if (isCompressionPaused()) throw new Error(PAUSED_REASON)
-      const childCards = new Map(listCards(session.id).map(card => [card.id, card]))
+      const childCards = new Map(listCards(session.id, { ids: children }).map(card => [card.id, card]))
       const childRanges = selected.flatMap(({ id, saved, sourceSeq }) => childCards.get(id)?.ranges ?? (Array.isArray(saved.ranges) ? saved.ranges : [{ startSeq: sourceSeq, endSeq: sourceSeq }]))
       const childEntries = selected.flatMap(({ id, saved, sourceSeq }) => childCards.get(id)?.entries ?? (Array.isArray(saved.entries)
         ? saved.entries.filter(entry => Number.isSafeInteger(entry.seq)).map(entry => ({ seq: entry.seq, type: entry.type }))
@@ -3604,7 +4679,7 @@ export function apply(ctx, config = {}) {
       if (beforeSave) throw new Error(beforeSave)
       try {
         transaction(() => save(session, id, anchor, {
-          positions: replacements.map((_replacement, index) => seq + index), task: owner, carry: inherited, children,
+          positions: replacements.map((_replacement, index) => seq + index), task: owner, carry: inherited, children, excerpts,
           kind: 'parent', title: typeof title === 'string' && title.trim() ? title.trim() : null,
           conclusion, ranges, entries, benefit: cardBenefit(tokensBefore, tokensAfter),
         }, card))
@@ -3613,41 +4688,29 @@ export function apply(ctx, config = {}) {
         ctx.logger?.warn('Context staging parent save failed', error)
         throw new Error('Could not save the parent. The selected cards remain in context.')
       }
-      await yieldToHost()
-      const canceled = checkBeforeAppend(session, check, seq, generation, matches)
-      if (canceled) {
-        cancelSaved(session, [id])
-        runStorageCheck()
-        throw new Error(`${canceled}. Saved parent ${id} remains available.`)
-      }
-      try {
-        session.append(replacements)
-      } catch (error) {
-        cancelSaved(session, [id])
-        runStorageCheck()
-        throw error
-      }
-      await settleAfterAppend(session, [id])
-      runStorageCheck()
+      const { reason: canceled, error } = await finishSubmission(session, [id],
+        () => checkBeforeAppend(session, check, seq, generation, matches), replacements)
+      if (canceled) throw new Error(`${canceled}. Saved parent ${id} remains recorded if it was not removed.`)
+      if (error) throw error
       return { id, children, skipped }
     },
   })
 
-  ctx.tools.register({
+  if (toolSet === 'full') ctx.tools.register({
     name: 'context_staging_review',
-    description: 'Explicitly compare a saved display snapshot with an already-read result from the same source. Supply the current event only after confirming its source. Official temporary references are never opened.',
+    description: 'Compare saved and already-read same-source evidence. Never opens temporary files.',
     parameters: {
       type: 'object', required: ['id'], additionalProperties: false,
       properties: {
         id: { type: 'string', description: 'Historical card ID.' },
-        sourceSeq: { ...sequence, description: 'Historical result event to compare for a phase card.' },
-        currentSeq: { ...sequence, description: 'Current result event from the confirmed same source. Omit if the source is unavailable or identity is uncertain.' },
+        sourceSeq: { ...sequence, description: 'Phase result event seq.' },
+        currentSeq: { ...sequence, description: 'Confirmed same-source result seq. Omit if uncertain or unavailable.' },
         correction: {
           type: 'object', required: ['conclusion', 'change'], additionalProperties: false,
-          description: 'Only supply after reviewing the evidence and confirming a correction to the historical conclusion.',
+          description: 'Only after evidence review confirms a correction.',
           properties: {
-            conclusion: { type: 'string', description: 'Confirmed updated conclusion.' },
-            change: { type: 'string', description: 'What changed and why this revises the historical conclusion.' },
+            conclusion: { type: 'string', description: 'Confirmed conclusion.' },
+            change: { type: 'string', description: 'Change and justification.' },
           },
         },
       },
@@ -3740,26 +4803,26 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register({
     name: 'context_staging_search',
-    description: 'Search saved cards in the current session by exact ID or keywords. Returns concise clues first, including the ownership path; read a card or its evidence separately by ID.',
+    description: 'Find unknown card IDs. For a known ID use context_staging_read directly.',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
-        id: { type: 'string', description: 'Exact card ID in the current session.' },
-        query: { type: 'string', description: 'Keywords in Chinese or other languages. An exact card ID is also accepted.' },
-        page: { type: 'integer', description: 'One-based page number. Defaults to 1.' },
-        pageSize: { type: 'integer', description: 'Maximum results per page. Defaults to 5 and can be lowered.' },
-        offset: { type: 'integer', description: 'Optional zero-based result offset that overrides page.' },
-        maxTokens: { type: 'integer', description: 'Maximum estimated total output tokens. Defaults to 1000 and can be lowered.' },
-        type: { type: 'string', description: 'Card type: stage, phase, parent or correction.' },
-        source: { type: 'string', description: 'Card source: tool, phase, merge or review.' },
-        task: { type: 'string', description: 'Exact shared task name.' },
-        sourceSeq: { type: 'integer', description: 'Original Session result event sequence.' },
-        from: { type: 'string', description: 'Inclusive earliest creation time as ISO 8601 or epoch milliseconds.' },
-        to: { type: 'string', description: 'Inclusive latest creation time as ISO 8601 or epoch milliseconds.' },
-        updated: { type: 'boolean', description: 'Filter cards with (true) or without (false) a confirmed correction.' },
-        corrects: { type: 'string', description: 'Correction cards that correct this historical card ID.' },
-        reference: { type: 'string', description: 'Find cards connected by a stored evidence or correction reference to this card ID.' },
-        referenceDirection: { type: 'string', description: 'For reference: any (default), referencing (cards that reference it), or referenced (cards it references).' },
+        id: { type: 'string', description: 'Exact card ID.' },
+        query: { type: 'string', description: 'Keywords or card ID.' },
+        page: { type: 'integer', description: '1-based. Default 1.' },
+        pageSize: { type: 'integer', description: 'Result limit. Default 5.' },
+        offset: { type: 'integer', description: 'Zero-based; overrides page.' },
+        maxTokens: { type: 'integer', description: 'Estimated output limit. Default 1000.' },
+        type: { type: 'string', description: 'stage, phase, parent or correction.' },
+        source: { type: 'string', description: 'tool, phase, merge or review.' },
+        task: { type: 'string', description: 'Exact task.' },
+        sourceSeq: { type: 'integer', description: 'Original result event seq.' },
+        from: { type: 'string', description: 'Inclusive ISO 8601 or epoch ms.' },
+        to: { type: 'string', description: 'Inclusive ISO 8601 or epoch ms.' },
+        updated: { type: 'boolean', description: 'Has confirmed correction.' },
+        corrects: { type: 'string', description: 'Corrected card ID.' },
+        reference: { type: 'string', description: 'Related evidence or correction ID.' },
+        referenceDirection: { type: 'string', description: 'any (default), referencing or referenced.' },
       },
     },
     output: {
@@ -3908,6 +4971,11 @@ export function apply(ctx, config = {}) {
             reason: semantic.reason,
           }
         }
+      }
+      const normalizedQuery = ` ${searchTokens(trimmedQuery)} `
+      if (isKeywordSearch) {
+        const sameTask = new Set(rows.filter(row => taskMatchesQuery(row.task, normalizedQuery)).map(row => row.id))
+        rows.sort((left, right) => Number(sameTask.has(right.id)) - Number(sameTask.has(left.id)))
       }
       // Hit rows come from the index query. Ancestors, corrections and children load on demand.
       const metaById = new Map()
@@ -4108,22 +5176,6 @@ export function apply(ctx, config = {}) {
         pathCache.set(id, path)
         return path
       }
-      const matchedSnippets = meta => {
-        const segments = [meta.task, meta.conclusion, ...meta.carry]
-          .filter(segment => typeof segment === 'string' && segment.trim())
-        const seen = new Set()
-        const matches = []
-        for (const segment of segments) {
-          const normalized = segment.normalize('NFKC').toLowerCase()
-          if (!terms.some(term => normalized.includes(term))) continue
-          const flat = segment.replace(/\s+/g, ' ').trim()
-          const key = flat.normalize('NFKC').toLowerCase()
-          if (seen.has(key)) continue
-          seen.add(key)
-          matches.push({ key, text: excerptAround(flat, terms, 140) })
-        }
-        return matches
-      }
       const ordered = filteredRows.map((row, index) => ({ row, index })).sort((left, right) =>
         ownershipPath(left.row.id).length - ownershipPath(right.row.id).length || left.index - right.index)
       const emitted = []
@@ -4141,7 +5193,7 @@ export function apply(ctx, config = {}) {
         const seen = seenByFamily.get(familyId) ?? new Map()
         seenByFamily.set(familyId, seen)
         if (isKeywordSearch) {
-          const matches = matchedSnippets(meta)
+          const matches = segmentSnippets([meta.task, meta.conclusion, ...meta.carry], terms, 140)
           if (matches.length) {
             uniqueMatches = matches.filter(match => !seen.has(match.key))
             if (!uniqueMatches.length) {
@@ -4169,7 +5221,13 @@ export function apply(ctx, config = {}) {
         for (const match of uniqueMatches) seen.set(match.key, item)
         emitted.push({ item, index })
       }
-      const items = emitted.sort((left, right) => left.index - right.index).map(entry => entry.item)
+      const indexesById = new Map(emitted.map(({ item, index }) => [item.id, index]))
+      const searchRank = ({ item, index }) => {
+        const targetIndex = indexesById.get(item.corrects)
+        return isKeywordSearch && hitCorrections.get(item.corrects) === item.id && targetIndex !== undefined
+          ? Math.min(index, targetIndex - 0.5) : index
+      }
+      const items = emitted.sort((left, right) => searchRank(left) - searchRank(right)).map(entry => entry.item)
       const total = items.length
       const start = offset ?? (page - 1) * pageSize
       const pageItems = items.slice(start, start + pageSize)
@@ -4216,12 +5274,15 @@ export function apply(ctx, config = {}) {
       const hasMore = start + results.length < total
       const receipt = buildReceipt(results, truncatedByTokens, hasMore)
       if (receipt.usedTokens > maxTokens) throw new Error('Search token budget is too small for the response envelope')
+      if (results.length && results.length === total && !results.some(hit => hit.correctionId || hit.corrects || hit.related?.length)) {
+        trackLookup(exec, 'context_staging_search', [{ type: 'text', text: JSON.stringify(receipt) }], results.map(hit => hit.id))
+      }
       return receipt
     },
   })
-  ctx.tools.register({
+  if (toolSet === 'full') ctx.tools.register({
     name: 'context_staging_backfill',
-    description: 'Fill missing local embeddings for saved cards in this session from the configured local embedding service. Processes all missing cards with the configured concurrency, and never reads raw sessions or snapshot content.',
+    description: 'Embed all missing session cards locally. Never reads original history.',
     parameters: { type: 'object', additionalProperties: false, properties: {} },
     output: {
       schema: {
@@ -4283,20 +5344,21 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register({
     name: 'context_staging_read',
-    description: 'Read a card or its archived evidence from this session. Card view reports an interrupted replacement when applicable. Parent cards list child IDs.',
+    description: 'Read omitted historical text by ID directly. For a specific tool result use {id, part} from its n/total marker. Card view only gives the summary.',
     parameters: {
       type: 'object', required: ['id'], additionalProperties: false,
       properties: {
         id: { type: 'string' },
         view: { type: 'string', enum: ['card', 'evidence'] },
+        part: { type: 'integer', description: 'Result number from n/total, starting at 1. Omit for all.' },
         selection: {
           ...selectionSchema, required: ['block'],
-          description: 'Read a displayed block or line range after truncation. Include sourceSeq for phase cards.',
+          description: 'Displayed block or lines. For multiple results use part or sourceSeq.',
         },
       },
     },
     output: { schema: { type: 'array', items: textBlock }, render: (_args, content) => content },
-    async execute({ id, view, selection }, exec) {
+    async execute({ id, view, selection, part }, exec) {
       const session = exec.agent?.session
       if (!session) throw new Error('A session is required')
       await recoveries.get(session)
@@ -4312,16 +5374,36 @@ export function apply(ctx, config = {}) {
       const withStatus = blocks => !row.status ? blocks : [...blocks, { type: 'text', text: row.status === 'unsubmitted'
         ? 'Replacement was not submitted. Saved evidence remains available.'
         : 'Replacement outcome is unknown. Saved evidence remains available.' }]
-      if (view === 'card' || (saved.children && selection === undefined)) {
-        return withCorrection(withStatus([{ type: 'text', text: row.card }]))
+      const returned = (blocks, evidence = true) => {
+        const result = withCorrection(blocks)
+        // Correction records lack a standalone conclusion and must remain visible.
+        if (!row.status && result === blocks && typeof saved.conclusion === 'string') {
+          trackLookup(exec, 'context_staging_read', blocks, [id], evidence)
+        }
+        return result
       }
-      if (selection !== undefined) {
-        const source = archivedResult(row, saved, selection?.sourceSeq)
+      if (part !== undefined && (view === 'card' || selection?.sourceSeq !== undefined || saved.children)) {
+        throw new Error('Use part for evidence only, without selection.sourceSeq')
+      }
+      if (view === 'card' || (saved.children && selection === undefined)) {
+        const excerpts = saved.children && retainedCardExcerpts(id, saved, row.card)
+        const text = excerpts ? cardWithExcerpts(cardText(id, saved.conclusion, saved.carry, saved.children, true), excerpts) : row.card
+        return returned(withStatus([{ type: 'text', text }]), false)
+      }
+      if (selection !== undefined || part !== undefined) {
+        let seq = selection?.sourceSeq
+        if (part !== undefined) {
+          const results = saved.entries?.filter(entry => entry.type === 'tool/result')
+          if (!Number.isSafeInteger(part) || part < 1 || part > (results?.length ?? 1)) throw new Error('Unknown evidence part')
+          seq = results ? results[part - 1].seq : row.source_seq
+        }
+        const source = archivedResult(row, saved, seq)
         if (!source) throw new Error('The requested source is not an archived tool result in this card')
         const displayed = await restoreContent(session, source.seq, source.type, source.content)
+        if (!selection) return returned(displayed)
         const excerpts = extractDisplay(source.seq, displayed, [selection])
         if (!excerpts) throw new Error('The displayed block or line range is out of bounds')
-        return withCorrection([{ type: 'text', text: 'Partial readback. Other displayed blocks or lines may be omitted.' }, ...excerpts])
+        return returned([{ type: 'text', text: 'Partial readback. Other displayed blocks or lines may be omitted.' }, ...excerpts])
       }
       if (Array.isArray(saved.entries)) {
         const blocks = []
@@ -4331,9 +5413,9 @@ export function apply(ctx, config = {}) {
             blocks.push(isText(block) ? block : { type: 'text', text: JSON.stringify(block) })
           }
         }
-        return withCorrection(blocks)
+        return returned(blocks)
       }
-      return withCorrection(await restoreContent(session, row.source_seq, 'tool/result', saved.output ?? saved))
+      return returned(await restoreContent(session, row.source_seq, 'tool/result', saved.output ?? saved))
     },
   })
 }
