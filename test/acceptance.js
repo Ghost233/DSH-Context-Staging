@@ -1423,7 +1423,15 @@ if (references) {
       assert(replaced?.includes('[... tool result middle pruned ...]'))
       assert(!replaced.includes(visible), 'Pruned middle must be absent from the reopened request')
     }
-    if (enabled) assert.equal(resultFor(group.requests.at(-1), 'context_staging_read')?.content, original)
+    if (enabled) {
+      const readResult = (request, step) => resultFor(request, 'context_staging_read',
+        call => call.id === `fixture-call-${step}-0`)?.content
+      // The reopened request still carries the retired result of the first read.
+      const reopened = group.requests.at(-1)
+      assert.equal(readResult(group.requests[4], 3), original)
+      assert.match(readResult(reopened, 3) ?? '', /^\[Evidence read: cs-[a-f0-9-]+\. Original omitted\.\]$/)
+      assert.equal(readResult(reopened, 7), original)
+    }
     console.log(JSON.stringify({ reference: enabled ? 'plugin replacement' : 'official prune', reports: [...reports.values()].map(({ ref, ...report }) => report) }))
   }
 }
