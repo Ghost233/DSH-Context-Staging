@@ -567,6 +567,30 @@ test('raw-equivalent output reads its exact Session event and rejects an altered
   await assert.rejects(read(id), /original session output is unavailable/i)
 })
 
+test('a canceled retry must revalidate its saved Session reference', async t => {
+  const { session, stage, readCard, seen, event, meter } = fixture(t)
+  seen()
+  const controller = new AbortController()
+  const estimate = meter.estimateMessage
+  meter.estimateMessage = message => {
+    queueMicrotask(() => controller.abort())
+    return estimate(message)
+  }
+  let id
+  await assert.rejects(stage({}, session, controller.signal), error => {
+    id = error.message.match(/Saved output (cs-[a-f0-9-]+)/)?.[1]
+    return Boolean(id) && /stopped/.test(error.message)
+  })
+  meter.estimateMessage = estimate
+  let reads = 0
+  session.readEvents = async () => ++reads === 1 ? [event] : [{
+    ...event, data: { message: { ...event.data.message, content: [{ type: 'text', text: 'different stored content' }] } },
+  }]
+  await assert.rejects(stage(), /no longer recoverable/)
+  assert.deepEqual(session.surface.nodes, [event.seq])
+  assert.match((await readCard(id))[1].text, /not submitted/)
+})
+
 test('a projection that differs from its raw event is preserved as the displayed blocks', async t => {
   const { session, stage, read, seen, event, reopen } = fixture(t)
   const displayed = [{ type: 'text', text: `  ${'projected only '.repeat(50)}\n ` }, original[1]]
@@ -1438,13 +1462,14 @@ test('a rejected batch preserves both sides of a user message and can be resubmi
   const originalAppend = session.append
   const args = { action: 'submit', startSeq: first, conclusion: 'Evidence confirmed.', retainSeqs: [] }
   session.append = () => { throw new Error('Rejected by fixture') }
-  assert.match((await phase(args)).reason, /session rejected/i)
+  const rejected = await phase(args)
+  assert.match(rejected.reason, /session rejected/i)
   assert.deepEqual(session.surface.nodes, originalSurface)
   session.append = originalAppend
   const receipt = await phase(args)
   assert.equal(receipt.status, 'committed')
   assert.deepEqual(receipt.committed.map(item => item.startSeq), [first, second])
-  assert.equal(new Set(receipt.committed.map(item => item.id)).size, 1)
+  assert.deepEqual([...new Set(receipt.committed.map(item => item.id))], rejected.savedIds)
   assert.equal(session.surface.nodes[1], user)
   assert.equal(session.surface.nodes.filter(seq => log[seq].data.content?.[0]?.text.includes(args.conclusion)).length, 1)
 })
@@ -1698,11 +1723,13 @@ test('phase batching accumulates to the default minimum and gives independent ta
 })
 
 test('a batch preserves excerpt costs and every phase position for parent merges', async t => {
-  const { call, result, phase, merge, log, session } = phaseFixture(t, {})
+  const harness = phaseFixture(t, {})
+  const { call, result, phase, merge, log, session, readCard } = harness
   const task = 'fixture investigation'
+  const excerpt = 'first retained line  \r\n'
   function addRange(name, size) {
     const startSeq = call(name)
-    const endSeq = result(startSeq, name, false, [{ type: 'text', text: `${name} retained line\n${'x'.repeat(size)}` }])
+    const endSeq = result(startSeq, name, false, [{ type: 'text', text: `${name === 'first' ? excerpt : name + '\n'}${'x'.repeat(size)}` }])
     call('submit')
     return { startSeq, endSeq }
   }
@@ -1733,6 +1760,47 @@ test('a batch preserves excerpt costs and every phase position for parent merges
   assert.deepEqual(parent.children, childIds)
   assert(session.surface.nodes.every(seq => ![reference.seq, mainCard.seq, otherCard.seq].includes(seq)))
   assert.match(log.at(-1).data.content[0].text, /Retain the calibration constraint/)
+  const exact = mainCard.data.content[0].text.split('\n').find(line => line.startsWith(`Session event ${first.endSeq}, displayed block 1, lines 1–1 of 2; SHA-256 `)) + '\n' + excerpt
+  assert((await readCard(parent.id))[0].text.includes(exact))
+
+  const next = await batchPhase(harness, 'fourth', 2100).submit({ task })
+  const grandparent = await merge({ action: 'submit', childIds: [parent.id, next.committed[0].id], conclusion: 'The evidence agrees.' })
+  const current = log.at(-1).data.content[0].text
+  assert.equal(current.split(exact).length, 2)
+  assert.equal((await readCard(grandparent.id))[0].text, current)
+})
+
+test('legacy phase excerpts can be inherited but legacy parents with uncertain retention remain live', async t => {
+  const harness = phaseFixture(t)
+  const { call, result, phase, merge, session, snapshotPath, readCard } = harness
+  const task = 'legacy merge'
+  const startSeq = call('legacy')
+  const text = 'Retain this exactly.  \r\n'
+  const endSeq = result(startSeq, 'legacy', false, [{ type: 'text', text: text + 'x'.repeat(850) }])
+  call('submit')
+  const first = await phase({ action: 'submit', startSeq, endSeq, retainSeqs: [], task,
+    retain: [{ sourceSeq: endSeq, block: 1, startLine: 1, endLine: 1 }], conclusion: 'The first investigation verified a distinct prerequisite. '.repeat(2) })
+  const id = first.committed[0].id
+  const legacy = id => {
+    const connection = new DatabaseSync(snapshotPath)
+    try {
+      connection.prepare("UPDATE snapshots SET content = json_remove(content, '$.excerpts') WHERE session_id = ? AND id = ?").run(session.id, id)
+    } finally { connection.close() }
+  }
+  legacy(id)
+  const second = await batchPhase(harness, 'second', 600).submit({ task })
+  const childIds = [id, second.committed[0].id]
+  const before = [...session.surface.nodes]
+  await assert.rejects(merge({ action: 'submit', childIds, conclusion: 'The findings agree and are consistent with the investigation. '.repeat(3) }), /use less context/)
+  assert.deepEqual(session.surface.nodes, before)
+  const parent = await merge({ action: 'submit', childIds, conclusion: 'Agreed.' })
+  assert((await readCard(parent.id))[0].text.includes(text))
+  legacy(parent.id)
+  const next = await batchPhase(harness, 'next', 600).submit({ task })
+  const surface = [...session.surface.nodes]
+  assert(!(await merge({ action: 'recommend', task })).candidates.some(item => item.id === parent.id))
+  await assert.rejects(merge({ action: 'submit', childIds: [parent.id, next.committed[0].id], conclusion: 'The findings agree.' }), /retained excerpts/)
+  assert.deepEqual(session.surface.nodes, surface)
 })
 
 test('the effective route window sets the ratio threshold within both configured bounds', async t => {
@@ -2787,8 +2855,8 @@ test('late retry after evidence cleanup cannot recreate released display evidenc
   assert(session.surface.nodes.includes(sourceSeq))
   await assert.rejects(read(savedId), /original display snapshot is missing/i)
   assert.match((await readCard(savedId))[0].text, /The owned display was summarized/)
-  const retried = await stage({ sourceSeq, conclusion: 'The owned display was summarized.' })
-  assert.equal(retried.id, savedId)
+  await assert.rejects(stage({ sourceSeq, conclusion: 'The owned display was summarized.' }), /original output remains|recoverable/i)
+  assert(session.surface.nodes.includes(sourceSeq))
   await assert.rejects(read(savedId), /original display snapshot is missing/i)
   const bodies = new DatabaseSync(snapshotPath)
   try {
@@ -2840,6 +2908,28 @@ test('late retry after deleting a saved card cannot recreate its evidence', asyn
     assert.equal(bodies.prepare('SELECT count(*) AS count FROM snapshots WHERE session_id = ?').get(session.id).count, 0)
     assert.equal(bodies.prepare('SELECT count(*) AS count FROM snapshot_bodies WHERE session_id = ?').get(session.id).count, 0)
   } finally { bodies.close() }
+})
+
+test('a released pending phase cannot block unrelated stages or restore removed evidence', async t => {
+  const h = phaseFixture(t)
+  const { session, storage } = h
+  const first = batchPhase(h, 'archived', 200)
+  const derive = session.deriveEventMessage
+  session.deriveEventMessage = event => event.seq === first.endSeq && event.surfaceOp === 'append'
+    ? { ...derive(event), content: [{ type: 'text', text: 'owned '.repeat(90) }] } : derive(event)
+  const append = session.append
+  session.append = () => { throw new Error('Host rejected publication') }
+  const rejected = await first.submit()
+  session.append = append
+  assert.equal(rejected.status, 'skipped')
+  assert.equal((await storage('DELETE', `?sessionId=${session.id}&scope=evidence`, { 'x-context-staging-confirm': 'delete-evidence' })).status, 200)
+  assert.equal((await first.submit()).status, 'skipped')
+  const next = await batchPhase(h, 'independent', 400).submit()
+  assert.equal(next.status, 'committed', JSON.stringify(next))
+  assert.equal(next.committed.length, 1)
+  assert(session.surface.nodes.includes(first.endSeq))
+  await assert.rejects(h.read(rejected.savedIds[0]), /missing/i)
+  assert.equal((await storage()).body.sessions[0].snapshotBytes, 0)
 })
 
 test('canceled batch retry reuses snapshot body and keeps storage accounting stable', async t => {
@@ -5525,6 +5615,35 @@ test('auto recall cools down a repeatedly failing provider and recovers after th
   assert.equal(calls, 3)
 })
 
+test('automatic keyword and semantic recall exclude every unsettled submission', async t => {
+  const server = await startToggleEmbeddingServer(t, () => [1, 0, 0, 0])
+  server.setOnline(true)
+  const h = recallHarness(t, {
+    recallTimeoutMs: 250, recallTokenBudget: 1000,
+    embeddingBaseUrl: server.url, embeddingModel: 'embed-test',
+  })
+  const committed = await h.card('committed', 'Reticulated calibration verified.')
+  const statuses = new Map()
+  for (const status of ['pending', 'unsubmitted', 'unknown']) {
+    statuses.set(await h.card(status, `Reticulated calibration ${status}.`), status)
+  }
+  await waitFor(() => embeddingMapCount(h.snapshotPath, h.session.id) === 4)
+  const connection = new DatabaseSync(h.snapshotPath)
+  try {
+    const statement = connection.prepare('INSERT INTO submissions (session_id, id, status) VALUES (?, ?, ?)')
+    for (const [id, status] of statuses) statement.run(h.session.id, id, status)
+  } finally { connection.close() }
+
+  const keyword = await h.step('Reticulated calibration', { turn: 1 })
+  assert.deepEqual(keyword.messages[1]?.source.recall.clues.map(clue => clue.id), [committed])
+  const semantic = await h.step('thermal instrument readings', { turn: 2 })
+  assert.deepEqual(semantic.messages[1]?.source.recall.clues.map(clue => clue.id), [committed])
+  for (const id of statuses.keys()) {
+    assert.match((await h.readCard(id))[0].text, /Reticulated calibration/)
+    assert.deepEqual(await h.read(id), original)
+  }
+})
+
 test('auto recall ignores aborted pre-step calls and never calls remote embedding services', async t => {
   const h = recallHarness(t, {
     recallTimeoutMs: 60, embeddingBaseUrl: 'https://example.com/v1', embeddingModel: 'embeddinggemma-2-f16',
@@ -5754,7 +5873,7 @@ test('auto recall bounds keyword and vector candidates without repairing or rebu
   assert(vector, 'automatic vector query uses bounded k')
   assert.equal(vector.args[1], 16, 'automatic k is bounded instead of using the 4096 full-search cap')
   assert(vector.rows <= 16)
-  assert.equal(traced.some(query => /DROP TABLE|CREATE VIRTUAL TABLE|DELETE FROM card_vectors|NOT EXISTS/i.test(query.sql)), false,
+  assert.equal(traced.some(query => /DROP TABLE|CREATE VIRTUAL TABLE|DELETE FROM card_vectors/i.test(query.sql)), false,
     'automatic recall does not repair, reset or rebuild indexes')
   const raw = new DatabaseSync(h.snapshotPath)
   try {

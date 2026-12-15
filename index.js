@@ -277,6 +277,10 @@ function recallVectorCandidateLimit(settings) {
   return Math.min(64, Math.max(16, settings.recallMaxResults * 4))
 }
 
+function submittedOnly(alias, idColumn = 'id') {
+  return `NOT EXISTS (SELECT 1 FROM submissions AS s WHERE s.session_id = ${alias}.session_id AND s.id = ${alias}.${idColumn})`
+}
+
 function searchRecord(id, saved, card) {
   const lines = card.split(/\r?\n/)
   const conclusionLines = []
@@ -461,6 +465,36 @@ function cardText(id, conclusion, carry, childIds) {
   ].join('\n')
 }
 
+const retainedExcerptHeading = 'Retained excerpts (displayed coordinates, other text may be omitted):'
+
+function cardWithExcerpts(card, excerpts) {
+  return excerpts.length ? [card, retainedExcerptHeading, ...excerpts.flat()].join('\n') : card
+}
+
+function retainedCardExcerpts(id, saved, card) {
+  if (typeof saved.conclusion !== 'string' || !Array.isArray(saved.carry)) return
+  const base = cardText(id, saved.conclusion, saved.carry, saved.children)
+  const excerpts = saved.excerpts
+  if (excerpts === undefined) {
+    // Only a leaf can account for its retained text using its original card.
+    if (saved.children) return
+    if (base === card) return []
+    const prefix = `${base}\n${retainedExcerptHeading}\n`
+    if (saved.kind !== 'phase' || !card.startsWith(prefix)) return
+    const retained = card.slice(prefix.length)
+    const markerEnd = retained.indexOf('\n')
+    if (markerEnd < 0) return
+    const coordinates = retained.slice(0, markerEnd)
+    if (/^Session event \d+, displayed block \d+, lines \d+–\d+ of \d+; SHA-256 [a-f0-9]{64}$/.test(coordinates)) {
+      // Keep the original section intact because its body can contain marker-like lines.
+      return [[coordinates, retained.slice(markerEnd + 1)]]
+    }
+    return
+  }
+  if (Array.isArray(excerpts) && excerpts.every(pair => Array.isArray(pair) && pair.length === 2 &&
+    pair.every(part => typeof part === 'string')) && cardWithExcerpts(base, excerpts) === card) return excerpts
+}
+
 function replaceAt(seq) {
   return { surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] }
 }
@@ -543,6 +577,7 @@ function selectPhase(session, events, readSeq, retainSeqs, retainBySeq, pendingS
       || (pending.size ? 'Incomplete PTC call group' : undefined)
       || (last >= readSeq ? 'PTC results have not been read by a later assistant step' : undefined)
       || (entries.some(({ event }) => retainSeqs.has(event.seq)) ? 'Requested original retention' : undefined)
+      || (entries.some(({ event }) => pendingSources.get(event.seq) === null) ? 'The display evidence was released' : undefined)
       || (entries.some(({ event }) => pendingSources.has(event.seq)) ? 'PTC group is already registered in a pending phase' : undefined)
     if (ineligible) skip(first, last, ineligible)
     else if (!current) skip(first, last, 'PTC group changed on the current request surface')
@@ -1275,14 +1310,15 @@ export function apply(ctx, config = {}) {
     }
     return { status: scheduled ? 'scheduled' : 'idle', scheduled }
   }
-  function semanticVectorRows(connection, sessionId, vector, chunk, limit = sqliteVecMaxK) {
+  function semanticVectorRows(connection, sessionId, vector, chunk, limit = sqliteVecMaxK, autoRecall = false) {
     const rangeClause = chunk ? 'AND card_rowid BETWEEN ? AND ?' : ''
     const sql = `
       WITH knn AS (
         SELECT rowid AS card_rowid, distance FROM card_vectors
         WHERE embedding MATCH ? AND k = ?
         AND rowid IN (SELECT card_rowid FROM card_embedding_map
-          WHERE session_id = ? AND model = ? ${rangeClause})
+          WHERE session_id = ? AND model = ? ${rangeClause}
+          ${autoRecall ? `AND ${submittedOnly('card_embedding_map', 'card_id')}` : ''})
       )
       SELECT card_index.rowid AS idx_rowid, card_index.*, knn.distance AS semantic_distance
       FROM knn
@@ -1349,7 +1385,8 @@ export function apply(ctx, config = {}) {
     if (autoRecall) {
       // Read-only preflight: automatic recall must not embed a query when this
       // session/model has no vector rows to search.
-      const mapped = connection.prepare('SELECT 1 AS ok FROM card_embedding_map WHERE session_id = ? AND model = ? LIMIT 1')
+      const mapped = connection.prepare(`SELECT 1 AS ok FROM card_embedding_map
+        WHERE session_id = ? AND model = ? AND ${submittedOnly('card_embedding_map', 'card_id')} LIMIT 1`)
         .get(sessionId, embedding.model)
       if (!mapped) return { status: 'unavailable', reason: 'no indexed card vectors available' }
     }
@@ -1384,7 +1421,7 @@ export function apply(ctx, config = {}) {
       if (autoRecall) {
         const limit = Number.isSafeInteger(options.maxCandidates) && options.maxCandidates > 0
           ? Math.min(sqliteVecMaxK, options.maxCandidates) : recallVectorCandidateLimit(defaults)
-        rows = semanticVectorRows(connection, sessionId, vector, undefined, limit)
+        rows = semanticVectorRows(connection, sessionId, vector, undefined, limit, true)
       } else {
         rows = semanticVectorRows(connection, sessionId, vector)
       }
@@ -2048,6 +2085,16 @@ export function apply(ctx, config = {}) {
       remove.run(row.rowid)
       insert.run(row.rowid, sessionId, row.id, row.source_seq, row.content, row.card, row.created_at)
     }
+    // Retire released retries without retaining their payload or blocking independent phases.
+    const state = sessions.get(ctx.sessions.get(sessionId))
+    if (state?.pendingPhases.size && updates.length) {
+      const releasedIds = new Set(updates.map(row => row.id))
+      for (const phase of state.pendingPhases) {
+        if (!releasedIds.has(phase.id)) continue
+        removePhase(state, phase)
+        for (const { seq } of phase.saved) state.pendingSources.set(seq, null)
+      }
+    }
   }
 
   function deleteCard(connection, sessionId, cardId) {
@@ -2482,9 +2529,12 @@ export function apply(ctx, config = {}) {
     connection.exec('SAVEPOINT save_card')
     try {
       const markPending = () => {
-        if (trackSubmission) connection.prepare(
-          "INSERT INTO submissions (session_id, id, status) VALUES (?, ?, 'pending') ON CONFLICT(session_id, id) DO UPDATE SET status = excluded.status",
-        ).run(session.id, id)
+        if (!trackSubmission) return
+        const receipt = connection.prepare(`
+          INSERT INTO submissions (session_id, id, status) VALUES (?, ?, 'pending')
+          ON CONFLICT(session_id, id) DO UPDATE SET status = excluded.status WHERE submissions.status = 'unsubmitted'
+        `).run(session.id, id)
+        if (!receipt.changes) throw new Error('An earlier staging submission is still unresolved')
       }
       const existing = connection.prepare('SELECT rowid, content, card, created_at FROM snapshots WHERE session_id = ? AND id = ?')
         .get(session.id, id)
@@ -2502,7 +2552,7 @@ export function apply(ctx, config = {}) {
         touchSessionMeta(connection, session.id, sessions.get(session)?.lastUsed ?? Date.now())
         markPending()
         connection.exec('RELEASE save_card')
-        return
+        return true
       }
       const record = mapStoredEvidence(saved, content => saveBody(connection, session.id, content))
       const createdAt = Date.now()
@@ -2564,11 +2614,86 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  function cancelSaved(session, ids) {
+  function cancelSaved(session, ids, status = 'unsubmitted') {
     try {
-      settle(session, ids, 'unsubmitted')
+      settle(session, ids, status)
     } catch (error) {
       ctx.logger?.warn('Context staging could not register cancellation', error)
+    }
+  }
+
+  async function verifySavedEvidence(session, ids, reused) {
+    const connection = db()
+    const lookup = connection.prepare('SELECT source_seq, content FROM snapshots WHERE session_id = ? AND id = ?')
+    const body = connection.prepare('SELECT content FROM snapshot_bodies WHERE session_id = ? AND sha256 = ?')
+    const records = new Map()
+    const bodies = new Set()
+    async function verify(id) {
+      if (records.has(id)) return
+      const row = lookup.get(session.id, id)
+      if (!row) throw unavailableContent('snapshot-missing')
+      records.set(id, row.content)
+      const saved = JSON.parse(row.content)
+      if (Array.isArray(saved.children) && saved.children.length) {
+        for (const child of saved.children) await verify(child)
+        return
+      }
+      const entries = Array.isArray(saved.entries) ? saved.entries
+        : [{ seq: row.source_seq, type: 'tool/result', content: saved.output ?? saved }]
+      if (!entries.length) throw unavailableContent('snapshot-missing')
+      for (const { seq, type, content } of entries) {
+        if (Array.isArray(content)) continue
+        if (content?.released) throw unavailableContent('snapshot-missing')
+        if (content?.snapshotHash) bodies.add(content.snapshotHash)
+        else if (reused.has(id)) await restoreEvidence(session.id, session, seq, type, content)
+        else if (!/^[a-f0-9]{64}$/.test(content?.sha256)) throw unavailableContent('reference-unavailable')
+      }
+    }
+    for (const id of ids) await verify(id)
+    return () => {
+      for (const [id, content] of records) {
+        if (lookup.get(session.id, id)?.content !== content) throw unavailableContent('snapshot-missing')
+      }
+      for (const hash of bodies) {
+        const row = body.get(session.id, hash)
+        if (!row || digest(row.content) !== hash || !Array.isArray(JSON.parse(row.content))) {
+          throw unavailableContent('snapshot-missing')
+        }
+      }
+    }
+  }
+
+  async function finishSubmission(session, ids, check, replacements, reused = new Set()) {
+    try {
+      await yieldToHost()
+      let reason = check()
+      if (!reason) {
+        try {
+          const confirm = await verifySavedEvidence(session, ids, reused)
+          reason = check()
+          if (!reason) confirm()
+        } catch (error) {
+          ctx.logger?.warn('Context staging evidence verification failed', error)
+          reason = check() || 'Saved evidence is no longer recoverable. The original output remains in context.'
+        }
+      }
+      if (reason) {
+        cancelSaved(session, ids)
+        return { reason }
+      }
+      const seq = session.seq
+      const generation = session.surface.contentGeneration
+      try {
+        session.append(replacements)
+      } catch (error) {
+        const partial = session.seq !== seq || session.surface.contentGeneration !== generation
+        cancelSaved(session, ids, partial ? 'unknown' : 'unsubmitted')
+        return { error }
+      }
+      await settleAfterAppend(session, ids)
+      return {}
+    } finally {
+      runStorageCheck()
     }
   }
 
@@ -2709,6 +2834,7 @@ export function apply(ctx, config = {}) {
     if (beforeSave) return { status: 'skipped', reason: beforeSave, skipped }
     state.committing = true
     try {
+      const reused = new Set()
       try {
         transaction(() => {
           let nextSeq = seq
@@ -2718,12 +2844,13 @@ export function apply(ctx, config = {}) {
               if (type === 'user/message') positions.push(nextSeq)
               nextSeq++
             }
-            save(session, pending.id, pending.saved[0].seq, {
-              entries: pending.saved, positions, task: pending.task, carry: pending.carry,
+            const reusedEvidence = save(session, pending.id, pending.saved[0].seq, {
+              entries: pending.saved, positions, task: pending.task, carry: pending.carry, excerpts: pending.excerpts,
               kind: 'phase', title: pending.title, conclusion: pending.conclusion,
               ranges: pending.committed.map(({ startSeq, endSeq }) => ({ startSeq, endSeq })),
               benefit: pending.benefit,
             }, pending.card)
+            if (reusedEvidence) reused.add(pending.id)
           }
         })
       } catch (error) {
@@ -2731,27 +2858,15 @@ export function apply(ctx, config = {}) {
         ctx.logger?.warn('Context staging phase snapshot save failed', error)
         return { status: 'skipped', reason: 'Could not save the snapshot. The original phase remains in context.', skipped }
       }
-      // Acknowledge new input after storage and check again in the same turn as append.
-      await yieldToHost()
-      const canceled = checkBeforeAppend(session, check, seq, generation, matches)
       const savedIds = batch.map(pending => pending.id)
-      if (canceled) {
-        cancelSaved(session, savedIds)
-        runStorageCheck()
-        return { status: 'skipped', reason: canceled, skipped, savedIds }
-      }
-      try {
-        session.append(batch.flatMap(pending => pending.replacements))
-      } catch (error) {
+      const { reason, error } = await finishSubmission(session, savedIds,
+        () => checkBeforeAppend(session, check, seq, generation, matches), batch.flatMap(pending => pending.replacements), reused)
+      if (reason) return { status: 'skipped', reason, skipped, savedIds }
+      if (error) {
         ctx.logger?.warn('Context staging phase replacement failed', error)
-        cancelSaved(session, savedIds)
-        runStorageCheck()
-        return { status: 'skipped', reason: 'The Session rejected the phase replacement', skipped }
-      } finally {
-        for (const pending of batch) removePhase(state, pending)
+        return { status: 'skipped', reason: 'The Session rejected the phase replacement', skipped, savedIds }
       }
-      await settleAfterAppend(session, savedIds)
-      runStorageCheck()
+      for (const pending of batch) removePhase(state, pending)
       return { status: 'committed', committed: batch.flatMap(pending => pending.committed), skipped, estimatedSaved }
     } finally {
       state.committing = false
@@ -2784,6 +2899,7 @@ export function apply(ctx, config = {}) {
         JOIN card_index ON card_index.rowid = card_fts.rowid
         JOIN snapshots ON snapshots.session_id = card_index.session_id AND snapshots.id = card_index.id
         WHERE card_fts MATCH ? AND card_index.session_id = ?
+          AND ${submittedOnly('card_index')}
         ORDER BY bm25(card_fts), card_index.created_at DESC, card_index.rowid DESC
         LIMIT ?
       `).all(expression, session.id, recallFtsCandidateLimit(settings))
@@ -3001,15 +3117,15 @@ export function apply(ctx, config = {}) {
       ctx.logger?.warn('Context staging recall index unavailable', error)
       return undefined
     }
-    const lookup = connection.prepare('SELECT rowid, id, kind, source, task, title, conclusion, carry, created_at FROM card_index WHERE session_id = ? AND id = ?')
+    const lookup = connection.prepare(`
+      SELECT i.id, i.kind, i.title, i.conclusion, i.task, i.carry FROM card_index AS i
+      JOIN snapshots AS card ON card.session_id = i.session_id AND card.id = i.id
+      WHERE i.session_id = ? AND i.id = ? AND ${submittedOnly('i')}
+    `)
     const clues = []
     for (const hit of ranked.slice(0, Math.max(settings.recallMaxResults * 3, settings.recallMaxResults))) {
-      let row = hit.row
-      if (!row) {
-        const raw = lookup.get(session.id, hit.id)
-        if (!raw) continue
-        row = raw
-      }
+      const row = lookup.get(session.id, hit.id)
+      if (!row) continue
       const matched = [...hit.matched]
       const summary = matched.length
         ? recallSummary(row, matched, features.map(feature => feature.term))
@@ -3183,6 +3299,7 @@ export function apply(ctx, config = {}) {
       for (const seq of event.sourceEventSeqs) {
         const candidate = state.pendingSources.get(seq)
         const archived = state.archivedAttempts.has(seq)
+        if (candidate === null && !surface.includes(seq)) state.pendingSources.delete(seq)
         if (!candidate && !state.candidates.has(seq) && !archived) continue
         // Source citations may include nodes that are still on the surface.
         if (archived ? surface.includes(seq) : surfacePosition(session, surface, seq) >= 0) continue
@@ -3249,40 +3366,31 @@ export function apply(ctx, config = {}) {
       const matches = () => matchesSurface(session, entries)
       const beforeSave = checkBeforeAppend(session, check, nextSeq, generation, matches)
       if (beforeSave) throw new Error(beforeSave)
+      const reused = new Set()
       try {
         const recovered = recoveryContent(event, original.content)
         const saved = Array.isArray(recovered) ? { output: recovered } : recovered
         // The prune receipt precedes the replacement in the same synchronous append.
-        transaction(() => save(session, id, seq, {
-          ...saved, positions: [nextSeq + 1], task, carry, kind: 'output',
-          title: typeof title === 'string' && title.trim() ? title.trim() : null,
-          conclusion, ranges: [{ startSeq: seq, endSeq: seq }],
-          benefit: cardBenefit(shadowedTokenCount, replacementTokens),
-        }, card))
+        transaction(() => {
+          if (save(session, id, seq, {
+            ...saved, positions: [nextSeq + 1], task, carry, kind: 'output',
+            title: typeof title === 'string' && title.trim() ? title.trim() : null,
+            conclusion, ranges: [{ startSeq: seq, endSeq: seq }],
+            benefit: cardBenefit(shadowedTokenCount, replacementTokens),
+          }, card)) reused.add(id)
+        })
         state.archivedAttempts.set(seq, { id, fingerprint })
       } catch (error) {
         ctx.logger?.warn('Context staging snapshot save failed', error)
         throw new Error('Could not save the snapshot. The original output remains in context.')
       }
-      await yieldToHost()
-      const canceled = checkBeforeAppend(session, check, nextSeq, generation, matches)
-      if (canceled) {
-        cancelSaved(session, [id])
-        runStorageCheck()
-        throw new Error(`${canceled}. Saved output ${id} remains available.`)
-      }
-      try {
-        session.append([
+      const { reason: canceled, error } = await finishSubmission(session, [id],
+        () => checkBeforeAppend(session, check, nextSeq, generation, matches), [
           ['compaction/prune', { shadowedRange: { start: seq, end: seq }, shadowedSeqs: [seq], shadowedTokenCount }],
           ['tool/result', { ...event.data, message: replacement }, replaceAt(seq)],
-        ])
-      } catch (error) {
-        cancelSaved(session, [id])
-        runStorageCheck()
-        throw error
-      }
-      await settleAfterAppend(session, [id])
-      runStorageCheck()
+        ], reused)
+      if (canceled) throw new Error(`${canceled}. Saved output ${id} remains recorded if it was not removed.`)
+      if (error) throw error
       return { id }
     },
   })
@@ -3393,18 +3501,18 @@ export function apply(ctx, config = {}) {
     if (!runs.length) {
       // A canceled batch can be retried by submitting a phase already in it.
       if (!state.committing && state.pendingTokens >= threshold && selections.some(({ events }) =>
-        events?.some(event => state.pendingSources.has(event.seq)))) {
+        events?.some(event => state.pendingSources.get(event.seq)))) {
         revalidate(session, state, skipped)
         if (state.pendingTokens >= threshold) return { ...await commitBatch(session, state, skipped, check), threshold }
       }
       return { status: 'skipped', reason: 'No complete eligible PTC groups', skipped }
     }
     const id = `cs-${randomUUID()}`
-    const excerpts = runs.flatMap(run => run.excerpts ?? [])
-    const card = [
-      ...cardText(id, conclusion, carry).split('\n'),
-      ...(excerpts.length ? ['Retained excerpts (displayed coordinates, other text may be omitted):', ...excerpts.map(block => block.text)] : []),
-    ].join('\n')
+    const excerpts = []
+    for (const { excerpts: blocks = [] } of runs) {
+      for (let i = 0; i < blocks.length; i += 2) excerpts.push([blocks[i].text, blocks[i + 1].text])
+    }
+    const card = cardWithExcerpts(cardText(id, conclusion, carry), excerpts)
     const saved = []
     const committed = []
     let estimatedSaved = 0
@@ -3435,7 +3543,7 @@ export function apply(ctx, config = {}) {
     })
     if (estimatedSaved <= 0) return { status: 'skipped', reason: 'The card must use less context than the original phase', skipped }
     const candidate = {
-      id, saved, card, committed, replacements, estimatedSaved, runs, task, carry,
+      id, saved, card, committed, replacements, estimatedSaved, runs, task, carry, excerpts,
       title: typeof title === 'string' && title.trim() ? title.trim() : null,
       conclusion, benefit: cardBenefit(tokensBefore, tokensAfter),
     }
@@ -3540,13 +3648,14 @@ export function apply(ctx, config = {}) {
       if (action === 'recommend') {
         if (!task?.trim()) throw new Error('Specify a task for recommendations')
         const rows = db().prepare(`
-          SELECT id, card, json_extract(content, '$.positions') AS positions FROM snapshots
+          SELECT id, card, content FROM snapshots
           WHERE session_id = ? AND json_extract(content, '$.task') = ? ORDER BY rowid DESC
         `).iterate(session.id, task)
         const candidates = []
         for (const row of rows) {
-          const seqs = JSON.parse(row.positions)
-          if (!current(seqs)) continue
+          const saved = JSON.parse(row.content)
+          const seqs = saved.positions
+          if (!current(seqs) || !retainedCardExcerpts(row.id, saved, row.card)) continue
           const nodes = await readCardNodes(session, row.id, seqs, row.card)
           if (!active) return { candidates: [] }
           exec.signal.throwIfAborted()
@@ -3574,10 +3683,15 @@ export function apply(ctx, config = {}) {
           skipped.push({ id, reason: 'Card is unavailable on the current request surface' })
           continue
         }
+        const excerpts = retainedCardExcerpts(id, saved, row.card)
+        if (!excerpts) {
+          skipped.push({ id, reason: 'Exact retained excerpts could not be confirmed for this card' })
+          continue
+        }
         const nodes = await readCardNodes(session, id, saved.positions, row.card)
         const canceled = check()
         if (canceled) throw new Error(canceled)
-        if (nodes) selected.push({ id, saved, nodes, sourceSeq: row.source_seq })
+        if (nodes) selected.push({ id, saved, nodes, excerpts, sourceSeq: row.source_seq })
         else skipped.push({ id, reason: 'Card changed on the current request surface' })
       }
       const finalReason = check()
@@ -3596,11 +3710,12 @@ export function apply(ctx, config = {}) {
       }
       const children = selected.map(item => item.id)
       const inherited = [...new Set([...selected.flatMap(item => item.saved.carry), ...carry])]
+      const excerpts = [...new Map(selected.flatMap(item => item.excerpts).map(pair => [JSON.stringify(pair), pair])).values()]
       const nodes = selected.flatMap(item => item.nodes).sort((a, b) => positions.get(a.event.seq) - positions.get(b.event.seq))
       const anchor = nodes[0].event.seq
       const fingerprint = digest(JSON.stringify([conclusion, children, inherited, nodes.map(node => node.displayDigest)]))
       const id = archiveId(state, anchor, fingerprint)
-      const card = cardText(id, conclusion, inherited, children)
+      const card = cardWithExcerpts(cardText(id, conclusion, inherited, children), excerpts)
       let estimatedSaved = 0
       let tokensBefore = 0
       let tokensAfter = 0
@@ -3634,7 +3749,7 @@ export function apply(ctx, config = {}) {
       if (beforeSave) throw new Error(beforeSave)
       try {
         transaction(() => save(session, id, anchor, {
-          positions: replacements.map((_replacement, index) => seq + index), task: owner, carry: inherited, children,
+          positions: replacements.map((_replacement, index) => seq + index), task: owner, carry: inherited, children, excerpts,
           kind: 'parent', title: typeof title === 'string' && title.trim() ? title.trim() : null,
           conclusion, ranges, entries, benefit: cardBenefit(tokensBefore, tokensAfter),
         }, card))
@@ -3643,22 +3758,10 @@ export function apply(ctx, config = {}) {
         ctx.logger?.warn('Context staging parent save failed', error)
         throw new Error('Could not save the parent. The selected cards remain in context.')
       }
-      await yieldToHost()
-      const canceled = checkBeforeAppend(session, check, seq, generation, matches)
-      if (canceled) {
-        cancelSaved(session, [id])
-        runStorageCheck()
-        throw new Error(`${canceled}. Saved parent ${id} remains available.`)
-      }
-      try {
-        session.append(replacements)
-      } catch (error) {
-        cancelSaved(session, [id])
-        runStorageCheck()
-        throw error
-      }
-      await settleAfterAppend(session, [id])
-      runStorageCheck()
+      const { reason: canceled, error } = await finishSubmission(session, [id],
+        () => checkBeforeAppend(session, check, seq, generation, matches), replacements)
+      if (canceled) throw new Error(`${canceled}. Saved parent ${id} remains recorded if it was not removed.`)
+      if (error) throw error
       return { id, children, skipped }
     },
   })
