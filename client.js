@@ -49,6 +49,8 @@ window.__ModuleLoader__.load({
         saveRuntimeSettings: 'Save preferences',
         runtimeSaved: 'Preferences saved.',
         runtimeReadOnly: 'This profile provides read-only settings.',
+        toolSetFull: 'Model tools: Full profile set', toolSetMinimal: 'Model tools: Minimal profile set',
+        toolSetUnavailable: 'Model tool set unavailable',
         runtimeLoadError: 'Could not load preferences.',
         runtimeInvalid: 'Check the values, including ranges and the local embedding address.',
         runtimeRejected: 'Could not save preferences in this profile.',
@@ -119,6 +121,8 @@ window.__ModuleLoader__.load({
         saveRuntimeSettings: '保存偏好',
         runtimeSaved: '已保存偏好。',
         runtimeReadOnly: '此配置仅支持读取设置。',
+        toolSetFull: '模型工具：完整档', toolSetMinimal: '模型工具：精简档',
+        toolSetUnavailable: '模型工具档位不可用',
         runtimeLoadError: '无法读取偏好。',
         runtimeInvalid: '请检查设置值、参数范围与本地嵌入地址。',
         runtimeRejected: '无法保存到此配置。',
@@ -200,6 +204,7 @@ window.__ModuleLoader__.load({
 
     const cardsLocale = 'context-staging.cards'
     const cardsEndpoint = '/api/context-staging/cards'
+    const statsEndpoint = '/api/context-staging/stats'
     const cardNodeKind = 'context-staging-card'
     const cardDictionaries = {
       en: {
@@ -233,6 +238,21 @@ window.__ModuleLoader__.load({
         panelLoadingCard: 'Loading the selected card…',
         panelCardDetails: 'Card details', panelTask: 'Task', panelRange: 'Session events',
         panelDecision: 'Conclusion', panelChildren: 'Child cards', panelOpenParent: 'Open parent card',
+        panelConclusionNote: 'The conclusion comes from the model. Evidence verification checks the source and content of the excerpt. Use the evidence to assess the conclusion.',
+        statsCurrent: 'Last input {last} · pending savings estimate {pending} tokens',
+        statsTitle: 'Observed session input', statsUnavailable: 'Unavailable', statsEmpty: 'No live requests or staging activity observed yet.',
+        statsLoading: 'Loading session statistics…', statsError: 'Could not load session statistics.',
+        statsScope: 'Live conversation requests in this open session, including failed attempts. Reopening the session starts a new observation window.',
+        statsRequests: '{requests} observed requests · {attempts} attempts without an assistant message',
+        statsTokens: 'Input tokens', statsAverage: 'Average', statsPeak: 'Peak', statsSamples: 'Samples',
+        statsInput: 'Total input', statsUncached: 'Uncached input', statsCached: 'Cached input',
+        statsCacheRead: 'Cache reads', statsCacheWrite: 'Cache writes',
+        statsEffects: 'Estimated changes to context', statsCompression: 'Card compression',
+        statsManagement: 'Receipt cleanup', statsReadback: 'Evidence readbacks folded', statsRecall: 'Recall clues added',
+        statsReadbackAdded: 'Read results added', statsEffectsNote: 'Read additions cover direct read results and verified standalone nested read results.',
+        statsChanges: '{count} changes', statsRemoved: '{tokens} tokens reduced', statsAdded: '{tokens} tokens added',
+        statsMeasured: '{measured}/{count} estimated',
+        statsTrend: 'Recent requests · total input tokens', statsTrendPoint: 'Request {request} · {tokens}',
         panelParentHint: 'A merged card keeps the conclusion and ownership. Open its child cards to read the evidence step by step.',
         panelEvidence: 'Archived evidence', panelSource: 'Evidence source', panelSourceLabel: '{seq} · {type}',
         panelBlock: 'Block', panelPrevBlock: 'Previous block', panelNextBlock: 'Next block',
@@ -291,6 +311,21 @@ window.__ModuleLoader__.load({
         panelLoadingCard: '正在读取已选卡片…',
         panelCardDetails: '卡片详情', panelTask: '任务', panelRange: '会话事件',
         panelDecision: '结论', panelChildren: '子卡片', panelOpenParent: '打开父卡片',
+        panelConclusionNote: '结论来自模型答复。证据校验覆盖摘录的来源和内容，结论是否准确需结合证据判断。',
+        statsCurrent: '最近一次输入 {last} · 待压缩预计可省 {pending} Token',
+        statsTitle: '当前会话输入统计', statsUnavailable: '不可用', statsEmpty: '暂未观察到模型请求或插件操作。',
+        statsLoading: '正在读取会话统计…', statsError: '暂时无法加载会话统计。',
+        statsScope: '统计本次打开会话期间观察到的对话请求，含失败尝试。重新打开会话后重新观察。',
+        statsRequests: '观察到 {requests} 次请求 · {attempts} 次未形成助手消息',
+        statsTokens: '输入 token', statsAverage: '平均', statsPeak: '峰值', statsSamples: '样本',
+        statsInput: '总输入', statsUncached: '未缓存输入', statsCached: '缓存输入',
+        statsCacheRead: '缓存读取', statsCacheWrite: '缓存写入',
+        statsEffects: '上下文变化估算', statsCompression: '卡片压缩',
+        statsManagement: '管理回执收起', statsReadback: '证据回读收起', statsRecall: '自动召回线索注入',
+        statsReadbackAdded: '回读结果新增', statsEffectsNote: '回读新增量涵盖原生回读工具结果及已核验的独立嵌套回读结果。',
+        statsChanges: '{count} 次', statsRemoved: '减少 {tokens} token', statsAdded: '新增 {tokens} token',
+        statsMeasured: '{measured}/{count} 次有估算值',
+        statsTrend: '近期请求 · 总输入 token', statsTrendPoint: '第 {request} 次请求 · {tokens}',
         panelParentHint: '合并父卡片只保存结论与归属。请打开子卡片逐层查看证据。',
         panelEvidence: '历史证据', panelSource: '证据来源', panelSourceLabel: '{seq} · {type}',
         panelBlock: '文本块', panelPrevBlock: '上一块', panelNextBlock: '下一块',
@@ -764,6 +799,18 @@ window.__ModuleLoader__.load({
           .cs-panel-detail { border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b6ef5) 24%, var(--dsw-alias-border-l2, #d7dce5)); }
           .cs-panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
           .cs-panel-title { margin: 0; font-size: 15px; font-weight: 700; }
+          .cs-panel-stats summary { cursor: pointer; font-weight: 700; }
+          .cs-panel-stats table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+          .cs-panel-stats :is(th, td) { padding: 3px; text-align: end; }
+          .cs-panel-stats :is(th, td):first-child { text-align: start; }
+          .cs-panel-stats tbody th { font-weight: 500; }
+          .cs-panel-stats tbody tr { border-top: 1px solid var(--dsw-alias-border-l2, #d7dce5); }
+          .cs-panel-stats dl { margin: 4px 0; }
+          .cs-panel-stats dl div { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; }
+          .cs-panel-stats dd { margin: 0; font-variant-numeric: tabular-nums; }
+          .cs-panel-trend { display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; align-items: end; gap: 3px; height: 40px; margin: 6px 0; padding: 0; list-style: none; }
+          .cs-panel-trend li { height: var(--bar-height); min-height: 2px; background: var(--dsw-alias-state-business-primary, #3b6ef5); border-radius: 3px 3px 0 0; }
+          .cs-panel-trend li.is-missing { height: 4px; background: transparent; border: 1px dashed var(--dsw-alias-label-secondary, #596273); }
           .cs-panel-desc { margin: 2px 0 0; font-size: 12px; color: var(--dsw-alias-label-secondary, #596273); }
           .cs-panel-hint { margin: 8px 0 0; font-size: 11px; color: var(--dsw-alias-label-secondary, #596273); }
           .cs-panel-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
@@ -822,6 +869,47 @@ window.__ModuleLoader__.load({
           .cs-panel-evidence-text.is-wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
           .cs-panel-evidence-text:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary, #3b6ef5); outline-offset: 1px; }
         `
+        function sessionStatsContent(stats, tr) {
+          if (!stats) return h('p', { className: 'cs-panel-status' }, tr('statsEmpty'))
+          const format = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 })
+          const number = value => Number.isFinite(value) ? format.format(value) : tr('statsUnavailable')
+          const metricFields = [['input', 'statsInput'], ['uncached', 'statsUncached'], ['cached', 'statsCached'],
+            ['cacheRead', 'statsCacheRead'], ['cacheWrite', 'statsCacheWrite']]
+          const effects = [['compression', 'statsCompression'], ['management', 'statsManagement'],
+            ['readbackAdded', 'statsReadbackAdded', true], ['readback', 'statsReadback'], ['recall', 'statsRecall', true]]
+          const trendMax = Math.max(1, ...stats.trend.map(point => point.input ?? 0))
+          return h(Fragment, null,
+            h('p', { className: 'cs-panel-status' }, tr('statsRequests', { requests: number(stats.requests), attempts: number(stats.attempts) })),
+            h('p', { className: 'cs-panel-status' }, tr('statsCurrent', { last: number(stats.trend.at(-1)?.input), pending: number(stats.pendingTokens) })),
+            h('table', { 'aria-label': tr('statsTitle') },
+              h('thead', null, h('tr', null, ...['statsTokens', 'statsAverage', 'statsPeak', 'statsSamples'].map(key =>
+                h('th', { key, scope: 'col' }, tr(key))))),
+              h('tbody', null, ...metricFields.map(([field, label]) => {
+                const metric = stats.metrics[field]
+                const count = metric?.count ?? 0
+                return h('tr', { key: field }, h('th', { scope: 'row' }, tr(label)),
+                  h('td', null, number(count ? metric.sum / count : null)), h('td', null, number(metric?.peak)),
+                  h('td', null, `${number(count)}/${number(stats.requests)}`))
+              }))),
+            stats.trend.length ? h('div', { className: 'cs-panel-section' },
+              h('h3', { className: 'cs-panel-section-title' }, tr('statsTrend')),
+              h('ol', { className: 'cs-panel-trend', 'aria-label': tr('statsTrend') }, ...stats.trend.map(point => {
+                const label = tr('statsTrendPoint', { request: number(point.request), tokens: number(point.input) })
+                return h('li', { key: point.request, title: label, 'aria-label': label,
+                  className: point.input === null ? 'is-missing' : undefined,
+                  style: { '--bar-height': `${(point.input ?? 0) / trendMax * 100}%` } })
+              }))) : null,
+            h('div', { className: 'cs-panel-section' }, h('h3', { className: 'cs-panel-section-title' }, tr('statsEffects')),
+              h('p', { className: 'cs-panel-desc' }, tr('statsEffectsNote')),
+              h('dl', null, ...effects.map(([field, label, addsTokens]) => {
+                const { count, measured, estimatedTokens } = stats[field]
+                return h('div', { key: field }, h('dt', null, tr(label)), h('dd', null,
+                  tr('statsChanges', { count: number(count) }), ' · ',
+                  measured ? tr(addsTokens ? 'statsAdded' : 'statsRemoved', { tokens: number(estimatedTokens) }) : tr('statsUnavailable'),
+                  measured && measured < count ? ' · ' + tr('statsMeasured', { measured: number(measured), count: number(count) }) : null))
+              }))))
+        }
+
         function PanelView(props) {
           const { sessionId, useTabInfo } = props
           const tr = typeof props.t === 'function' ? props.t : key => key
@@ -851,6 +939,26 @@ window.__ModuleLoader__.load({
           const [rangeNotice, setRangeNotice] = useState(null)
           const [evidence, setEvidence] = useState({ key: null, status: 'idle', data: null, code: null })
           const [wrap, setWrap] = useState(false)
+          const [statsOpen, setStatsOpen] = useState(false)
+          const [statsReport, setStatsReport] = useState(null)
+          const [statsNonce, setStatsNonce] = useState(0)
+          const visibleStats = statsReport?.sessionId === sessionId && statsReport.nonce === statsNonce ? statsReport : null
+          useEffect(() => {
+            if (!statsOpen || !sessionId) return
+            const controller = new AbortController()
+            const params = new URLSearchParams({ sessionId })
+            fetch(`${statsEndpoint}?${params}`, { cache: 'no-store', signal: controller.signal })
+              .then(response => {
+                if (!response.ok) throw new Error('stats')
+                return response.json()
+              })
+              .then(body => {
+                if (!controller.signal.aborted) setStatsReport({ sessionId, nonce: statsNonce, stats: body.stats })
+              }).catch(() => {
+                if (!controller.signal.aborted) setStatsReport({ sessionId, nonce: statsNonce, error: true })
+              })
+            return () => controller.abort()
+          }, [statsOpen, sessionId, statsNonce])
           const hasFilters = query.trim() !== '' || kind !== 'all' || task !== 'all'
           const searchKey = [sessionId, query.trim(), kind, task].join('\u0000')
           const refresh = () => {
@@ -1087,6 +1195,7 @@ window.__ModuleLoader__.load({
               parentCard ? h('div', { className: 'cs-panel-inline', style: { marginTop: '6px' } }, h('button', { type: 'button', className: 'cs-panel-btn', onClick: () => selectCard(parentCard.id) }, tr('panelOpenParent'))) : null,
               h('div', { className: 'cs-panel-section' },
                 h('h3', { className: 'cs-panel-section-title' }, tr('panelDecision')),
+                h('p', { className: 'cs-panel-note' }, tr('panelConclusionNote')),
                 h('p', { className: 'cs-panel-text' }, selectedCard.conclusion || tr('noConclusion')),
                 selectedCard.carry && selectedCard.carry.length ? h('ul', { className: 'cs-panel-list-facts' }, ...selectedCard.carry.map((fact, index) => h('li', { key: index }, fact))) : null),
               selectedCard.children && selectedCard.children.length ? h('div', { className: 'cs-panel-section' },
@@ -1124,6 +1233,16 @@ window.__ModuleLoader__.load({
                     h('option', { value: 'all' }, tr('panelAll')),
                     ...tasks.map(item => h('option', { key: item, value: item }, item))))),
               h('p', { className: 'cs-panel-hint' }, tr('panelReadOnlyHint'))),
+            h('details', { className: 'cs-panel-box cs-panel-stats', onToggle: event => {
+              setStatsOpen(event.currentTarget.open)
+              if (!event.currentTarget.open) setStatsReport(null)
+            } }, h('summary', null, tr('statsTitle')), statsOpen ? h('div', null,
+              h('p', { className: 'cs-panel-desc' }, tr('statsScope')),
+              h('button', { type: 'button', className: 'cs-panel-btn', disabled: !visibleStats,
+                onClick: () => setStatsNonce(value => value + 1) }, tr('panelRefresh')),
+              !sessionId ? h('p', { className: 'cs-panel-status' }, tr('statsUnavailable')) :
+                !visibleStats ? h('p', { role: 'status' }, tr('statsLoading')) :
+                  visibleStats.error ? h('p', { role: 'alert' }, tr('statsError')) : sessionStatsContent(visibleStats.stats, tr)) : null),
             h('section', { className: 'cs-panel-box cs-panel-listbox', 'aria-label': tr('panelCardsList') },
               h('div', { className: 'cs-panel-listhead' },
                 h('span', { className: 'cs-panel-count' }, tr('panelResultCount', { count: results.length, total: knownCards.length })),
@@ -1234,6 +1353,7 @@ window.__ModuleLoader__.load({
         h('summary', { id: settingsTitle }, t('runtimeSettings')),
         (status || (open && !report)) && h('p', { role: 'status', ref: feedback, tabIndex: -1 }, t(status ?? 'loading')),
         report && h('form', { onSubmit: save, 'aria-labelledby': settingsTitle },
+          h('p', null, t(report.toolSet === 'full' ? 'toolSetFull' : report.toolSet === 'minimal' ? 'toolSetMinimal' : 'toolSetUnavailable')),
           h('label', { className: 'settings-scope' }, t('settingsScope'),
             h('select', { value: scope, disabled: saving, onChange: event => {
               const path = event.target.value

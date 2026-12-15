@@ -910,6 +910,7 @@ export function apply(ctx, config = {}) {
   const configDefaults = configuredStoragePolicy(config)
   const activity = new Map()
   const observedArchives = new Map()
+  const sessionStats = new Map()
   let archiveTicks = 0
   let checkingStorage = false
  let database
@@ -1710,6 +1711,7 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => () => {
     active = false
     disposed = true
+    sessionStats.clear()
     for (const controller of activeEmbeddingRequests) controller.abort()
     cardEmbeddingQueue.length = 0
     for (const job of cardEmbeddingJobs.values()) job.resolve({ ok: false, reason: 'context staging is closed' })
@@ -2209,10 +2211,12 @@ export function apply(ctx, config = {}) {
   })
   ctx.on('session/disposed', session => {
     sessions.delete(session)
+    if (getSessionStats(session)) clearSessionStats(session.id)
     retireActivity(session.id)
   })
   ctx.on('workspace/session-archived', ({ sessionId }) => {
     releaseSession(sessionId)
+    clearSessionStats(sessionId)
     retireActivity(sessionId)
     markArchived(sessionId)
   })
@@ -2547,6 +2551,165 @@ export function apply(ctx, config = {}) {
     cards.sort((a, b) => (a.ranges[0]?.startSeq ?? 0) - (b.ranges[0]?.startSeq ?? 0) || a.id.localeCompare(b.id))
     return cards
   }
+
+  const tokenCount = value => Number.isSafeInteger(value) && value >= 0 ? value : null
+  const statsMetric = () => ({ count: 0, sum: 0, peak: null })
+  const statsEffect = () => ({ count: 0, estimatedTokens: 0, measured: 0 })
+
+  function clearSessionStats(sessionId) {
+    sessionStats.delete(sessionId)
+  }
+
+  function getSessionStats(session) {
+    const stats = sessionStats.get(session.id)
+    return stats?.owner.deref() === session ? stats : undefined
+  }
+
+  function modelInputUsage(data) {
+    let usage = data.usage
+    if (!usage && Array.isArray(data.stream)) {
+      // Usage remains a raw record in the public compact stream format.
+      for (let i = data.stream.length - 1; i >= 0; i--) {
+        const record = data.stream[i]
+        if (record?.type === 'chunk' && record.chunk?.type === 'usage') {
+          usage = record.chunk.usage
+          break
+        }
+      }
+    }
+    const uncached = tokenCount(usage?.inputTokens)
+    const cacheRead = tokenCount(usage?.cacheReadTokens)
+    const cacheWrite = tokenCount(usage?.cacheWriteTokens)
+    const total = tokenCount(usage?.totalTokens)
+    const output = tokenCount(usage?.outputTokens)
+    const splitCache = cacheRead !== null && cacheWrite !== null ? tokenCount(cacheRead + cacheWrite) : null
+    const reportedInput = total !== null && output !== null ? tokenCount(total - output) : null
+    const splitInput = uncached !== null && splitCache !== null ? tokenCount(uncached + splitCache) : null
+    const consistent = reportedInput === null || (splitInput === null || splitInput === reportedInput) &&
+      (uncached ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0) <= reportedInput
+    const input = consistent ? reportedInput ?? splitInput : null
+    const cached = consistent && input !== null && uncached !== null ? input - uncached : splitCache
+    return { input, uncached, cached, cacheRead, cacheWrite }
+  }
+
+  function recordStatsEffect(effect, estimate) {
+    effect.count++
+    if (Number.isSafeInteger(estimate)) {
+      effect.estimatedTokens += estimate
+      effect.measured++
+    }
+  }
+
+  function statsMessageTokens(message) {
+    try { return tokenCount(ctx.tokenMeter.estimateMessage(message)) } catch { return null }
+  }
+
+  function recordNestedReadback(session, message) {
+    const stats = getSessionStats(session)
+    if (stats) recordStatsEffect(stats.readbackAdded, statsMessageTokens(message))
+  }
+
+  function observeStagingReplacement(session, event, stats, prune) {
+    const { data, type, surfaceOp } = event
+    const message = type === 'tool/result' ? data.message : data
+    const text = message?.content?.length === 1 && isText(message.content[0]) ? message.content[0].text : ''
+    const paired = prune?.seq === event.seq - 1 && prune.startSeq === surfaceOp.startSeq && prune.endSeq === surfaceOp.endSeq
+    if (type === 'user/message' && message?.source?.kind === 'context-staging' && message.id?.startsWith('cs-receipt-')) {
+      if (!paired) return
+      const effect = text.startsWith('Evidence read: ') ? stats.readback : stats.management
+      const after = statsMessageTokens(message)
+      recordStatsEffect(effect, prune.tokens !== null && after !== null ? prune.tokens - after : null)
+      return
+    }
+    const id = /^Context staging card (cs-[a-f0-9-]+)\n/.exec(text)?.[1]
+    if (!id || !database) return
+    const row = database.prepare('SELECT card, content FROM snapshots WHERE session_id = ? AND id = ?').get(session.id, id)
+    if (!row) return
+    const saved = JSON.parse(row.content)
+    // Position and exact payload bind this event to the plugin’s save. Parents
+    // can replace existing cards without emitting a separate prune marker.
+    if (saved.positions?.at(-1) !== event.seq || text !== surfaceCard(id, saved, row.card)) return
+    if (type === 'tool/result' && (!message.source?.callId || (!paired && saved.kind !== 'parent'))) return
+    if (type === 'user/message' && message.source?.kind !== 'context-staging') return
+    recordStatsEffect(stats.compression, saved.benefit?.saved)
+  }
+
+  function observeSessionStats(session, event) {
+    if (!active || ctx.sessions.get?.(session.id) !== session || observedArchives.has(session.id)) return
+    const { seq, type, data, surfaceOp } = event
+    if (!Number.isSafeInteger(seq) || !data) return
+    const request = type === 'assistant/attempt' || (type === 'assistant/message' && surfaceOp === 'append')
+    const pruning = type === 'compaction/prune'
+    const replacement = surfaceOp?.op === 'replace' && (type === 'user/message' || type === 'tool/result')
+    const recall = type === 'user/message' && surfaceOp === 'append' && data.source?.kind === 'context-staging' &&
+      data.id?.startsWith('cs-recall-') && data.source.recall
+    let stats = getSessionStats(session)
+    const readCall = type === 'tool/call' && data.name === 'context_staging_read' && typeof data.callId === 'string'
+    const resultCallId = type === 'tool/result' && surfaceOp === 'append' && data.message?.source?.callId
+    const readCallEvent = resultCallId && stats?.readCalls.get(resultCallId)
+    if (!request && !pruning && !replacement && !recall && !readCall && !readCallEvent) return
+    if (stats && seq <= stats.lastSeq) return
+    if (!stats) {
+      stats = { owner: new WeakRef(session), requests: 0, attempts: 0, metrics: {}, trend: [], readCalls: new Map(),
+        compression: statsEffect(), management: statsEffect(), readback: statsEffect(),
+        readbackAdded: statsEffect(), recall: statsEffect() }
+    }
+    sessionStats.delete(session.id)
+    sessionStats.set(session.id, stats)
+    if (sessionStats.size > 128) sessionStats.delete(sessionStats.keys().next().value)
+    stats.lastSeq = seq
+    const prune = stats.prune
+    stats.prune = undefined
+    if (request) {
+      const values = modelInputUsage(data)
+      stats.requests++
+      if (type === 'assistant/attempt') stats.attempts++
+      for (const [field, value] of Object.entries(values)) {
+        const metric = stats.metrics[field] ??= statsMetric()
+        if (value === null) continue
+        metric.count++
+        metric.sum += value
+        metric.peak = Math.max(metric.peak ?? 0, value)
+      }
+      stats.trend.push({ request: stats.requests, input: values.input })
+      if (stats.trend.length > 12) stats.trend.shift()
+    } else if (pruning) {
+      stats.prune = { seq, startSeq: data.shadowedRange?.start, endSeq: data.shadowedRange?.end,
+        tokens: tokenCount(data.shadowedTokenCount) }
+    } else if (recall) {
+      recordStatsEffect(stats.recall, tokenCount(recall.usedTokens))
+    } else if (readCall) {
+      stats.readCalls.set(data.callId, { turn: data.turn, step: data.step })
+      if (stats.readCalls.size > 32) stats.readCalls.delete(stats.readCalls.keys().next().value)
+    } else if (readCallEvent) {
+      stats.readCalls.delete(resultCallId)
+      if (!data.error && !data.message.isError && data.turn === readCallEvent.turn && data.step === readCallEvent.step) {
+        recordStatsEffect(stats.readbackAdded, statsMessageTokens(data.message))
+      }
+    } else {
+      // Measurement must never interfere with a committed Session event.
+      try { observeStagingReplacement(session, event, stats, prune) } catch { /* Missing or unavailable estimate. */ }
+    }
+  }
+
+  ctx.inject(['webServer'], child => child.effect(() => child.webServer.register({
+    kind: 'exact', path: '/api/context-staging/stats', auth: 'required',
+    handler(req, res) {
+      const reply = (status, body) => {
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+        res.end(JSON.stringify(body))
+      }
+      if (req.method !== 'GET') return reply(405, { error: 'method' })
+      const ids = new URL(req.url, 'http://localhost').searchParams.getAll('sessionId')
+      if (ids.length !== 1 || !ids[0]) return reply(400, { error: 'session' })
+      const session = ctx.sessions.get(ids[0])
+      const record = session && getSessionStats(session)
+      if (!record) return reply(200, { stats: null })
+      const { requests, attempts, metrics, trend, compression, management, readback, readbackAdded, recall } = record
+      const pendingTokens = sessions.get(session)?.pendingTokens ?? 0
+      return reply(200, { stats: { requests, attempts, pendingTokens, metrics, trend, compression, management, readback, readbackAdded, recall } })
+    },
+  })))
 
   ctx.inject(['webServer'], child => child.effect(() => child.webServer.register({
     kind: 'exact', path: '/api/context-staging/cards', auth: 'required',
@@ -3469,7 +3632,7 @@ export function apply(ctx, config = {}) {
 
   // Only collapse a complete call/result pair. A nested dispatch alone is log-only,
   // and a run_code program can also print unrelated evidence or run other tools.
-  function observeManagement(state, event) {
+  function observeManagement(session, state, event) {
     const { type, data, surfaceOp } = event
     if (type === 'compaction/start') state.recentReadbacks = undefined
     if (type === 'assistant/message' && surfaceOp === 'append') {
@@ -3508,6 +3671,7 @@ export function apply(ctx, config = {}) {
           group.read.digest === messageDigest(sub.content) && message.content.length === 1 &&
           isText(message.content[0]) && message.content[0].text === sub.content[0].text + '\n'
         : group.read.digest === messageDigest(message.content)
+      if (exact && call.name === 'run_code') recordNestedReadback(session, message)
       if (exact && state.turn) {
         const entries = [start, event].map(e => ({ event: e, displayDigest: messageDigest(e.data.message) }))
         state.turn.readbacks ??= []
@@ -3821,6 +3985,7 @@ export function apply(ctx, config = {}) {
   })
 
   ctx.on('session/event', (session, event) => {
+    observeSessionStats(session, event)
     const { enabled, autoStage } = settingsFor(session)
     if (!active || !enabled) return
     const state = observeSession(session, event.seq)
@@ -3829,7 +3994,7 @@ export function apply(ctx, config = {}) {
     activity.set(session.id, state.lastUsed)
     observeAnswer(state.turn, event)
     const group = state.management
-    observeManagement(state, event)
+    observeManagement(session, state, event)
     if (event.type === 'compaction/start') {
       state.receipts.length = 0
       state.management = undefined

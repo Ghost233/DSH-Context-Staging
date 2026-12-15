@@ -195,6 +195,58 @@ function evidenceBody(cardId, seq, text, block = 1) {
   }
 }
 
+test('statistics load only on disclosure and never show stale session data', async () => {
+  const pending = []
+  const client = createPanelClient(url => {
+    if (!url.includes('/stats?')) return Promise.resolve({ ok: true, json: async () => ({ cards: [] }) })
+    const request = deferred()
+    pending.push({ url, ...request })
+    return request.promise
+  })
+  const render = sessionId => client.runtime.render(client.panelView, { sessionId, t: client.t }, 'panel')
+  let view = render('session-A')
+  assert.equal(pending.length, 0)
+  const disclosure = tree => findElements(tree, node => node.type === 'details' && node.props.className.includes('cs-panel-stats'))[0]
+  disclosure(view).props.onToggle({ currentTarget: { open: true } })
+  view = render('session-A')
+  assert.match(textOf(view), /正在读取会话统计/)
+  assert.match(pending[0].url, /sessionId=session-A$/)
+  view = render('session-B')
+  assert.equal(client.requests.find(entry => entry.url === pending[0].url).signal.aborted, true)
+  assert.match(pending[1].url, /sessionId=session-B$/)
+  function reply(request, sum) {
+    const empty = { count: 0, measured: 0, estimatedTokens: 0 }
+    request.resolve({ ok: true, json: async () => ({ stats: {
+      requests: 2, attempts: 1, pendingTokens: 135, metrics: { input: { count: 1, sum, peak: sum }, uncached: { count: 1, sum: 0, peak: 0 } },
+      trend: [{ request: 1, input: sum }, { request: 2, input: null }],
+      compression: { count: 2, measured: 2, estimatedTokens: 90 }, management: empty,
+      readback: empty, readbackAdded: { count: 1, measured: 1, estimatedTokens: 48 }, recall: empty,
+    } }) })
+  }
+  reply(pending[1], 800)
+  await microtasks()
+  view = render('session-B')
+  assert.match(textOf(view), /待压缩预计可省 135/)
+  assert.match(textOf(view), /最近一次输入 不可用/)
+  assert.match(textOf(view), /总输入8008001\/2/)
+  assert.match(textOf(view), /未缓存输入001\/2/)
+  assert.match(textOf(view), /缓存输入不可用不可用0\/2/)
+  assert.match(textOf(view), /卡片压缩2 次 · 减少 90 token/)
+  assert.match(textOf(view), /回读结果新增1 次 · 新增 48 token/)
+  assert.equal(findElements(view, node => node.type === 'li' && node.props.className === 'is-missing')[0].props.title, '第 2 次请求 · 不可用')
+  reply(pending[0], 900)
+  await microtasks()
+  assert.doesNotMatch(textOf(render('session-B')), /900/)
+  const refresh = findElements(disclosure(view), node => node.type === 'button')[0]
+  refresh.props.onClick()
+  view = render('session-B')
+  assert.equal(pending.length, 3)
+  assert.doesNotMatch(textOf(view), /800/)
+  disclosure(view).props.onToggle({ currentTarget: { open: false } })
+  render('session-B')
+  assert.equal(client.requests.filter(entry => entry.url.includes('/stats?')).at(-1).signal.aborted, true)
+})
+
 test('both notice formats are unverified and never offer retrieval actions', async () => {
   for (const notice of [{ officialNotice: 'read /untrusted-locator now' }, { hasUnverifiedNotice: true }]) {
     const card = makeCard('cs-unverified', 17)
