@@ -15,6 +15,9 @@ const isHistoryEntry = message => message?.role === 'user' && message.source?.ki
   message.source.entry === 'history' && message.content?.some(block => block.type === 'text' && block.text === historyEntryText)
 const isRequirement = message => message?.role === 'user' && (message.source === undefined || message.source?.kind === 'user')
 const maxPageBytes = 8192
+const maxMergeConclusionBytes = 512
+const validMergeConclusion = value => typeof value === 'string' && Boolean(value.trim()) &&
+  Buffer.byteLength(JSON.stringify(value)) <= maxMergeConclusionBytes
 const ptcTruncation = 'Program completed. Output was truncated; read current state for missing information without repeating completed actions.'
 const spillGap = '\n\n[...]\n\n'
 const readToolName = 'context_staging_read'
@@ -264,6 +267,9 @@ export function applyFiles(ctx, config, helpers) {
   const copyPath = (session, digest) => join(evidenceDir, `${keyFor(session)}-copy-${digest}.json`)
   const retirementPath = session => join(routesPath(session), 'completed-readbacks.json')
   const conclusionPath = (session, seq) => join(routesPath(session), `conclusion-${seq}.json`)
+  const conclusionId = (session, seq) => `conclusion-${seq}-${keyFor(session)}`
+  const mergeIdPattern = /^merge-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+  const mergePath = (session, id) => join(routesPath(session), `${id}.json`)
   const checkedDir = path => {
     if (realpathSync(path) !== path) throw new Error('Evidence directory must not contain symlinks')
     return path
@@ -283,6 +289,14 @@ export function applyFiles(ctx, config, helpers) {
     try { return readRecord(path) } catch (error) {
       if (error.code !== 'ENOENT') throw error
     }
+  }
+  function loadMerge(session, id) {
+    if (!mergeIdPattern.test(id)) throw new Error('Invalid merge ID')
+    const stored = readOptional(mergePath(session, id))
+    const card = stored?.card
+    if (stored?.sessionId !== session.id || card?.kind !== 'merge' || card.id !== id ||
+        !validMergeConclusion(card.conclusion) || !Array.isArray(card.children)) throw new Error('Merge missing or unavailable')
+    return card
   }
   function load(session, id) {
     const record = readRecord(cardPath(session, id))
@@ -435,6 +449,25 @@ export function applyFiles(ctx, config, helpers) {
     return names.filter(name => /^(?:0|[1-9]\d*)\.json$/.test(name))
       .map(name => Number.parseInt(name, 10)).filter(isObservation)
   }
+  function verifyMergeLinks(ids, lookup) {
+    const visiting = new Set(), visited = new Set()
+    const stack = ids.map(id => ({ id, exit: false })).reverse()
+    while (stack.length) {
+      const { id, exit } = stack.pop()
+      if (exit) { visiting.delete(id); visited.add(id); continue }
+      if (typeof id !== 'string' || visiting.has(id)) throw new Error('Invalid or cyclic child link')
+      if (visited.has(id)) throw new Error('Duplicate child link')
+      const card = lookup(id)
+      if (!card) throw new Error('Child missing or unavailable')
+      visiting.add(id)
+      stack.push({ id, exit: true })
+      if (card.kind === 'merge') {
+        if (!Array.isArray(card.children) || card.children.length < 2 || new Set(card.children).size !== card.children.length) throw new Error('Invalid or duplicate merge children')
+        for (let i = card.children.length - 1; i >= 0; i--) stack.push({ id: card.children[i], exit: false })
+      }
+    }
+    return visited
+  }
   function captureDirectory(session) {
     const names = routeFiles(session)
     const observations = observationSeqs(names).sort((a, b) => b - a)
@@ -461,11 +494,28 @@ export function applyFiles(ctx, config, helpers) {
       try {
         const stored = readRecord(join(routesPath(session), name))
         if (stored.sessionId !== session.id || stored.card?.kind !== 'conclusion' || name !== `conclusion-${stored.card.answer?.seq}.json`) throw new Error('Invalid conclusion')
-        conclusions.push(stored.card)
+        conclusions.push({ ...stored.card, id: conclusionId(session, stored.card.answer.seq) })
       } catch (error) { if (isAccessDenied(error)) throw error; missingRecords++ }
     }
     conclusions.sort((a, b) => b.answer.seq - a.answer.seq)
-    return { sessionId: session.id, records, missingRecords, conclusions }
+    const merges = []
+    for (const name of names.filter(name => /^merge-.*\.json$/.test(name))) {
+      try {
+        merges.push(loadMerge(session, name.slice(0, -5)))
+      } catch (error) { if (isAccessDenied(error)) throw error; missingRecords++ }
+    }
+    const byId = new Map([...conclusions, ...merges].map(card => [card.id, card]))
+    const lookup = id => byId.get(id)
+    const linked = new Set(merges.flatMap(card => card.children))
+    const ordered = [...merges.filter(card => !linked.has(card.id)), ...merges.filter(card => linked.has(card.id))]
+    const valid = new Set()
+    for (const card of ordered) {
+      if (valid.has(card.id)) continue
+      try { for (const id of verifyMergeLinks([card.id], lookup)) valid.add(id) }
+      catch { missingRecords++ }
+    }
+    const validMerges = merges.filter(card => valid.has(card.id))
+    return { sessionId: session.id, records, missingRecords, conclusions, ...(validMerges.length ? { merges: validMerges } : {}) }
   }
   function directoryFileState(path) {
     try {
@@ -537,9 +587,29 @@ export function applyFiles(ctx, config, helpers) {
     ? branch(`tasks/${record.id}`, `Saved card ${record.id} (task unknown)`)
     : branch(`tasks/${record.task}`, `Request at event ${record.task}`)
   const versionBranch = ({ version }) => branch(`versions/${version}`, version)
-  function directoryChildren(records, parent, conclusions = []) {
-    if (parent === 'root') return conclusions.length ? [...directoryRoots, branch('conclusions', 'Conclusions')] : directoryRoots
+  function directoryChildren(records, parent, conclusions = [], merges = []) {
+    if (parent === 'root') return [...directoryRoots, ...(conclusions.length ? [branch('conclusions', 'Conclusions')] : []), ...(merges.length ? [branch('merges', 'Merges')] : [])]
+    const summary = card => ({ kind: card.kind, id: card.id, path: `merges/${card.id}`, conclusion: card.conclusion, childCount: card.children.length })
     if (parent === 'conclusions') return conclusions
+    if (parent.startsWith('conclusions/')) {
+      const card = conclusions.find(item => item.id === parent.slice(12))
+      if (!card) throw new Error('Directory entry not found in this snapshot')
+      return [card]
+    }
+    if (parent === 'merges') return merges.map(summary)
+    if (parent.startsWith('merges/')) {
+      const nodes = new Map([...conclusions, ...merges].map(item => [item.id, item]))
+      const node = nodes.get(parent.slice(7))
+      if (node?.kind !== 'merge') throw new Error('Directory entry not found in this snapshot')
+      return node.children.map(id => {
+        const child = nodes.get(id)
+        if (!child) throw new Error('Merge child missing from this snapshot')
+        return child.kind === 'conclusion' ? { kind: 'branch', id: child.id, path: `conclusions/${child.id}`,
+          label: `Conclusion at event ${child.answer.seq}`, requirement: child.requirement,
+          citationCount: Array.isArray(child.citations) ? child.citations.length : null,
+          openItemCount: Array.isArray(child.openItems) ? child.openItems.length : null } : summary(child)
+      })
+    }
     if (parent === 'recent') return records
     const [view, child, extra] = parent.split('/')
     const group = view === 'tasks' ? taskBranch : view === 'versions' ? versionBranch : undefined
@@ -572,8 +642,8 @@ export function applyFiles(ctx, config, helpers) {
     if (!isObservation(offset) || (cursor !== undefined && cursor !== directoryCursor(snapshot, parent, offset))) {
       throw new Error('Directory cursor does not match this snapshot and parent')
     }
-    const children = directoryChildren(directory.records, parent, directory.conclusions)
-    const entries = children.slice(offset, offset + limit).map(entry => entry.kind === 'branch' || entry.kind === 'conclusion' ? entry : directoryLeaf(session, entry))
+    const children = directoryChildren(directory.records, parent, directory.conclusions, directory.merges)
+    const entries = children.slice(offset, offset + limit).map(entry => ['branch', 'conclusion', 'merge'].includes(entry.kind) ? entry : directoryLeaf(session, entry))
     const nextOffset = offset + entries.length
     const next = nextOffset < children.length ? { snapshot, parent, cursor: directoryCursor(snapshot, parent, nextOffset), limit } : undefined
     return { snapshot, parent, entries, missingRecords: directory.missingRecords, ...(next ? { next } : {}) }
@@ -632,9 +702,9 @@ export function applyFiles(ctx, config, helpers) {
       if (args?.retirePrevious !== true) return
       const page = directoryDisplay(previous.result)
       if (!page || page.snapshot !== args.snapshot || page.missingRecords !== 0 ||
-          page.entries.some(entry => entry.kind !== 'branch' &&
-            (entry.status === 'unconfirmed' || entry.gaps.some(gap => gap !== 'source_extent_unknown')))) return
-      const child = args.cursor === undefined && page.entries.some(entry => entry.kind === 'branch' && entry.path === args.parent)
+          page.entries.some(entry => !['branch', 'merge'].includes(entry.kind) &&
+            (entry.kind !== 'observation' || entry.status === 'unconfirmed' || !Array.isArray(entry.gaps) || entry.gaps.some(gap => gap !== 'source_extent_unknown')))) return
+      const child = args.cursor === undefined && page.entries.some(entry => ['branch', 'merge'].includes(entry.kind) && entry.path === args.parent)
       const nextPage = page.next && page.next.parent === args.parent && page.next.cursor === args.cursor &&
         page.next.limit === (args.limit ?? 10)
       if (!child && !nextPage) return
@@ -1219,6 +1289,40 @@ export function applyFiles(ctx, config, helpers) {
       } catch { return skip('citation unavailable') } finally {
         if (turn.selection === registration) turn.selection = undefined
       }
+    },
+  })
+  ctx.tools.register({
+    name: 'context_staging_merge',
+    description: 'Explicitly group published conclusions or earlier groups without changing them. Use the session-bound id returned by browsing conclusions; browse merges/<id> for direct children and their paths for details.',
+    parameters: { type: 'object', additionalProperties: false, required: ['action', 'childIds', 'conclusion'], properties: {
+      action: { type: 'string', enum: ['submit'] }, childIds: { type: 'array', items: { type: 'string' } },
+      conclusion: { type: 'string', description: `Brief parent conclusion, at most ${maxMergeConclusionBytes} UTF-8 bytes when JSON encoded.` },
+    } },
+    output: { schema: { type: 'object' }, render: (_args, result) => asText(JSON.stringify(result)) },
+    async execute({ action, childIds, conclusion }, { agent, signal }) {
+      const session = agent?.session, state = session && states.get(session)
+      const seq = session?.seq, generation = session?.surface?.contentGeneration
+      const stable = () => active && session && states.get(session) === state && !state?.compacting && !signal?.aborted &&
+        !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length && settingsFor(session).enabled &&
+        session.seq === seq && Number.isSafeInteger(generation) && session.surface.contentGeneration === generation
+      if (!stable()) throw new Error('No enabled stable staging session')
+      if (action !== 'submit' || !Array.isArray(childIds) || childIds.length < 2 || new Set(childIds).size !== childIds.length) throw new Error('Select at least two distinct children')
+      if (!validMergeConclusion(conclusion)) throw new Error(`Provide a non-empty merge conclusion of at most ${maxMergeConclusionBytes} UTF-8 bytes when JSON encoded`)
+      verifyMergeLinks(childIds, id => {
+        if (mergeIdPattern.test(id)) return loadMerge(session, id)
+        const match = /^conclusion-(0|[1-9]\d*)-([a-f0-9]{64})$/.exec(id)
+        if (!match || match[2] !== keyFor(session)) throw new Error('Invalid child link')
+        const number = Number(match[1])
+        if (!isObservation(number)) throw new Error('Invalid conclusion')
+        const stored = readOptional(conclusionPath(session, number))
+        if (stored?.sessionId !== session.id || stored.card?.kind !== 'conclusion' || stored.card.answer?.seq !== number) throw new Error('Conclusion missing or unavailable')
+        return stored.card
+      })
+      if (!stable()) throw new Error('Session changed before merge')
+      const id = `merge-${randomUUID()}`
+      const card = { kind: 'merge', id, conclusion, children: [...childIds] }
+      save(mergePath(session, id), { sessionId: session.id, card }, { exclusive: true })
+      return { id, childCount: card.children.length }
     },
   })
   ctx.tools.register({
