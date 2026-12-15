@@ -19,6 +19,7 @@ const ptcTruncation = 'Program completed. Output was truncated; read current sta
 const spillGap = '\n\n[...]\n\n'
 const readToolName = 'context_staging_read'
 const browseToolName = 'context_staging_browse'
+const phaseToolName = 'context_staging_phase'
 const selectionFields = ['block', 'startLine', 'endLine', 'startColumn', 'endColumn', 'maxBytes']
 const asText = text => [{ type: 'text', text }]
 const pageOutput = page => asText(JSON.stringify(page))
@@ -32,6 +33,13 @@ function ptcDisplayMatches(original, blocks) {
   const [preview, head, tail, omitted] = blocks[0].text.match(/^([\s\S]*?)\n\n\[\.\.\.\]\n\n([\s\S]*?)\n\n\(Omitted (\d+) bytes\. Full formatted result stored at: [^\r\n]+\)$/) ?? []
   return Boolean(preview && text.startsWith(head) && text.endsWith(tail) &&
     Buffer.byteLength(text) - Buffer.byteLength(head) - Buffer.byteLength(tail) === Number(omitted))
+}
+
+function pauseBinding(turn) {
+  turn.registrationCall = undefined
+  turn.selection = undefined
+  turn.conclusion = undefined
+  turn.keepReads = true
 }
 
 function validateSelection(selection = {}) {
@@ -904,7 +912,7 @@ export function applyFiles(ctx, config, helpers) {
   // Observe the native recovery decision even when its listener owns the retry.
   ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
     const turn = states.get(agent.session)?.turn
-    if (turn && turn.signal === signal) { turn.ineligible = true; turn.keepReads = true; turn.selection = undefined }
+    if (turn && turn.signal === signal) { turn.ineligible = true; pauseBinding(turn) }
     if (failure.code !== 'CONTEXT_WINDOW_EXCEEDED') return next()
     const { session } = agent
     const generation = session.surface.replaceGeneration
@@ -937,22 +945,21 @@ export function applyFiles(ctx, config, helpers) {
           const trace = { ...details, seq: event.seq, delivery: 'unserved' }
           state.turn.trace ??= []
           state.turn.trace.push(trace)
-          state.turn.entry ??= event.seq
           state.turn.unserved.set(message.id, { seq: event.seq, digest: messageDigest(message), trace, reopen, originDigest })
         }
         batch.pending.delete(callId)
       }
       if (event.type === 'step/end') state.readBatch = undefined
     }
+    const admitsRequirement = event.type === 'user/message' && event.surfaceOp === 'append' && isRequirement(event.data)
     if (event.type === 'user/message' && event.surfaceOp === 'append') {
       if (isHistoryEntry(event.data)) {
         state.entryGeneration = session.surface.contentGeneration
         state.entryPresent = true
         return
       }
-      if (isRequirement(event.data)) state.userSeq = event.seq
+      if (admitsRequirement) state.userSeq = event.seq
     }
-    if (event.type === 'agent/inbox/spliced' && event.data.inserted?.length) state.userSeq = event.seq
     if (event.type === 'compaction/start') state.compacting = true
     if (event.type === 'compaction/end' || event.type === 'session/end-seed') {
       state.compacting = false
@@ -964,21 +971,22 @@ export function applyFiles(ctx, config, helpers) {
     if (turn) {
       const { type, data, surfaceOp } = event
       if (type === 'compaction/start' || type === 'assistant/attempt' ||
-          (type === 'agent/inbox/spliced' && data.inserted?.length && turn.step) ||
-          (type === 'user/message' && surfaceOp === 'append' && isRequirement(data) && (turn.reads?.length || turn.unserved?.size)) ||
+          (type === 'agent/inbox/spliced' && data.inserted?.some(isRequirement)) ||
+          (admitsRequirement && (turn.trace?.length || turn.registrationCall)) ||
           ((type === 'tool/result' || type === 'assistant/message') && surfaceOp === 'append' &&
-            (data.interrupted || data.error || data.message.isError))) turn.keepReads = true
-      if (type === 'step/start') turn.step = data.step
-      if (type === 'assistant/message' && surfaceOp === 'append' && data.message.content.some(block =>
-        block.type === 'tool-call' && (block.name === readToolName || block.name === browseToolName))) {
-        turn.selection = undefined
-        turn.investigationStep = data.step
+            (data.interrupted || data.error || data.message.isError))) pauseBinding(turn)
+      if (type === 'step/start') {
+        turn.step = data.step
+        turn.registrationCall = undefined
+        if (turn.conclusion) pauseBinding(turn)
       }
-      if ((type === 'user/message' && surfaceOp === 'append' && isRequirement(data)) || (type === 'agent/inbox/spliced' && data.inserted?.length) ||
-          type === 'compaction/start' || type === 'assistant/attempt' || data.interrupted || data.error || data.message?.isError) turn.selection = undefined
       if (type === 'assistant/message' && surfaceOp === 'append') {
+        const calls = data.message.content.filter(block => block.type === 'tool-call')
+        const registration = calls.length === 1 && calls[0].name === phaseToolName
+        if (calls.length && (turn.selection || (!registration && calls.some(call => call.name === phaseToolName)))) pauseBinding(turn)
+        if (registration && !data.interrupted && !data.error && !data.message.isError) turn.registrationCall = calls[0].id
         turn.browseCalls ??= new Set()
-        for (const call of data.message.content) if (call.type === 'tool-call' && call.name === browseToolName) turn.browseCalls.add(call.id)
+        for (const call of calls) if (call.name === browseToolName) turn.browseCalls.add(call.id)
       }
       if (type === 'tool/result' && surfaceOp === 'append' && !data.error && !data.interrupted && !data.message?.isError && turn.browseCalls?.delete(data.message.source?.callId)) {
         turn.trace ??= []
@@ -986,11 +994,11 @@ export function applyFiles(ctx, config, helpers) {
         turn.trace.push(trace)
         turn.browseUnserved ??= new Map()
         turn.browseUnserved.set(data.message.id ?? data.message.source.callId, { trace, digest: messageDigest(data.message) })
-        turn.entry ??= event.seq
       }
       if (type === 'assistant/message' && surfaceOp === 'append') {
         const blocks = data.message.content.filter(block => block.type !== 'reasoning')
         const finish = data.stream?.at(-1)?.chunk
+        if (finish?.type === 'finish' && finish.reason?.kind === 'max-tokens') pauseBinding(turn)
         turn.readReply = blocks.length > 0 && blocks.every(block => block.type === 'text') &&
           blocks.some(block => block.text.trim()) && finish?.type === 'finish' && finish.reason?.kind === 'stop' ? data.step : undefined
         if (turn.readReply !== undefined) turn.answer = event
@@ -1003,7 +1011,7 @@ export function applyFiles(ctx, config, helpers) {
       const pending = state.turn
       pending.ended = true
       const candidate = pending.conclusion
-      if (candidate && event.data.reason?.kind === 'completed' && !pending.keepReads &&
+      if (candidate && event.data.reason?.kind === 'completed' &&
           pending.selection === candidate.selection && state.userSeq === candidate.card.requirement && !candidate.signal?.aborted) {
         try {
           const generation = session.surface.contentGeneration
@@ -1011,7 +1019,7 @@ export function applyFiles(ctx, config, helpers) {
           const [end] = await session.readEvents(event.seq, event.seq + 1)
           const [answer] = await session.readEvents(candidate.card.answer.seq, candidate.card.answer.seq + 1)
           if (!active || states.get(session) !== state || state.turn !== pending || pending.selection !== candidate.selection ||
-              pending.keepReads || state.userSeq !== candidate.card.requirement || candidate.signal?.aborted ||
+              state.userSeq !== candidate.card.requirement || candidate.signal?.aborted ||
               session.surface.contentGeneration !== generation || end?.seq !== event.seq || end.type !== 'turn/end' || end.data.turn !== pending.id ||
               end.data.reason?.kind !== 'completed' || answer?.seq !== candidate.card.answer.seq || answer.type !== 'assistant/message' || answer.data.turn !== pending.id ||
               messageDigest(answer.data.message) !== candidate.card.answer.digest ||
@@ -1060,10 +1068,10 @@ export function applyFiles(ctx, config, helpers) {
     const session = agent?.session, state = session && states.get(session), pending = state?.turn
     const settings = settingsFor(session)
     if (pending?.id === turn && pending.selection && pending.answer && pending.readReply === pending.closedStep &&
-        !pending.keepReads && !pending.ended && !state.compacting && !signal?.aborted &&
+        !pending.ended && !state.compacting && !signal?.aborted &&
         !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length && state.userSeq === pending.selection.requirement) {
       const selection = pending.selection, seq = session.seq, generation = session.surface.contentGeneration
-      const stable = () => state.turn === pending && pending.selection === selection && !pending.keepReads && !pending.ended &&
+      const stable = () => state.turn === pending && pending.selection === selection && !pending.ended &&
         !state.compacting && !signal?.aborted && !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length &&
         state.userSeq === selection.requirement && session.seq === seq && session.surface.contentGeneration === generation
       try {
@@ -1074,8 +1082,9 @@ export function applyFiles(ctx, config, helpers) {
             await restoreDisplay(session, result)
             if (!stable()) throw new Error('Investigation changed')
           }
+          const trace = pending.trace.filter(item => item.seq > selection.requirement)
           pending.conclusion = { selection, signal, card: { kind: 'conclusion',
-            requirement: state.userSeq, entry: pending.entry, trace: pending.trace ?? [], citations: selection.citations,
+            requirement: selection.requirement, entry: trace[0].seq, trace, citations: selection.citations,
             openItems: selection.openItems, answer: { seq: pending.answer.seq, digest: messageDigest(pending.answer.data.message) } } }
         }
       } catch (error) { ctx.logger?.warn('Context staging could not verify the conclusion', error) }
@@ -1159,8 +1168,8 @@ export function applyFiles(ctx, config, helpers) {
     } catch (error) { ctx.logger?.warn('Context staging retained the original result or saved evidence', error) }
   }
   ctx.tools.register({
-    name: 'context_staging_phase',
-    description: 'Register explicitly selected, delivered historical evidence for the final conclusion.',
+    name: phaseToolName,
+    description: 'After investigating, call by itself to select delivered historical evidence for the final conclusion. Select again if you continue investigating or are interrupted.',
     parameters: { type: 'object', additionalProperties: false, required: ['action', 'citations'], properties: {
       action: { type: 'string', enum: ['record'] },
       citations: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id', 'part', 'observation', 'version'], properties: {
@@ -1169,14 +1178,16 @@ export function applyFiles(ctx, config, helpers) {
       } } }, openItems: { type: 'array', items: { type: 'string' } },
     } },
     output: { schema: { type: 'object' }, render: (_args, result) => asText(JSON.stringify(result)) },
-    async execute({ action, citations, openItems = [] }, { agent, signal }) {
+    async execute({ action, citations, openItems = [] }, { agent, signal, callId }) {
       const session = agent?.session, state = session && states.get(session), turn = state?.turn
       const requirement = state?.userSeq
       const skip = reason => ({ status: 'skipped', reason })
-      if (turn) turn.selection = undefined
-      if (action !== 'record' || !turn || turn.ended || signal?.aborted || turn.keepReads || !isObservation(requirement) ||
-          (turn.investigationStep !== undefined && turn.investigationStep === turn.step) ||
+      if (action !== 'record' || !turn || turn.ended || signal?.aborted || !isObservation(requirement) ||
+          !callId || turn.registrationCall !== callId ||
           !Array.isArray(citations) || !citations.length || !Array.isArray(openItems) || openItems.some(item => typeof item !== 'string')) return skip('invalid or interrupted investigation')
+      const registration = {}
+      turn.registrationCall = undefined
+      turn.selection = registration
       try {
         for (const citation of citations) {
           if (!citation || !idPattern.test(citation.id) || !isPart(citation.part) || !isObservation(citation.observation) || !digestPattern.test(citation.version)) return skip('invalid citation')
@@ -1184,7 +1195,7 @@ export function applyFiles(ctx, config, helpers) {
           if (!result) return skip('unknown citation')
           const content = await restoreDisplay(session, result)
           const selection = validateSelection(citation.selection)
-          const pages = (turn.trace ?? []).filter(({ delivery, origin }) => delivery === 'served' && origin?.id === citation.id &&
+          const pages = (turn.trace ?? []).filter(({ seq, delivery, origin }) => seq > requirement && delivery === 'served' && origin?.id === citation.id &&
             origin.part === citation.part && origin.observation === citation.observation && origin.version === citation.version)
           const first = selection.block ?? 1, last = selection.block ?? content.length
           for (let block = first; block <= last; block++) {
@@ -1202,10 +1213,12 @@ export function applyFiles(ctx, config, helpers) {
             if (end < start || covered < end || (end === start && !intervals.some(([a, b]) => a <= start && start <= b))) return skip('citation range was not delivered')
           }
         }
-        if (state.turn !== turn || state.userSeq !== requirement || signal?.aborted || turn.keepReads) return skip('investigation changed')
+        if (state.turn !== turn || turn.ended || turn.selection !== registration || state.userSeq !== requirement || signal?.aborted) return skip('investigation changed')
         turn.selection = { requirement, citations: structuredClone(citations), openItems: [...openItems] }
         return { status: 'registered' }
-      } catch { return skip('citation unavailable') }
+      } catch { return skip('citation unavailable') } finally {
+        if (turn.selection === registration) turn.selection = undefined
+      }
     },
   })
   ctx.tools.register({

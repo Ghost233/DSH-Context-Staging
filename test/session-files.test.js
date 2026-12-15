@@ -257,8 +257,9 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
           const batch = calls.map(([name, args], index) => ({ type: 'tool-call', id: `investigation-${step}-${index}`, name: `context_staging_${name}`, arguments: JSON.stringify(args) }))
           await send('assistant/message', { message: { role: 'assistant', content: batch } }, 'append')
           const outputs = await Promise.all(batch.map(async ({ id, name }, index) => {
-            const tool = tools.get(name)
-            assert(tool, `${name} must be available in file mode`)
+          const tool = tools.get(name)
+          if (name === 'context_staging_fixture') return { id, result: 'Further investigation.', content: [{ type: 'text', text: 'Further investigation.' }] }
+          assert(tool, `${name} must be available in file mode`)
             const args = calls[index][1]
             const result = await tool.execute(args, { agent, signal, callId: id, rootCallId: id })
             return { id, result, content: tool.output.render(args, result) }
@@ -286,6 +287,22 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
             }, 'append')
           },
           toolStep,
+          async steer() {
+            const message = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Start a different investigation.' }] }
+            await send('agent/inbox/spliced', { inserted: [message] })
+            return send('user/message', message, 'append')
+          },
+          async incomplete(reason) {
+            await send('step/start')
+            await send('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'Partial finding.' }] },
+              stream: [{ chunk: { type: 'finish', reason: { kind: reason } } }],
+            }, 'append')
+            await send('step/end')
+            step++
+          },
+          async requestError() {
+            await listeners.get('agent/request-error')({ agent, signal, failure: { code: 'TEST_FAILURE' } }, () => ({}))
+          },
           async finish(text, { outcome = 'completed', steering = false } = {}) {
             await send('step/start')
             await listeners.get('llm/stream')({ sessionId: session.id, signal, messages: session.messages }, () => ({}))
@@ -294,7 +311,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
             }, 'append')
             await send('step/end')
             await listeners.get('agent/turn-stopping')({ agent, signal, turn })
-            if (steering) await send('agent/inbox/spliced', { inserted: [{ id: 'new-user-request' }] })
+            if (steering) await send('agent/inbox/spliced', { inserted: [{ id: 'new-user-request', role: 'user' }] })
             await send('turn/end', { reason: { kind: outcome } })
             return answer
           },
@@ -482,6 +499,78 @@ test('file conclusion stays unpublished for browsing, no explicit selection, dis
     }
     await investigation.finish('The earlier display was consulted.', finish)
     assert(!mount(owner.session).browse().entries.some(item => item.path === 'conclusions'))
+  })
+})
+
+test('continued tool work pauses the old registration and preserves its reads until reselection', async t => {
+  for (const mode of ['later step', 'same batch', 'reselected']) await t.test(mode, async t => {
+    const { mount } = await fixture(t)
+    const owner = mount()
+    const id = await owner.publish()
+    const investigation = owner.investigation()
+    await investigation.start()
+    const root = owner.browse()
+    const [{ observation, version }] = owner.browse({ snapshot: root.snapshot, parent: 'recent' }).entries
+    const evidence = await investigation.toolStep([['read', { id, part: 1 }]])
+    const openItems = ['Check the effective date independently.']
+    const record = ['phase', { action: 'record', citations: [{ id, part: 1, observation, version }], openItems }]
+    const other = ['fixture', {}]
+    const [receipt] = await investigation.toolStep(mode === 'same batch' ? [record, other] : [record])
+    assert.equal(receipt.status, mode === 'same batch' ? 'skipped' : 'registered')
+    if (mode !== 'same batch') await investigation.toolStep([other])
+    if (mode === 'reselected') assert.equal((await investigation.toolStep([record]))[0].status, 'registered')
+    const text = 'The comparison is complete.'
+    await investigation.finish(text)
+    const reopened = mount(owner.session)
+    const saved = reopened.browse()
+    assert.equal(saved.entries.some(item => item.path === 'conclusions'), mode === 'reselected')
+    if (mode === 'reselected') {
+      const [published] = reopened.browse({ snapshot: saved.snapshot, parent: 'conclusions' }).entries
+      assert.deepEqual(published.openItems, openItems)
+    } else {
+      await reopened.enter(owner.session.messages, 'enter', { turn: 3, step: 1 })
+      assert.equal(owner.session.replacements.length, 1, 'Only the original evidence staging may replace a message')
+      assert(owner.session.messages.some(message => message.content.some(block => block.text === evidence[0][0].text)))
+      assert(owner.session.messages.some(message => message.content.some(block => block.arguments?.includes(openItems[0]))))
+    }
+    assert.equal(owner.session.messages.filter(message => message.content.some(block => block.text === text)).length, 1)
+  })
+})
+
+test('output limits, request errors and steering invalidate registered citations before completion', async t => {
+  for (const mode of ['length', 'error', 'steering']) await t.test(mode, async t => {
+    const { mount, ranges } = await fixture(t)
+    const owner = mount()
+    const id = await owner.publish()
+    const investigation = owner.investigation()
+    await investigation.start()
+    const root = owner.browse()
+    const [{ observation, version }] = owner.browse({ snapshot: root.snapshot, parent: 'recent' }).entries
+    const read = ['read', { id, part: 1 }]
+    const record = ['phase', { action: 'record', citations: [{ id, part: 1, observation, version }] }]
+    await investigation.toolStep([read])
+    assert.equal((await investigation.toolStep([record]))[0].status, 'registered')
+    if (mode === 'length') await investigation.incomplete('max-tokens')
+    if (mode === 'error') await investigation.requestError()
+    const updatedRequirement = mode === 'steering' ? await investigation.steer() : undefined
+    if (updatedRequirement) {
+      assert.equal((await investigation.toolStep([record]))[0].status, 'skipped', 'The new request cannot select a page from the old request')
+      await investigation.toolStep([read])
+      assert.equal((await investigation.toolStep([record]))[0].status, 'registered')
+    }
+    const answer = await investigation.finish('The report is complete.')
+    const before = ranges.length
+    const reopened = mount(owner.session)
+    const saved = reopened.browse()
+    assert.equal(saved.entries.some(item => item.path === 'conclusions'), Boolean(updatedRequirement))
+    if (updatedRequirement) {
+      const [published] = reopened.browse({ snapshot: saved.snapshot, parent: 'conclusions' }).entries
+      assert.equal(published.requirement, updatedRequirement)
+      assert.equal(published.answer.seq, answer)
+      assert.equal(published.trace.length, 1)
+      assert(published.entry > updatedRequirement)
+    }
+    assert.equal(ranges.length, before, 'Reopen must not scan host events')
   })
 })
 
