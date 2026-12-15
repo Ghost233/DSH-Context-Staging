@@ -67,7 +67,8 @@ const server = createServer(async (request, response) => {
     const text = typeof action === 'string' ? action : action.truncatedText
     const actions = Array.isArray(action) ? action : [action]
     const delta = text === undefined ? {
-      role: 'assistant', content: 'I will inspect the evidence.', tool_calls: actions.map((call, index) => ({ index,
+      role: 'assistant', content: run.toolProse ? 'I will inspect the evidence.' : null,
+      tool_calls: actions.map((call, index) => ({ index,
         id: `${run.label}-${step}${index ? `-${index}` : ''}`,
         type: 'function', function: { name: call.name, arguments: JSON.stringify(call.args) } })),
     } : { role: 'assistant', content: text }
@@ -109,7 +110,8 @@ async function command(label, args, { fault, expectedSignal, expectedOutcome, fu
 
 async function session(label, dir, plan, sessionId, config = {}, spill = false, fault, compaction) {
   const { bounded = false, stopHost = false, fullDisk = false, expectedOutcome, modelWindow = 65536, userPrompt = `User instruction ${label}.`, ptc = false, finalAnswerTools = ['read'],
-    spillTokens, captureEvents = false, testFixture, finalAnswerRetain = Object.fromEntries(finalAnswerTools.map(name => [name, []])), ...pluginConfig } = config
+    spillTokens, captureEvents = false, testFixture, toolProse = true,
+    finalAnswerRetain = Object.fromEntries(finalAnswerTools.map(name => [name, []])), ...pluginConfig } = config
   const patch = join(root, `${label}.json`)
   const disabled = ['settings', 'llm-deepseek', 'llm-deepseek-account', 'session-title-llm', 'deepseek-auth',
    'web-search-deepseek', 'web-deepseek-api', 'llm-retry', 'tool-registry-ptc']
@@ -137,7 +139,7 @@ async function session(label, dir, plan, sessionId, config = {}, spill = false, 
     { id: 'context-staging', config: { ...(dir ? { evidenceDir: dir, snapshotPath: legacy } : {}),
       enabled: true, autoStage: true, finalAnswerTools, finalAnswerRetain, ...pluginConfig } },
   ]))
-  run = { label, plan, requests: [], requestBytes: [], step: 0, summaries: 0, overflow: compaction === 'overflow' }
+  run = { label, plan, toolProse, requests: [], requestBytes: [], step: 0, summaries: 0, overflow: compaction === 'overflow' }
   let stdout
   try {
     stdout = await command(label, ['--profile', 'headless', '--patch', patch, '--json',
@@ -1373,7 +1375,8 @@ try {
   const conclusionCorrection = process.argv.includes('--conclusion-correction')
   const fixedTools = process.argv.includes('--fixed-tools')
   const longSession = process.argv.includes('--long-session-31')
-  const isolatedBundle = longSession || process.argv.includes('--default-install') || fixedTools || hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || conclusionCorrection || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
+  const versionFidelity = process.argv.includes('--version-fidelity-five-stages')
+  const isolatedBundle = versionFidelity || longSession || process.argv.includes('--default-install') || fixedTools || hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || conclusionCorrection || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
     'before-save': 'save(cardPath(session, id),',
     'before-arm': 'save(submissionPath(session, routes[0].id, attempt),',
     'before-replace': "const receipts = replaceResults(session, outputs, generation, 'replacement')",
@@ -1391,6 +1394,14 @@ try {
       assert.deepEqual(nonChatRequests, [])
       assert.deepEqual(await readFile(legacy), legacyStat)
       console.log('long-session-31 completed')
+    } else if (versionFidelity) {
+      const { checkVersionFidelity } = await import('./version-fidelity-five-stages.js')
+      await checkVersionFidelity({ root, cwd, evidenceDir, session(label, dir, plan, id, config) {
+        return session(label, dir, plan, id, { ...config, captureEvents: true })
+      } })
+      assert.deepEqual(nonChatRequests, [])
+      assert.deepEqual(await readFile(legacy), legacyStat)
+      console.log('version-fidelity-five-stages completed')
     } else if (process.argv.includes('--default-install')) await checkDefaultInstall()
     else if (fixedTools) await checkFixedTools()
     else if (hostPruneSpill) {
