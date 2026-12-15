@@ -1,0 +1,2327 @@
+{
+  "dsh": "0.3.0-rc.2",
+  "node": "24.22.3",
+  "fixtureSeed": "trial-85-9cd785b2-saffron",
+  "orders": [
+    {
+      "order": "forward",
+      "manifestSha256": "157e003c68901d970738a1c46030ca4b7919337231d3cfd06315f92d4b824c10",
+      "requestIndexSha256": "5fd3e6cd2cad603db7c6701a74703154c5ae9ea8e4e7353e9b0276c30bc99a8b",
+      "usageFileSha256": "b593fe973887947b1893bee849de4ecb71afbd61c3d8df409666a7d05aafd00d",
+      "comparison": {
+        "complete": true,
+        "reasons": [],
+        "net": {
+          "input": -3849,
+          "uncachedInput": -789
+        },
+        "netReason": null
+      },
+      "arms": [
+        {
+          "name": "official",
+          "recordSha256": "7df0d94ce7ffb1e749633f7147286bedb10832725ad6e30eb762d96cd541fe8a",
+          "originalDisplaySha256": [
+            "984a3b9e83c65669e3e093d2a8d94e4b091ca198897791a10b348f9cae26cd8d",
+            "b3e5960595d01fa94ee035a2274965dcf38b9333ee5666ea00c4e45447eab1aa"
+          ],
+          "metrics": {
+            "input": {
+              "known": 6,
+              "total": 6,
+              "sum": 91549,
+              "mean": 15258.166666666666,
+              "peak": 17696
+            },
+            "cachedInput": {
+              "known": 6,
+              "total": 6,
+              "sum": 84024,
+              "mean": 14004,
+              "peak": 17524
+            },
+            "uncachedInput": {
+              "known": 6,
+              "total": 6,
+              "sum": 7525,
+              "mean": 1254.1666666666667,
+              "peak": 3643
+            },
+            "output": {
+              "known": 6,
+              "total": 6,
+              "sum": 2750,
+              "mean": 458.3333333333333,
+              "peak": 831
+            },
+            "reasoning": {
+              "known": 6,
+              "total": 6,
+              "sum": 2427,
+              "mean": 404.5,
+              "peak": 814
+            }
+          },
+          "byPhase": {
+            "inspect-1": {
+              "input": {
+                "known": 2,
+                "total": 2,
+                "sum": 24670,
+                "mean": 12335,
+                "peak": 13886
+              },
+              "cachedInput": {
+                "known": 2,
+                "total": 2,
+                "sum": 21224,
+                "mean": 10612,
+                "peak": 10740
+              },
+              "uncachedInput": {
+                "known": 2,
+                "total": 2,
+                "sum": 3446,
+                "mean": 1723,
+                "peak": 3146
+              },
+              "output": {
+                "known": 2,
+                "total": 2,
+                "sum": 818,
+                "mean": 409,
+                "peak": 698
+              },
+              "reasoning": {
+                "known": 2,
+                "total": 2,
+                "sum": 659,
+                "mean": 329.5,
+                "peak": 612
+              }
+            },
+            "inspect-2": {
+              "input": {
+                "known": 2,
+                "total": 2,
+                "sum": 31537,
+                "mean": 15768.5,
+                "peak": 17583
+              },
+              "cachedInput": {
+                "known": 2,
+                "total": 2,
+                "sum": 27752,
+                "mean": 13876,
+                "peak": 13940
+              },
+              "uncachedInput": {
+                "known": 2,
+                "total": 2,
+                "sum": 3785,
+                "mean": 1892.5,
+                "peak": 3643
+              },
+              "output": {
+                "known": 2,
+                "total": 2,
+                "sum": 664,
+                "mean": 332,
+                "peak": 553
+              },
+              "reasoning": {
+                "known": 2,
+                "total": 2,
+                "sum": 527,
+                "mean": 263.5,
+                "peak": 486
+              }
+            },
+            "recover-observation": {
+              "input": {
+                "known": 1,
+                "total": 1,
+                "sum": 17646,
+                "mean": 17646,
+                "peak": 17646
+              },
+              "cachedInput": {
+                "known": 1,
+                "total": 1,
+                "sum": 17524,
+                "mean": 17524,
+                "peak": 17524
+              },
+              "uncachedInput": {
+                "known": 1,
+                "total": 1,
+                "sum": 122,
+                "mean": 122,
+                "peak": 122
+              },
+              "output": {
+                "known": 1,
+                "total": 1,
+                "sum": 831,
+                "mean": 831,
+                "peak": 831
+              },
+              "reasoning": {
+                "known": 1,
+                "total": 1,
+                "sum": 814,
+                "mean": 814,
+                "peak": 814
+              }
+            },
+            "handoff": {
+              "input": {
+                "known": 1,
+                "total": 1,
+                "sum": 17696,
+                "mean": 17696,
+                "peak": 17696
+              },
+              "cachedInput": {
+                "known": 1,
+                "total": 1,
+                "sum": 17524,
+                "mean": 17524,
+                "peak": 17524
+              },
+              "uncachedInput": {
+                "known": 1,
+                "total": 1,
+                "sum": 172,
+                "mean": 172,
+                "peak": 172
+              },
+              "output": {
+                "known": 1,
+                "total": 1,
+                "sum": 437,
+                "mean": 437,
+                "peak": 437
+              },
+              "reasoning": {
+                "known": 1,
+                "total": 1,
+                "sum": 427,
+                "mean": 427,
+                "peak": 427
+              }
+            }
+          },
+          "byKind": {
+            "task": {
+              "requests": 6,
+              "metrics": {
+                "input": {
+                  "known": 6,
+                  "total": 6,
+                  "sum": 91549,
+                  "mean": 15258.166666666666,
+                  "peak": 17696
+                },
+                "cachedInput": {
+                  "known": 6,
+                  "total": 6,
+                  "sum": 84024,
+                  "mean": 14004,
+                  "peak": 17524
+                },
+                "uncachedInput": {
+                  "known": 6,
+                  "total": 6,
+                  "sum": 7525,
+                  "mean": 1254.1666666666667,
+                  "peak": 3643
+                },
+                "output": {
+                  "known": 6,
+                  "total": 6,
+                  "sum": 2750,
+                  "mean": 458.3333333333333,
+                  "peak": 831
+                },
+                "reasoning": {
+                  "known": 6,
+                  "total": 6,
+                  "sum": 2427,
+                  "mean": 404.5,
+                  "peak": 814
+                }
+              }
+            },
+            "host-summary": {
+              "requests": 0,
+              "metrics": {
+                "input": {
+                  "known": 0,
+                  "total": 0,
+                  "sum": null,
+                  "mean": null,
+                  "peak": null
+                },
+                "cachedInput": {
+                  "known": 0,
+                  "total": 0,
+                  "sum": null,
+                  "mean": null,
+                  "peak": null
+                },
+                "uncachedInput": {
+                  "known": 0,
+                  "total": 0,
+                  "sum": null,
+                  "mean": null,
+                  "peak": null
+                },
+                "output": {
+                  "known": 0,
+                  "total": 0,
+                  "sum": null,
+                  "mean": null,
+                  "peak": null
+                },
+                "reasoning": {
+                  "known": 0,
+                  "total": 0,
+                  "sum": null,
+                  "mean": null,
+                  "peak": null
+                }
+              }
+            }
+          },
+          "scriptTiming": {
+            "firstTextMs": {
+              "known": 4,
+              "total": 4,
+              "peak": 679.121542,
+              "mean": 609.1858645,
+              "sum": 2436.743458
+            },
+            "elapsedMs": {
+              "known": 4,
+              "total": 4,
+              "peak": 703.4872919999999,
+              "mean": 634.9804375,
+              "sum": 2539.92175
+            }
+          },
+          "turns": [
+            {
+              "label": "inspect-1",
+              "correct": true,
+              "firstTextMs": 679.121542,
+              "firstProviderGeneratedMs": 651.9119169999999,
+              "elapsedMs": 703.4872919999999,
+              "requests": [
+                {
+                  "number": 1,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": []
+                },
+                {
+                  "number": 2,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": [
+                    {
+                      "id": "equal-read-1",
+                      "kind": "original-delivery",
+                      "digest": "bfa6336d3a6b5dccc3cdca9c3f82bcb56356e6db65cb85566f7fcb694f7eb92e",
+                      "previous": null
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "label": "inspect-2",
+              "correct": true,
+              "firstTextMs": 575.0264159999999,
+              "firstProviderGeneratedMs": 551.503708,
+              "elapsedMs": 600.649416,
+              "requests": [
+                {
+                  "number": 1,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": []
+                },
+                {
+                  "number": 2,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": [
+                    {
+                      "id": "equal-read-2",
+                      "kind": "original-delivery",
+                      "digest": "cb528c6eec12d38df833a05c535f2a45e0a36756e9d69f66f6a4d87a8e4633a6",
+                      "previous": null
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "label": "recover-observation",
+              "correct": true,
+              "firstTextMs": 575.2293749999999,
+              "firstProviderGeneratedMs": 570.5997499999999,
+              "elapsedMs": 600.351334,
+              "requests": [
+                {
+                  "number": 1,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": []
+                }
+              ]
+            },
+            {
+              "label": "handoff",
+              "correct": true,
+              "firstTextMs": 607.366125,
+              "firstProviderGeneratedMs": 602.8546670000001,
+              "elapsedMs": 635.433708,
+              "requests": [
+                {
+                  "number": 1,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": []
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "candidate",
+          "recordSha256": "50740a3db690b4aec75683cecc25068657567474995764884afa42fa7b4cc9d6",
+          "originalDisplaySha256": [
+            "984a3b9e83c65669e3e093d2a8d94e4b091ca198897791a10b348f9cae26cd8d",
+            "b3e5960595d01fa94ee035a2274965dcf38b9333ee5666ea00c4e45447eab1aa"
+          ],
+          "metrics": {
+            "input": {
+              "known": 7,
+              "total": 7,
+              "sum": 95398,
+              "mean": 13628.285714285714,
+              "peak": 16183
+            },
+            "cachedInput": {
+              "known": 7,
+              "total": 7,
+              "sum": 87084,
+              "mean": 12440.57142857143,
+              "peak": 12916
+            },
+            "uncachedInput": {
+              "known": 7,
+              "total": 7,
+              "sum": 8314,
+              "mean": 1187.7142857142858,
+              "peak": 3651
+            },
+            "output": {
+              "known": 7,
+              "total": 7,
+              "sum": 2859,
+              "mean": 408.42857142857144,
+              "peak": 802
+            },
+            "reasoning": {
+              "known": 7,
+              "total": 7,
+              "sum": 2071,
+              "mean": 295.85714285714283,
+              "peak": 598
+            }
+          },
+          "byPhase": {
+            "inspect-1": {
+              "input": {
+                "known": 2,
+                "total": 2,
+                "sum": 27633,
+                "mean": 13816.5,
+                "peak": 15368
+              },
+              "cachedInput": {
+                "known": 2,
+                "total": 2,
+                "sum": 24168,
+                "mean": 12084,
+                "peak": 12148
+              },
+              "uncachedInput": {
+                "known": 2,
+                "total": 2,
+                "sum": 3465,
+                "mean": 1732.5,
+                "peak": 3220
+              },
+              "output": {
+                "known": 2,
+                "total": 2,
+                "sum": 690,
+                "mean": 345,
+                "peak": 561
+              },
+              "reasoning": {
+                "known": 2,
+                "total": 2,
+                "sum": 530,
+                "mean": 265,
+                "peak": 474
+              }
+            },
+            "inspect-2": {
+              "input": {
+                "known": 2,
+                "total": 2,
+                "sum": 28736,
+                "mean": 14368,
+                "peak": 16183
+              },
+              "cachedInput": {
+                "known": 2,
+                "total": 2,
+                "sum": 24680,
+                "mean": 12340,
+                "peak": 12532
+              },
+              "uncachedInput": {
+                "known": 2,
+                "total": 2,
+                "sum": 4056,
+                "mean": 2028,
+                "peak": 3651
+              },
+              "output": {
+                "known": 2,
+                "total": 2,
+                "sum": 911,
+                "mean": 455.5,
+                "peak": 644
+              },
+              "reasoning": {
+                "known": 2,
+                "total": 2,
+                "sum": 746,
+                "mean": 373,
+                "peak": 562
+              }
+            },
+            "recover-observation": {
+              "input": {
+                "known": 2,
+                "total": 2,
+                "sum": 25952,
+                "mean": 12976,
+                "peak": 13139
+              },
+              "cachedInput": {
+                "known": 2,
+                "total": 2,
+                "sum": 25320,
+                "mean": 12660,
+                "peak": 12788
+              },
+              "uncachedInput": {
+                "known": 2,
+                "total": 2,
+                "sum": 632,
+                "mean": 316,
+                "peak": 351
+              },
+              "output": {
+                "known": 2,
+                "total": 2,
+                "sum": 1075,
+                "mean": 537.5,
+                "peak": 802
+              },
+              "reasoning": {
+                "known": 2,
+                "total": 2,
+                "sum": 795,
+                "mean": 397.5,
+                "peak": 598
+              }
+            },
+            "handoff": {
+              "input": {
+                "known": 1,
+                "total": 1,
+                "sum": 13077,
+                "mean": 13077,
+                "peak": 13077
+              },
+              "cachedInput": {
+                "known": 1,
+                "total": 1,
+                "sum": 12916,
+                "mean": 12916,
+                "peak": 12916
+              },
+              "uncachedInput": {
+                "known": 1,
+                "total": 1,
+                "sum": 161,
+                "mean": 161,
+                "peak": 161
+              },
+              "output": {
+                "known": 1,
+                "total": 1,
+                "sum": 183,
+                "mean": 183,
+                "peak": 183
+              },
+              "reasoning": {
+                "known": 1,
+                "total": 1,
+                "sum": 0,
+                "mean": 0,
+                "peak": 0
+              }
+            }
+          },
+          "byKind": {
+            "task": {
+              "requests": 7,
+              "metrics": {
+                "input": {
+                  "known": 7,
+                  "total": 7,
+                  "sum": 95398,
+                  "mean": 13628.285714285714,
+                  "peak": 16183
+                },
+                "cachedInput": {
+                  "known": 7,
+                  "total": 7,
+                  "sum": 87084,
+                  "mean": 12440.57142857143,
+                  "peak": 12916
+                },
+                "uncachedInput": {
+                  "known": 7,
+                  "total": 7,
+                  "sum": 8314,
+                  "mean": 1187.7142857142858,
+                  "peak": 3651
+                },
+                "output": {
+                  "known": 7,
+                  "total": 7,
+                  "sum": 2859,
+                  "mean": 408.42857142857144,
+                  "peak": 802
+                },
+                "reasoning": {
+                  "known": 7,
+                  "total": 7,
+                  "sum": 2071,
+                  "mean": 295.85714285714283,
+                  "peak": 598
+                }
+              }
+            },
+            "host-summary": {
+              "requests": 0,
+              "metrics": {
+                "input": {
+                  "known": 0,
+                  "total": 0,
+                  "sum": null,
+                  "mean": null,
+                  "peak": null
+                },
+                "cachedInput": {
+                  "known": 0,
+                  "total": 0,
+                  "sum": null,
+                  "mean": null,
+                  "peak": null
+                },
+                "uncachedInput": {
+                  "known": 0,
+                  "total": 0,
+                  "sum": null,
+                  "mean": null,
+                  "peak": null
+                },
+                "output": {
+                  "known": 0,
+                  "total": 0,
+                  "sum": null,
+                  "mean": null,
+                  "peak": null
+                },
+                "reasoning": {
+                  "known": 0,
+                  "total": 0,
+                  "sum": null,
+                  "mean": null,
+                  "peak": null
+                }
+              }
+            }
+          },
+          "scriptTiming": {
+            "firstTextMs": {
+              "known": 4,
+              "total": 4,
+              "peak": 711.9060840000002,
+              "mean": 657.53366675,
+              "sum": 2630.134667
+            },
+            "elapsedMs": {
+              "known": 4,
+              "total": 4,
+              "peak": 746.6912499999999,
+              "mean": 700.2006664999999,
+              "sum": 2800.8026659999996
+            }
+          },
+          "turns": [
+            {
+              "label": "inspect-1",
+              "correct": true,
+              "firstTextMs": 676.5647909999998,
+              "firstProviderGeneratedMs": 652.5519999999997,
+              "elapsedMs": 730.4083329999999,
+              "requests": [
+                {
+                  "number": 1,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": []
+                },
+                {
+                  "number": 2,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": [
+                    {
+                      "id": "equal-read-1",
+                      "kind": "original-delivery",
+                      "digest": "47af451bd1cc7ef6a48053e6ef94a4a0572a0e37508972f3249f0fad3f1c9f6b",
+                      "previous": null
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "label": "inspect-2",
+              "correct": true,
+              "firstTextMs": 621.3452499999999,
+              "firstProviderGeneratedMs": 591.8555000000001,
+              "elapsedMs": 673.7058750000001,
+              "requests": [
+                {
+                  "number": 1,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": [
+                    {
+                      "id": "equal-read-1",
+                      "kind": "replacement",
+                      "digest": "7846cfb4a25a450d4aa8f72feb37aa02a73ad89e0754b6d6efca00e6fffd5f3b",
+                      "previous": "47af451bd1cc7ef6a48053e6ef94a4a0572a0e37508972f3249f0fad3f1c9f6b"
+                    }
+                  ]
+                },
+                {
+                  "number": 2,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": [
+                    {
+                      "id": "equal-read-2",
+                      "kind": "original-delivery",
+                      "digest": "2cd0e433e8b3968ba6809e19b606ca5e71a90b7d8fc23328f4e9673186798191",
+                      "previous": null
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "label": "recover-observation",
+              "correct": true,
+              "firstTextMs": 711.9060840000002,
+              "firstProviderGeneratedMs": 682.3333750000002,
+              "elapsedMs": 746.6912499999999,
+              "requests": [
+                {
+                  "number": 1,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": [
+                    {
+                      "id": "equal-read-2",
+                      "kind": "replacement",
+                      "digest": "c840d62d6710812f8ff1159c4464e4912488456ba691293fd05e5d2c97130a09",
+                      "previous": "2cd0e433e8b3968ba6809e19b606ca5e71a90b7d8fc23328f4e9673186798191"
+                    }
+                  ]
+                },
+                {
+                  "number": 2,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": [
+                    {
+                      "id": "equal-history",
+                      "kind": "readback-delivery",
+                      "digest": "e1dc47423b94b18d16f157a29e32ec50b886d751c8d52acf1e0377c438680e9c",
+                      "previous": null,
+                      "origin": "equal-read-2",
+                      "selection": {
+                        "block": 1,
+                        "startLine": 76,
+                        "endLine": 76
+                      },
+                      "ranges": [
+                        {
+                          "block": 1,
+                          "start": {
+                            "line": 76,
+                            "column": 1
+                          },
+                          "end": {
+                            "line": 77,
+                            "column": 1
+                          }
+                        }
+                      ],
+                      "exactRecovery": true
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "label": "handoff",
+              "correct": true,
+              "firstTextMs": 620.318542,
+              "firstProviderGeneratedMs": 614.7154999999993,
+              "elapsedMs": 649.9972079999998,
+              "requests": [
+                {
+                  "number": 1,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": [
+                    {
+                      "id": "equal-history",
+                      "kind": "readback-retirement",
+                      "digest": "3e2def6dd5596ad558633abca9a516d0aa1eee1834fc2cc336612001e2e73349",
+                      "previous": "e1dc47423b94b18d16f157a29e32ec50b886d751c8d52acf1e0377c438680e9c"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "requests": [
+        {
+          "arm": "official",
+          "turn": "inspect-1",
+          "request": 1,
+          "bodySha256": "6f0d4ebeffcc7df349c2a93fd9dba5908297041e8f4d0741014d238467b17734",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 10784,
+          "cachedInput": 10484,
+          "uncachedInput": 300,
+          "output": 120,
+          "reasoning": 47,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 24,
+          "toolDefinitionsSha256": "a21ded300c20ceb11c8357c00e3708ac8041835b8c64243e4bb9bd2ee81d6e95",
+          "measurement": {
+            "firstGeneratedMs": 1031.138541,
+            "firstTextMs": 1031.138541,
+            "firstReasoningMs": null,
+            "elapsedMs": 1170.269916,
+            "finish": "tool_calls"
+          }
+        },
+        {
+          "arm": "official",
+          "turn": "inspect-1",
+          "request": 2,
+          "bodySha256": "2e4c24d8ef0f88ce5dffb413fdb964cbc5504a86505be749fb6aec9bf426d050",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 13886,
+          "cachedInput": 10740,
+          "uncachedInput": 3146,
+          "output": 698,
+          "reasoning": 612,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 24,
+          "toolDefinitionsSha256": "a21ded300c20ceb11c8357c00e3708ac8041835b8c64243e4bb9bd2ee81d6e95",
+          "measurement": {
+            "firstGeneratedMs": 3995.1102499999997,
+            "firstTextMs": 3995.1102499999997,
+            "firstReasoningMs": null,
+            "elapsedMs": 4165.116666999999,
+            "finish": "tool_calls"
+          }
+        },
+        {
+          "arm": "official",
+          "turn": "inspect-2",
+          "request": 1,
+          "bodySha256": "5d4c0c68a3d4e9f373a63d7219cd3c48fc6931012c3d8d19e06f9046d562061a",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 13954,
+          "cachedInput": 13812,
+          "uncachedInput": 142,
+          "output": 111,
+          "reasoning": 41,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 24,
+          "toolDefinitionsSha256": "a21ded300c20ceb11c8357c00e3708ac8041835b8c64243e4bb9bd2ee81d6e95",
+          "measurement": {
+            "firstGeneratedMs": 1533.4104589999997,
+            "firstTextMs": 1533.4104589999997,
+            "firstReasoningMs": null,
+            "elapsedMs": 1537.5878750000002,
+            "finish": "tool_calls"
+          }
+        },
+        {
+          "arm": "official",
+          "turn": "inspect-2",
+          "request": 2,
+          "bodySha256": "b10794c173974b846ccae843001774ceb85e0e838e71afe211461d4c6d5cae14",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 17583,
+          "cachedInput": 13940,
+          "uncachedInput": 3643,
+          "output": 553,
+          "reasoning": 486,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 24,
+          "toolDefinitionsSha256": "a21ded300c20ceb11c8357c00e3708ac8041835b8c64243e4bb9bd2ee81d6e95",
+          "measurement": {
+            "firstGeneratedMs": 3349.8238329999995,
+            "firstTextMs": 3349.8238329999995,
+            "firstReasoningMs": null,
+            "elapsedMs": 3539.9664170000005,
+            "finish": "tool_calls"
+          }
+        },
+        {
+          "arm": "official",
+          "turn": "recover-observation",
+          "request": 1,
+          "bodySha256": "db763e8ca562f901db797b52c457550f70deaca60f342082ebe305d05469f53c",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 17646,
+          "cachedInput": 17524,
+          "uncachedInput": 122,
+          "output": 831,
+          "reasoning": 814,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 24,
+          "toolDefinitionsSha256": "a21ded300c20ceb11c8357c00e3708ac8041835b8c64243e4bb9bd2ee81d6e95",
+          "measurement": {
+            "firstGeneratedMs": 7110.754375000002,
+            "firstTextMs": 7110.754375000002,
+            "firstReasoningMs": null,
+            "elapsedMs": 7176.820084000001,
+            "finish": "stop"
+          }
+        },
+        {
+          "arm": "official",
+          "turn": "handoff",
+          "request": 1,
+          "bodySha256": "d97c420d8e79e7fd7016091c61524457e4c2c4143e87690ccea76385ee72ad4d",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 17696,
+          "cachedInput": 17524,
+          "uncachedInput": 172,
+          "output": 437,
+          "reasoning": 427,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 24,
+          "toolDefinitionsSha256": "a21ded300c20ceb11c8357c00e3708ac8041835b8c64243e4bb9bd2ee81d6e95",
+          "measurement": {
+            "firstGeneratedMs": 3123.6128329999992,
+            "firstTextMs": 3123.6128329999992,
+            "firstReasoningMs": null,
+            "elapsedMs": 3186.287624999997,
+            "finish": "stop"
+          }
+        },
+        {
+          "arm": "candidate",
+          "turn": "inspect-1",
+          "request": 1,
+          "bodySha256": "e430b4cf12b16cb747cb036197b0c41262d36a4d54d5e4e711df7d53c3926d2c",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 12265,
+          "cachedInput": 12020,
+          "uncachedInput": 245,
+          "output": 129,
+          "reasoning": 56,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 29,
+          "toolDefinitionsSha256": "39f386b0c5d47af97d48d0f891e6b676adc446f98776657cbe8dec9d5bbbb975",
+          "measurement": {
+            "firstGeneratedMs": 1202.6026660000025,
+            "firstTextMs": 1202.6026660000025,
+            "firstReasoningMs": null,
+            "elapsedMs": 1582.745041000002,
+            "finish": "tool_calls"
+          }
+        },
+        {
+          "arm": "candidate",
+          "turn": "inspect-1",
+          "request": 2,
+          "bodySha256": "648f0083a4a0cf5dbce3f22e72c4e8d908dc4c495c70d8fd494e973044dffddd",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 15368,
+          "cachedInput": 12148,
+          "uncachedInput": 3220,
+          "output": 561,
+          "reasoning": 474,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 29,
+          "toolDefinitionsSha256": "39f386b0c5d47af97d48d0f891e6b676adc446f98776657cbe8dec9d5bbbb975",
+          "measurement": {
+            "firstGeneratedMs": 3227.705833,
+            "firstTextMs": 3227.705833,
+            "firstReasoningMs": null,
+            "elapsedMs": 3378.966958000001,
+            "finish": "tool_calls"
+          }
+        },
+        {
+          "arm": "candidate",
+          "turn": "inspect-2",
+          "request": 1,
+          "bodySha256": "4a1d4250c8832872911278aabc03507b5e414ac06fce147bfdc25ca4015ee82b",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 12553,
+          "cachedInput": 12148,
+          "uncachedInput": 405,
+          "output": 267,
+          "reasoning": 184,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 29,
+          "toolDefinitionsSha256": "39f386b0c5d47af97d48d0f891e6b676adc446f98776657cbe8dec9d5bbbb975",
+          "measurement": {
+            "firstGeneratedMs": 2061.838499999998,
+            "firstTextMs": 2061.838499999998,
+            "firstReasoningMs": null,
+            "elapsedMs": 2947.186666999998,
+            "finish": "tool_calls"
+          }
+        },
+        {
+          "arm": "candidate",
+          "turn": "inspect-2",
+          "request": 2,
+          "bodySha256": "cb4c4a3256e61f1ace629328e63afced262c14e79a8c5698e5e7f118f522fc0b",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 16183,
+          "cachedInput": 12532,
+          "uncachedInput": 3651,
+          "output": 644,
+          "reasoning": 562,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 29,
+          "toolDefinitionsSha256": "39f386b0c5d47af97d48d0f891e6b676adc446f98776657cbe8dec9d5bbbb975",
+          "measurement": {
+            "firstGeneratedMs": 3549.2107080000023,
+            "firstTextMs": 3549.2107080000023,
+            "firstReasoningMs": null,
+            "elapsedMs": 3787.4532080000026,
+            "finish": "tool_calls"
+          }
+        },
+        {
+          "arm": "candidate",
+          "turn": "recover-observation",
+          "request": 1,
+          "bodySha256": "619bb0042a9a5758a99e2116300eaeff0766f9593e9451826d6fe3aa4cf49f5d",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 12813,
+          "cachedInput": 12532,
+          "uncachedInput": 281,
+          "output": 273,
+          "reasoning": 197,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 29,
+          "toolDefinitionsSha256": "39f386b0c5d47af97d48d0f891e6b676adc446f98776657cbe8dec9d5bbbb975",
+          "measurement": {
+            "firstGeneratedMs": 2010.5667499999981,
+            "firstTextMs": 2010.5667499999981,
+            "firstReasoningMs": null,
+            "elapsedMs": 2383.213042000003,
+            "finish": "tool_calls"
+          }
+        },
+        {
+          "arm": "candidate",
+          "turn": "recover-observation",
+          "request": 2,
+          "bodySha256": "50aa3d8b9abd15908caadb50ea3cd53cb9f6673efb0eda4903a54aaedc98ecea",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 13139,
+          "cachedInput": 12788,
+          "uncachedInput": 351,
+          "output": 802,
+          "reasoning": 598,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 29,
+          "toolDefinitionsSha256": "39f386b0c5d47af97d48d0f891e6b676adc446f98776657cbe8dec9d5bbbb975",
+          "measurement": {
+            "firstGeneratedMs": 4234.3994999999995,
+            "firstTextMs": 4234.3994999999995,
+            "firstReasoningMs": null,
+            "elapsedMs": 4985.146042,
+            "finish": "tool_calls"
+          }
+        },
+        {
+          "arm": "candidate",
+          "turn": "handoff",
+          "request": 1,
+          "bodySha256": "338e075404bc9b9b1f8f1d35dcd0c7bc65948e03566ff6c0e031b1ddf845da36",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 13077,
+          "cachedInput": 12916,
+          "uncachedInput": 161,
+          "output": 183,
+          "reasoning": 0,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 29,
+          "toolDefinitionsSha256": "39f386b0c5d47af97d48d0f891e6b676adc446f98776657cbe8dec9d5bbbb975",
+          "measurement": {
+            "firstGeneratedMs": 1023.6567910000012,
+            "firstTextMs": null,
+            "firstReasoningMs": null,
+            "elapsedMs": 1304.799665999999,
+            "finish": "tool_calls"
+          }
+        }
+      ]
+    },
+    {
+      "order": "reverse",
+      "manifestSha256": "157e003c68901d970738a1c46030ca4b7919337231d3cfd06315f92d4b824c10",
+      "requestIndexSha256": "fb4c8a67e345b8582ee778384d315cc878668b08efa99fd86b095b556d8cfc52",
+      "usageFileSha256": "0b4b0e935d14fc7052eb3458d3635f44161d512a0d5eec2c7c23412b43ebc272",
+      "comparison": {
+        "complete": true,
+        "reasons": [],
+        "net": {
+          "input": -3861,
+          "uncachedInput": -929
+        },
+        "netReason": null
+      },
+      "arms": [
+        {
+          "name": "candidate",
+          "recordSha256": "e725a6b0d58fef64224edf40708c2ffad44fedb692662b0c2c1eaed37c2fe8bf",
+          "originalDisplaySha256": [
+            "984a3b9e83c65669e3e093d2a8d94e4b091ca198897791a10b348f9cae26cd8d",
+            "b3e5960595d01fa94ee035a2274965dcf38b9333ee5666ea00c4e45447eab1aa"
+          ],
+          "metrics": {
+            "input": {
+              "known": 7,
+              "total": 7,
+              "sum": 95450,
+              "mean": 13635.714285714286,
+              "peak": 16189
+            },
+            "cachedInput": {
+              "known": 7,
+              "total": 7,
+              "sum": 87084,
+              "mean": 12440.57142857143,
+              "peak": 12916
+            },
+            "uncachedInput": {
+              "known": 7,
+              "total": 7,
+              "sum": 8366,
+              "mean": 1195.142857142857,
+              "peak": 3657
+            },
+            "output": {
+              "known": 7,
+              "total": 7,
+              "sum": 2805,
+              "mean": 400.7142857142857,
+              "peak": 905
+            },
+            "reasoning": {
+              "known": 7,
+              "total": 7,
+              "sum": 2264,
+              "mean": 323.42857142857144,
+              "peak": 825
+            }
+          },
+          "byPhase": {
+            "inspect-1": {
+              "input": {
+                "known": 2,
+                "total": 2,
+                "sum": 27638,
+                "mean": 13819,
+                "peak": 15371
+              },
+              "cachedInput": {
+                "known": 2,
+                "total": 2,
+                "sum": 24168,
+                "mean": 12084,
+                "peak": 12148
+              },
+              "uncachedInput": {
+                "known": 2,
+                "total": 2,
+                "sum": 3470,
+                "mean": 1735,
+                "peak": 3223
+              },
+              "output": {
+                "known": 2,
+                "total": 2,
+                "sum": 551,
+                "mean": 275.5,
+                "peak": 422
+              },
+              "reasoning": {
+                "known": 2,
+                "total": 2,
+                "sum": 399,
+                "mean": 199.5,
+                "peak": 343
+              }
+            },
+            "inspect-2": {
+              "input": {
+                "known": 2,
+                "total": 2,
+                "sum": 28747,
+                "mean": 14373.5,
+                "peak": 16189
+              },
+              "cachedInput": {
+                "known": 2,
+                "total": 2,
+                "sum": 24680,
+                "mean": 12340,
+                "peak": 12532
+              },
+              "uncachedInput": {
+                "known": 2,
+                "total": 2,
+                "sum": 4067,
+                "mean": 2033.5,
+                "peak": 3657
+              },
+              "output": {
+                "known": 2,
+                "total": 2,
+                "sum": 1124,
+                "mean": 562,
+                "peak": 905
+              },
+              "reasoning": {
+                "known": 2,
+                "total": 2,
+                "sum": 963,
+                "mean": 481.5,
+                "peak": 825
+              }
+            },
+            "recover-observation": {
+              "input": {
+                "known": 2,
+                "total": 2,
+                "sum": 25976,
+                "mean": 12988,
+                "peak": 13155
+              },
+              "cachedInput": {
+                "known": 2,
+                "total": 2,
+                "sum": 25320,
+                "mean": 12660,
+                "peak": 12788
+              },
+              "uncachedInput": {
+                "known": 2,
+                "total": 2,
+                "sum": 656,
+                "mean": 328,
+                "peak": 367
+              },
+              "output": {
+                "known": 2,
+                "total": 2,
+                "sum": 961,
+                "mean": 480.5,
+                "peak": 710
+              },
+              "reasoning": {
+                "known": 2,
+                "total": 2,
+                "sum": 810,
+                "mean": 405,
+                "peak": 634
+              }
+            },
+            "handoff": {
+              "input": {
+                "known": 1,
+                "total": 1,
+                "sum": 13089,
+                "mean": 13089,
+                "peak": 13089
+              },
+              "cachedInput": {
+                "known": 1,
+                "total": 1,
+                "sum": 12916,
+                "mean": 12916,
+                "peak": 12916
+              },
+              "uncachedInput": {
+                "known": 1,
+                "total": 1,
+                "sum": 173,
+                "mean": 173,
+                "peak": 173
+              },
+              "output": {
+                "known": 1,
+                "total": 1,
+                "sum": 169,
+                "mean": 169,
+                "peak": 169
+              },
+              "reasoning": {
+                "known": 1,
+                "total": 1,
+                "sum": 92,
+                "mean": 92,
+                "peak": 92
+              }
+            }
+          },
+          "byKind": {
+            "task": {
+              "requests": 7,
+              "metrics": {
+                "input": {
+                  "known": 7,
+                  "total": 7,
+                  "sum": 95450,
+                  "mean": 13635.714285714286,
+                  "peak": 16189
+                },
+                "cachedInput": {
+                  "known": 7,
+                  "total": 7,
+                  "sum": 87084,
+                  "mean": 12440.57142857143,
+                  "peak": 12916
+                },
+                "uncachedInput": {
+                  "known": 7,
+                  "total": 7,
+                  "sum": 8366,
+                  "mean": 1195.142857142857,
+                  "peak": 3657
+                },
+                "output": {
+                  "known": 7,
+                  "total": 7,
+                  "sum": 2805,
+                  "mean": 400.7142857142857,
+                  "peak": 905
+                },
+                "reasoning": {
+                  "known": 7,
+                  "total": 7,
+                  "sum": 2264,
+                  "mean": 323.42857142857144,
+                  "peak": 825
+                }
+              }
+            },
+            "host-summary": {
+              "requests": 0,
+              "metrics": {
+                "input": {
+                  "known": 0,
+                  "total": 0,
+                  "sum": null,
+                  "mean": null,
+                  "peak": null
+                },
+                "cachedInput": {
+                  "known": 0,
+                  "total": 0,
+                  "sum": null,
+                  "mean": null,
+                  "peak": null
+                },
+                "uncachedInput": {
+                  "known": 0,
+                  "total": 0,
+                  "sum": null,
+                  "mean": null,
+                  "peak": null
+                },
+                "output": {
+                  "known": 0,
+                  "total": 0,
+                  "sum": null,
+                  "mean": null,
+                  "peak": null
+                },
+                "reasoning": {
+                  "known": 0,
+                  "total": 0,
+                  "sum": null,
+                  "mean": null,
+                  "peak": null
+                }
+              }
+            }
+          },
+          "scriptTiming": {
+            "firstTextMs": {
+              "known": 4,
+              "total": 4,
+              "peak": 703.7078750000001,
+              "mean": 618.9493854999998,
+              "sum": 2475.7975419999993
+            },
+            "elapsedMs": {
+              "known": 4,
+              "total": 4,
+              "peak": 751.4677079999999,
+              "mean": 659.8956459999999,
+              "sum": 2639.5825839999998
+            }
+          },
+          "turns": [
+            {
+              "label": "inspect-1",
+              "correct": true,
+              "firstTextMs": 703.7078750000001,
+              "firstProviderGeneratedMs": 676.599958,
+              "elapsedMs": 751.4677079999999,
+              "requests": [
+                {
+                  "number": 1,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": []
+                },
+                {
+                  "number": 2,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": [
+                    {
+                      "id": "equal-read-1",
+                      "kind": "original-delivery",
+                      "digest": "84b2215f00aac399c3104597f875a5662e2f5d2257fe4a5022c2128868d3fcf0",
+                      "previous": null
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "label": "inspect-2",
+              "correct": true,
+              "firstTextMs": 610.1405,
+              "firstProviderGeneratedMs": 583.1245419999998,
+              "elapsedMs": 657.6464589999998,
+              "requests": [
+                {
+                  "number": 1,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": [
+                    {
+                      "id": "equal-read-1",
+                      "kind": "replacement",
+                      "digest": "6ad2253010b8a5b770770642994ad560a6ede524cbe2267a33488434e2c1bb87",
+                      "previous": "84b2215f00aac399c3104597f875a5662e2f5d2257fe4a5022c2128868d3fcf0"
+                    }
+                  ]
+                },
+                {
+                  "number": 2,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": [
+                    {
+                      "id": "equal-read-2",
+                      "kind": "original-delivery",
+                      "digest": "37046b3c01f3f6e8f35574d4fe6ea6a3a86f88a3e80a47a5db2ef9500825f8e9",
+                      "previous": null
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "label": "recover-observation",
+              "correct": true,
+              "firstTextMs": 608.9395419999998,
+              "firstProviderGeneratedMs": 574.7498749999997,
+              "elapsedMs": 649.1529170000001,
+              "requests": [
+                {
+                  "number": 1,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": [
+                    {
+                      "id": "equal-read-2",
+                      "kind": "replacement",
+                      "digest": "95838d8eced54d98cc540cd656c04e2596c9022397ec83f3e812b22748f97f5b",
+                      "previous": "37046b3c01f3f6e8f35574d4fe6ea6a3a86f88a3e80a47a5db2ef9500825f8e9"
+                    }
+                  ]
+                },
+                {
+                  "number": 2,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": [
+                    {
+                      "id": "equal-history",
+                      "kind": "readback-delivery",
+                      "digest": "793dd1b8189cd7b3f144da30b09a3f1e6107a61893ce42a5108393fb3326aaae",
+                      "previous": null,
+                      "origin": "equal-read-2",
+                      "selection": {
+                        "block": 1,
+                        "startLine": 76,
+                        "endLine": 76
+                      },
+                      "ranges": [
+                        {
+                          "block": 1,
+                          "start": {
+                            "line": 76,
+                            "column": 1
+                          },
+                          "end": {
+                            "line": 77,
+                            "column": 1
+                          }
+                        }
+                      ],
+                      "exactRecovery": true
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "label": "handoff",
+              "correct": true,
+              "firstTextMs": 553.0096249999997,
+              "firstProviderGeneratedMs": 548.2543329999999,
+              "elapsedMs": 581.3154999999997,
+              "requests": [
+                {
+                  "number": 1,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": [
+                    {
+                      "id": "equal-history",
+                      "kind": "readback-retirement",
+                      "digest": "540daa714609e81c4956b934c5fc86dee2259d75ae4fed94522849db790718e7",
+                      "previous": "793dd1b8189cd7b3f144da30b09a3f1e6107a61893ce42a5108393fb3326aaae"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "official",
+          "recordSha256": "c6170f6f1a991546dcf72c02e795e4c9271add328d2daa0b44efb12d939a22db",
+          "originalDisplaySha256": [
+            "984a3b9e83c65669e3e093d2a8d94e4b091ca198897791a10b348f9cae26cd8d",
+            "b3e5960595d01fa94ee035a2274965dcf38b9333ee5666ea00c4e45447eab1aa"
+          ],
+          "metrics": {
+            "input": {
+              "known": 6,
+              "total": 6,
+              "sum": 91589,
+              "mean": 15264.833333333334,
+              "peak": 17704
+            },
+            "cachedInput": {
+              "known": 6,
+              "total": 6,
+              "sum": 84152,
+              "mean": 14025.333333333334,
+              "peak": 17652
+            },
+            "uncachedInput": {
+              "known": 6,
+              "total": 6,
+              "sum": 7437,
+              "mean": 1239.5,
+              "peak": 3651
+            },
+            "output": {
+              "known": 6,
+              "total": 6,
+              "sum": 1647,
+              "mean": 274.5,
+              "peak": 866
+            },
+            "reasoning": {
+              "known": 6,
+              "total": 6,
+              "sum": 1366,
+              "mean": 227.66666666666666,
+              "peak": 783
+            }
+          },
+          "byPhase": {
+            "inspect-1": {
+              "input": {
+                "known": 2,
+                "total": 2,
+                "sum": 24680,
+                "mean": 12340,
+                "peak": 13892
+              },
+              "cachedInput": {
+                "known": 2,
+                "total": 2,
+                "sum": 21224,
+                "mean": 10612,
+                "peak": 10740
+              },
+              "uncachedInput": {
+                "known": 2,
+                "total": 2,
+                "sum": 3456,
+                "mean": 1728,
+                "peak": 3152
+              },
+              "output": {
+                "known": 2,
+                "total": 2,
+                "sum": 983,
+                "mean": 491.5,
+                "peak": 866
+              },
+              "reasoning": {
+                "known": 2,
+                "total": 2,
+                "sum": 827,
+                "mean": 413.5,
+                "peak": 783
+              }
+            },
+            "inspect-2": {
+              "input": {
+                "known": 2,
+                "total": 2,
+                "sum": 31551,
+                "mean": 15775.5,
+                "peak": 17591
+              },
+              "cachedInput": {
+                "known": 2,
+                "total": 2,
+                "sum": 27752,
+                "mean": 13876,
+                "peak": 13940
+              },
+              "uncachedInput": {
+                "known": 2,
+                "total": 2,
+                "sum": 3799,
+                "mean": 1899.5,
+                "peak": 3651
+              },
+              "output": {
+                "known": 2,
+                "total": 2,
+                "sum": 437,
+                "mean": 218.5,
+                "peak": 243
+              },
+              "reasoning": {
+                "known": 2,
+                "total": 2,
+                "sum": 339,
+                "mean": 169.5,
+                "peak": 170
+              }
+            },
+            "recover-observation": {
+              "input": {
+                "known": 1,
+                "total": 1,
+                "sum": 17654,
+                "mean": 17654,
+                "peak": 17654
+              },
+              "cachedInput": {
+                "known": 1,
+                "total": 1,
+                "sum": 17524,
+                "mean": 17524,
+                "peak": 17524
+              },
+              "uncachedInput": {
+                "known": 1,
+                "total": 1,
+                "sum": 130,
+                "mean": 130,
+                "peak": 130
+              },
+              "output": {
+                "known": 1,
+                "total": 1,
+                "sum": 125,
+                "mean": 125,
+                "peak": 125
+              },
+              "reasoning": {
+                "known": 1,
+                "total": 1,
+                "sum": 108,
+                "mean": 108,
+                "peak": 108
+              }
+            },
+            "handoff": {
+              "input": {
+                "known": 1,
+                "total": 1,
+                "sum": 17704,
+                "mean": 17704,
+                "peak": 17704
+              },
+              "cachedInput": {
+                "known": 1,
+                "total": 1,
+                "sum": 17652,
+                "mean": 17652,
+                "peak": 17652
+              },
+              "uncachedInput": {
+                "known": 1,
+                "total": 1,
+                "sum": 52,
+                "mean": 52,
+                "peak": 52
+              },
+              "output": {
+                "known": 1,
+                "total": 1,
+                "sum": 102,
+                "mean": 102,
+                "peak": 102
+              },
+              "reasoning": {
+                "known": 1,
+                "total": 1,
+                "sum": 92,
+                "mean": 92,
+                "peak": 92
+              }
+            }
+          },
+          "byKind": {
+            "task": {
+              "requests": 6,
+              "metrics": {
+                "input": {
+                  "known": 6,
+                  "total": 6,
+                  "sum": 91589,
+                  "mean": 15264.833333333334,
+                  "peak": 17704
+                },
+                "cachedInput": {
+                  "known": 6,
+                  "total": 6,
+                  "sum": 84152,
+                  "mean": 14025.333333333334,
+                  "peak": 17652
+                },
+                "uncachedInput": {
+                  "known": 6,
+                  "total": 6,
+                  "sum": 7437,
+                  "mean": 1239.5,
+                  "peak": 3651
+                },
+                "output": {
+                  "known": 6,
+                  "total": 6,
+                  "sum": 1647,
+                  "mean": 274.5,
+                  "peak": 866
+                },
+                "reasoning": {
+                  "known": 6,
+                  "total": 6,
+                  "sum": 1366,
+                  "mean": 227.66666666666666,
+                  "peak": 783
+                }
+              }
+            },
+            "host-summary": {
+              "requests": 0,
+              "metrics": {
+                "input": {
+                  "known": 0,
+                  "total": 0,
+                  "sum": null,
+                  "mean": null,
+                  "peak": null
+                },
+                "cachedInput": {
+                  "known": 0,
+                  "total": 0,
+                  "sum": null,
+                  "mean": null,
+                  "peak": null
+                },
+                "uncachedInput": {
+                  "known": 0,
+                  "total": 0,
+                  "sum": null,
+                  "mean": null,
+                  "peak": null
+                },
+                "output": {
+                  "known": 0,
+                  "total": 0,
+                  "sum": null,
+                  "mean": null,
+                  "peak": null
+                },
+                "reasoning": {
+                  "known": 0,
+                  "total": 0,
+                  "sum": null,
+                  "mean": null,
+                  "peak": null
+                }
+              }
+            }
+          },
+          "scriptTiming": {
+            "firstTextMs": {
+              "known": 4,
+              "total": 4,
+              "peak": 664.2259159999999,
+              "mean": 597.3081872499997,
+              "sum": 2389.232748999999
+            },
+            "elapsedMs": {
+              "known": 4,
+              "total": 4,
+              "peak": 687.8900829999998,
+              "mean": 623.8038437499999,
+              "sum": 2495.2153749999998
+            }
+          },
+          "turns": [
+            {
+              "label": "inspect-1",
+              "correct": true,
+              "firstTextMs": 664.2259159999999,
+              "firstProviderGeneratedMs": 641.254375,
+              "elapsedMs": 687.8900829999998,
+              "requests": [
+                {
+                  "number": 1,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": []
+                },
+                {
+                  "number": 2,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": [
+                    {
+                      "id": "equal-read-1",
+                      "kind": "original-delivery",
+                      "digest": "475e615bb83c4a79fe04d369dd19e86e0ed12c7c0ac45890e0ae16407f5cfad8",
+                      "previous": null
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "label": "inspect-2",
+              "correct": true,
+              "firstTextMs": 598.1392499999997,
+              "firstProviderGeneratedMs": 573.7710840000004,
+              "elapsedMs": 624.8050840000001,
+              "requests": [
+                {
+                  "number": 1,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": []
+                },
+                {
+                  "number": 2,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": [
+                    {
+                      "id": "equal-read-2",
+                      "kind": "original-delivery",
+                      "digest": "175959969fe55c67f7691180480bfe90dfc467475b3df35f70debe0f32907d39",
+                      "previous": null
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "label": "recover-observation",
+              "correct": true,
+              "firstTextMs": 564.935375,
+              "firstProviderGeneratedMs": 560.369541,
+              "elapsedMs": 592.770125,
+              "requests": [
+                {
+                  "number": 1,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": []
+                }
+              ]
+            },
+            {
+              "label": "handoff",
+              "correct": true,
+              "firstTextMs": 561.9322079999993,
+              "firstProviderGeneratedMs": 557.4479579999997,
+              "elapsedMs": 589.7500829999999,
+              "requests": [
+                {
+                  "number": 1,
+                  "kind": "task",
+                  "nativeCheckpoint": false,
+                  "missingCalls": [],
+                  "missingResults": [],
+                  "transitions": []
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "requests": [
+        {
+          "arm": "candidate",
+          "turn": "inspect-1",
+          "request": 1,
+          "bodySha256": "406c7410761d99928bdb1d374d8b0cd4ee5a3a0d36b650656ac31d8f90a5683c",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 12267,
+          "cachedInput": 12020,
+          "uncachedInput": 247,
+          "output": 129,
+          "reasoning": 56,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 29,
+          "toolDefinitionsSha256": "39f386b0c5d47af97d48d0f891e6b676adc446f98776657cbe8dec9d5bbbb975",
+          "measurement": {
+            "firstGeneratedMs": 1391.762875,
+            "firstTextMs": 1391.762875,
+            "firstReasoningMs": null,
+            "elapsedMs": 1437.799666,
+            "finish": "tool_calls"
+          }
+        },
+        {
+          "arm": "candidate",
+          "turn": "inspect-1",
+          "request": 2,
+          "bodySha256": "dcf042a9025e8a867a47e1636d5217bcc4604646f882c1fb00882509a15d5a1f",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 15371,
+          "cachedInput": 12148,
+          "uncachedInput": 3223,
+          "output": 422,
+          "reasoning": 343,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 29,
+          "toolDefinitionsSha256": "39f386b0c5d47af97d48d0f891e6b676adc446f98776657cbe8dec9d5bbbb975",
+          "measurement": {
+            "firstGeneratedMs": 2594.6381250000004,
+            "firstTextMs": 2594.6381250000004,
+            "firstReasoningMs": null,
+            "elapsedMs": 2778.2675,
+            "finish": "tool_calls"
+          }
+        },
+        {
+          "arm": "candidate",
+          "turn": "inspect-2",
+          "request": 1,
+          "bodySha256": "d3b009fd654e2324a6006cb430dcaa730a1c585ae6f62f7427e43cdfeb07afad",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 12558,
+          "cachedInput": 12148,
+          "uncachedInput": 410,
+          "output": 219,
+          "reasoning": 138,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 29,
+          "toolDefinitionsSha256": "39f386b0c5d47af97d48d0f891e6b676adc446f98776657cbe8dec9d5bbbb975",
+          "measurement": {
+            "firstGeneratedMs": 1626.062,
+            "firstTextMs": 1626.062,
+            "firstReasoningMs": null,
+            "elapsedMs": 1813.8484589999998,
+            "finish": "tool_calls"
+          }
+        },
+        {
+          "arm": "candidate",
+          "turn": "inspect-2",
+          "request": 2,
+          "bodySha256": "573a664e2e07c17b7a66b2a27e3fa90340b8e48f321c5983950df9190214421d",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 16189,
+          "cachedInput": 12532,
+          "uncachedInput": 3657,
+          "output": 905,
+          "reasoning": 825,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 29,
+          "toolDefinitionsSha256": "39f386b0c5d47af97d48d0f891e6b676adc446f98776657cbe8dec9d5bbbb975",
+          "measurement": {
+            "firstGeneratedMs": 4372.093166000001,
+            "firstTextMs": 4372.093166000001,
+            "firstReasoningMs": null,
+            "elapsedMs": 4582.889000000001,
+            "finish": "tool_calls"
+          }
+        },
+        {
+          "arm": "candidate",
+          "turn": "recover-observation",
+          "request": 1,
+          "bodySha256": "4889bda289f6c3443f953ad8dda58715a9e1095c26dfb7c1cb61089d8ac27775",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 12821,
+          "cachedInput": 12532,
+          "uncachedInput": 289,
+          "output": 251,
+          "reasoning": 176,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 29,
+          "toolDefinitionsSha256": "39f386b0c5d47af97d48d0f891e6b676adc446f98776657cbe8dec9d5bbbb975",
+          "measurement": {
+            "firstGeneratedMs": 2076.789584,
+            "firstTextMs": 2076.789584,
+            "firstReasoningMs": null,
+            "elapsedMs": 2247.719541999999,
+            "finish": "tool_calls"
+          }
+        },
+        {
+          "arm": "candidate",
+          "turn": "recover-observation",
+          "request": 2,
+          "bodySha256": "b9af82e7fe4c8961c960780da7a2b4ac25ff9c0bbb9a563a0eeba07c618253e4",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 13155,
+          "cachedInput": 12788,
+          "uncachedInput": 367,
+          "output": 710,
+          "reasoning": 634,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 29,
+          "toolDefinitionsSha256": "39f386b0c5d47af97d48d0f891e6b676adc446f98776657cbe8dec9d5bbbb975",
+          "measurement": {
+            "firstGeneratedMs": 4321.5791659999995,
+            "firstTextMs": 4321.5791659999995,
+            "firstReasoningMs": null,
+            "elapsedMs": 4536.423125000001,
+            "finish": "tool_calls"
+          }
+        },
+        {
+          "arm": "candidate",
+          "turn": "handoff",
+          "request": 1,
+          "bodySha256": "08a7f9cdb4fb5843868d11229fc6dbe995b1ba7a778174b0c581b5432138488b",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 13089,
+          "cachedInput": 12916,
+          "uncachedInput": 173,
+          "output": 169,
+          "reasoning": 92,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 29,
+          "toolDefinitionsSha256": "39f386b0c5d47af97d48d0f891e6b676adc446f98776657cbe8dec9d5bbbb975",
+          "measurement": {
+            "firstGeneratedMs": 1760.3857080000016,
+            "firstTextMs": 1760.3857080000016,
+            "firstReasoningMs": null,
+            "elapsedMs": 1884.2907080000004,
+            "finish": "tool_calls"
+          }
+        },
+        {
+          "arm": "official",
+          "turn": "inspect-1",
+          "request": 1,
+          "bodySha256": "dd0034e6e61116afd1e02db87fd33f0b8300a7ece86eca114c14e90bfd9b4ea1",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 10788,
+          "cachedInput": 10484,
+          "uncachedInput": 304,
+          "output": 117,
+          "reasoning": 44,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 24,
+          "toolDefinitionsSha256": "a21ded300c20ceb11c8357c00e3708ac8041835b8c64243e4bb9bd2ee81d6e95",
+          "measurement": {
+            "firstGeneratedMs": 1086.0065410000025,
+            "firstTextMs": 1086.0065410000025,
+            "firstReasoningMs": null,
+            "elapsedMs": 1279.1309580000016,
+            "finish": "tool_calls"
+          }
+        },
+        {
+          "arm": "official",
+          "turn": "inspect-1",
+          "request": 2,
+          "bodySha256": "d1464e1f2ce61879e0e1b3c77d5256bea01046459893a30ac0e04699c6267a68",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 13892,
+          "cachedInput": 10740,
+          "uncachedInput": 3152,
+          "output": 866,
+          "reasoning": 783,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 24,
+          "toolDefinitionsSha256": "a21ded300c20ceb11c8357c00e3708ac8041835b8c64243e4bb9bd2ee81d6e95",
+          "measurement": {
+            "firstGeneratedMs": 4307.236209000002,
+            "firstTextMs": 4307.236209000002,
+            "firstReasoningMs": null,
+            "elapsedMs": 4388.027084000001,
+            "finish": "tool_calls"
+          }
+        },
+        {
+          "arm": "official",
+          "turn": "inspect-2",
+          "request": 1,
+          "bodySha256": "ad487b574e0592f8bbd66f1827a27feb3c6146d7d678a68a007b6a324844d3ec",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 13960,
+          "cachedInput": 13812,
+          "uncachedInput": 148,
+          "output": 243,
+          "reasoning": 170,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 24,
+          "toolDefinitionsSha256": "a21ded300c20ceb11c8357c00e3708ac8041835b8c64243e4bb9bd2ee81d6e95",
+          "measurement": {
+            "firstGeneratedMs": 1598.7019169999985,
+            "firstTextMs": 1598.7019169999985,
+            "firstReasoningMs": null,
+            "elapsedMs": 1741.1012090000004,
+            "finish": "tool_calls"
+          }
+        },
+        {
+          "arm": "official",
+          "turn": "inspect-2",
+          "request": 2,
+          "bodySha256": "f626f51e73575d521aa9c97c11b1cf24805546da8959fc0454367cd74399361b",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 17591,
+          "cachedInput": 13940,
+          "uncachedInput": 3651,
+          "output": 194,
+          "reasoning": 169,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 24,
+          "toolDefinitionsSha256": "a21ded300c20ceb11c8357c00e3708ac8041835b8c64243e4bb9bd2ee81d6e95",
+          "measurement": {
+            "firstGeneratedMs": 1602.0186670000003,
+            "firstTextMs": 1602.0186670000003,
+            "firstReasoningMs": null,
+            "elapsedMs": 1679.794667000002,
+            "finish": "stop"
+          }
+        },
+        {
+          "arm": "official",
+          "turn": "recover-observation",
+          "request": 1,
+          "bodySha256": "71a850ff10a6ed17c72acecff9c86509abd5889106a036ba67d71794bcc98cfe",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 17654,
+          "cachedInput": 17524,
+          "uncachedInput": 130,
+          "output": 125,
+          "reasoning": 108,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 24,
+          "toolDefinitionsSha256": "a21ded300c20ceb11c8357c00e3708ac8041835b8c64243e4bb9bd2ee81d6e95",
+          "measurement": {
+            "firstGeneratedMs": 1566.6727079999982,
+            "firstTextMs": 1566.6727079999982,
+            "firstReasoningMs": null,
+            "elapsedMs": 2110.011208,
+            "finish": "stop"
+          }
+        },
+        {
+          "arm": "official",
+          "turn": "handoff",
+          "request": 1,
+          "bodySha256": "9c751c7e6605518aebd8a947937be5241e69a082e23848c9601cce067f5e03c7",
+          "model": "opencode-go/muse-ember-1.1-free",
+          "input": 17704,
+          "cachedInput": 17652,
+          "uncachedInput": 52,
+          "output": 102,
+          "reasoning": 92,
+          "kind": "task",
+          "nativeCheckpoint": false,
+          "toolDefinitionCount": 24,
+          "toolDefinitionsSha256": "a21ded300c20ceb11c8357c00e3708ac8041835b8c64243e4bb9bd2ee81d6e95",
+          "measurement": {
+            "firstGeneratedMs": 1214.1106670000008,
+            "firstTextMs": 1214.1106670000008,
+            "firstReasoningMs": null,
+            "elapsedMs": 1420.8977919999998,
+            "finish": "stop"
+          }
+        }
+      ]
+    }
+  ]
+}
