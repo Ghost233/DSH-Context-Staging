@@ -77,6 +77,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
         ranges.push([start, end])
         assert.equal(end, start + 1, 'History reads must address only the original result event')
         if (receipts.has(start)) return [receipts.get(start)]
+        if (this.navigationEvents?.has(start)) return [this.navigationEvents.get(start)]
         if (start >= this.seq) return []
         const event = mountedEvents.find(event => event.seq === start && event.type === 'tool/result')
         assert(event)
@@ -128,9 +129,35 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
     const { signal } = controller
     return {
       session, tools, warnings, stop: () => controller.abort(),
-      async enter(messages = [], kind = 'enter') {
+      async enter(messages = [], kind = 'enter', boundary = {}) {
         const next = async () => ({ kind, messages })
-        return (listeners.get('agent/pre-step') ?? ((_payload, proceed) => proceed()))({ agent, signal }, next)
+        return (listeners.get('agent/pre-step') ?? ((_payload, proceed) => proceed()))({ agent, signal, ...boundary }, next)
+      },
+      async browseStep(step, args, { error, interrupted, close = true, start = step === 1, callId = `browse-${step}` } = {}) {
+        const turn = 2
+        const liveResults = session.navigationEvents ??= new Map()
+        const record = (type, data, surfaceOp) => {
+          const event = { type, data: { turn, step, ...data }, seq: session.seq++, surfaceOp }
+          if (surfaceOp) {
+            session.surface.nodes.push(event.seq)
+            session.surface.contentGeneration++
+            session.messages.push(data.message)
+          }
+          if (type === 'tool/result') liveResults.set(event.seq, event)
+          listeners.get('session/event')(session, event)
+          return event
+        }
+        if (start) record('turn/start', {})
+        const call = () => ({ type: 'tool-call', id: callId, name: 'context_staging_browse', arguments: JSON.stringify(args) })
+        record('assistant/message', { message: { role: 'assistant', content: [
+          { type: 'text', text: 'Preserve this comparison constraint and open question.' }, call(),
+        ] } }, 'append')
+        const tool = tools.get('context_staging_browse')
+        const page = error ? undefined : await tool.execute(args, { agent, signal, callId })
+        const content = page ? tool.output.render(args, page) : [{ type: 'text', text: error }]
+        record('tool/result', { interrupted, message: { role: 'tool', source: { callId }, content, isError: Boolean(error) } }, 'append')
+        if (close) record('step/end', {})
+        return page
       },
       admit(messages) {
         session.messages.push(...messages)
@@ -458,6 +485,63 @@ test('browse isolates sessions and reports unconfirmed observations', async t =>
   const foreignRecent = await foreign.browse({ snapshot: foreignRoot.snapshot, parent: 'recent' })
   assert.deepEqual(foreignRecent.entries, [])
   assert.equal(ranges.length, before, 'Browsing must not scan host history')
+})
+
+test('an explicitly finished directory page is shortened after a successful native child step', async t => {
+  const { mount } = await fixture(t)
+  const run = mount()
+  const root = await run.browseStep(1, {})
+  await run.browseStep(2, { snapshot: root.snapshot, parent: 'tasks', retirePrevious: true })
+  assert.equal(run.session.replacements.length, 0)
+  await run.enter([], 'enter', { turn: 2, step: 3 })
+  assert.equal(run.session.replacements.length, 1)
+  const [replacement] = run.session.replacements
+  assert.equal(replacement.source.callId, 'browse-1')
+  const marker = JSON.parse(replacement.content[0].text)
+  assert.equal(marker.retired, true)
+  assert.deepEqual(run.browse(marker.reopen), root)
+})
+
+test('an unverified or interrupted follow-up leaves the preceding directory visible', async t => {
+  const { mount, root: workspace } = await fixture(t)
+  const cases = [
+    ['no confirmation', { retirePrevious: false }],
+    ['unrelated same-snapshot page', { parent: 'recent' }, {}, 'unrelated'],
+    ['continuation changes the returned limit', { limit: 2 }, {}, 'next'],
+    ['tool failed', {}, { error: 'Browse failed' }],
+    ['tool interrupted despite a normal-looking message', {}, { interrupted: true }],
+    ['step still open', {}, { close: false }],
+    ['indistinguishable call IDs', {}, { callId: 'browse-1' }],
+    ['new turn', {}, { start: true }],
+    ['queued change in user intent', {}, {}, 'steer'],
+    ['storage flush failed', {}, {}, 'flush-failed'],
+    ['snapshot disappeared', {}, {}, 'lost-snapshot'],
+    ['snapshot was changed', {}, {}, 'corrupt-snapshot'],
+    ['cancelled during storage confirmation', {}, {}, 'cancel'],
+  ]
+  for (const [label, args, options, fault] of cases) {
+    await t.test(label, async () => {
+      const run = mount(undefined, {}, { id: label })
+      const root = await run.browseStep(1, ['unrelated', 'next'].includes(fault) ? { limit: 1 } : {})
+      const follow = fault === 'next' ? root.next : { snapshot: root.snapshot, parent: 'tasks' }
+      await run.browseStep(2, { ...follow, retirePrevious: true, ...args }, options)
+      if (fault === 'steer') run.admit([{ role: 'user', content: [{ type: 'text', text: 'Keep that page.' }] }])
+      if (fault === 'flush-failed') run.session.flush = async () => false
+      if (fault === 'cancel') {
+        run.session.flush = async () => {
+          run.stop()
+          return true
+        }
+      }
+      const key = createHash('sha256').update(label).digest('hex')
+      const file = join(workspace, 'cards', `${key}-observations`, `directory-${root.snapshot}.json`)
+      if (fault === 'lost-snapshot') await unlink(file)
+      if (fault === 'corrupt-snapshot') await writeFile(file, JSON.stringify({ sessionId: label, records: [], missingRecords: 1 }))
+      await run.enter([], 'enter', { turn: 2, step: 3 })
+      assert.deepEqual(run.session.replacements, [])
+      assert.deepEqual(JSON.parse(run.session.messages.find(message => message.source?.callId === 'browse-1').content[0].text), root)
+    })
+  }
 })
 
 test('browse traverses a wide page of Chinese sources without losing observations', async t => {

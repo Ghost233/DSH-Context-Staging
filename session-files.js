@@ -15,6 +15,7 @@ const isHistoryEntry = message => message?.role === 'user' && message.source?.ki
   message.source.entry === 'history' && message.content?.some(block => block.type === 'text' && block.text === historyEntryText)
 const maxPageBytes = 8192
 const readToolName = 'context_staging_read'
+const browseToolName = 'context_staging_browse'
 const selectionFields = ['block', 'startLine', 'endLine', 'startColumn', 'endColumn', 'maxBytes']
 const asText = text => [{ type: 'text', text }]
 const pageOutput = page => asText(JSON.stringify(page))
@@ -525,6 +526,99 @@ export function applyFiles(ctx, config, helpers) {
     const next = nextOffset < children.length ? { snapshot, parent, cursor: directoryCursor(snapshot, parent, nextOffset), limit } : undefined
     return { snapshot, parent, entries, missingRecords: directory.missingRecords, ...(next ? { next } : {}) }
   }
+  function observeNavigation(state, event) {
+    const { type, data, surfaceOp } = event
+    if (['turn/start', 'turn/end', 'assistant/attempt', 'compaction/start', 'session/end-seed'].includes(type) ||
+        (type === 'user/message' && !isHistoryEntry(data)) ||
+        (type === 'agent/inbox/spliced' && data.inserted?.length)) {
+      state.navigation = undefined
+      return
+    }
+    const current = state.navigation
+    if (type === 'assistant/message' && surfaceOp === 'append') {
+      state.navigation = undefined
+      const calls = data.message.content.filter(block => block.type === 'tool-call')
+      const [call] = calls
+      if (data.interrupted || calls.length !== 1 || call.name !== browseToolName ||
+          typeof call.id !== 'string' || !call.id || !isPart(data.turn) || !isObservation(data.step)) return
+      const previous = current?.closed && current.result && current.event.data.turn === data.turn &&
+        current.event.data.step + 1 === data.step && current.call.id !== call.id ?
+        { event: current.event, call: current.call, result: current.result } : undefined
+      state.navigation = { event, call, previous }
+      return
+    }
+    if (!current || current.event.data.turn !== data.turn || current.event.data.step !== data.step) return
+    if (type === 'tool/result' && surfaceOp === 'append') {
+      const message = data.message
+      if (current.closed || current.result || data.error || data.interrupted || message?.role !== 'tool' ||
+          message.source?.callId !== current.call.id || message.isError !== false) state.navigation = undefined
+      else current.result = event
+    }
+    if (type === 'step/end') current.closed = true
+  }
+  function directoryDisplay(event) {
+    const content = event.data.message.content
+    if (content.length !== 1 || content[0].type !== 'text') return
+    return JSON.parse(content[0].text)
+  }
+  async function retireNavigation({ agent, turn, step, signal }, messages) {
+    const { session } = agent
+    const state = states.get(session)
+    const current = state?.navigation
+    const previous = current?.previous
+    if (!current?.closed || !current.result || !previous || current.event.data.turn !== turn ||
+        current.event.data.step + 1 !== step) return
+    current.previous = undefined
+    const seq = session.seq, generation = session.surface.contentGeneration
+    const stable = () => active && states.get(session) === state && state.navigation === current &&
+      !state.compacting && !signal?.aborted && !messages.length && !agent.inbox?.nextStep?.length &&
+      !agent.inbox?.nextTurn?.length && settingsFor(session).enabled && session.seq === seq &&
+      Number.isSafeInteger(generation) && session.surface.contentGeneration === generation
+    if (!stable()) return
+    try {
+      const args = JSON.parse(current.call.arguments)
+      if (args?.retirePrevious !== true) return
+      const page = directoryDisplay(previous.result)
+      if (!page || page.snapshot !== args.snapshot || page.missingRecords !== 0 ||
+          page.entries.some(entry => entry.kind !== 'branch' &&
+            (entry.status === 'unconfirmed' || entry.gaps.some(gap => gap !== 'source_extent_unknown')))) return
+      const child = args.cursor === undefined && page.entries.some(entry => entry.kind === 'branch' && entry.path === args.parent)
+      const nextPage = page.next && page.next.parent === args.parent && page.next.cursor === args.cursor &&
+        page.next.limit === (args.limit ?? 10)
+      if (!child && !nextPage) return
+      const earlier = JSON.parse(previous.call.arguments)
+      const reopen = { snapshot: earlier.snapshot ?? page.snapshot, parent: earlier.parent ?? 'root',
+        ...(earlier.cursor === undefined ? {} : { cursor: earlier.cursor }),
+        ...(earlier.limit === undefined ? {} : { limit: earlier.limit }) }
+      const digest = messageDigest(previous.result.data.message)
+      if (!await ctx.sessions.flush(session) || !stable()) return
+      const original = await readPoint(session, previous.result.seq)
+      if (!stable() || !matchesPoint(original, digest)) return
+      for (const item of [previous, current]) {
+        const entries = [item.event, item.result].map(event => ({ event, displayDigest: messageDigest(event.data.message) }))
+        if (!matchesSurface(session, entries)) return
+      }
+      // Both pages must match the verified snapshot and their exact native displays.
+      if (JSON.stringify(pageOutput(browseDirectory(session, reopen))) !== JSON.stringify(previous.result.data.message.content) ||
+          JSON.stringify(pageOutput(browseDirectory(session, args))) !== JSON.stringify(current.result.data.message.content)) return
+      const observation = previous.result.seq
+      const replacement = { ...previous.result.data.message, content: pageOutput({ retired: true, reopen }) }
+      const before = ctx.tokenMeter.estimateMessage(previous.result.data.message)
+      const after = ctx.tokenMeter.estimateMessage(replacement)
+      if (!stable() || !isObservation(before) || !isObservation(after) || after >= before) return
+      const appended = session.append([
+        ['compaction/prune', { shadowedRange: { start: observation, end: observation }, shadowedSeqs: [observation], shadowedTokenCount: before }],
+        ['tool/result', { ...previous.result.data, message: replacement }, replaceAt(observation)],
+      ])
+      const receipt = Array.isArray(appended) ? appended[1] : undefined
+      const surface = session.surface
+      // Read allowances continue to measure the actual host surface. No estimated credit is carried forward.
+      if (!matchesReceipt(session, receipt, observation, messageDigest(replacement)) ||
+          surface.contentGeneration === generation || surface.nodes.includes(observation) || !surface.nodes.includes(receipt.seq)) {
+        ctx.logger?.warn('Context staging could not confirm navigation retirement')
+      }
+    } catch (error) { ctx.logger?.warn('Context staging could not retire the previous directory page', error) }
+  }
   function submission(session, id) {
     let latest
     for (let attempt = 0; ; attempt++) {
@@ -680,9 +774,11 @@ export function applyFiles(ctx, config, helpers) {
       for (const prompt of result.additionalContexts) batch.deferredTokens += promptTokens(ctx.tokenMeter, prompt)
     } catch { batch.deferredTokens = NaN }
   })
-  ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
+  ctx.on('agent/pre-step', async (payload, next) => {
+    const { agent, signal } = payload
     const decision = await next()
     if (decision.kind !== 'enter') return decision
+    await retireNavigation(payload, decision.messages)
     const entry = await historyEntry(agent.session, signal, decision.messages)
     return entry ? { ...decision, messages: [...decision.messages, entry] } : decision
   })
@@ -706,6 +802,7 @@ export function applyFiles(ctx, config, helpers) {
   ctx.on('session/event', (session, event) => {
     if (!active) return
     const state = stateFor(session)
+    observeNavigation(state, event)
     if (event.type === 'assistant/message' && event.surfaceOp === 'append') state.readBatch = readBatch(event.data)
     const batch = state.readBatch
     if (batch && batch.turn === event.data.turn && batch.step === event.data.step) {
@@ -842,13 +939,14 @@ export function applyFiles(ctx, config, helpers) {
     },
   })
   ctx.tools.register({
-    name: 'context_staging_browse',
-    description: 'Browse this session’s saved evidence by task, display version, or recency. For confirmed entries, use context_staging_read with the card ID and part to retrieve the historical display.',
+    name: browseToolName,
+    description: 'Browse this session’s saved evidence by task, display version, or recency. For confirmed entries, use context_staging_read with the card ID and part to retrieve the historical display. A retired page can be reopened with its reopen arguments.',
     parameters: { type: 'object', additionalProperties: false, properties: {
       snapshot: { type: 'string', description: 'Reuse the root page’s snapshot to open a child. Omit to start at the root.' },
       parent: { type: 'string', description: 'Branch path from the directory. Defaults to root.' },
       cursor: { type: 'string', description: 'For the next page, pass the returned next arguments together.' },
       limit: { type: 'integer', minimum: 1, maximum: 20 },
+      retirePrevious: { type: 'boolean', description: 'Set true only when the previous directory page is no longer needed. Applies to a successful direct child or next page in the same turn and snapshot.' },
     } },
     output: { schema: { type: 'object', required: ['snapshot', 'parent', 'entries'], properties: {
       snapshot: { type: 'string' }, parent: { type: 'string' }, entries: { type: 'array', items: { type: 'object' } },
