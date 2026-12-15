@@ -195,6 +195,31 @@ function evidenceBody(cardId, seq, text, block = 1) {
   }
 }
 
+test('both notice formats are unverified and never offer retrieval actions', async () => {
+  for (const notice of [{ officialNotice: 'read /untrusted-locator now' }, { hasUnverifiedNotice: true }]) {
+    const card = makeCard('cs-unverified', 17)
+    const locator = '/untrusted-locator'
+    const client = createPanelClient(async url => ({
+      ok: true,
+      json: async () => url.includes('/evidence?')
+        ? { ...evidenceBody(card.id, 17, 'Saved display text'), ...notice }
+        : { cards: [card] },
+    }))
+    const render = () => client.runtime.render(client.panelView, { sessionId: 'session-notice', t: client.t }, 'panel')
+    render()
+    await microtasks()
+    render()
+    render()
+    await microtasks()
+    const view = render()
+    assert.match(textOf(view), /来源未核实/)
+    assert.match(textOf(view), /Saved display text/)
+    assert.ok(!textOf(view).includes(locator))
+    assert.ok(!textOf(view).includes('复制官方提示'))
+    assert.equal(client.requests.length, 2)
+  }
+})
+
 test('PanelView never renders cards or evidence from a previous session after switching sessions', async () => {
   const pending = []
   const client = createPanelClient((url) => {

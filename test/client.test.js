@@ -56,6 +56,10 @@ function createRuntime() {
   return {
     h,
     hooks,
+    unmount(key) {
+      for (const hook of instances.get(key)?.hooks || []) hook?.cleanup?.()
+      instances.delete(key)
+    },
     render(Component, props, key) {
       let instance = instances.get(key)
       if (!instance) {
@@ -85,9 +89,11 @@ function createClient(cards, options = {}) {
   const runtime = createRuntime()
   let definition
   let cardView
+  let recallView
   let cardDefinition
   let cardDictionary
   const requests = []
+  const openedPanels = []
   const require = name => {
     if (name !== 'react') throw new Error('Unexpected module ' + name)
     return runtime.hooks
@@ -95,7 +101,7 @@ function createClient(cards, options = {}) {
   const sandbox = {
     window: { __ModuleLoader__: { load(registered) { definition = registered } }, matchMedia: () => ({ matches: false }) },
     document: {
-      querySelector: options.querySelector ?? (() => null),
+      querySelector() { throw new Error('Native transcript DOM is private') },
       getElementById: options.getElementById ?? (id => options.elements?.get(id) ?? null),
     },
     requestAnimationFrame: options.requestAnimationFrame ?? (() => {}),
@@ -103,8 +109,10 @@ function createClient(cards, options = {}) {
     encodeURIComponent,
     decodeURIComponent,
     Intl,
-    fetch: async url => {
+    AbortController,
+    fetch: async (url, init) => {
       requests.push(String(url))
+      if (options.fetch) return options.fetch(url, init)
       return { ok: true, json: async () => ({ cards }) }
     },
   }
@@ -123,10 +131,15 @@ function createClient(cards, options = {}) {
       inject(_name, fn) { return fn() },
       register(config, component) {
         if (config.name === 'conversation.chat.node' && config.key === 'context-staging-card') cardView = component
+        if (config.name === 'conversation.chat.node' && config.key === 'context-staging-recall') recallView = component
         return () => {}
       },
     },
     inject(deps, fn) {
+      if (deps.includes('sidebarRight')) return fn({
+        effect(callback) { return callback() },
+        sidebarRight: { openTab(kind, { params }) { openedPanels.push({ kind, cardId: params.cardId }) } },
+      })
       if (!deps.includes('uiConversation')) return
       return fn({
         effect(callback) { return callback() },
@@ -142,7 +155,7 @@ function createClient(cards, options = {}) {
     if (vars) text = text.replace(/\{(\w+)\}/g, (_, name) => String(vars[name] ?? ''))
     return text
   }
-  return { runtime, cardView, cardDefinition, t, requests }
+  return { runtime, cardView, recallView, cardDefinition, t, requests, openedPanels }
 }
 
 function makeReplacementEvent(cardId, seq, { parent = false, archive = false, children = [] } = {}) {
@@ -237,6 +250,49 @@ async function settle() {
   await new Promise(resolve => setTimeout(resolve, 0))
 }
 
+test('card rendering never traverses unrelated native rows in a long conversation', async () => {
+  const cards = Array.from({ length: 60 }, (_, index) => makeCard(`cs-11111111-1111-4111-8111-${String(index).padStart(12, '0')}`, index + 1))
+  const client = createClient(cards)
+  const chat = buildChat(client, cards.map((card, index) => ({ cardId: card.id, seq: index + 1 })),
+    Array.from({ length: 4500 }, (_, index) => index + 1))
+  const nodes = chat.nodes
+  let nativeReads = 0
+  chat.nodes = { get(key) { if (key.startsWith('native-')) nativeReads++; return nodes.get(key) } }
+  for (let i = 1; i <= cards.length; i++) renderCard(client, chat, `card-${i}`)
+  await settle()
+  for (let i = 1; i <= cards.length; i++) assert.ok(renderCard(client, chat, `card-${i}`))
+  assert.equal(nativeReads, 0)
+  assert.equal(client.requests.length, 1)
+})
+
+test('only structured plugin recall uses a collapsed or silent Chat presentation', () => {
+  const { cardDefinition, recallView, runtime, t } = createClient([])
+  const recallEvent = {
+    seq: 60, type: 'user/message', surfaceOp: 'append',
+    data: {
+      id: 'cs-recall-11111111-1111-4111-8111-111111111111',
+      source: { kind: 'context-staging', recall: { collapsed: true, silent: false, count: 1, usedTokens: 42 } },
+      content: [{ type: 'text', text: 'Saved clue from this session' }],
+    },
+  }
+  const project = event => {
+    const match = cardDefinition.match(event)
+    assert.equal(match?.exclusive, true)
+    return cardDefinition.buildViewNode({ key: 'recall', id: match.id, state: cardDefinition.start({}, { event }) })
+  }
+  const node = project(recallEvent)
+  const view = runtime.render(recallView, { node, t }, 'recall')
+  const details = findElements(view, item => item.type === 'details')[0]
+  assert.ok(details)
+  assert.ok(!details.props.open)
+  assert.match(textOf(details), /1 条线索.*42 Token/)
+  assert.match(textOf(details), /Saved clue from this session/)
+  recallEvent.data.source.recall.silent = true
+  assert.equal(project(recallEvent), null)
+  recallEvent.data.source = { kind: 'user', recall: { collapsed: true, silent: true, count: 1, usedTokens: 42 } }
+  assert.equal(cardDefinition.match(recallEvent), null)
+})
+
 test('only a confirmed parent with a full timeline node folds its child, including legacy cards', async () => {
   for (const status of ['committed', undefined]) {
     const parentCard = makeCard(ids.middle, 20, { status, kind: 'parent', children: [ids.child], childCount: 1, entries: [{ seq: 20, type: 'tool/result' }] })
@@ -255,7 +311,7 @@ test('only a confirmed parent with a full timeline node folds its child, includi
     const parentRendered = renderCard(client, chat, 'card-30')
     assert.ok(parentRendered, 'confirmed parent renders')
     assert.match(textOf(parentRendered), new RegExp(ids.middle))
-    assert.match(styles(parentRendered), /native-20/)
+    assert.doesNotMatch(styles(parentRendered), /native-20/)
     assert.equal(renderCard(client, chat, 'card-20'), null, 'confirmed parent folds child when its full node is in the timeline')
   }
 
@@ -291,8 +347,6 @@ test('pending, unsubmitted and unknown cards never inject folding CSS and keep s
     assert.match(textOf(parentRendered), new RegExp(notice))
     assert.doesNotMatch(styles(parentRendered), /\[data-chat-node-key/, `${status} parent must not hide native rows`)
     assert.ok(buttons(parentRendered).some(text => text === '极简'))
-    assert.ok(buttons(parentRendered).some(text => text === '原记录 + 卡片'))
-    assert.ok(buttons(parentRendered).some(text => text === '原位展开'))
     const childRendered = renderCard(client, chat, 'card-20')
     assert.ok(childRendered, `${status} parent must not fold child cards`)
     assert.match(textOf(childRendered), new RegExp(ids.child))
@@ -388,10 +442,11 @@ test('committed multi-layer parent paths fold through each qualifying immediate 
     const client = createClient(makeChainCards())
     const chat = buildChat(client, fullNodes, [20, 25])
     renderCard(client, chat, 'card-40')
+    renderCard(client, chat, 'card-30')
     await settle()
     const rootRendered = renderCard(client, chat, 'card-40')
     assert.ok(rootRendered, 'root parent renders')
-    assert.match(styles(rootRendered), /native-20/)
+    assert.doesNotMatch(styles(rootRendered), /native-20/)
     assert.equal(renderCard(client, chat, 'card-30'), null, 'committed middle parent folds under committed root')
     assert.equal(renderCard(client, chat, 'card-20'), null, 'committed child folds under committed middle parent')
   }
@@ -399,10 +454,11 @@ test('committed multi-layer parent paths fold through each qualifying immediate 
     const client = createClient(makeChainCards({ rootStatus: 'unsubmitted' }))
     const chat = buildChat(client, fullNodes, [20, 25])
     renderCard(client, chat, 'card-40')
+    renderCard(client, chat, 'card-30')
     await settle()
     const middleRendered = renderCard(client, chat, 'card-30')
     assert.ok(middleRendered, 'unsubmitted root does not hide the committed middle parent')
-    assert.match(styles(middleRendered), /native-20/)
+    assert.doesNotMatch(styles(middleRendered), /native-20/)
     assert.equal(renderCard(client, chat, 'card-20'), null, 'middle parent still folds its child')
   }
   {
@@ -510,7 +566,7 @@ test('unconfirmed and cleaned parents stay natively visible and never fold child
     assert.ok(root, status + ' parent stays visible')
     assert.match(textOf(root), new RegExp(notice))
     assert.doesNotMatch(styles(root), /data-chat-node-key/, status + ' parent injects no folding CSS')
-    assert.ok(buttons(root).includes('原位展开'))
+    assert.ok(buttons(root).includes('在侧栏查看'))
     assert.ok(!buttons(root).includes(client.t('drillChildren', { count: 1 })), status + ' parent offers no drill action')
     assert.ok(child, status + ' parent does not fold native child')
     assert.equal(findElements(child, element => element.type === 'section')[0].props['data-context-staging-node'], 'full')
@@ -535,7 +591,7 @@ test('unconfirmed and cleaned parents stay natively visible and never fold child
   assert.equal(findElements(nativeChild, element => element.type === 'section')[0].props['data-context-staging-node'], 'full')
 })
 
-test('drilldown keeps each card benefit local and preserves original reveal, view modes and focus return', async () => {
+test('drilldown keeps each benefit local and opens archived evidence through the sidebar', async () => {
   const sid = 'session-client-test'
   const cards = [
     makeCard(ids.root, 40, {
@@ -566,8 +622,8 @@ test('drilldown keeps each card benefit local and preserves original reveal, vie
   await settle()
   let root = renderCard(client, chat, 'card-40')
   assert.ok(root)
-  assert.match(styles(root), /native-20/)
-  assert.match(styles(root), /native-30/)
+  assert.doesNotMatch(styles(root), /native-20/)
+  assert.doesNotMatch(styles(root), /native-30/)
   assert.match(textOf(root), /400 → 128 Token · 节省 272（68%）/)
   assert.equal(renderCard(client, chat, 'card-20'), null)
 
@@ -578,7 +634,7 @@ test('drilldown keeps each card benefit local and preserves original reveal, vie
   assert.match(textOf(child), /子结论正文/)
   assert.match(textOf(child), /120/)
   assert.doesNotMatch(textOf(child), /272|68%|根结论正文/)
-  assert.match(styles(root), /native-20/)
+  assert.doesNotMatch(styles(root), /native-20/)
   assert.equal(client.requests.length, 1)
 
   clickButton(client, chat, 'card-20', client.t('expandDetails'))
@@ -589,25 +645,66 @@ test('drilldown keeps each card benefit local and preserves original reveal, vie
   assert.doesNotMatch(textOf(child), /根未决|272|68%/)
   const fetchesBefore = client.requests.length
 
-  clickButton(client, chat, 'card-20', client.t('jumpOriginal'))
-  child = renderCard(client, chat, 'card-20')
-  root = renderCard(client, chat, 'card-40')
-  assert.ok(buttons(child).includes(client.t('hideOriginal')))
-  assert.doesNotMatch(styles(root), /"native-20"/, 'revealing one child original removes only that child hidden rule')
-  assert.match(styles(root), /"native-30"/)
-
+  clickButton(client, chat, 'card-20', client.t('openPanel'))
+  assert.deepEqual(client.openedPanels, [{ kind: 'context-staging-panel', cardId: ids.child }])
+  assert.match(textOf(root), /原始记录按 DSH 的显示设置呈现/)
+  assert.doesNotMatch(styles(root), /data-chat-node-key/)
   clickButton(client, chat, 'card-20', client.t('backParent'))
   assert.equal(focused.at(-1), cardDomId(sid, ids.root), 'back navigation focuses the visible parent card')
-  clickButton(client, chat, 'card-20', client.t('hideOriginal'))
-  root = renderCard(client, chat, 'card-40')
-  assert.match(styles(root), /"native-20"/, 'hiding the child original restores the parent hidden rule')
+  clickButton(client, chat, 'card-40', client.t('minimal'))
+  assert.ok(buttons(renderCard(client, chat, 'card-40')).includes(client.t('standard')))
+  assert.equal(client.requests.length, fetchesBefore, 'using card controls does not fetch evidence in Chat')
+})
 
-  clickButton(client, chat, 'card-40', '原记录 + 卡片')
-  root = renderCard(client, chat, 'card-40')
-  assert.doesNotMatch(styles(root), /data-chat-node-key/, 'original + card mode keeps native rows visible')
-  assert.ok(buttons(root).includes('折叠原记录'))
-  clickButton(client, chat, 'card-40', '折叠原记录')
-  root = renderCard(client, chat, 'card-40')
-  assert.match(styles(root), /"native-20"/)
-  assert.equal(client.requests.length, fetchesBefore, 'revealing originals and switching view modes never fetch or call a model')
+test('closing the final card releases the request and reloads on reopen', async () => {
+  const card = makeCard(ids.child, 20)
+  const requests = []
+  const client = createClient([], { fetch(_url, { signal }) {
+    return new Promise(resolve => requests.push({ signal, resolve }))
+  } })
+  const chat = buildChat(client, [
+    { cardId: card.id, seq: 10, archive: true },
+    { cardId: card.id, seq: 20 },
+  ])
+  renderCard(client, chat, 'card-10')
+  renderCard(client, chat, 'card-20')
+  await settle()
+  assert.equal(requests.length, 1)
+  client.runtime.unmount('card-10')
+  assert.equal(requests[0].signal.aborted, false)
+  client.runtime.unmount('card-20')
+  assert.equal(requests[0].signal.aborted, true)
+  renderCard(client, chat, 'card-20')
+  await settle()
+  assert.equal(requests.length, 2)
+  requests[0].resolve({ ok: true, json: async () => ({ cards: [{ ...card, title: 'Retired load' }] }) })
+  await settle()
+  assert.equal(renderCard(client, chat, 'card-20'), null)
+  requests[1].resolve({ ok: true, json: async () => ({ cards: [card] }) })
+  await settle()
+  assert.match(textOf(renderCard(client, chat, 'card-20')), /Title 1111/)
+  client.runtime.unmount('card-20')
+})
+
+test('archive marker jumps to a mounted full card and explains an unloaded target', async () => {
+  const card = makeCard(ids.child, 20)
+  const elements = new Map()
+  const actions = []
+  const client = createClient([card], { elements })
+  const chat = buildChat(client, [
+    { cardId: card.id, seq: 10, archive: true },
+    { cardId: card.id, seq: 20 },
+  ], [10, 20])
+  renderCard(client, chat, 'card-10')
+  renderCard(client, chat, 'card-20')
+  await settle()
+  clickButton(client, chat, 'card-10', client.t('jump'))
+  assert.match(textOf(renderCard(client, chat, 'card-10')), /完整卡片尚未加载/)
+  elements.set(cardDomId('session-client-test', card.id), {
+    focus() { actions.push('focus') },
+    scrollIntoView() { actions.push('scroll') },
+  })
+  clickButton(client, chat, 'card-10', client.t('jump'))
+  assert.deepEqual(actions, ['focus', 'scroll'])
+  assert.doesNotMatch(textOf(renderCard(client, chat, 'card-10')), /完整卡片尚未加载/)
 })

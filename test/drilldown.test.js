@@ -116,6 +116,7 @@ const react = createReact()
 const plugin = loaded.definition.factory(() => react.React)
 const dictionaries = {}
 const registered = {}
+const openedPanels = []
 plugin.apply({
   effect(fn) { fn() },
   locale: { register(name, dictionary) { dictionaries[name] = dictionary } },
@@ -123,7 +124,12 @@ plugin.apply({
     inject(name, fn) { fn() },
     register(meta, component) { registered[meta.key] = component },
   },
-  inject() {},
+  inject(deps, fn) {
+    if (deps.includes('sidebarRight')) fn({
+      effect(callback) { callback() },
+      sidebarRight: { openTab(kind, { params }) { openedPanels.push({ kind, cardId: params.cardId }) } },
+    })
+  },
 })
 const CardView = registered['context-staging-card']
 const dictionary = dictionaries['context-staging.cards']
@@ -251,7 +257,7 @@ async function setup(cards = sceneCards()) {
     fetchCalls.push(String(url))
     return { ok: true, status: 200, json: async () => ({ cards: JSON.parse(JSON.stringify(cards)) }) }
   }
-  const dom = { cardElements: new Map(), originElements: new Map(), focused: [], scrolled: [] }
+  const dom = { cardElements: new Map(), focused: [], scrolled: [] }
   for (const card of cards) {
     const element = {
       id: 'dsh-context-staging-card-' + encodeURIComponent(sid) + '-' + encodeURIComponent(card.id),
@@ -260,20 +266,8 @@ async function setup(cards = sceneCards()) {
     }
     dom.cardElements.set(element.id, element)
   }
-  for (const card of cards) for (const entry of card.entries) {
-    const key = 'orig-' + entry.seq
-    dom.originElements.set(key, { key, focus() {}, scrollIntoView() { dom.scrolled.push('orig:' + key) } })
-  }
   globalThis.document = {
-    querySelector(selector) {
-      assert.match(selector, /^\[data-conversation-session=/)
-      return {
-        querySelector(inner) {
-          const match = /\[data-chat-node-key="([^"]+)"\]/.exec(inner)
-          return match ? dom.originElements.get(match[1].replace(/\\/g, '')) ?? null : null
-        },
-      }
-    },
+    querySelector() { throw new Error('Native transcript DOM is private') },
     getElementById(id) { return dom.cardElements.get(id) ?? null },
   }
   globalThis.requestAnimationFrame = callback => { callback(); return 1 }
@@ -342,7 +336,7 @@ test('expanding one level reveals direct children collapsed in original slots an
   assert.doesNotMatch(textOf(branch), /120|272/)
   assert.ok(hasButton(parent, tr('expandDetails')))
   assert.ok(hasButton(parent, tr('drillChildren', { count: 2 })))
-  assert.ok(hasButton(parent, tr('jumpOriginal')))
+  assert.ok(hasButton(parent, tr('openPanel')))
   assert.ok(hasButton(parent, tr('backParent')))
   assert.ok(hasButton(branch, tr('backParent')))
 
@@ -387,37 +381,19 @@ test('expanding one level reveals direct children collapsed in original slots an
   assert.equal(ctx.fetchCalls.length, 1, 'Drill-down reads only the already loaded card summaries')
 })
 
-test('child original reveal, detail expansion, and returning to the parent are browser-only', async t => {
+test('archived evidence opens in the sidebar and returning to the parent uses its own card', async t => {
   t.after(() => react.unmount())
   const ctx = await setup()
   await react.act(() => button(ctx.rendered('cs-root-0000'), tr('drillChildren', { count: 2 })).props.onClick())
-  const rootBefore = ctx.rendered('cs-root-0000')
-  const hiddenBefore = styleText(rootBefore)
-  assert.match(hiddenBefore, /orig-10/)
-  assert.match(hiddenBefore, /orig-20/)
-  assert.match(hiddenBefore, /orig-30/)
-  assert.match(hiddenBefore, /orig-40/)
+  const root = ctx.rendered('cs-root-0000')
+  assert.match(textOf(root), /原始记录按 DSH 的显示设置呈现/)
+  assert.doesNotMatch(styleText(root), /orig-|data-chat-node-key/)
   const fetchesBefore = ctx.fetchCalls.length
-
   const branch = ctx.rendered('cs-branch-0000')
-  await react.act(() => button(branch, tr('jumpOriginal')).props.onClick())
-  assert.ok(ctx.rendered('cs-branch-0000'))
-  const hiddenAfter = styleText(ctx.rendered('cs-root-0000'))
-  assert.doesNotMatch(hiddenAfter, /orig-30|orig-31/, 'Revealing one child original stops hiding that child process')
-  assert.match(hiddenAfter, /orig-10/)
-  assert.match(hiddenAfter, /orig-40/)
-  const branchRevealed = ctx.rendered('cs-branch-0000')
-  assert.ok(hasButton(branchRevealed, tr('hideOriginal')), 'The reveal control reflects the revealed original process')
-  assert.ok(ctx.dom.scrolled.some(value => value === 'orig:orig-30'), 'Jumping to the original process scrolls to its first row')
-  assert.equal(ctx.dom.focused.includes('dsh-context-staging-card-' + encodeURIComponent(ctx.sid) + '-cs-root-0000'), false)
-  assert.ok(hasButton(branchRevealed, tr('backParent')))
-  await react.act(() => button(branchRevealed, tr('backParent')).props.onClick())
-  assert.ok(ctx.dom.focused.includes('dsh-context-staging-card-' + encodeURIComponent(ctx.sid) + '-cs-root-0000'))
-
-  await react.act(() => button(ctx.rendered('cs-branch-0000'), tr('hideOriginal')).props.onClick())
-  assert.match(styleText(ctx.rendered('cs-root-0000')), /orig-30/)
-  assert.ok(hasButton(ctx.rendered('cs-branch-0000'), tr('jumpOriginal')))
-  assert.equal(ctx.fetchCalls.length, fetchesBefore, 'Revealing and folding originals never fetches or calls a model')
+  await react.act(() => button(branch, tr('openPanel')).props.onClick())
+  assert.deepEqual(openedPanels.at(-1), { kind: 'context-staging-panel', cardId: 'cs-branch-0000' })
+  await react.act(() => button(branch, tr('backParent')).props.onClick())
+  assert.equal(ctx.dom.focused.at(-1), 'dsh-context-staging-card-' + encodeURIComponent(ctx.sid) + '-cs-root-0000')
   const parent = ctx.rendered('cs-parent-0000')
   await react.act(() => button(parent, tr('expandDetails')).props.onClick())
   assert.match(textOf(ctx.rendered('cs-parent-0000')), /当次净收益/)
@@ -427,7 +403,7 @@ test('child original reveal, detail expansion, and returning to the parent are b
 })
 
 test('English locale exposes the same drill-down controls', async t => {
-  const keys = ['drillChildren', 'collapseChildren', 'expandDetails', 'collapseDetails', 'jumpOriginal', 'hideOriginal', 'backParent']
+  const keys = ['drillChildren', 'collapseChildren', 'expandDetails', 'collapseDetails', 'openPanel', 'nativeHistory', 'backParent']
   for (const key of keys) {
     assert.ok(dictionary.en[key], 'Missing English label ' + key)
     assert.ok(dictionary.zh[key], 'Missing Chinese label ' + key)

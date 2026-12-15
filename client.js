@@ -103,9 +103,8 @@ window.__ModuleLoader__.load({
     const cardDictionaries = {
       en: {
         'kind.output': 'Tool output', 'kind.phase': 'PTC phase', 'kind.parent': 'Merged card', titleFallback: 'Context summary',
-        minimal: 'Minimal', standard: 'Full', showOriginals: 'Original + card', foldOriginals: 'Fold originals',
-        expand: 'Expand in place', collapse: 'Hide originals', jump: 'Jump to full card',
-        foldedBar: 'Folded process', jumpMissing: 'The full card is outside the loaded history.',
+        minimal: 'Minimal', standard: 'Full', jump: 'Jump to full card',
+        foldedBar: 'Archived process', jumpMissing: 'The full card is outside the loaded history.',
         net: 'This compression', benefit: '≈ {before} → {after} Token · saved {saved} ({ratio})', noBenefit: 'Benefit not recorded',
         savedShort: 'Saved ≈ {saved} Token', risks: 'Risks & unresolved', none: 'None recorded',
         children: 'Subcards {count}', events: 'Original events {count}', riskCount: 'Risks {count}',
@@ -152,21 +151,18 @@ window.__ModuleLoader__.load({
         originSnapshot: 'Display snapshot', originSessionReference: 'Verified session record',
         panelSnapshotNote: 'These are the displayed bytes saved when the stage was confirmed. They may include official omission notices; they are not the current file.',
         panelReferenceNote: 'This displayed snapshot is resolved from the original event in this session and checked by SHA-256.',
-        panelTemporaryTitle: 'Official temporary full text',
-        panelTemporaryNote: 'The text above is only the saved displayed snapshot. DSH manages the temporary full text separately; this panel does not read the locator or bypass permissions. To retrieve it, follow the official hint with native tools:',
-        panelTemporaryMissingNote: 'If DSH has expired or reclaimed that temporary file, the panel cannot detect or restore it and will not substitute a current file.',
-        panelCopyHint: 'Copy official hint', panelCopiedHint: 'Official hint copied',
-        panelCopyFailed: 'Could not copy. Select the official hint text to copy it.',
+        panelUnverifiedNotice: 'Unverified source: the displayed evidence contains text resembling a temporary full-text notice. Verify its origin in the original DSH record before using it.',
         panelWrap: 'Wrap long lines', panelReadOnlyHint: 'Sidebar browsing does not add content to the model request or change chat scroll position.',
         drillChildren: 'Show subcards ({count})', collapseChildren: 'Hide subcards',
         expandDetails: 'Show details', collapseDetails: 'Hide details',
-        jumpOriginal: 'Open original process', hideOriginal: 'Hide original process', backParent: 'Back to parent card',
+        backParent: 'Back to parent card',
+        nativeHistory: 'Original rows follow DSH’s display settings. Read archived evidence in the sidebar.',
+        recallSummary: 'Context Staging recall · {count} clues · {tokens} Token',
       },
       zh: {
         'kind.output': '工具输出', 'kind.phase': 'PTC 阶段', 'kind.parent': '合并卡片', titleFallback: '上下文摘要',
-        minimal: '极简', standard: '完整', showOriginals: '原记录 + 卡片', foldOriginals: '折叠原记录',
-        expand: '原位展开', collapse: '收起原文', jump: '跳到完整卡片',
-        foldedBar: '已折叠过程', jumpMissing: '完整卡片尚未加载在当前历史中。',
+        minimal: '极简', standard: '完整', jump: '跳到完整卡片',
+        foldedBar: '已归档过程', jumpMissing: '完整卡片尚未加载在当前历史中。',
         net: '当次净收益', benefit: '预计 {before} → {after} Token · 节省 {saved}（{ratio}）', noBenefit: '未记录净收益',
         savedShort: '节省约 {saved} Token', risks: '风险与未决', none: '无记录',
         children: '子项 {count}', events: '原始事件 {count} 条', riskCount: '风险 {count}',
@@ -213,15 +209,13 @@ window.__ModuleLoader__.load({
         originSnapshot: '展示快照', originSessionReference: '已核验会话记录',
         panelSnapshotNote: '这是确认收起时保存的展示内容，可能包含官方省略提示，不等于当前文件。',
         panelReferenceNote: '该展示内容按原会话事件与 SHA-256 校验后读取，仅限当前会话。',
-        panelTemporaryTitle: '官方临时全文',
-        panelTemporaryNote: '上方仅为保存的展示快照。官方临时全文由 DSH 单独管理，本面板不会读取定位符或绕过权限。如需取回，请按官方提示使用原生工具：',
-        panelTemporaryMissingNote: '若官方临时文件已过期或被清理，本面板既无法探测也无法恢复，不会用当前文件冒充。',
-        panelCopyHint: '复制官方提示', panelCopiedHint: '已复制官方提示',
-        panelCopyFailed: '无法复制，请手动选中官方提示文本。',
+        panelUnverifiedNotice: '来源未核实：展示证据中含有类似临时全文提示的文字。使用前请在 DSH 原始记录中核实来源。',
         panelWrap: '自动换行', panelReadOnlyHint: '侧栏浏览不会向模型请求追加内容，也不会改动聊天阅读位置。',
         drillChildren: '展开子项（{count}）', collapseChildren: '收起子项',
         expandDetails: '展开详情', collapseDetails: '收起详情',
-        jumpOriginal: '跳到原过程', hideOriginal: '收起原过程', backParent: '返回父卡片',
+        backParent: '返回父卡片',
+        nativeHistory: '原始记录按 DSH 的显示设置呈现，可在侧栏回读归档证据。',
+        recallSummary: '上下文暂存召回 · {count} 条线索 · {tokens} Token',
       },
     }
     const cardStyles = `
@@ -263,134 +257,150 @@ window.__ModuleLoader__.load({
     `
 
     const cardSessions = new Map()
-    function cardSession(sessionId) {
+    function isConfirmedCard(card) {
+      return Boolean(card) && (card.status == null || card.status === 'committed')
+    }
+    function cardPresentation(state, id, replacement) {
+      const card = state?.cards.get(id)
+      return {
+        status: state?.status ?? 'idle', card,
+        parent: state?.visibleParent.get(id), hidden: state?.hidden.has(id) ?? false,
+        drilled: state?.drilled.has(id) ?? false, details: state?.details.has(id) ?? false,
+        minimal: state?.visibleParent.has(id) ? false : state?.minimal ?? false,
+        showUnavailable: !state?.lastFull || state.lastFull === replacement ||
+          (state.status === 'ready' && state.cards.size > 0),
+      }
+    }
+    function notifyCards(state, id) {
+      const subscriptions = id === undefined ? state.members.values() : [state.members.get(id) || []]
+      for (const members of subscriptions) for (const member of members) {
+        const view = cardPresentation(state, member.id, member.replacement)
+        if (Object.keys(view).some(key => view[key] !== member.view[key])) {
+          member.view = view
+          member.notify()
+        }
+      }
+    }
+    function updateCardTree(state) {
+      const parents = new Map()
+      const shown = []
+      const visibleParent = new Map()
+      const hidden = new Set()
+      for (const [id, card] of state.cards) {
+        if (!state.fulls.has(id) || !isConfirmedCard(card)) continue
+        for (const childId of card.children || []) {
+          const child = state.cards.get(childId)
+          if (childId !== id && (!child || isConfirmedCard(child))) {
+            if (!parents.has(childId)) parents.set(childId, [])
+            parents.get(childId).push(id)
+          }
+        }
+      }
+      for (const id of state.cards.keys()) {
+        if (!parents.has(id)) shown.push(id)
+      }
+      const reachable = new Set(shown)
+      for (let index = 0; index < shown.length; index++) {
+        const id = shown[index]
+        if (!state.fulls.has(id) || !state.drilled.has(id)) continue
+        for (const child of state.cards.get(id)?.children || []) {
+          if (!parents.has(child) || reachable.has(child)) continue
+          reachable.add(child)
+          shown.push(child)
+        }
+      }
+      for (const [id, candidates] of parents) {
+        const parent = candidates.find(candidate => reachable.has(candidate) && state.drilled.has(candidate))
+        if (parent) visibleParent.set(id, parent)
+        else {
+          hidden.add(id)
+          state.drilled.delete(id)
+          state.details.delete(id)
+        }
+      }
+      state.visibleParent = visibleParent
+      state.hidden = hidden
+      notifyCards(state)
+    }
+    function scheduleCardUpdate(sessionId, state) {
+      if (state.scheduled) return
+      state.scheduled = true
+      void Promise.resolve().then(() => {
+        state.scheduled = false
+        if (cardSessions.get(sessionId) !== state) return
+        state.lastFull = 0
+        for (const members of state.members.values()) for (const member of members) {
+          if (member.full) state.lastFull = Math.max(state.lastFull, member.replacement)
+        }
+        updateCardTree(state)
+        const missing = state.status === 'ready' && [...state.members.keys()].some(id => !state.cards.has(id) && !state.requested.has(id))
+        if (state.status === 'idle' || missing) void refreshCards(sessionId, state)
+      })
+    }
+    function subscribeCard(sessionId, id, full, replacement, view, notify) {
+      if (!sessionId || !id) return
       let state = cardSessions.get(sessionId)
       if (!state) {
-        state = { status: 'idle', cards: [], error: null, revision: 0, listeners: new Set(), generation: 0, minimal: false, mode: 'fold', expanded: new Set(), drilled: new Set(), details: new Set() }
+        state = {
+          status: 'idle', cards: new Map(), requested: new Set(), members: new Map(), fulls: new Map(),
+          visibleParent: new Map(), hidden: new Set(), drilled: new Set(), details: new Set(), minimal: false,
+        }
         cardSessions.set(sessionId, state)
       }
-      return state
+      const member = { id, full, replacement, notify, view }
+      let members = state.members.get(id)
+      if (!members) state.members.set(id, members = new Set())
+      members.add(member)
+      if (full) state.fulls.set(id, (state.fulls.get(id) || 0) + 1)
+      scheduleCardUpdate(sessionId, state)
+      return () => {
+        members.delete(member)
+        if (!members.size) {
+          state.members.delete(id)
+          state.requested.delete(id)
+          state.details.delete(id)
+          state.drilled.delete(id)
+        }
+        if (full) {
+          const count = state.fulls.get(id) - 1
+          if (count) state.fulls.set(id, count)
+          else state.fulls.delete(id)
+        }
+        if (state.members.size) scheduleCardUpdate(sessionId, state)
+        else {
+          state.controller?.abort()
+          cardSessions.delete(sessionId)
+        }
+      }
     }
-    function emitCard(state) {
-      state.revision++
-      for (const listener of [...state.listeners]) listener()
-    }
-    function subscribeCardSession(sessionId, listener) {
-      const state = cardSession(sessionId)
-      state.listeners.add(listener)
-      return () => { state.listeners.delete(listener) }
-    }
-    async function refreshCards(sessionId, force = false) {
-      if (!sessionId) return
-      const state = cardSession(sessionId)
-      if (state.status === 'loading' && !force) return
-      const generation = ++state.generation
+    async function refreshCards(sessionId, state) {
+      if (!state || state.controller) return
+      const controller = new AbortController()
+      state.controller = controller
+      for (const id of state.members.keys()) state.requested.add(id)
       state.status = 'loading'
-      state.error = null
-      emitCard(state)
+      notifyCards(state)
       try {
-        const response = await fetch(`${cardsEndpoint}?${new URLSearchParams({ sessionId })}`, { cache: 'no-store' })
+        const response = await fetch(`${cardsEndpoint}?${new URLSearchParams({ sessionId })}`, { cache: 'no-store', signal: controller.signal })
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
         const body = await response.json()
         if (!Array.isArray(body?.cards)) throw new Error('Invalid card response')
-        if (state.generation !== generation) return
-        state.cards = body.cards
+        if (controller.signal.aborted) return
+        state.cards = new Map(body.cards.map(card => [card.id, card]))
         state.status = 'ready'
-      } catch (error) {
-        if (state.generation !== generation) return
+      } catch {
+        if (controller.signal.aborted) return
         state.status = 'error'
-        state.error = error?.message || 'request failed'
+      } finally {
+        state.controller = null
       }
-      emitCard(state)
+      updateCardTree(state)
+      scheduleCardUpdate(sessionId, state)
     }
-    function toggleMinimal(sessionId) { const state = cardSession(sessionId); state.minimal = !state.minimal; emitCard(state) }
-    function switchMode(sessionId) { const state = cardSession(sessionId); state.mode = state.mode === 'fold' ? 'originals' : 'fold'; emitCard(state) }
-    function toggleExpanded(sessionId, id, order, nodeStore) {
-      const state = cardSession(sessionId)
-      const chain = []
-      const seen = new Set()
-      for (let card = state.cards.find(item => item.id === id); card && !seen.has(card.id); card = revealingParent(state, card.id, order, nodeStore)) {
-        seen.add(card.id)
-        chain.push(card.id)
-      }
-      const revealed = chain.find(item => state.expanded.has(item))
-      if (revealed) state.expanded.delete(revealed)
-      else state.expanded.add(id)
-      emitCard(state)
-    }
-    function isConfirmedCard(card) {
-      return Boolean(card) && (card.status === undefined || card.status === null || card.status === 'committed')
-    }
-    function hasFullCardNode(cardId, order, nodeStore) {
-      if (!cardId || !Array.isArray(order) || !nodeStore) return false
-      for (const key of order) {
-        const node = typeof nodeStore.get === 'function' ? nodeStore.get(key) : nodeStore[key]
-        if (node?.kind === cardNodeKind && node.data?.full === true && node.data?.cardId === cardId) return true
-      }
-      return false
-    }
-    function qualifyingParents(state, id, order, nodeStore) {
-      return state.cards.filter(card =>
-        card && card.id !== id && Array.isArray(card.children) && card.children.includes(id) &&
-        isConfirmedCard(card) && hasFullCardNode(card.id, order, nodeStore))
-    }
-    function isCardVisible(state, id, order, nodeStore, seen = new Set()) {
-      if (seen.has(id)) return false
-      const parents = qualifyingParents(state, id, order, nodeStore)
-      if (!parents.length) return true
-      const next = new Set(seen)
-      next.add(id)
-      return parents.some(parent => state.drilled.has(parent.id) && isCardVisible(state, parent.id, order, nodeStore, next))
-    }
-    function revealingParent(state, id, order, nodeStore) {
-      const parents = qualifyingParents(state, id, order, nodeStore)
-      return parents.find(parent => state.drilled.has(parent.id) && isCardVisible(state, parent.id, order, nodeStore)) || parents[0] || null
-    }
-    function isCardRevealed(state, id, order, nodeStore) {
-      const seen = new Set()
-      for (let card = state.cards.find(item => item.id === id); card && !seen.has(card.id); card = revealingParent(state, card.id, order, nodeStore)) {
-        seen.add(card.id)
-        if (state.expanded.has(card.id)) return true
-      }
-      return false
-    }
-    function expandedDescendantSeqs(state, card) {
-      const seqs = new Set()
-      const seen = new Set([card.id])
-      const pending = [...(card.children || [])]
-      while (pending.length) {
-        const id = pending.pop()
-        if (seen.has(id)) continue
-        seen.add(id)
-        const child = state.cards.find(item => item.id === id)
-        if (!child) continue
-        if (state.expanded.has(id)) for (const entry of child.entries || []) seqs.add(entry.seq)
-        pending.push(...(child.children || []))
-      }
-      return seqs
-    }
-    function pruneHiddenState(state, order, nodeStore) {
-      for (const card of state.cards) {
-        if (isCardVisible(state, card.id, order, nodeStore)) continue
-        state.drilled.delete(card.id)
-        state.details.delete(card.id)
-        state.expanded.delete(card.id)
-      }
-    }
-    function toggleDrill(sessionId, id, order, nodeStore) {
-      const state = cardSession(sessionId)
-      if (state.drilled.has(id)) {
-        state.drilled.delete(id)
-        pruneHiddenState(state, order, nodeStore)
-      } else state.drilled.add(id)
-      emitCard(state)
-      return state.drilled.has(id)
-    }
-    function toggleDetails(sessionId, id) {
-      const state = cardSession(sessionId)
+    function toggleDetails(state, id) {
       if (state.details.has(id)) state.details.delete(id)
       else state.details.add(id)
-      emitCard(state)
+      notifyCards(state, id)
     }
     function extractCardId(text) {
       const match = /^(?:Context staging card |PTC evidence archived with )(cs-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(String(text || ''))
@@ -419,85 +429,44 @@ window.__ModuleLoader__.load({
         messageType: event.type,
       }
     }
+    function parseRecall(event) {
+      if (event?.type !== 'user/message' || event.surfaceOp !== 'append') return null
+      const { id, source, content } = event.data || {}
+      if (source?.kind !== 'context-staging' || typeof id !== 'string' || !id.startsWith('cs-recall-')) return null
+      const recall = source.recall
+      if (recall?.collapsed !== true || typeof recall.silent !== 'boolean' ||
+          !Number.isSafeInteger(recall.count) || recall.count < 1 ||
+          !Number.isSafeInteger(recall.usedTokens) || recall.usedTokens < 0 ||
+          !Array.isArray(content) || content.length !== 1 ||
+          content[0]?.type !== 'text' || typeof content[0].text !== 'string') return null
+      return { recall, text: content[0].text, anchorSeq: event.seq }
+    }
     const cardNodeDefinition = {
       kind: 'context-staging-card-copy',
       target: 'chat',
       match(event) {
-        const parsed = parseReplacement(event)
+        const parsed = parseReplacement(event) || parseRecall(event)
         return parsed ? { id: String(event.seq), role: 'start', exclusive: true } : null
       },
-      start(_context, match) { return parseReplacement(match.event) },
+      start(_context, match) { return parseReplacement(match.event) || parseRecall(match.event) },
       update(context) { return context.state },
       buildViewNode(context) {
         const data = context.state
         if (!data) return null
+        if (data.recall) {
+          if (data.recall.silent) return null
+          return {
+            key: context.key, id: context.id, kind: 'context-staging-recall', target: 'chat',
+            anchorSeq: data.anchorSeq, location: context.start?.location || { kind: 'session' }, visibility: 'visible', data,
+            groupTree: 'turn',
+          }
+        }
         return {
           key: context.key, id: context.id, kind: cardNodeKind, target: 'chat',
           anchorSeq: data.parent ? data.replacement : data.targetSeq,
           location: { kind: 'session' }, visibility: 'visible', data,
         }
       },
-    }
-    function entriesInRange(entries, range) {
-      const set = new Set()
-      if (!range) return set
-      for (const entry of entries || []) if (entry.seq >= range.startSeq && entry.seq <= range.endSeq) set.add(entry.seq)
-      return set
-    }
-    function entrySetForNode(card, data) {
-      if (card.kind === 'parent' || data.parent) return new Set((card.entries || []).map(entry => entry.seq))
-      const ranges = Array.isArray(card.ranges) && card.ranges.length ? card.ranges : [{ startSeq: card.entries?.[0]?.seq ?? 0, endSeq: card.entries?.[card.entries.length - 1]?.seq ?? 0 }]
-      let range
-      if (data.full) range = ranges.find(item => item.startSeq === data.targetSeq) || ranges[ranges.length - 1]
-      else range = ranges.find(item => item.startSeq === data.targetSeq) || null
-      return entriesInRange(card.entries, range)
-    }
-    function coversEntries(node, entrySet) {
-      if (!node || node.kind === cardNodeKind) return false
-      if (Number.isFinite(node.anchorSeq) && entrySet.has(node.anchorSeq)) return true
-      if (node.kind === 'assistant-step') {
-        const finalSeq = node.data?.finalNode?.seq
-        if (Number.isSafeInteger(finalSeq) && entrySet.has(finalSeq)) return true
-      }
-      if (node.kind === 'tool-call') {
-        const root = node.data?.root
-        if (root && Number.isSafeInteger(root.seq) && entrySet.has(root.seq)) return true
-        if (Array.isArray(root?.subCalls) && root.subCalls.some(item => Number.isSafeInteger(item?.seq) && entrySet.has(item.seq))) return true
-      }
-      const dataSeq = node.data?.seq
-      return Number.isSafeInteger(dataSeq) && entrySet.has(dataSeq)
-    }
-    function hiddenKeysFor(order, nodeStore, entrySet) {
-      const hidden = new Set()
-      if (!entrySet || entrySet.size === 0 || !order || !nodeStore) return hidden
-      for (const key of order) {
-        const candidate = nodeStore.get(key)
-        if (!candidate || candidate.kind === cardNodeKind) continue
-        if (coversEntries(candidate, entrySet)) hidden.add(key)
-      }
-      for (const key of order) {
-        const candidate = nodeStore.get(key)
-        if (candidate?.kind !== 'turn-process') continue
-        const location = candidate.location
-        if (!location || (location.kind !== 'turn' && location.kind !== 'step')) continue
-        const turn = location.turn.turn
-        let remaining = false
-        for (const otherKey of order) {
-          const other = nodeStore.get(otherKey)
-          if (!other || other.kind === 'turn-process' || other.kind === 'turn-tail') continue
-          const otherLocation = other.location
-          if (!otherLocation || (otherLocation.kind !== 'turn' && otherLocation.kind !== 'step') || otherLocation.turn.turn !== turn) continue
-          if (!hidden.has(otherKey)) { remaining = true; break }
-        }
-        if (!remaining) hidden.add(key)
-      }
-      return hidden
-    }
-    function cssAttr(value) { return String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"') }
-    function hiddenCss(sessionId, keys) {
-      if (!keys || !keys.size) return ''
-      const scope = `[data-conversation-session="${cssAttr(sessionId)}"]`
-      return [...keys].filter(key => !key.includes(':context-staging-card-copy:')).map(key => `${scope} [data-chat-node-key="${cssAttr(key)}"]{display:none !important;}`).join('')
     }
     function formatNumber(value) {
       return new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 }).format(value)
@@ -516,77 +485,65 @@ window.__ModuleLoader__.load({
     function prefersReducedMotion() {
       return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
     }
+    function RecallView({ node, t }) {
+      const { recall, text } = node.data
+      return h('details', { className: 'dsh-cs-wrap', 'data-context-staging-recall': true },
+        h('summary', null, t('recallSummary', { count: recall.count, tokens: recall.usedTokens })),
+        h('p', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, text))
+    }
     function CardView(props) {
-      const { node, sessionId, useChat, t } = props
-      const data = node?.data || {}
-      const cardId = data.cardId || ''
-      const sid = sessionId || ''
+      const { node, sessionId: sid, t } = props
+      const { cardId, full, replacement, parent: parentNode } = node.data
       const [, setRevision] = useState(0)
       const [notice, setNotice] = useState(null)
-      const requestRef = useRef(null)
-      useEffect(() => subscribeCardSession(sid, () => setRevision(value => value + 1)), [sid])
-      const state = cardSession(sid)
-      useEffect(() => {
-        if (!sid || !cardId) return
-        if (state.status === 'idle') void refreshCards(sid)
-        else if (state.status === 'ready' && !state.cards.some(card => card.id === cardId) && requestRef.current !== cardId) {
-          requestRef.current = cardId
-          void refreshCards(sid, true)
-        }
-      }, [sid, cardId, state.status, state.cards])
-      const order = typeof useChat === 'function' ? useChat(snapshot => snapshot.order) : undefined
-      const nodeStore = typeof useChat === 'function' ? useChat(snapshot => snapshot.nodes) : undefined
-      const lastFullReplacement = () => {
-        if (!order || !nodeStore) return null
-        const fulls = order.map(key => nodeStore.get(key)).filter(item => item?.kind === cardNodeKind && item.data?.full)
-        return fulls.at(-1)?.data?.replacement ?? null
-      }
-      if (!cardId) return null
-      if (state.status === 'error') {
-        if (!data.full) return null
-        const last = lastFullReplacement()
-        if (last !== null && last !== data.replacement) return null
+      const state = cardSessions.get(sid)
+      const view = cardPresentation(state, cardId, replacement)
+      useEffect(() => subscribeCard(sid, cardId, full, replacement, view, () => setRevision(value => value + 1)), [sid, cardId, full, replacement])
+      const { status, card, parent, hidden, drilled, details, minimal, showUnavailable } = view
+      if (!cardId || hidden) return null
+      if (status === 'error') {
+        if (!full || !showUnavailable) return null
         return h('div', { className: 'dsh-cs-wrap', 'data-context-staging-node': 'error' },
           h('style', null, cardStyles),
           h('section', { className: 'dsh-cs-card dsh-cs-error', role: 'status' },
             h('div', { className: 'dsh-cs-error-text' }, t('loadError')),
-            h('button', { type: 'button', className: 'dsh-cs-btn', onClick: () => void refreshCards(sid, true) }, t('retry'))))
+            h('button', { type: 'button', className: 'dsh-cs-btn', onClick: () => void refreshCards(sid, state) }, t('retry'))))
       }
-      if (state.status !== 'ready') return null
-      const card = state.cards.find(item => item.id === cardId)
+      if (status !== 'ready') return null
       if (!card) {
-        if (!data.full) return null
-        if (!isCardVisible(state, cardId, order, nodeStore)) return null
-        if (state.cards.length === 0) {
-          const last = lastFullReplacement()
-          if (last !== null && last !== data.replacement) return null
-        }
+        if (!full || !showUnavailable) return null
         return h('div', { className: 'dsh-cs-wrap', 'data-context-staging-node': 'missing' },
           h('style', null, cardStyles),
           h('section', { className: 'dsh-cs-card dsh-cs-error', role: 'status', 'data-context-staging-card': cardId },
             h('div', { className: 'dsh-cs-error-text' }, t('missingCard'))))
       }
-      if (!isCardVisible(state, cardId, order, nodeStore)) return null
-      const parent = revealingParent(state, cardId, order, nodeStore)
       const isChild = Boolean(parent)
-      const isParentCard = card.kind === 'parent' || data.parent
-      if (!data.full && (state.mode !== 'fold' || isParentCard)) return null
-      const confirmed = isConfirmedCard(card)
-      const expanded = isCardRevealed(state, card.id, order, nodeStore)
-      const hasChildren = Array.isArray(card.children) && card.children.length > 0
-      const canDrill = hasChildren && confirmed && hasFullCardNode(card.id, order, nodeStore)
-      const drilled = state.drilled.has(card.id)
-      const entrySet = (card.kind === 'parent' || data.parent)
-        ? new Set((card.entries || []).map(entry => entry.seq))
-        : entrySetForNode(card, data)
-      let hidden = new Set()
-      if (!isChild && confirmed && state.mode === 'fold' && !expanded) {
-        const remaining = new Set(entrySet)
-        for (const seq of expandedDescendantSeqs(state, card)) remaining.delete(seq)
-        hidden = hiddenKeysFor(order, nodeStore, remaining)
+      if (!full && (card.kind === 'parent' || parentNode)) return null
+      const canDrill = full && isConfirmedCard(card) && card.children?.length > 0
+      function openPanel() {
+        setNotice(openSidebarPanel(cardId) ? null : t('panelUnavailable'))
       }
-      const style = cardStyles + (isChild ? '' : hiddenCss(sid, hidden))
-
+      function jumpTo(id) {
+        const target = document.getElementById(cardDomId(sid, id))
+        if (!target) { setNotice(t('jumpMissing')); return }
+        target.focus({ preventScroll: true })
+        target.scrollIntoView({ block: 'center', behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
+        setNotice(null)
+      }
+      function toggleDrillView() {
+        if (drilled) state.drilled.delete(cardId)
+        else state.drilled.add(cardId)
+        updateCardTree(state)
+        if (!drilled) requestAnimationFrame(() => requestAnimationFrame(() => {
+          if (cardSessions.get(sid) !== state || !state.drilled.has(cardId)) return
+          for (const id of card.children) {
+            const element = document.getElementById(cardDomId(sid, id))
+            if (!element) continue
+            element.scrollIntoView({ block: 'center', behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
+            break
+          }
+        }))
+      }
       const title = card.title || t('titleFallback')
       const conclusion = shortConclusion(card.conclusion) || t('noConclusion')
       const benefitText = card.benefit
@@ -595,75 +552,27 @@ window.__ModuleLoader__.load({
       const statusNotice = card.status && card.status !== 'committed'
         ? t(card.status === 'unknown' ? 'statusUnknown' : card.status === 'pending' ? 'statusPending' : 'statusUnsubmitted')
         : null
-      function revealOriginal() {
-        const keys = [...(isChild ? hiddenKeysFor(order, nodeStore, entrySet) : hidden)]
-        const willExpand = !expanded
-        toggleExpanded(sid, card.id, order, nodeStore)
-        if (!willExpand || !keys.length) return
-        const findFirst = () => {
-          const root = document.querySelector(`[data-conversation-session="${cssAttr(sid)}"]`)
-          if (!root) return null
-          for (const key of keys) {
-            const element = root.querySelector(`[data-chat-node-key="${cssAttr(key)}"]`)
-            if (element) return element
-          }
-          return null
-        }
-        requestAnimationFrame(() => requestAnimationFrame(() => {
-          const element = findFirst()
-          if (element) element.scrollIntoView({ block: 'center', behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
-        }))
-      }
-      function toggleDrillView() {
-        const opened = toggleDrill(sid, card.id, order, nodeStore)
-        if (!opened) return
-        const childIds = card.children || []
-        const findFirstChild = () => childIds.map(id => document.getElementById(cardDomId(sid, id))).find(Boolean) || null
-        requestAnimationFrame(() => requestAnimationFrame(() => {
-          const element = findFirstChild()
-          if (element) element.scrollIntoView({ block: 'center', behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
-        }))
-      }
-      function backToParent() {
-        if (!parent) return
-        const target = document.getElementById(cardDomId(sid, parent.id))
-        if (!target) { setNotice(t('jumpMissing')); return }
-        target.focus({ preventScroll: true })
-        target.scrollIntoView({ block: 'center', behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
-        setNotice(null)
-      }
       const drillControl = canDrill
         ? h('button', { type: 'button', className: 'dsh-cs-btn', 'aria-expanded': drilled, onClick: toggleDrillView }, drilled ? t('collapseChildren') : t('drillChildren', { count: card.children.length }))
         : null
-      if (!data.full) {
-        const jump = () => {
-          const target = document.getElementById(cardDomId(sid, card.id))
-          if (!target) { setNotice(t('jumpMissing')); return }
-          target.focus({ preventScroll: true })
-          target.scrollIntoView({ block: 'center', behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
-          setNotice(null)
-        }
+      if (!full) {
         return h('div', { className: 'dsh-cs-wrap', 'data-context-staging-node': 'bar' },
-          h('style', null, style),
+          h('style', null, cardStyles),
           h('div', { className: 'dsh-cs-bar', role: 'group', 'aria-label': `${t('foldedBar')}: ${title}`, 'data-context-staging-card': card.id, 'data-context-staging-bar': card.id },
             h('span', { className: 'dsh-cs-badge' }, t('foldedBar')),
             h('span', { className: 'dsh-cs-bar-title' }, title),
             h('code', { className: 'dsh-cs-id' }, card.id),
             h('span', { className: 'dsh-cs-bar-conclusion', title: card.conclusion }, conclusion),
-            h('button', { type: 'button', className: 'dsh-cs-btn dsh-cs-btn-primary', onClick: jump }, t('jump')),
-            h('button', { type: 'button', className: 'dsh-cs-btn', 'aria-expanded': expanded, onClick: revealOriginal }, isChild ? (expanded ? t('hideOriginal') : t('jumpOriginal')) : (expanded ? t('collapse') : t('expand'))),
-            isChild ? h('button', { type: 'button', className: 'dsh-cs-btn', onClick: backToParent }, t('backParent')) : null,
+            h('button', { type: 'button', className: 'dsh-cs-btn dsh-cs-btn-primary', onClick: () => jumpTo(cardId) }, t('jump')),
+            h('button', { type: 'button', className: 'dsh-cs-btn', onClick: openPanel }, t('openPanel')),
+            isChild ? h('button', { type: 'button', className: 'dsh-cs-btn', onClick: () => jumpTo(parent) }, t('backParent')) : null,
             statusNotice ? h('span', { className: 'dsh-cs-notice', role: 'status' }, statusNotice) : null,
             notice ? h('span', { className: 'dsh-cs-notice', role: 'status' }, notice) : null))
       }
-      const openPanelButton = () => {
-        if (!openSidebarPanel(card.id)) setNotice(t('panelUnavailable'))
-        else setNotice(null)
-      }
-      const panelControl = h('button', { type: 'button', className: 'dsh-cs-btn', onClick: openPanelButton }, t('openPanel'))
-      if (isChild && !state.details.has(card.id)) {
+      const panelControl = h('button', { type: 'button', className: 'dsh-cs-btn', onClick: openPanel }, t('openPanel'))
+      if (isChild && !details) {
         return h('div', { className: 'dsh-cs-wrap', 'data-context-staging-node': 'child' },
-          h('style', null, style),
+          h('style', null, cardStyles),
           h('section', { id: cardDomId(sid, card.id), tabIndex: -1, className: 'dsh-cs-card dsh-cs-child', role: 'group', 'aria-label': title,
             'data-context-staging-card': card.id, 'data-card-kind': card.kind, 'data-context-staging-node': 'child', 'data-context-staging-collapsed': 'true' },
             h('header', { className: 'dsh-cs-head' },
@@ -672,11 +581,10 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'dsh-cs-title' }, title),
                 h('code', { className: 'dsh-cs-id' }, card.id)),
               h('div', { className: 'dsh-cs-controls' },
-                h('button', { type: 'button', className: 'dsh-cs-btn', 'aria-expanded': false, onClick: () => toggleDetails(sid, card.id) }, t('expandDetails')),
+                h('button', { type: 'button', className: 'dsh-cs-btn', 'aria-expanded': false, onClick: () => toggleDetails(state, card.id) }, t('expandDetails')),
                 panelControl,
                 drillControl,
-                h('button', { type: 'button', className: 'dsh-cs-btn', 'aria-expanded': expanded, onClick: revealOriginal }, expanded ? t('hideOriginal') : t('jumpOriginal')),
-                h('button', { type: 'button', className: 'dsh-cs-btn', onClick: backToParent }, t('backParent')))),
+                h('button', { type: 'button', className: 'dsh-cs-btn', onClick: () => jumpTo(parent) }, t('backParent')))),
             h('div', { className: 'dsh-cs-minimal-row' },
               h('span', { className: 'dsh-cs-short', title: card.conclusion }, conclusion),
               h('span', { className: 'dsh-cs-mini-metric' }, t('savedShort', { saved: card.benefit ? formatNumber(card.benefit.saved) : '—' })),
@@ -687,18 +595,15 @@ window.__ModuleLoader__.load({
       }
       const controls = isChild
         ? h('div', { className: 'dsh-cs-controls' },
-            h('button', { type: 'button', className: 'dsh-cs-btn', 'aria-expanded': true, onClick: () => toggleDetails(sid, card.id) }, t('collapseDetails')),
+            h('button', { type: 'button', className: 'dsh-cs-btn', 'aria-expanded': true, onClick: () => toggleDetails(state, card.id) }, t('collapseDetails')),
             panelControl,
             drillControl,
-            h('button', { type: 'button', className: 'dsh-cs-btn', 'aria-expanded': expanded, onClick: revealOriginal }, expanded ? t('hideOriginal') : t('jumpOriginal')),
-            h('button', { type: 'button', className: 'dsh-cs-btn', onClick: backToParent }, t('backParent')))
+            h('button', { type: 'button', className: 'dsh-cs-btn', onClick: () => jumpTo(parent) }, t('backParent')))
         : h('div', { className: 'dsh-cs-controls' },
-            h('button', { type: 'button', className: 'dsh-cs-btn', 'aria-pressed': state.minimal, onClick: () => toggleMinimal(sid) }, state.minimal ? t('standard') : t('minimal')),
-            h('button', { type: 'button', className: 'dsh-cs-btn', onClick: () => switchMode(sid) }, state.mode === 'fold' ? t('showOriginals') : t('foldOriginals')),
-            h('button', { type: 'button', className: 'dsh-cs-btn dsh-cs-btn-primary', 'aria-expanded': expanded, onClick: revealOriginal }, expanded ? t('collapse') : t('expand')),
+            h('button', { type: 'button', className: 'dsh-cs-btn', 'aria-pressed': minimal, onClick: () => { state.minimal = !minimal; notifyCards(state) } }, minimal ? t('standard') : t('minimal')),
             panelControl,
             drillControl)
-      const body = !isChild && state.minimal
+      const body = !isChild && minimal
         ? h('div', { className: 'dsh-cs-minimal-row' },
             h('span', { className: 'dsh-cs-short', title: card.conclusion }, conclusion),
             h('span', { className: 'dsh-cs-mini-metric' }, t('savedShort', { saved: card.benefit ? formatNumber(card.benefit.saved) : '—' })),
@@ -719,8 +624,8 @@ window.__ModuleLoader__.load({
               h('span', { className: 'dsh-cs-events' }, t('events', { count: (card.entries || []).length }))),
             card.children?.length ? h('div', { className: 'dsh-cs-childlist' }, t('childList') + card.children.join(', ')) : null)
       return h('div', { className: 'dsh-cs-wrap', 'data-context-staging-node': 'full' },
-        h('style', null, style),
-        h('section', { id: cardDomId(sid, card.id), tabIndex: -1, className: `dsh-cs-card${!isChild && state.minimal ? ' dsh-cs-minimal' : ''}${isChild ? ' dsh-cs-child' : ''}`, role: 'group', 'aria-label': title, 'data-context-staging-card': card.id, 'data-card-kind': card.kind, 'data-context-staging-node': 'full' },
+        h('style', null, cardStyles),
+        h('section', { id: cardDomId(sid, card.id), tabIndex: -1, className: `dsh-cs-card${!isChild && minimal ? ' dsh-cs-minimal' : ''}${isChild ? ' dsh-cs-child' : ''}`, role: 'group', 'aria-label': title, 'data-context-staging-card': card.id, 'data-card-kind': card.kind, 'data-context-staging-node': 'full' },
           h('header', { className: 'dsh-cs-head' },
             h('div', { className: 'dsh-cs-heading' },
               h('span', { className: 'dsh-cs-kind' }, t(`kind.${card.kind}`)),
@@ -728,7 +633,8 @@ window.__ModuleLoader__.load({
               h('code', { className: 'dsh-cs-id' }, card.id)),
             controls),
           notice ? h('div', { className: 'dsh-cs-notice', role: 'status' }, notice) : null,
-          body))
+          body,
+          isConfirmedCard(card) && !isChild ? h('p', { className: 'dsh-cs-muted' }, t('nativeHistory')) : null))
     }
     function policyDraft(policy) {
       return {
@@ -799,8 +705,6 @@ window.__ModuleLoader__.load({
           .cs-panel-inline { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
           .cs-panel-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
           .cs-panel-callout { margin-top: 6px; padding: 7px 9px; border-left: 3px solid var(--dsw-alias-state-warn-primary, #d98b16); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d98b16) 8%, transparent); border-radius: 6px; font-size: 12px; }
-          .cs-panel-callout p { margin: 0 0 4px; }
-          .cs-panel-callout code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; background: var(--dsw-alias-bg-layer-1, #fff); border: 1px solid var(--dsw-alias-border-l2, #d7dce5); border-radius: 6px; padding: 6px; margin: 4px 0; }
           .cs-panel-origin { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-bottom: 4px; }
           .cs-panel-badge { font-size: 10px; font-weight: 700; border-radius: 999px; padding: 1px 7px; border: 1px solid currentColor; white-space: nowrap; }
           .cs-panel-badge-snapshot { color: var(--dsw-alias-state-business-primary, #2f5bd3); background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b6ef5) 10%, transparent); }
@@ -846,7 +750,6 @@ window.__ModuleLoader__.load({
           const [rangeNotice, setRangeNotice] = useState(null)
           const [evidence, setEvidence] = useState({ key: null, status: 'idle', data: null, code: null })
           const [wrap, setWrap] = useState(false)
-          const [copyState, setCopyState] = useState('idle')
           const hasFilters = query.trim() !== '' || kind !== 'all' || task !== 'all'
           const searchKey = [sessionId, query.trim(), kind, task].join('\u0000')
           const refresh = () => {
@@ -861,7 +764,6 @@ window.__ModuleLoader__.load({
             setDraftStart('1')
             setDraftLines('80')
             setRangeNotice(null)
-            setCopyState('idle')
             setEvidence({ key: null, status: 'idle', data: null, code: null })
           }
           useEffect(() => {
@@ -873,7 +775,6 @@ window.__ModuleLoader__.load({
             setDraftStart('1')
             setDraftLines('80')
             setRangeNotice(null)
-            setCopyState('idle')
             setEvidence({ key: null, status: 'idle', data: null, code: null })
             setSessionCards({ sessionId: null, status: 'loading', cards: [], error: null })
             setSearchState({ sessionId: null, key: null, status: 'idle', cards: [], error: null })
@@ -970,14 +871,10 @@ window.__ModuleLoader__.load({
           }, [sessionId, selectedCard?.id, selectedCard?.kind, evidencePossible, evidenceSourceSeq, request.block, request.startLine, request.lines, evidenceNonce, evidenceKey])
           const currentEvidence = evidence.key === evidenceKey ? evidence
             : (evidencePossible ? { status: 'loading', data: null, code: null } : { status: 'idle', data: null, code: null })
-          const officialNotice = currentEvidence.status === 'ready' && currentEvidence.data ? currentEvidence.data.officialNotice : null
-          useEffect(() => { setCopyState('idle') }, [officialNotice, selectedId])
           const results = hasFilters
             ? (currentSearch.status === 'ready' ? currentSearch.cards : [])
             : (currentSessionCards.cards || [])
-          const tasks = []
-          for (const card of knownCards) if (typeof card.task === 'string' && card.task && !tasks.includes(card.task)) tasks.push(card.task)
-          tasks.sort()
+          const tasks = [...new Set(knownCards.map(card => card.task).filter(task => typeof task === 'string' && task))].sort()
           if (task !== 'all' && !tasks.includes(task)) tasks.push(task)
           const selectedHidden = hasFilters && currentSearch.status === 'ready' && selectedId && selectedCard && !currentSearch.cards.some(card => card.id === selectedId)
           const parentCard = selectedCard ? knownCards.find(card => Array.isArray(card.children) && card.children.includes(selectedCard.id)) || null : null
@@ -1025,13 +922,6 @@ window.__ModuleLoader__.load({
             setRangeNotice(null)
             setRequest(previous => ({ ...previous, sourceSeq: seq, block: 1, startLine: 1 }))
           }
-          async function copyOfficialHint(text) {
-            try {
-              if (typeof navigator === 'undefined' || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') throw new Error('unavailable')
-              await navigator.clipboard.writeText(text)
-              setCopyState('copied')
-            } catch { setCopyState('failed') }
-          }
           let detailContent = null
       if (selectedId && !selectedCard) {
         if (currentSessionCards.status === 'loading') detailContent = h('p', { className: 'cs-panel-status', role: 'status' }, tr('panelLoadingCard'))
@@ -1060,15 +950,8 @@ window.__ModuleLoader__.load({
                   h('span', { className: `cs-panel-badge ${data.origin === 'display-snapshot' ? 'cs-panel-badge-snapshot' : 'cs-panel-badge-reference'}` }, data.origin === 'display-snapshot' ? tr('originSnapshot') : tr('originSessionReference')),
                   h('span', { className: 'cs-panel-meta' }, tr('panelSourceLabel', { seq: data.sourceSeq, type: data.sourceType }))))
                 evidenceControls.push(h('p', { key: 'origin-note', className: 'cs-panel-note' }, data.origin === 'display-snapshot' ? tr('panelSnapshotNote') : tr('panelReferenceNote')))
-                if (data.officialNotice) {
-                  evidenceControls.push(h('div', { key: 'temporary', className: 'cs-panel-callout', role: 'note' },
-                    h('p', null, h('strong', null, tr('panelTemporaryTitle'))),
-                    h('p', null, tr('panelTemporaryNote')),
-                    h('code', null, data.officialNotice),
-                    h('p', null, tr('panelTemporaryMissingNote')),
-                    h('div', { className: 'cs-panel-inline' },
-                      h('button', { type: 'button', className: 'cs-panel-btn', onClick: () => void copyOfficialHint(data.officialNotice) }, copyState === 'copied' ? tr('panelCopiedHint') : tr('panelCopyHint')),
-                      copyState === 'failed' ? h('span', { role: 'status', className: 'cs-panel-note' }, tr('panelCopyFailed')) : null)))
+                if (data.hasUnverifiedNotice === true || data.officialNotice) {
+                  evidenceControls.push(h('p', { key: 'temporary', className: 'cs-panel-callout', role: 'note' }, tr('panelUnverifiedNotice')))
                 }
                 evidenceControls.push(h('form', { key: 'rangeform', className: 'cs-panel-rangeform', onSubmit: event => { event.preventDefault(); applyRange() } },
                   h('div', { className: 'cs-panel-field' },
@@ -1405,6 +1288,7 @@ window.__ModuleLoader__.load({
         ctx.effect(() => ctx.locale.register(cardsLocale, cardDictionaries))
         ctx.slots.inject(slot, () => ctx.slots.register({ name: slot, id: 'context-staging-storage', order: 95, locale }, StorageRow))
         ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({ name: 'conversation.chat.node', key: cardNodeKind, locale: cardsLocale }, CardView))
+        ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({ name: 'conversation.chat.node', key: 'context-staging-recall', locale: cardsLocale }, RecallView))
         ctx.inject(['uiConversation'], scope => {
           scope.effect(() => scope.uiConversation.events.register(cardNodeDefinition))
         })
