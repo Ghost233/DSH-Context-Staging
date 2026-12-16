@@ -1105,6 +1105,34 @@ async function checkReadbackRetirement() {
   console.log(JSON.stringify({ root, locators, deliveredSha256: delivered.map(sha256), requestBytes: Object.fromEntries(Object.entries(runs).map(([label, result]) => [label, result.requestBytes])), processMeasurements, measurement: 'HTTP request body bytes and CLI peak RSS; model token usage not measured' }))
 }
 
+async function checkGrepFailure() {
+  const config = { finalAnswerBatch: true, captureEvents: true, expectedOutcome: 'completed' }
+  const invalid = { name: 'grep', args: { path: cwd, pattern: 'level=(?!INFO|WARN)' } }
+  const failures = []
+  for (const [label, calls, errorStep, successStep] of [
+    ['grep-before', [invalid, read], 0, 1],
+    ['grep-after', [read, invalid], 1, 0],
+  ]) {
+    const turn = await session(label, evidenceDir, [...calls, conclusion], undefined, config)
+    const errorId = `${label}-${errorStep}`, successId = `${label}-${successStep}`
+    const error = toolOutput(turn.requests[errorStep + 1], errorId)
+    const original = toolOutput(turn.requests[successStep + 1], successId)
+    assert(error && /regex|regular expression|parse/i.test(error), `${label}: expected the native invalid regex failure`)
+    assert(original?.includes(marker))
+    const next = await session(`${label}-reopen`, evidenceDir, ['Follow-up complete.'], turn.id, config)
+    assert.equal(toolOutput(next.requests[0], errorId), error, `${label}: failure must remain verbatim`)
+    const messages = next.requests[0].messages
+    for (const [id, name] of [[errorId, 'grep'], [successId, 'read']]) {
+      assert(messages.some(message => message.role === 'assistant' && message.tool_calls?.some(call => call.id === id && call.function.name === name)), `${label}: ${name} call must remain visible`)
+    }
+    assert(messages.some(message => message.role === 'assistant' && message.content === 'I will inspect the evidence.'))
+    const reduced = toolOutput(next.requests[0], successId)
+    if (!/context_staging_read cs-file-/.test(reduced ?? '') || reduced.includes(marker)) failures.push(label)
+  }
+  console.log(JSON.stringify({ scenario: 'grep-failure', root, failures }))
+  assert.deepEqual(failures, [], 'A native grep failure must not prevent an independent result from staging')
+}
+
 async function checkOrdinaryResultFailure() {
   const config = { finalAnswerBatch: true, captureEvents: true, expectedOutcome: 'completed' }
   const missing = { name: 'read', args: { file_path: join(cwd, 'missing-records.txt') } }
@@ -1633,7 +1661,7 @@ try {
   const longSession = process.argv.includes('--long-session-31')
   const versionFidelity = process.argv.includes('--version-fidelity-five-stages')
   if (pairedManifest) assert(longSession !== versionFidelity, 'A paired arm runs exactly one fixture scenario')
-  const isolatedBundle = versionFidelity || longSession || ordinaryFailure || process.argv.includes('--default-install') || fixedTools || hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || conclusionCorrection || process.argv.includes('--bounded') || process.argv.includes('--sparse-part') || process.argv.includes('--single-block-continuation') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
+  const isolatedBundle = versionFidelity || longSession || ordinaryFailure || process.argv.includes('--grep-failure') || process.argv.includes('--default-install') || fixedTools || hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || conclusionCorrection || process.argv.includes('--bounded') || process.argv.includes('--sparse-part') || process.argv.includes('--single-block-continuation') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
     'before-save': 'save(cardPath(session, id),',
     'before-arm': 'save(submissionPath(session, routes[0].id, attempt),',
     'before-replace': "const receipts = replaceResults(session, outputs, generation, 'replacement')",
@@ -1678,6 +1706,7 @@ try {
     } else if (process.argv.includes('--default-install')) await checkDefaultInstall()
     else if (fixedTools) await checkFixedTools()
     else if (ordinaryFailure) await checkOrdinaryResultFailure()
+    else if (process.argv.includes('--grep-failure')) await checkGrepFailure()
     else if (hostPruneSpill) {
       await checkPtcDisplay()
       await checkDisabledHistory()

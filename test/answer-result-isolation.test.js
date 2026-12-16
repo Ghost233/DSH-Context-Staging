@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { apply } from '../index.js'
 
-async function run(t, order, interrupted = false, mismatch) {
+async function run(t, order, interrupted = false, mismatch, { failedTool = 'failed', error: toolError } = {}) {
   const root = await mkdtemp(join(import.meta.dirname, '.answer-isolation-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const listeners = new Map(), events = new Map(), replacements = []
@@ -32,10 +32,23 @@ async function run(t, order, interrupted = false, mismatch) {
   emit('turn/start', {})
   emit('step/start', {})
   await listeners.get('agent/pre-step')({ agent, signal, turn: 1, step: 1 }, async () => ({ kind: 'enter', messages: [] }))
-  const calls = order.map((name, i) => ({ type: 'tool-call', id: `call-${i}`, name, arguments: '{}' }))
+  const calls = order.map((name, i) => ({ type: 'tool-call', id: `call-${i}`, name: name === 'failed' ? failedTool : name, arguments: '{}' }))
   const prose = 'Keep this visible explanation.'
   emit('assistant/message', { message: { role: 'assistant', ...(mismatch === 'assistant-error' ? { isError: true } : {}), content: [{ type: 'text', text: prose }, ...calls] } }, 'append')
-  const results = calls.map((call, i) => emit('tool/result', { ...(call.name === 'failed' && mismatch === 'step' ? { step: 9 } : {}), ...(call.name === 'failed' && mismatch === 'turn' ? { turn: 9 } : {}), ...(call.name === 'failed' && ['FsError', 'SandboxUnavailableError', 'AbortError', 'error-only'].includes(mismatch) ? { error: { name: mismatch === 'error-only' ? 'FsError' : mismatch, code: ({ FsError: 'FS_NOT_FOUND', SandboxUnavailableError: 'SANDBOX_UNAVAILABLE', ToolArgsError: 'INVALID_ARGS', 'error-only': 'FS_NOT_FOUND' })[mismatch] ?? 'ABORTED' } } : {}), interrupted: interrupted && i === 0, message: { id: call.id, role: 'tool', source: { callId: call.name === 'failed' && mismatch === 'call' ? 'unknown-call' : call.id }, isError: call.name === 'failed' && mismatch !== 'error-only', content: [{ type: 'text', text: call.name === 'failed' ? 'Exact failure body' : `${call.name} unique evidence `.repeat(300) }] } }, 'append'))
+  const codes = { FsError: 'FS_NOT_FOUND', SandboxUnavailableError: 'SANDBOX_UNAVAILABLE', AbortError: 'ABORTED', 'error-only': 'FS_NOT_FOUND' }
+  const results = calls.map((call, i) => {
+    const failed = order[i] === 'failed'
+    const error = failed ? toolError ?? (codes[mismatch] && { name: mismatch === 'error-only' ? 'FsError' : mismatch, code: codes[mismatch] }) : undefined
+    return emit('tool/result', {
+      ...(failed && mismatch === 'step' ? { step: 9 } : {}),
+      ...(failed && mismatch === 'turn' ? { turn: 9 } : {}),
+      ...(error ? { error } : {}),
+      interrupted: interrupted && i === 0,
+      message: { id: call.id, role: 'tool', source: { callId: failed && mismatch === 'call' ? 'unknown-call' : call.id },
+        isError: failed && mismatch !== 'error-only',
+        content: [{ type: 'text', text: failed ? 'Exact failure body' : `${call.name} unique evidence `.repeat(300) }] },
+    }, 'append')
+  })
   await listeners.get('agent/pre-step')({ agent, signal, turn: 1, step: 2 }, async () => ({ kind: 'enter', messages: [] }))
   listeners.get('llm/stream')({ sessionId: session.id, signal, messages: session.messages }, () => ({}))
   emit('assistant/message', { step: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'Final answer.' }] }, stream: [{ chunk: { type: 'finish', reason: { kind: 'stop' } } }] }, 'append')
@@ -62,6 +75,30 @@ for (const name of ['FsError', 'SandboxUnavailableError']) {
     const { replacements, results } = await run(t, ['failed', 'read'], false, name)
     assert.deepEqual(replacements.map(x => x.source), [results[1].seq])
     assert.equal(results[0].data.message.content[0].text, 'Exact failure body')
+  })
+}
+
+const invalidSearch = { name: 'SearchError', code: 'SEARCH_INVALID_PATTERN' }
+for (const [failedTool, order] of [['grep', ['failed', 'read', 'glob']], ['grep', ['read', 'glob', 'failed']], ['glob', ['read', 'failed', 'grep']]]) {
+  test(`invalid native ${failedTool} pattern preserves successful results: ${order.join(', ')}`, async t => {
+    const { replacements, results } = await run(t, order, false, undefined, { failedTool, error: invalidSearch })
+    assert.deepEqual(replacements.map(item => item.source), results.filter(event => !event.data.message.isError).map(event => event.seq))
+    const failure = results.find(event => event.data.message.isError).data.message
+    assert.equal(failure.content[0].text, 'Exact failure body')
+    assert.equal(failure.source.callId, `call-${order.indexOf('failed')}`)
+  })
+}
+
+for (const [label, failedTool, error, interrupted, mismatch] of [
+  ['unrecognized owner', 'read', invalidSearch],
+  ['search aborted', 'grep', { name: 'SearchError', code: 'SEARCH_ABORTED' }],
+  ['indeterminate search failure', 'grep', { name: 'SearchError', code: 'SEARCH_FAILED' }],
+  ['interrupted invalid pattern', 'grep', invalidSearch, true],
+  ['unpaired invalid pattern', 'grep', invalidSearch, false, 'call'],
+]) {
+  test(`${label} prevents replacement`, async t => {
+    const { replacements } = await run(t, ['failed', 'read'], interrupted, mismatch, { failedTool, error })
+    assert.deepEqual(replacements, [])
   })
 }
 

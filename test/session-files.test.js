@@ -347,7 +347,7 @@ test('failed release retains its anchor and a new daily mount revalidates before
   assert(!fs.existsSync(anchor) && !fs.existsSync(failedCopy))
 })
 
-for (const scenario of ['replacement', 'lease loss', 'lease unavailable']) test(`a ${scenario} during release retains all files`, async t => {
+for (const scenario of ['replacement', 'lease loss', 'lease unavailable']) test(`a ${scenario} during release retains all files`, { timeout: 5000 }, async t => {
   const root = await mkdtemp(join(import.meta.dirname, '.acceptance-session-files-fixture-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const cards = join(root, 'cards'); await mkdir(cards)
@@ -357,6 +357,14 @@ for (const scenario of ['replacement', 'lease loss', 'lease unavailable']) test(
   await writeFile(anchor, JSON.stringify({ sessionId: id })); await writeFile(copy, 'copy')
   const { applyFiles } = await import('../session-files.js')
   const persistence = { stat: async () => undefined }
+  const isRecord = name => name.startsWith(`${key}-daily-check-`) && name.endsWith('.json')
+  const receiptWritten = new Promise((resolve, reject) => {
+    const watcher = fs.watch(cards, () => {
+      if (fs.readdirSync(cards).some(isRecord)) resolve()
+    })
+    watcher.once('error', reject)
+    t.after(() => watcher.close())
+  })
   let stop, leaseValid = true
   const ctx = { sessions: { get() {} }, get: name => name === 'workspaceRegistry' ? { archivedSessionIds: [] } : undefined, on() {}, effect() {}, tools: { register() {} },
     inject(services, callback) { if (services.includes('sessionPersistence')) callback({ sessionPersistence: persistence, effect(fn) { stop = fn() } }) } }
@@ -370,8 +378,8 @@ for (const scenario of ['replacement', 'lease loss', 'lease unavailable']) test(
     revalidate: async () => { if (scenario === 'lease loss') leaseValid = false; return { scope: 'fixture', deleted: true, healthy: true, inUse: false, archived: false, restoring: false } },
   })
   t.after(() => stop?.())
-  for (let i = 0; i < 100 && !(await readdir(cards)).some(name => name.startsWith(`${key}-daily-check-`)); i++) await nextTick()
-  const record = (await readdir(cards)).find(name => name.startsWith(`${key}-daily-check-`))
+  await receiptWritten
+  const record = (await readdir(cards)).find(isRecord)
   assert(record)
   if (scenario === 'lease unavailable') assert.equal(JSON.parse(await readFile(join(cards, record), 'utf8')).release.reason, 'lease_unavailable')
   assert(fs.existsSync(copy))
@@ -1529,15 +1537,21 @@ test('retires served history only after a completed turn and replays the same pa
 })
 
 test('retires a delivered read despite an ordinary tool failure', async t => {
- for (const [sibling, name, code] of [['before', 'FsError', 'FS_NOT_FOUND'], ['parallel', 'SandboxUnavailableError', 'SANDBOX_UNAVAILABLE'], ['after', 'ToolArgsError', 'INVALID_ARGS']]) await t.test(sibling, async t => {
-  const { mount } = await fixture(t)
-  const first = mount()
-  const id = await first.publish()
-  await first.readTurn({ id, part: 1, selection: { maxBytes: 400 } }, { sibling, failure: { data: { error: { name, code } } } })
-  const reopened = mount(first.session)
-  await reopened.enter([], 'enter', { turn: 3, step: 1 })
-  assert.equal(reopened.session.replacements.length, 1)
- })
+  for (const [sibling, name, code, tool] of [
+    ['before', 'FsError', 'FS_NOT_FOUND'],
+    ['parallel', 'SandboxUnavailableError', 'SANDBOX_UNAVAILABLE'],
+    ['after', 'ToolArgsError', 'INVALID_ARGS'],
+    ['before', 'SearchError', 'SEARCH_INVALID_PATTERN', 'grep'],
+    ['after', 'SearchError', 'SEARCH_INVALID_PATTERN', 'grep'],
+  ]) await t.test(`${sibling}: ${code}`, async t => {
+    const { mount } = await fixture(t)
+    const first = mount()
+    const id = await first.publish()
+    await first.readTurn({ id, part: 1, selection: { maxBytes: 400 } }, { sibling, failure: { name: tool, data: { error: { name, code } } } })
+    const reopened = mount(first.session)
+    await reopened.enter([], 'enter', { turn: 3, step: 1 })
+    assert.equal(reopened.session.replacements.length, 1)
+  })
 })
 
 test('unverified failures and phase failures retain delivered reads', async t => {
@@ -1545,6 +1559,8 @@ test('unverified failures and phase failures retain delivered reads', async t =>
     ['interrupted', { data: { interrupted: true } }],
     ['abort error', { data: { error: { name: 'AbortError', code: 'ABORT_ERR' } } }],
     ['unknown error', { data: { error: { name: 'UnknownError', code: 'UNKNOWN' } } }],
+    ['aborted grep', { name: 'grep', data: { error: { name: 'SearchError', code: 'SEARCH_ABORTED' } } }],
+    ['search error returned by non-search tool', { name: 'read', data: { error: { name: 'SearchError', code: 'SEARCH_INVALID_PATTERN' } } }],
     ['independent error', { data: { error: 'host failure' }, message: { isError: false } }],
     ['wrong call', { message: { source: { callId: 'other' } } }],
     ['wrong step', { data: { step: 99 } }],

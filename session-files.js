@@ -1941,7 +1941,9 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
           (!data.error || (typeof data.error === 'object' &&
             ((data.error.name === 'FsError' && data.error.code === 'FS_NOT_FOUND') ||
              (data.error.name === 'SandboxUnavailableError' && data.error.code === 'SANDBOX_UNAVAILABLE') ||
-             (data.error.name === 'ToolArgsError' && data.error.code === 'INVALID_ARGS')))) &&
+             (data.error.name === 'ToolArgsError' && data.error.code === 'INVALID_ARGS') ||
+             ((call.name === 'grep' || call.name === 'glob') && data.error.name === 'SearchError' &&
+              data.error.code === 'SEARCH_INVALID_PATTERN')))) &&
           Array.isArray(data.message.content) && data.message.content.length > 0 &&
           data.message.content.every(block => block?.type === 'text' && typeof block.text === 'string')
         if (!owned || data.message?.role !== 'tool') turn.keepReads = true
