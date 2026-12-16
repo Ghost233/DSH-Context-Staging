@@ -59,7 +59,7 @@ function validateSelection(selection = {}) {
   return Object.fromEntries(selectionFields.filter(key => selection[key] !== undefined).map(key => [key, selection[key]]))
 }
 
-function displayLines(text) {
+export function displayLines(text) {
   const lines = []
   let start = 0
   for (const match of text.matchAll(/\r\n|\r|\n/g)) {
@@ -1531,6 +1531,101 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     if (unconfirmed && routes.length) throw new Error('Cannot confirm all matching observations; narrow the lookup by observation or use a card ID and part')
     return { routes, pending: unconfirmed ? [] : pending }
   }
+  // Delegate-read materials (#128) reuse the saved-output and route validation
+  // above; this resolver never re-reads cards, copies or digests on its own.
+  const historyFailure = (reason, message) => Object.assign(new Error(message), { name: 'DelegateHistoryError', reason })
+  // A display is complete only when it is a single part and the authoritative
+  // total agrees. A v1 card has no total and is complete when it has one part.
+  const displayComplete = (results, result) =>
+    results.length === 1 && result.part === 1 && (result.total === undefined || result.total === 1)
+  const historyText = content => {
+    if (!Array.isArray(content) || content.some(block => block?.type !== 'text' || typeof block.text !== 'string')) {
+      throw historyFailure('unsupported', 'Saved output contains non-text content')
+    }
+    return content.map(block => block.text).join('')
+  }
+  async function resolveHistorySource(session, entry) {
+    if (!session || typeof session.id !== 'string' || !session.id) throw historyFailure('no_session', 'A session is required for history sources')
+    if (entry?.kind === 'card') {
+      const { id, part } = entry
+      let results
+      try {
+        results = load(session, id)
+      } catch (error) {
+        if (error?.code === 'ENOENT') throw historyFailure('not_in_session', `Saved output ${id} is not in this session`)
+        if (isAccessDenied(error)) throw historyFailure('unavailable', 'Saved output access was denied')
+        if (typeof error?.code === 'string') throw historyFailure('unavailable', 'Saved output is unreadable')
+        throw historyFailure('invalid', 'Saved output is not owned by this session or is damaged')
+      }
+      const matching = part === undefined ? results : results.filter(result => result.part === part)
+      if (!matching.length) throw historyFailure('part_not_found', `Saved output ${id} has no part ${part}`)
+      if (matching.length > 1) throw historyFailure('ambiguous', `Saved output ${id} has ${matching.length} parts; choose one part`)
+      const [result] = matching
+      let content
+      try {
+        content = await restoreDisplay(session, result)
+      } catch (error) {
+        if (isAccessDenied(error)) throw historyFailure('unavailable', 'Saved output access was denied')
+        throw historyFailure('unavailable', 'Saved output content is missing or unavailable')
+      }
+      return {
+        source: typeof result.source === 'string' && result.source ? result.source : id,
+        version: result.digest,
+        text: historyText(content),
+        complete: displayComplete(results, result),
+      }
+    }
+    if (entry?.kind === 'selector') {
+      const { source, version, observation, part } = entry
+      let found
+      try {
+        found = await findRoutes(session, { source, version, observation, part })
+      } catch (error) {
+        if (isAccessDenied(error)) throw historyFailure('unavailable', 'Historical observation access was denied')
+        if (/^Cannot confirm/.test(error.message ?? '')) throw historyFailure('unconfirmed', error.message)
+        if (/^Invalid/.test(error.message ?? '')) throw historyFailure('invalid', error.message)
+        throw historyFailure('unavailable', error.message ?? 'Historical observation is unavailable')
+      }
+      if (found.routes.length > 1) throw historyFailure('ambiguous', 'Multiple saved outputs match; add a part')
+      if (!found.routes.length) {
+        if (found.pending.length) throw historyFailure('pending', 'The matching observation is not committed yet')
+        // Classify from the stored route only: a second findRoutes would repeat the
+        // outcome/flush pass, and its failures must not be swallowed.
+        let stored
+        try {
+          stored = readRoute(session, observation)
+        } catch (error) {
+          if (isAccessDenied(error)) throw historyFailure('unavailable', 'Historical observation access was denied')
+          throw historyFailure('invalid', error?.message ?? 'Historical observation is invalid')
+        }
+        if (stored && stored.source === source) {
+          if (stored.version !== version) throw historyFailure('version_mismatch', 'No saved output matches that version')
+          if (part !== undefined && stored.part !== part) throw historyFailure('part_not_found', `No saved output matches part ${part}`)
+          throw historyFailure('unconfirmed', 'The matching observation is not committed yet')
+        }
+        throw historyFailure('not_found', 'No saved output matches the selector in this session')
+      }
+      const [route] = found.routes
+      let results
+      try {
+        results = load(session, route.id)
+      } catch {
+        throw historyFailure('unavailable', 'Saved output is missing or unavailable')
+      }
+      const result = results.find(item => item.seq === route.observation && item.part === route.part && item.digest === route.version && item.source === route.source)
+      if (!result) throw historyFailure('unavailable', 'Saved output no longer matches the observation')
+      let content
+      try {
+        content = await restoreDisplay(session, result)
+      } catch (error) {
+        if (isAccessDenied(error)) throw historyFailure('unavailable', 'Saved output access was denied')
+        throw historyFailure('unavailable', 'Saved output content is missing or unavailable')
+      }
+      return { source: route.source, version: route.version, text: historyText(content), complete: displayComplete(results, result) }
+    }
+    throw historyFailure('invalid', 'Unsupported history source')
+  }
+  if (typeof helpers.registerDelegateHistoryResolver === 'function') helpers.registerDelegateHistoryResolver(resolveHistorySource)
   function replacementFor(message, event, name, id, part, total, source) {
     const ranges = retainByTool.get(name)
     if (!ranges) return
