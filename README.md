@@ -135,7 +135,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 每次委托只发起一次独立的无工具推理（`llm.prepareCall` 后单次 `stream`），请求顺序为 `system` → 材料（`user`）→ `task`（`user`），材料固定在前以便复用提供方前缀缓存。调用沿用当前会话 ID，不创建额外 DSH 会话、不复制主会话历史、不开放工具、不递归委托、不重试也不切换模型。
 
-工具返回 `status`（`confirmed`、`partial`、`unconfirmed` 或 `failed`）、`summary`、`evidence`（每项含 `source`、`version`、`line`、`endLine`、`quote`、`verified`）、`coverage`（每项含 `source`、`totalBytes`、`includedBytes`、`complete`，多部分卡片单独取一部分时 `complete` 为 `false`）和 `gaps`。成功或失败时，只要上游已发出 `usage` 或 `finish`，都会原样附带在结果中。证据逐条核对来源、展示版本、行号范围和逐字引用（`\r\n` 归一为 `\n`，容忍引用末尾多出一个换行）；`confirmed` 结论若没有证据或任一引用未通过核验，会降级为 `partial` 并在 `gaps` 中说明原因。
+工具返回 `status`（`confirmed`、`partial`、`unconfirmed` 或 `failed`）、`summary`、`evidence`（每项含 `source`、`version`、`line`、`endLine`、`quote`、`verified`）、`coverage`（每项含 `source`、`totalBytes`、`includedBytes`、`complete`，多部分卡片单独取一部分时 `complete` 为 `false`）和 `gaps`。成功或 `invalid_output` 失败时附带终止原因字符串 `finish`（如 `stop`、`max-tokens`）；只要上游已发出 `usage`（包括之后失败的情形）都会原样附带在结果中；上游错误或中止（`error`/`aborted`）导致的失败不附带 `finish`。证据逐条核对来源、展示版本、行号范围和逐字引用（`\r\n` 归一为 `\n`，容忍引用末尾多出一个换行）；`confirmed` 结论若没有证据或任一引用未通过核验，会降级为 `partial` 并在 `gaps` 中说明原因。
 
 失败时 `status` 为 `failed`，`error.kind` 取值如下：
 
@@ -147,7 +147,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 | `invalid_output` | 辅助模型输出非合法 JSON 或缺少必填字段；保留 `finish` 以区分 `max-tokens` 截断与正常停止下的格式错误 |
 | `material_unavailable` | 材料读取或核验失败（不存在、目录/非普通文件、二进制/非 UTF-8、越界/权限拒绝、历史卡缺失/未提交/版本不符/多部分未指定等），具体原因保留在 `message` |
 | `window_exceeded` | 材料与任务合计超过 `maxInputBytes`，或上游返回上下文窗口超限 |
-| `no_model` | 未配置路由、缺少 LLM 服务或适配器、模型未知/不支持、缺少或无效凭据 |
+| `no_model` | 未配置路由、缺少 LLM 服务或适配器、模型未知/不支持、缺少或无效凭据，或调用会话不可用 |
 | `upstream_failed` | 连接失败、流式中断（含缺少 `finish` 的提前结束）或 5xx 等传输/服务端故障 |
 
 #### 已知限制与未验证项

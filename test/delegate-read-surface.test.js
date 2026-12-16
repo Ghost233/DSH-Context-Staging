@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'node:test'
 import { apply, inject } from '../index.js'
 import { delegateReadToolName } from '../delegate-read-tool.js'
 
@@ -14,9 +14,24 @@ const baseToolNames = [
   'context_staging_retry',
 ]
 
+// Records any timer scheduled by the plugin while fn runs, including async
+// hook execution, and always restores the globals.
+async function withTimerSpy(timers, fn) {
+  const originalSetTimeout = globalThis.setTimeout
+  const originalSetInterval = globalThis.setInterval
+  globalThis.setTimeout = (...args) => { timers.push('setTimeout'); return originalSetTimeout(...args) }
+  globalThis.setInterval = (...args) => { timers.push('setInterval'); return originalSetInterval(...args) }
+  try {
+    return await fn()
+  } finally {
+    globalThis.setTimeout = originalSetTimeout
+    globalThis.setInterval = originalSetInterval
+  }
+}
+
 // Minimal Cordis-like context: undeclared service reads throw like the host
 // proxy, and every registration surface is recorded for off/on comparison.
-function mountSurface(config, { evidenceDir }) {
+async function mountSurface(config, { evidenceDir }) {
   const tools = new Map()
   const listeners = []
   const injections = []
@@ -67,16 +82,7 @@ function mountSurface(config, { evidenceDir }) {
       return Reflect.get(object, property, receiver)
     },
   })
-  const originalSetTimeout = globalThis.setTimeout
-  const originalSetInterval = globalThis.setInterval
-  globalThis.setTimeout = (...args) => { timers.push('setTimeout'); return originalSetTimeout(...args) }
-  globalThis.setInterval = (...args) => { timers.push('setInterval'); return originalSetInterval(...args) }
-  try {
-    apply(ctx, { evidenceDir, ...config })
-  } finally {
-    globalThis.setTimeout = originalSetTimeout
-    globalThis.setInterval = originalSetInterval
-  }
+  await withTimerSpy(timers, () => apply(ctx, { evidenceDir, ...config }))
   return {
     tools,
     listeners,
@@ -121,9 +127,9 @@ test('delegateRead off vs enabled-uncalled adds only one tool definition and no 
   const root = await mkdtemp(join(tmpdir(), 'cs-delegate-surface-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const session = { id: 'surface-session', header: { cwd: root } }
-  const off = mountSurface({ enabled: true, autoStage: true, delegateRead: { enabled: false } }, { evidenceDir: join(root, 'off') })
-  const legacy = mountSurface({ enabled: true, autoStage: true }, { evidenceDir: join(root, 'legacy') })
-  const on = mountSurface({
+  const off = await mountSurface({ enabled: true, autoStage: true, delegateRead: { enabled: false } }, { evidenceDir: join(root, 'off') })
+  const legacy = await mountSurface({ enabled: true, autoStage: true }, { evidenceDir: join(root, 'legacy') })
+  const on = await mountSurface({
     enabled: true,
     autoStage: true,
     delegateRead: { enabled: true, provider: 'opencode-go', model: 'subq-savant-1.4-free' },
@@ -154,8 +160,9 @@ test('delegateRead off vs enabled-uncalled adds only one tool definition and no 
 
   // Simulated main-model request: system, user messages and pre-step output
   // stay identical; tools gain exactly the one delegateRead definition.
-  const offSurface = await mainRequestSurface(off, session)
-  const onSurface = await mainRequestSurface(on, session)
+  // The timer spy also covers hook execution, not just the synchronous mount.
+  const offSurface = await withTimerSpy(off.timers, () => mainRequestSurface(off, session))
+  const onSurface = await withTimerSpy(on.timers, () => mainRequestSurface(on, session))
   assert.deepEqual(onSurface.preStep, offSurface.preStep)
   assert.deepEqual(onSurface.request.system, offSurface.request.system)
   assert.deepEqual(onSurface.request.messages, offSurface.request.messages)
@@ -166,6 +173,8 @@ test('delegateRead off vs enabled-uncalled adds only one tool definition and no 
   assert.equal(added[0].parameters.properties.sources.maxItems, 8)
   assert.deepEqual(on.llmCalls, [])
   assert.deepEqual(off.llmCalls, [])
+  assert.deepEqual(on.timers, [], 'Enabled but uncalled must not schedule timers during hooks')
+  assert.deepEqual(off.timers, [], 'Disabled must not schedule timers during hooks')
 
   // Reload/unload runs the effect disposer and removes the delegate tool.
   await on.dispose()
