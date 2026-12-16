@@ -1534,6 +1534,10 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   // Delegate-read materials (#128) reuse the saved-output and route validation
   // above; this resolver never re-reads cards, copies or digests on its own.
   const historyFailure = (reason, message) => Object.assign(new Error(message), { name: 'DelegateHistoryError', reason })
+  // A display is complete only when it is a single part and the authoritative
+  // total agrees. A v1 card has no total and is complete when it has one part.
+  const displayComplete = (results, result) =>
+    results.length === 1 && result.part === 1 && (result.total === undefined || result.total === 1)
   const historyText = content => {
     if (!Array.isArray(content) || content.some(block => block?.type !== 'text' || typeof block.text !== 'string')) {
       throw historyFailure('unsupported', 'Saved output contains non-text content')
@@ -1568,7 +1572,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         source: typeof result.source === 'string' && result.source ? result.source : id,
         version: result.digest,
         text: historyText(content),
-        complete: result.total === 1,
+        complete: displayComplete(results, result),
       }
     }
     if (entry?.kind === 'selector') {
@@ -1617,7 +1621,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         if (isAccessDenied(error)) throw historyFailure('unavailable', 'Saved output access was denied')
         throw historyFailure('unavailable', 'Saved output content is missing or unavailable')
       }
-      return { source: route.source, version: route.version, text: historyText(content), complete: result.total === 1 }
+      return { source: route.source, version: route.version, text: historyText(content), complete: displayComplete(results, result) }
     }
     throw historyFailure('invalid', 'Unsupported history source')
   }

@@ -205,6 +205,23 @@ test('responds to an AbortSignal before and during material reads', async t => {
   assert.equal(failure(await pending).kind, 'aborted')
 })
 
+test('history resolution responds to an AbortSignal before and during the resolver', async () => {
+  const base = { exec: exec(), maxInputBytes: 100, task: '' }
+  const material = { source: 'saved', version: 'a'.repeat(64), text: 'saved\n', complete: true }
+  const before = new AbortController()
+  before.abort()
+  const early = await resolveSources([CARD], { ...base, signal: before.signal, resolveHistorySource: async () => material })
+  assert.equal(early.status, 'failed')
+  assert.equal(early.error.kind, 'aborted')
+  const during = new AbortController()
+  const late = await resolveSources([CARD], { ...base, signal: during.signal, resolveHistorySource: async () => {
+    during.abort()
+    return material
+  } })
+  assert.equal(late.status, 'failed')
+  assert.equal(late.error.kind, 'aborted')
+})
+
 test('history stubs receive normalized locators and materials carry a uniform shape', async () => {
   const seen = []
   const callExec = exec()
@@ -282,17 +299,22 @@ async function historySeam(t) {
   const sessionId = 'seam-session'
   const key = createHash('sha256').update(sessionId).digest('hex')
   const SINGLE = 'cs-file-55555555-5555-4555-8555-555555555555'
+  const LEGACY = 'cs-file-66666666-6666-4666-8666-666666666666'
+  const MISMATCH = 'cs-file-77777777-7777-4777-8777-777777777777'
   const contents = {
     [CARD]: [{ type: 'text', text: 'first historical line\nsecond historical line\n' }],
     [CARD_TWO]: [{ type: 'text', text: 'other card\n' }],
     [SINGLE]: [{ type: 'text', text: 'single card\n' }],
+    [LEGACY]: [{ type: 'text', text: 'legacy card\n' }],
+    [MISMATCH]: [{ type: 'text', text: 'mismatch one\n' }],
+    [`${MISMATCH}-two`]: [{ type: 'text', text: 'mismatch two\n' }],
   }
   const digests = Object.fromEntries(Object.entries(contents).map(([id, content]) => [id, sha256(JSON.stringify(content))]))
-  const events = new Map([[3, contents[CARD]], [4, contents[CARD_TWO]], [5, contents[SINGLE]]])
+  const events = new Map([[3, contents[CARD]], [4, contents[CARD_TWO]], [5, contents[SINGLE]], [6, contents[LEGACY]], [7, contents[MISMATCH]], [8, contents[`${MISMATCH}-two`]]])
   const session = {
     id: sessionId,
     seq: 10,
-    surface: { nodes: [3, 4, 5] },
+    surface: { nodes: [3, 4, 5, 6, 7, 8] },
     async readEvents(seq) {
       const content = events.get(seq)
       if (!content) return []
@@ -307,12 +329,19 @@ async function historySeam(t) {
   await writeFile(join(evidenceDir, `${key}-${SINGLE}.json`), JSON.stringify({ version: 2, id: SINGLE, sessionId, results: [
     { seq: 5, part: 1, total: 1, digest: digests[SINGLE], source: 'single #1', content: contents[SINGLE] },
   ] }))
+  await writeFile(join(evidenceDir, `${key}-${LEGACY}.json`), JSON.stringify({
+    version: 1, id: LEGACY, sessionId, seq: 6, digest: digests[LEGACY], content: contents[LEGACY],
+  }))
+  await writeFile(join(evidenceDir, `${key}-${MISMATCH}.json`), JSON.stringify({ version: 2, id: MISMATCH, sessionId, results: [
+    { seq: 7, part: 1, total: 1, digest: digests[MISMATCH], source: 'mismatch #1', content: contents[MISMATCH] },
+    { seq: 8, part: 2, total: 1, digest: digests[`${MISMATCH}-two`], source: 'mismatch #1', content: contents[`${MISMATCH}-two`] },
+  ] }))
   await mkdir(join(evidenceDir, `${key}-observations`), { recursive: true })
   await writeFile(join(evidenceDir, `${key}-observations`, '3.json'), JSON.stringify({
     sessionId, id: CARD, part: 1, observation: 3, source: 'fixture #1', version: digests[CARD],
     confirmed: true, receiptOffset: 0, replacementDigest: 'a'.repeat(64),
   }))
-  return { resolver, session, evidenceDir, key, digests, SINGLE }
+  return { resolver, session, evidenceDir, key, digests, SINGLE, LEGACY, MISMATCH }
 }
 
 test('the session-files seam resolves card parts and validates multi-part materials', async t => {
@@ -334,6 +363,16 @@ test('the session-files seam resolves card parts and validates multi-part materi
   assert.equal(single.version, digests[SINGLE])
   const missingPart = await run({ kind: 'card', id: CARD, part: 3 }).then(() => undefined, error => error)
   assert.equal(missingPart.reason, 'part_not_found')
+})
+
+test('v1 cards are complete and inconsistent part totals stay conservative', async t => {
+  const { resolver, session, digests, LEGACY, MISMATCH } = await historySeam(t)
+  const legacy = await resolver(session, { kind: 'card', id: LEGACY })
+  assert.equal(legacy.complete, true, 'a v1 single-part card has no total field but is complete')
+  assert.equal(legacy.version, digests[LEGACY])
+  assert.equal(legacy.source, LEGACY)
+  const mismatch = await resolver(session, { kind: 'card', id: MISMATCH, part: 1 })
+  assert.equal(mismatch.complete, false, 'one result claiming total 1 while another part exists is not complete')
 })
 
 test('the session-files seam resolves selectors and rejects version mismatches', async t => {
