@@ -2287,11 +2287,11 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   })
   ctx.tools.register({
     name: browseToolName,
-    description: 'Browse this session’s saved evidence by task, display version, or recency. For confirmed entries, use context_staging_read with the card ID and part to retrieve the historical display. A retired page can be reopened with its reopen arguments. Native file search covers visible files only. Zero matches do not establish whether historical evidence exists.',
+    description: 'Browse by task, version or recency when no short reference is available. With an ID and part, call context_staging_read directly. Reuse reopen for retired pages. Native file search covers visible files only.',
     parameters: { type: 'object', additionalProperties: false, properties: {
       snapshot: { type: 'string', description: 'Reuse the root page’s snapshot to open a child. Omit to start at the root.' },
       parent: { type: 'string', description: 'Branch path from the directory. Defaults to root.' },
-      cursor: { type: 'string', description: 'For the next page, pass the returned next arguments together.' },
+      cursor: { type: 'string', description: 'Pass the returned next unchanged as full arguments.' },
       limit: { type: 'integer', minimum: 1, maximum: 20 },
       retirePrevious: { type: 'boolean', description: 'Set true only when the previous directory page is no longer needed. Applies to a successful direct child or next page in the same turn and snapshot.' },
     } },
@@ -2307,7 +2307,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   })
   ctx.tools.register({
     name: readToolName,
-    description: 'Recover a historical display by card ID and part, exact source, display digest, or observation. Replay unread.next to continue a page. Page text is in pieces[].text.',
+    description: 'Read the saved tool display, even if the file changed. For "context_staging_read ID P/N", pass id=ID and part=P directly. Use id without source, version or observation. Otherwise use exact source, display digest (version) or observation number. Pass unread.next unchanged. Page text: pieces[].text. Read in parallel to compare.',
     parameters: { type: 'object', additionalProperties: false, properties: {
       id: { type: 'string' }, part: { type: 'integer', minimum: 1 }, source: { type: 'string' },
       version: { type: 'string' }, observation: { type: 'integer', minimum: 0 },
@@ -2319,7 +2319,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         endColumn: { type: 'integer', minimum: 1, description: 'Exclusive end column within endLine, in Unicode code points.' },
         maxBytes: { type: 'integer', minimum: 1, maximum: maxPageBytes, description: 'Maximum UTF-8 text bytes per page, subject to host capacity.' },
       } },
-      cursor: { type: 'string', description: 'Use the exact cursor and arguments from unread.next.' },
+      cursor: { type: 'string', description: 'Use unread.next as the full arguments.' },
       pageBytes: { type: 'integer', minimum: 1, maximum: maxPageBytes, description: 'Replay the exact page size from a retired result’s reopen arguments.' },
       retain: { type: 'boolean', description: 'Keep this historical display in later requests when the user explicitly requires the original text.' },
     } },

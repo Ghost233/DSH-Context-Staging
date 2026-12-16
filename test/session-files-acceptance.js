@@ -240,11 +240,15 @@ async function checkFixedTools() {
   const initial = await session('fixed-new', dir, [read, conclusion], undefined, oldSettings)
   const files = (await readdir(dir)).filter(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name))
   assert.equal(files.length, 1)
-  const card = JSON.parse(await readFile(join(dir, files[0]), 'utf8'))
   await unlink(input)
   const reopened = await session('fixed-reopen', dir, [
     { name: 'grep', args: { path: cwd, pattern: marker } },
-    { name: 'context_staging_read', args: { id: card.id, part: card.results[0].part } },
+    requests => {
+      const reference = toolOutput(requests[0], 'fixed-new-0')
+      const locator = reference?.match(/context_staging_read (cs-file-[a-f0-9-]+) (\d+)\/\d+/)
+      assert(locator, 'The model request must contain the saved result’s short reference')
+      return { name: 'context_staging_read', args: { id: locator[1], part: Number(locator[2]) } }
+    },
     'History checked.',
   ], initial.id, { ...oldSettings, autoStage: false })
   const expected = ['browse', 'merge', 'phase', 'read', 'retry'].map(name => `context_staging_${name}`).sort()
@@ -252,13 +256,21 @@ async function checkFixedTools() {
   const first = definitions(initial.requests[0])
   assert.deepEqual(first.map(tool => tool.function.name).sort(), expected)
   for (const request of [...initial.requests, ...reopened.requests]) assert.deepEqual(definitions(request), first)
+  const readDescription = first.find(tool => tool.function.name === 'context_staging_read').function.description
+  const browseDescription = first.find(tool => tool.function.name === 'context_staging_browse').function.description
+  assert.match(readDescription, /context_staging_read ID P\/N.*id=ID and part=P directly/)
+  assert.match(readDescription, /id without source, version or observation/)
+  assert.match(readDescription, /exact source, display digest \(version\) or observation number/)
+  assert.match(readDescription, /Pass unread\.next unchanged/)
+  assert.match(browseDescription, /when no short reference is available/)
+  assert.match(browseDescription, /Native file search covers visible files only/)
   const search = toolOutput(reopened.requests[1], 'fixed-reopen-0')
   assert.match(search, /No matches found/i, 'Native search must report no visible matches')
   const recovered = toolOutput(reopened.requests[2], 'fixed-reopen-1')
   assert(recovered.includes(marker), 'A zero native search result does not rule out saved historical evidence')
   assert.deepEqual(nonChatRequests, [], 'Obsolete embedding configuration must not cause requests')
   assert.deepEqual(await readFile(legacy), legacyStat)
-  console.log(JSON.stringify({ root, sessionId: initial.id, fixedTools: expected, nativeSearch: search, historyMarkerRecovered: true }))
+  console.log(JSON.stringify({ root, sessionId: initial.id, fixedTools: expected, historyToolDefinitionBytes: Buffer.byteLength(JSON.stringify(first)), nativeSearch: search, historyMarkerRecovered: true }))
 }
 
 async function checkCitedConclusion() {
