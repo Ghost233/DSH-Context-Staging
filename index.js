@@ -3,8 +3,9 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { applyFiles } from './session-files.js'
 import { createDelegateSources } from './delegate-read.js'
+import { createDelegateReadTool } from './delegate-read-tool.js'
 
-export const inject = ['sessions', 'tools', 'tokenMeter', 'fs', 'workingDirectory']
+export const inject = ['sessions', 'tools', 'tokenMeter', 'fs', 'workingDirectory', 'llm']
 
 const digest = text => createHash('sha256').update(text).digest('hex')
 const messageDigest = message => digest(JSON.stringify(message ?? null))
@@ -153,7 +154,7 @@ export function resolveDelegateRead(value = {}) {
   return settings
 }
 
-// The single switch later tool registration and guidance read (#129).
+// The single switch every assisted-reading consumer reads (#129).
 export function isDelegateReadEnabled(settings) {
   return settings?.delegateRead?.enabled === true
 }
@@ -400,5 +401,12 @@ export function apply(ctx, config = {}) {
     shortenedOutput, extractDisplay, messageDigest,
     registerDelegateHistoryResolver: resolver => delegateSources.registerHistoryResolver(resolver),
   })
+  // Assisted reading is global and optional: no registration, guidance or
+  // message is added unless it is enabled. The effect owns the disposer, so a
+  // config reload that disables it or a plugin unload unregisters the tool.
+  const delegateSettings = resolveDelegateRead(config.delegateRead)
+  if (delegateSettings.enabled) {
+    ctx.effect(() => ctx.tools.register(createDelegateReadTool({ ctx, sources: delegateSources, settings: delegateSettings })))
+  }
   registerSettings(ctx, config)
 }
