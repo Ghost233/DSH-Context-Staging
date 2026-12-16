@@ -39,11 +39,11 @@ function ptcDisplayMatches(original, blocks) {
     Buffer.byteLength(text) - Buffer.byteLength(head) - Buffer.byteLength(tail) === Number(omitted))
 }
 
-function pauseBinding(turn) {
+function pauseBinding(turn, keepReads = true) {
   turn.registrationCall = undefined
   turn.selection = undefined
   turn.conclusion = undefined
-  turn.keepReads = true
+  if (keepReads) turn.keepReads = true
 }
 
 function validateSelection(selection = {}) {
@@ -101,8 +101,21 @@ function pageEnd(text, start, end, maxBytes) {
   return offset
 }
 
+function implicitLineBlock(selection) {
+  return selection?.block === undefined && selection?.startLine !== undefined && selection?.endLine !== undefined
+}
+
 function requestedRange(args) {
-  return args?.cursor !== undefined || args?.selection?.block !== undefined
+  return args?.cursor !== undefined || args?.selection?.block !== undefined || implicitLineBlock(args?.selection)
+}
+
+function recordContinuation(paging, next) {
+  const delivered = paging.delivered ??= new Map()
+  const serialized = JSON.stringify(next)
+  const previous = delivered.get(next.cursor)
+  // The cursor signs the location and range, while retain is carried separately.
+  delivered.set(next.cursor, previous === undefined || JSON.stringify(previous) === serialized ? next : null)
+  delivered.set(serialized, next)
 }
 
 function boundedInterval(args) {
@@ -1832,8 +1845,11 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     const { agent, signal } = payload
     const decision = await next()
     if (decision.kind !== 'enter') return decision
-    const turn = states.get(agent.session)?.turn
+    const state = states.get(agent.session)
+    const turn = state?.turn
     if (turn && turn.id === payload.turn) turn.signal = signal
+    const paging = state?.paging
+    if (paging && paging.id === payload.turn) paging.signal = signal
     await retireReadbacks(payload)
     await retireNavigation(payload, decision.messages)
     const entry = await historyEntry(agent.session, signal, decision.messages)
@@ -1863,6 +1879,8 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     observeStats(session, event)
     const state = stateFor(session)
     observeNavigation(state, event)
+    if (event.type === 'turn/start') state.paging = isObservation(event.data.turn) ? { id: event.data.turn } : undefined
+    if (event.type === 'turn/end' && state.paging && state.paging.id === event.data.turn) state.paging = undefined
     if (event.type === 'assistant/message' && event.surfaceOp === 'append') state.readBatch = readBatch(event.data)
     const batch = state.readBatch
     if (batch && batch.turn === event.data.turn && batch.step === event.data.step) {
@@ -1870,14 +1888,23 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         const { message, interrupted, error } = event.data
         const callId = message.source.callId
         const prepared = batch.pending.get(callId)?.prepared
-        if (prepared && state.turn?.id === batch.turn && typeof message.id === 'string' && !interrupted && !error && message.isError === false &&
-            hash(JSON.stringify(message.content)) === prepared.display) {
-          state.turn.unserved ??= new Map()
-          const { trace: details, reopen, originDigest } = prepared
-          const trace = { ...details, seq: event.seq, delivery: 'unserved' }
-          state.turn.trace ??= []
-          state.turn.trace.push(trace)
-          state.turn.unserved.set(message.id, { seq: event.seq, digest: messageDigest(message), trace, reopen, originDigest })
+        const turn = state.turn?.id === batch.turn ? state.turn : undefined
+        const paging = state.paging?.id === batch.turn ? state.paging : undefined
+        if (prepared && (turn || (paging && prepared.next)) && typeof message.id === 'string' && !interrupted && !error &&
+            message.isError === false && hash(JSON.stringify(message.content)) === prepared.display) {
+          const digest = messageDigest(message)
+          if (paging && prepared.next) {
+            paging.unserved ??= new Map()
+            paging.unserved.set(message.id, { digest, next: prepared.next })
+          }
+          if (turn) {
+            turn.unserved ??= new Map()
+            const { trace: details, reopen, originDigest } = prepared
+            const trace = { ...details, seq: event.seq, delivery: 'unserved' }
+            turn.trace ??= []
+            turn.trace.push(trace)
+            turn.unserved.set(message.id, { seq: event.seq, digest, trace, reopen, originDigest })
+          }
         }
         batch.pending.delete(callId)
       }
@@ -1900,13 +1927,33 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     const settings = settingsFor(session)
     if (event.type === 'turn/start') state.turn = settings.enabled && settings.autoStage ? { id: event.data.turn } : undefined
     const turn = state.turn
+    let ordinaryFailure = false
     if (turn) {
       const { type, data, surfaceOp } = event
+      if (type === 'tool/result' && surfaceOp === 'append') {
+        const id = data.message?.source?.callId
+        const call = turn.retirementCalls?.get(id)
+        const owned = typeof id === 'string' && id.length > 0 && Number.isSafeInteger(data.step) &&
+          data.turn === turn.id && data.step === turn.step && call?.step === data.step
+        ordinaryFailure = owned && call.name !== 'run_code' && call.name !== phaseToolName &&
+          !turn.selection && !turn.registrationCall && data.message?.role === 'tool' &&
+          data.message.isError === true && !data.interrupted &&
+          (!data.error || (typeof data.error === 'object' &&
+            ((data.error.name === 'FsError' && data.error.code === 'FS_NOT_FOUND') ||
+             (data.error.name === 'SandboxUnavailableError' && data.error.code === 'SANDBOX_UNAVAILABLE') ||
+             (data.error.name === 'ToolArgsError' && data.error.code === 'INVALID_ARGS') ||
+             ((call.name === 'grep' || call.name === 'glob') && data.error.name === 'SearchError' &&
+              data.error.code === 'SEARCH_INVALID_PATTERN')))) &&
+          Array.isArray(data.message.content) && data.message.content.length > 0 &&
+          data.message.content.every(block => block?.type === 'text' && typeof block.text === 'string')
+        if (!owned || data.message?.role !== 'tool') turn.keepReads = true
+        if (call !== undefined) turn.retirementCalls.set(id, null)
+      }
       if (type === 'compaction/start' || type === 'assistant/attempt' ||
           (type === 'agent/inbox/spliced' && data.inserted?.some(isRequirement)) ||
           (admitsRequirement && (turn.trace?.length || turn.registrationCall)) ||
           ((type === 'tool/result' || type === 'assistant/message') && surfaceOp === 'append' &&
-            (data.interrupted || data.error || data.message.isError))) pauseBinding(turn)
+            (data.interrupted || data.error || data.message?.isError))) pauseBinding(turn, !ordinaryFailure)
       if (type === 'step/start') {
         turn.step = data.step
         turn.registrationCall = undefined
@@ -1914,6 +1961,15 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       }
       if (type === 'assistant/message' && surfaceOp === 'append') {
         const calls = data.message.content.filter(block => block.type === 'tool-call')
+        turn.retirementCalls ??= new Map()
+        for (const call of calls) {
+          if (data.message.role !== 'assistant' || data.interrupted || data.error || data.message.isError ||
+              typeof call.id !== 'string' || !call.id || typeof call.name !== 'string' || !call.name ||
+              !Number.isSafeInteger(data.step) || turn.retirementCalls.has(call.id) || data.turn !== turn.id || data.step !== turn.step) {
+            turn.keepReads = true
+            if (typeof call.id === 'string') turn.retirementCalls.set(call.id, null)
+          } else turn.retirementCalls.set(call.id, { step: data.step, name: call.name })
+        }
         const registration = calls.length === 1 && calls[0].name === phaseToolName
         if (calls.length && (turn.selection || (!registration && calls.some(call => call.name === phaseToolName)))) pauseBinding(turn)
         if (registration && !data.interrupted && !data.error && !data.message.isError) turn.registrationCall = calls[0].id
@@ -1937,7 +1993,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       }
       if (type === 'step/end') turn.closedStep = data.step
     }
-    if (settings.enabled && settings.autoStage) observeAnswer(state.turn, event, config, approved, ctx)
+    if (settings.enabled && settings.autoStage) observeAnswer(state.turn, event, config, approved, ctx, ordinaryFailure)
     else state.turn = undefined
     if (event.type === 'turn/end' && state.turn?.id === event.data.turn) {
       const pending = state.turn
@@ -1972,7 +2028,19 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   })
   ctx.on('llm/stream', (request, next) => {
     const session = request.sessionId && ctx.sessions.get(request.sessionId)
-    const turn = session && states.get(session)?.turn
+    const state = session && states.get(session)
+    const paging = state?.paging
+    if (paging?.unserved?.size && request.signal && request.signal === paging.signal && !request.signal.aborted) {
+      for (const message of request.messages) {
+        const expected = paging.unserved.get(message.id)
+        if (expected && message.role === 'tool' && messageDigest(message) === expected.digest) {
+          recordContinuation(paging, expected.next)
+          paging.unserved.delete(message.id)
+        }
+        if (!paging.unserved.size) break
+      }
+    }
+    const turn = state?.turn
     const outstanding = turn?.unserved
     if (turn && !turn.ended && request.signal && request.signal === turn.signal && !request.signal.aborted) {
       if (turn.browseUnserved?.size) for (const message of request.messages) {
@@ -2034,6 +2102,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     await stageFreshResults(payload, state, pending, settings)
     if (active && settings.enabled && settings.autoStage && states.get(session) === state && state?.turn === pending &&
         pending?.id === turn && !pending.keepReads && !pending.ended &&
+        !Array.from(pending.retirementCalls?.values() ?? []).some(Boolean) &&
         !state.compacting && !signal?.aborted && !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length &&
         pending.readReply !== undefined && pending.readReply === pending.closedStep && pending.reads?.length) {
       // The stop hook can still be followed by steering or cancellation. The
@@ -2259,11 +2328,11 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   })
   ctx.tools.register({
     name: browseToolName,
-    description: 'Browse this session’s saved evidence by task, display version, or recency. For confirmed entries, use context_staging_read with the card ID and part to retrieve the historical display. A retired page can be reopened with its reopen arguments. Native file search covers visible files only. Zero matches do not establish whether historical evidence exists.',
+    description: 'Browse by task, version or recency when no short reference is available. With an ID and part, call context_staging_read directly. Reuse reopen for retired pages. Native file search covers visible files only.',
     parameters: { type: 'object', additionalProperties: false, properties: {
       snapshot: { type: 'string', description: 'Reuse the root page’s snapshot to open a child. Omit to start at the root.' },
       parent: { type: 'string', description: 'Branch path from the directory. Defaults to root.' },
-      cursor: { type: 'string', description: 'For the next page, pass the returned next arguments together.' },
+      cursor: { type: 'string', description: 'Pass the returned next unchanged as full arguments.' },
       limit: { type: 'integer', minimum: 1, maximum: 20 },
       retirePrevious: { type: 'boolean', description: 'Set true only when the previous directory page is no longer needed. Applies to a successful direct child or next page in the same turn and snapshot.' },
     } },
@@ -2279,7 +2348,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   })
   ctx.tools.register({
     name: readToolName,
-    description: 'Recover a historical display by card ID and part, exact source, display digest, or observation. Replay unread.next to continue a page. Page text is in pieces[].text.',
+    description: 'Read the saved tool display, even if the file changed. For "context_staging_read ID P/N", pass id=ID and part=P directly. Use shown parts, which can have gaps. Use id without source, version or observation. Alternatives: exact source, display digest (version) or observation number. Pass unread.next unchanged. Text: pieces[].text. Read in parallel to compare.',
     parameters: { type: 'object', additionalProperties: false, properties: {
       id: { type: 'string' }, part: { type: 'integer', minimum: 1 }, source: { type: 'string' },
       version: { type: 'string' }, observation: { type: 'integer', minimum: 0 },
@@ -2291,7 +2360,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         endColumn: { type: 'integer', minimum: 1, description: 'Exclusive end column within endLine, in Unicode code points.' },
         maxBytes: { type: 'integer', minimum: 1, maximum: maxPageBytes, description: 'Maximum UTF-8 text bytes per page, subject to host capacity.' },
       } },
-      cursor: { type: 'string', description: 'Use the exact cursor and arguments from unread.next.' },
+      cursor: { type: 'string', description: 'Use unread.next as the full arguments.' },
       pageBytes: { type: 'integer', minimum: 1, maximum: maxPageBytes, description: 'Replay the exact page size from a retired result’s reopen arguments.' },
       retain: { type: 'boolean', description: 'Keep this historical display in later requests when the user explicitly requires the original text.' },
     } },
@@ -2300,7 +2369,21 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       try {
         const session = exec.agent?.session
         if (!session) throw new Error('A session is required')
-        const range = validateSelection(selection)
+        const state = states.get(session)
+        if (typeof cursor === 'string' && selection === undefined && pageBytes === undefined) {
+          const paging = state?.paging
+          const batch = state?.readBatch
+          const next = paging && batch?.turn === paging.id && batch.pending.get(exec.callId)?.read
+            ? paging.delivered?.get(cursor) : undefined
+          if (!next || exec.parent || source !== undefined || version !== undefined || observation !== undefined ||
+              (id !== undefined && id !== next.id) || (part !== undefined && part !== next.part) ||
+              (retain !== undefined && retain !== (next.retain ?? false))) {
+            throw new Error('Invalid display continuation')
+          }
+          ({ id, part, selection, cursor, retain } = next)
+        }
+        const inferredBlock = cursor === undefined && pageBytes === undefined && implicitLineBlock(selection)
+        const range = validateSelection(inferredBlock ? { ...selection, block: 1 } : selection)
         if (pageBytes !== undefined && (!isPart(pageBytes) || pageBytes > (range.maxBytes ?? maxPageBytes) ||
             selection === undefined || id === undefined || !isPart(part))) throw new Error('Invalid replay page size')
         if (cursor !== undefined && (typeof cursor !== 'string' || !/^\d+\.\d+\.[a-f0-9]{64}$/.test(cursor) ||
@@ -2314,9 +2397,9 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         const allowanceNow = knownLocator => readAllowance(exec, states.get(session)?.readBatch, ctx.tokenMeter, explicit, knownLocator)
         const fits = (content, allowance) => allowance > 0 && ctx.tokenMeter.estimateMessage(toolMessage(callId, content)) <= allowance
         const sibling = states.get(session)?.readBatch?.pending.get(exec.callId)
-        const prepare = (output, trace, replay) => {
+        const prepare = (output, trace, replay, next) => {
           if (sibling?.read && states.get(session)?.readBatch?.pending.get(exec.callId) === sibling) {
-            sibling.prepared = { display: hash(JSON.stringify(output)), trace, ...replay }
+            sibling.prepared = { display: hash(JSON.stringify(output)), trace, ...replay, next }
           }
           return output
         }
@@ -2335,7 +2418,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
             throw new Error('Saved output ID not found in this session')
           }
           candidates = results.filter(result => part === undefined || result.part === part).map(result => locator(id, result))
-          if (!candidates.length) throw new Error('Unknown evidence part')
+          if (!candidates.length) throw new Error('Unknown evidence part. Use the P in the shown ID P/N. Numbers can have gaps.')
         } else {
           if (source === undefined && version === undefined && observation === undefined) throw new Error('A card ID or historical selector is required')
           const { routes, pending } = await findRoutes(session, { source, version, observation, part })
@@ -2361,11 +2444,12 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         if (!(initialAllowance > 0)) return capacityNotice()
         const content = await restoreDisplay(session, result)
         exec.signal?.throwIfAborted()
+        if (inferredBlock && (content.length !== 1 || content[0].type !== 'text')) throw new Error('Display range requires a block for multi-block evidence')
         const allowance = session.seq === revision ? initialAllowance : allowanceNow(knownLocator)
         const reopen = { id: selected.id, part: selected.part }
-        const prepared = (output, pieces, replayable = true) => {
+        const prepared = (output, pieces, replayable = true, next) => {
           const trace = { kind: 'read', origin: selected, pieces }
-          return prepare(output, trace, replayable && !retain ? { reopen, originDigest: hash(JSON.stringify(selected)) } : undefined)
+          return prepare(output, trace, replayable && !retain ? { reopen, originDigest: hash(JSON.stringify(selected)) } : undefined, next)
         }
         if (selection === undefined && content.reduce((total, block) => total + Buffer.byteLength(block.text), 0) <= maxPageBytes && fits(content, allowance)) {
           const pieces = content.map(({ text }, index) => ({ block: index + 1, start: { line: 1, column: 1 },
@@ -2381,10 +2465,10 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
             throw new Error('Could not prepare the read-only history copy')
           }
         }
-        const [{ block, start, end, text }] = JSON.parse(page[0].text).pieces
+        const { pieces: [{ block, start, end, text }], unread: { next } } = JSON.parse(page[0].text)
         const bytes = Buffer.byteLength(text)
         if (bytes) Object.assign(reopen, { selection: range, ...(cursor === undefined ? {} : { cursor }), pageBytes: bytes })
-        return prepared(page, [{ block, start, end }], bytes > 0)
+        return prepared(page, [{ block, start, end }], bytes > 0, next)
       } catch (error) {
         if (isAccessDenied(error)) throw new Error('Historical evidence access denied')
         throw error

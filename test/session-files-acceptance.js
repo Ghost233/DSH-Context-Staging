@@ -50,6 +50,21 @@ const env = {
   npm_config_store_dir: join(home, 'pnpm-store'),
 }
 
+async function directorySize(dir) {
+  let objects = 0, bytes = 0
+  async function visit(path) {
+    let entries
+    try { entries = await readdir(path, { withFileTypes: true }) } catch (error) { if (error.code === 'ENOENT') return; throw error }
+    for (const entry of entries) {
+      const child = join(path, entry.name)
+      if (entry.isDirectory()) await visit(child)
+      else if (entry.isFile() && /^directory-.*[.]json$/.test(entry.name)) { objects++; bytes += (await stat(child)).size }
+    }
+  }
+  await visit(dir)
+  return { objects, bytes }
+}
+
 let run, activeChild
 const nonChatRequests = []
 const processMeasurements = []
@@ -57,6 +72,10 @@ const server = createServer(async (request, response) => {
   try {
     if (request.url !== '/v1/chat/completions') nonChatRequests.push(request.url)
     assert.equal(request.url, '/v1/chat/completions')
+    if (run?.measureDirectory) {
+      run.directoryGrowth.push({ request: run.directoryGrowth.length + 1, ...await directorySize(run.measureDirectory) })
+      await writeFile(join(root, `${run.label}.directory-growth.json`), JSON.stringify(run.directoryGrowth, null, 2))
+    }
     const chunks = []
     for await (const chunk of request) chunks.push(chunk)
     const wire = Buffer.concat(chunks)
@@ -124,7 +143,7 @@ async function command(label, args, { fault, expectedSignal, expectedOutcome, fu
 
 async function session(label, dir, plan, sessionId, config = {}, spill = false, fault, compaction) {
   const { bounded = false, stopHost = false, fullDisk = false, expectedOutcome, modelWindow = 65536, userPrompt = `User instruction ${label}.`, ptc = false, finalAnswerTools = ['read'],
-    spillTokens, captureEvents = false, testFixture, toolProse = true,
+    spillTokens, captureEvents = false, testFixture, toolProse = true, measureDirectory,
     finalAnswerRetain = Object.fromEntries(finalAnswerTools.map(name => [name, []])), ...pluginConfig } = config
   const patch = join(root, `${label}.json`)
   const disabled = ['settings', 'llm-deepseek', 'llm-deepseek-account', 'session-title-llm', 'deepseek-auth',
@@ -153,7 +172,7 @@ async function session(label, dir, plan, sessionId, config = {}, spill = false, 
     { id: 'context-staging', config: { ...(dir ? { evidenceDir: dir, snapshotPath: legacy } : {}),
       enabled: true, autoStage: true, finalAnswerTools, finalAnswerRetain, ...pluginConfig } },
   ]))
-  run = { label, plan, toolProse, requests: [], requestBytes: [], step: 0, summaries: 0, overflow: compaction === 'overflow' }
+  run = { label, plan, toolProse, measureDirectory, directoryGrowth: [], requests: [], requestBytes: [], step: 0, summaries: 0, overflow: compaction === 'overflow' }
   let stdout
   try {
     stdout = await command(label, ['--profile', 'headless', '--patch', patch, '--json',
@@ -167,7 +186,7 @@ async function session(label, dir, plan, sessionId, config = {}, spill = false, 
   assert(identity, 'Host did not publish a session ID')
   if (sessionId) assert.equal(identity, sessionId)
   const events = captureEvents ? stdout.trim().split('\n').map(line => JSON.parse(line)) : undefined
-  return { id: identity, requests: run.requests, requestBytes: run.requestBytes, summaries: run.summaries, events }
+  return { id: identity, requests: run.requests, requestBytes: run.requestBytes, summaries: run.summaries, events, directoryGrowth: run.directoryGrowth }
 }
 
 const toolOutput = (request, label) => request.messages.find(message => message.role === 'tool' && message.tool_call_id === label)?.content
@@ -221,11 +240,15 @@ async function checkFixedTools() {
   const initial = await session('fixed-new', dir, [read, conclusion], undefined, oldSettings)
   const files = (await readdir(dir)).filter(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name))
   assert.equal(files.length, 1)
-  const card = JSON.parse(await readFile(join(dir, files[0]), 'utf8'))
   await unlink(input)
   const reopened = await session('fixed-reopen', dir, [
     { name: 'grep', args: { path: cwd, pattern: marker } },
-    { name: 'context_staging_read', args: { id: card.id, part: card.results[0].part } },
+    requests => {
+      const reference = toolOutput(requests[0], 'fixed-new-0')
+      const locator = reference?.match(/context_staging_read (cs-file-[a-f0-9-]+) (\d+)\/\d+/)
+      assert(locator, 'The model request must contain the saved result’s short reference')
+      return { name: 'context_staging_read', args: { id: locator[1], part: Number(locator[2]) } }
+    },
     'History checked.',
   ], initial.id, { ...oldSettings, autoStage: false })
   const expected = ['browse', 'merge', 'phase', 'read', 'retry'].map(name => `context_staging_${name}`).sort()
@@ -233,13 +256,21 @@ async function checkFixedTools() {
   const first = definitions(initial.requests[0])
   assert.deepEqual(first.map(tool => tool.function.name).sort(), expected)
   for (const request of [...initial.requests, ...reopened.requests]) assert.deepEqual(definitions(request), first)
+  const readDescription = first.find(tool => tool.function.name === 'context_staging_read').function.description
+  const browseDescription = first.find(tool => tool.function.name === 'context_staging_browse').function.description
+  assert.match(readDescription, /context_staging_read ID P\/N.*id=ID and part=P directly/)
+  assert.match(readDescription, /id without source, version or observation/)
+  assert.match(readDescription, /exact source, display digest \(version\) or observation number/)
+  assert.match(readDescription, /Pass unread\.next unchanged/)
+  assert.match(browseDescription, /when no short reference is available/)
+  assert.match(browseDescription, /Native file search covers visible files only/)
   const search = toolOutput(reopened.requests[1], 'fixed-reopen-0')
   assert.match(search, /No matches found/i, 'Native search must report no visible matches')
   const recovered = toolOutput(reopened.requests[2], 'fixed-reopen-1')
   assert(recovered.includes(marker), 'A zero native search result does not rule out saved historical evidence')
   assert.deepEqual(nonChatRequests, [], 'Obsolete embedding configuration must not cause requests')
   assert.deepEqual(await readFile(legacy), legacyStat)
-  console.log(JSON.stringify({ root, sessionId: initial.id, fixedTools: expected, nativeSearch: search, historyMarkerRecovered: true }))
+  console.log(JSON.stringify({ root, sessionId: initial.id, fixedTools: expected, historyToolDefinitionBytes: Buffer.byteLength(JSON.stringify(first)), nativeSearch: search, historyMarkerRecovered: true }))
 }
 
 async function checkCitedConclusion() {
@@ -622,6 +653,102 @@ async function crashBundle(anchors) {
   return target
 }
 
+async function checkSparsePart() {
+  const tool = 'staging_sparse_fixture'
+  const text = 'sparse-original-secret-'.repeat(1000)
+  await writeFile(boundedFixture, [
+    "export const inject = ['tools']",
+    "export function apply(ctx) { ctx.tools.register({",
+    `name: '${tool}', description: 'Return a short or long synthetic result.',`,
+    "parameters: { type: 'object', properties: { long: { type: 'boolean' } } },",
+    "output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },",
+    `execute({ long }) { return long ? ${JSON.stringify(text)} : 'short' },`,
+    "}) }",
+  ].join('\n'))
+  const dir = evidenceDir
+  const origin = await session('sparse-origin', dir, [{ name: tool, args: { long: false } },
+    { name: tool, args: { long: true } }, conclusion], undefined, { bounded: true, finalAnswerBatch: true, finalAnswerTools: [tool] })
+  assert.equal(toolOutput(origin.requests[1], 'sparse-origin-0'), 'short')
+  assert.equal(toolOutput(origin.requests[2], 'sparse-origin-1'), text)
+  const file = (await readdir(dir)).find(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name))
+  assert(file, 'Expected a saved evidence card')
+  const card = JSON.parse(await readFile(join(dir, file), 'utf8'))
+  assert.deepEqual(card.results.map(result => result.part), [2])
+  const readPart = part => ({ name: 'context_staging_read', args: { id: card.id, part } })
+  const result = await session('sparse-read', dir, [readPart(1), readPart(2), 'Checked.'], origin.id, { enabled: false })
+  const error = toolOutput(result.requests[1], 'sparse-read-0')
+  assert.equal(error, 'Error: Unknown evidence part. Use the P in the shown ID P/N. Numbers can have gaps.')
+  assert(!error.includes(tool) && !error.includes('sparse-original-secret'))
+  const page = JSON.parse(toolOutput(result.requests[2], 'sparse-read-1'))
+  assert.equal(page.origin.part, 2)
+  assert.equal(page.pieces[0].text, text.slice(0, 8192))
+  assert(page.unread.next)
+  const foreign = await session('sparse-foreign', dir, [readPart(1), 'Checked.'], undefined, { enabled: false })
+  const denied = toolOutput(foreign.requests[1], 'sparse-foreign-0')
+  assert.equal(denied, 'Error: Saved output ID not found in this session')
+  assert(!denied.includes(tool) && !denied.includes('sparse-original-secret'))
+  assert.deepEqual(nonChatRequests, [])
+  console.log(JSON.stringify({ scenario: 'sparse-part', root, sessionId: origin.id, parts: [2] }))
+}
+
+async function checkSingleBlockContinuation() {
+  const tool = 'staging_single_block_fixture'
+  const selected = '中🌱'.repeat(100) + '\r\n'
+  const text = 'before'.repeat(3000) + '\r\n' + selected + 'after'
+  await writeFile(boundedFixture, [
+    "export const inject = ['tools']",
+    "export function apply(ctx) { ctx.tools.register({",
+    `name: '${tool}', description: 'Return a single historical display block.',`,
+    "parameters: { type: 'object', properties: {} },",
+    "output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },",
+    `execute() { return ${JSON.stringify(text)} },`,
+    "}) }",
+  ].join('\n'))
+  const dir = join(home, 'single-block-evidence')
+  const origin = await session('single-origin', dir, [{ name: tool, args: {} }, conclusion], undefined,
+    { bounded: true, finalAnswerTools: [tool] })
+  assert.equal(toolOutput(origin.requests[1], 'single-origin-0'), text)
+  const file = (await readdir(dir)).find(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name))
+  const cardBytes = await readFile(join(dir, file))
+  const card = JSON.parse(cardBytes)
+  const cardsBefore = (await readdir(dir)).filter(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name))
+  let first, next
+  const result = await session('single-continuation', dir, [
+    { name: 'context_staging_read', args: { id: card.id, part: 1, selection: { startLine: 2, endLine: 2, maxBytes: 400 } } },
+    requests => {
+      first = JSON.parse(toolOutput(requests[1], 'single-continuation-0'))
+      assert(first.unread?.next, 'First model request must receive the complete continuation')
+      next = JSON.parse(JSON.stringify(first.unread.next))
+      assert.equal(typeof next.cursor, 'string')
+      return [
+        { name: 'context_staging_read', args: { cursor: JSON.stringify(next) } },
+        { name: 'context_staging_read', args: { id: card.id, part: 1, cursor: next.cursor } },
+      ]
+    },
+    requests => {
+      assert.deepEqual(JSON.parse(toolOutput(requests[1], 'single-continuation-0')).unread.next, next)
+      const continued = JSON.parse(toolOutput(requests[2], 'single-continuation-1'))
+      assert(!continued.unread.next)
+      const firstText = first.pieces.map(piece => piece.text).join('')
+      assert(firstText && selected.startsWith(firstText), 'First delivery must be an exact prefix')
+      assert.equal(continued.pieces.map(piece => piece.text).join(''), selected.slice(firstText.length))
+      assert.deepEqual(JSON.parse(toolOutput(requests[2], 'single-continuation-1-1')), continued)
+      return 'Checked.'
+    },
+  ], origin.id, { bounded: true, enabled: false })
+  const originalReference = toolOutput(result.requests[0], 'single-origin-0')
+  assert.match(originalReference, /context_staging_read cs-file-/)
+  for (const request of result.requests) assert.equal(toolOutput(request, 'single-origin-0'), originalReference)
+  const denied = await session('single-foreign', dir, [{ name: 'context_staging_read', args: { cursor: JSON.stringify(next) } }, 'Checked.'], undefined, { bounded: true, enabled: false })
+  const foreign = toolOutput(denied.requests[1], 'single-foreign-0')
+  assert.equal(foreign, 'Error: Invalid display continuation')
+  assert.doesNotMatch(foreign, /中🌱/)
+  assert.deepEqual((await readdir(dir)).filter(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name)), cardsBefore)
+  assert.deepEqual(await readFile(join(dir, file)), cardBytes)
+  assert.deepEqual(nonChatRequests, [])
+  console.log(JSON.stringify({ scenario: 'single-block-continuation', root, sessionId: origin.id, requests: result.requests.length }))
+}
+
 async function checkBoundedReads() {
   const tool = 'staging_bounded_fixture'
   const crlf = String.fromCharCode(13, 10)
@@ -821,7 +948,9 @@ async function checkNavigationRetirement() {
         return leaves.map(leaf => ({ name: 'context_staging_read', args: { id: leaf.id, part: leaf.part, selection: { maxBytes: 100 } } }))
       },
       'Comparison remains unfinished.',
-    ], origin.id, { bounded: true, enabled, autoStage: false, modelWindow, userPrompt: prompt })
+    ], origin.id, { bounded: true, enabled, autoStage: false, modelWindow, userPrompt: prompt, measureDirectory: dir })
+    assert(result.directoryGrowth?.length >= 7, 'Record directory size before each request')
+    assert(result.directoryGrowth.some(row => row.objects > 0 && row.bytes > 0), 'Browsing must create measured directory objects')
     const before = toolOutput(result.requests[1], `${label}-0`)
     const after = toolOutput(result.requests[2], `${label}-0`)
     if (enabled) {
@@ -863,7 +992,7 @@ async function checkNavigationRetirement() {
       assert.equal(finalRequest.messages.filter(message => message.role === 'tool' && message.tool_call_id === id).length, 1,
         `Expected one paired result for ${id}`)
     }
-    runs.push({ mode, elapsedMs: Date.now() - started, requestBytes: result.requestBytes, comparedSha256: compared.map(sha256), locators: [inventory[9], inventory[8]] })
+    runs.push({ mode, elapsedMs: Date.now() - started, directoryGrowth: result.directoryGrowth, directoryGrowthPath: join(root, `${label}.directory-growth.json`), requestBytes: result.requestBytes, comparedSha256: compared.map(sha256), locators: [inventory[9], inventory[8]] })
     if (enabled) {
       const retired = [0, 2, 3].map(index => {
         const id = `${label}-${index}`
@@ -974,6 +1103,99 @@ async function checkReadbackRetirement() {
     assert.equal(result.requests.length, label === 'compared' ? 3 : label === 'replay' ? 2 : 1)
   }
   console.log(JSON.stringify({ root, locators, deliveredSha256: delivered.map(sha256), requestBytes: Object.fromEntries(Object.entries(runs).map(([label, result]) => [label, result.requestBytes])), processMeasurements, measurement: 'HTTP request body bytes and CLI peak RSS; model token usage not measured' }))
+}
+
+async function checkGrepFailure() {
+  const config = { finalAnswerBatch: true, captureEvents: true, expectedOutcome: 'completed' }
+  const invalid = { name: 'grep', args: { path: cwd, pattern: 'level=(?!INFO|WARN)' } }
+  const failures = []
+  for (const [label, calls, errorStep, successStep] of [
+    ['grep-before', [invalid, read], 0, 1],
+    ['grep-after', [read, invalid], 1, 0],
+  ]) {
+    const turn = await session(label, evidenceDir, [...calls, conclusion], undefined, config)
+    const errorId = `${label}-${errorStep}`, successId = `${label}-${successStep}`
+    const error = toolOutput(turn.requests[errorStep + 1], errorId)
+    const original = toolOutput(turn.requests[successStep + 1], successId)
+    assert(error && /regex|regular expression|parse/i.test(error), `${label}: expected the native invalid regex failure`)
+    assert(original?.includes(marker))
+    const next = await session(`${label}-reopen`, evidenceDir, ['Follow-up complete.'], turn.id, config)
+    assert.equal(toolOutput(next.requests[0], errorId), error, `${label}: failure must remain verbatim`)
+    const messages = next.requests[0].messages
+    for (const [id, name] of [[errorId, 'grep'], [successId, 'read']]) {
+      assert(messages.some(message => message.role === 'assistant' && message.tool_calls?.some(call => call.id === id && call.function.name === name)), `${label}: ${name} call must remain visible`)
+    }
+    assert(messages.some(message => message.role === 'assistant' && message.content === 'I will inspect the evidence.'))
+    const reduced = toolOutput(next.requests[0], successId)
+    if (!/context_staging_read cs-file-/.test(reduced ?? '') || reduced.includes(marker)) failures.push(label)
+  }
+  console.log(JSON.stringify({ scenario: 'grep-failure', root, failures }))
+  assert.deepEqual(failures, [], 'A native grep failure must not prevent an independent result from staging')
+}
+
+async function checkOrdinaryResultFailure() {
+  const config = { finalAnswerBatch: true, captureEvents: true, expectedOutcome: 'completed' }
+  const missing = { name: 'read', args: { file_path: join(cwd, 'missing-records.txt') } }
+  const initial = await session('ordinary-initial', evidenceDir, [[missing, read], conclusion], undefined, config)
+  const initialFailure = 'ordinary-initial-0', originalCall = 'ordinary-initial-0-1'
+  const original = toolOutput(initial.requests[1], originalCall)
+  const initialError = toolOutput(initial.requests[1], initialFailure)
+  assert(original?.includes(marker))
+  assert(initialError && initial.events.some(event => event.type === 'tool_result' && event.callId === initialFailure && event.status === 'error'))
+  const returnedCall = 'ordinary-readback-0', laterFailure = 'ordinary-readback-1'
+  let id, part
+  const recovered = await session('ordinary-readback', evidenceDir, [requests => {
+    const first = requests[0]
+    assert.equal(toolOutput(first, initialFailure), initialError, 'The failed tool result must stay verbatim')
+    const short = toolOutput(first, originalCall)
+    const locator = short?.match(/context_staging_read (cs-file-[a-f0-9-]+) (\d+)\/\d+/)
+    assert(locator && !short.includes(marker), 'An ordinary sibling error must not veto independent native staging')
+    id = locator[1]
+    part = Number(locator[2])
+    return { name: 'context_staging_read', args: { id, part } }
+  }, missing, 'Readback complete.'], initial.id, config)
+  const recalled = toolOutput(recovered.requests[1], returnedCall)
+  const laterError = toolOutput(recovered.requests[2], laterFailure)
+  assert.equal(recalled, original)
+  assert.equal(toolOutput(recovered.requests[2], returnedCall), original)
+  assert(laterError && recovered.events.some(event => event.type === 'tool_result' && event.callId === laterFailure && event.status === 'error'))
+  const after = await session('ordinary-after', evidenceDir, ['Follow-up complete.'], initial.id, config)
+  const first = after.requests[0]
+  assert.equal(toolOutput(first, initialFailure), initialError)
+  assert.equal(toolOutput(first, laterFailure), laterError)
+  for (const callId of [initialFailure, originalCall, returnedCall, laterFailure]) {
+    assert(first.messages.some(message => message.role === 'assistant' && message.tool_calls?.some(call => call.id === callId)))
+  }
+  for (const text of ['I will inspect the evidence.', conclusion, 'Readback complete.']) {
+    assert(first.messages.some(message => message.role === 'assistant' && message.content === text))
+  }
+  for (const text of ['User instruction ordinary-initial.', 'User instruction ordinary-readback.']) {
+    assert(first.messages.some(message => message.role === 'user' && (message.content === text ||
+      Array.isArray(message.content) && message.content.some(block => block.type === 'text' && block.text === text))))
+  }
+  const retirement = toolOutput(first, returnedCall)
+  assert(retirement?.length < recalled.length, 'A successfully delivered readback must retire after normal completion')
+  const receipt = JSON.parse(retirement)
+  assert.equal(receipt.retired, true)
+  assert.equal(receipt.reopen.id, id)
+  assert.equal(receipt.reopen.part, part)
+  for (const [label, plan, errorStep, successStep] of [
+    ['ordinary-before', [missing, read, conclusion], 0, 1],
+    ['ordinary-later', [read, missing, conclusion], 1, 0],
+  ]) {
+    const turn = await session(label, evidenceDir, plan, undefined, config)
+    const failedCall = `${label}-${errorStep}`, successfulCall = `${label}-${successStep}`
+    const failure = toolOutput(turn.requests[errorStep + 1], failedCall)
+    assert(failure && turn.events.some(event => event.type === 'tool_result' && event.callId === failedCall && event.status === 'error'))
+    assert(toolOutput(turn.requests[successStep + 1], successfulCall)?.includes(marker))
+    const followup = await session(`${label}-after`, evidenceDir, ['Follow-up complete.'], turn.id, config)
+    assert.equal(toolOutput(followup.requests[0], failedCall), failure)
+    const reduced = toolOutput(followup.requests[0], successfulCall)
+    assert.match(reduced, /context_staging_read cs-file-/)
+    assert(!reduced.includes(marker))
+  }
+  console.log(JSON.stringify({ scenario: 'ordinary-result-failure', originalSha256: sha256(original), readbackSha256: sha256(recalled),
+    initialErrorSha256: sha256(initialError), laterErrorSha256: sha256(laterError), readbackBytes: Buffer.byteLength(recalled), retiredBytes: Buffer.byteLength(retirement) }))
 }
 
 async function checkSessionFiles() {
@@ -1390,7 +1612,13 @@ async function checkDefaultInstall() {
   assert.deepEqual(nonChatRequests, [], 'Retired embedding settings must not cause requests')
   const historical = { name: 'context_staging_read', args: { id: card.id, part: 1 } }
   const reopened = await session('default-reopen', undefined, [historical, 'History recovered.'], first.id, { ...oldSettings, enabled: false, snapshotPath: legacy })
-  assert.equal(toolOutput(reopened.requests[1], 'default-reopen-0'), toolOutput(first.requests[1], 'default-install-0'))
+  const original = toolOutput(first.requests[1], 'default-install-0')
+  const replaced = toolOutput(reopened.requests[0], 'default-install-0')
+  assert.match(replaced, /context_staging_read cs-file-/)
+  assert.notEqual(replaced, original)
+  assert(replaced.length < original.length)
+  assert(reopened.requests[0].messages.some(message => message.role === 'assistant' && message.content === 'I will inspect the evidence.' && message.tool_calls?.some(call => call.id === 'default-install-0')))
+  assert.equal(toolOutput(reopened.requests[1], 'default-reopen-0'), original)
   const browsed = await session('default-browse', undefined, [{ name: 'context_staging_browse', args: {} }, conclusion], first.id,
     { ...oldSettings, enabled: false })
   assert.match(toolOutput(browsed.requests[1], 'default-browse-0'), /"kind":"branch"|"entries"/)
@@ -1429,10 +1657,11 @@ try {
   const nestedEvidenceMerge = process.argv.includes('--nested-evidence-merge')
   const conclusionCorrection = process.argv.includes('--conclusion-correction')
   const fixedTools = process.argv.includes('--fixed-tools')
+  const ordinaryFailure = process.argv.includes('--ordinary-result-failure')
   const longSession = process.argv.includes('--long-session-31')
   const versionFidelity = process.argv.includes('--version-fidelity-five-stages')
   if (pairedManifest) assert(longSession !== versionFidelity, 'A paired arm runs exactly one fixture scenario')
-  const isolatedBundle = versionFidelity || longSession || process.argv.includes('--default-install') || fixedTools || hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || conclusionCorrection || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
+  const isolatedBundle = versionFidelity || longSession || ordinaryFailure || process.argv.includes('--grep-failure') || process.argv.includes('--default-install') || fixedTools || hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || conclusionCorrection || process.argv.includes('--bounded') || process.argv.includes('--sparse-part') || process.argv.includes('--single-block-continuation') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
     'before-save': 'save(cardPath(session, id),',
     'before-arm': 'save(submissionPath(session, routes[0].id, attempt),',
     'before-replace': "const receipts = replaceResults(session, outputs, generation, 'replacement')",
@@ -1476,6 +1705,8 @@ try {
       console.log(`${scenario} completed`)
     } else if (process.argv.includes('--default-install')) await checkDefaultInstall()
     else if (fixedTools) await checkFixedTools()
+    else if (ordinaryFailure) await checkOrdinaryResultFailure()
+    else if (process.argv.includes('--grep-failure')) await checkGrepFailure()
     else if (hostPruneSpill) {
       await checkPtcDisplay()
       await checkDisabledHistory()
@@ -1485,6 +1716,8 @@ try {
     else if (process.argv.includes('--readback-retirement')) await checkReadbackRetirement()
     else if (process.argv.includes('--navigation-retirement')) await checkNavigationRetirement()
     else if (process.argv.includes('--shared-read-window')) await checkSharedReadWindow()
+    else if (process.argv.includes('--single-block-continuation')) await checkSingleBlockContinuation()
+    else if (process.argv.includes('--sparse-part')) await checkSparsePart()
     else console.log(JSON.stringify(await checkBoundedReads()))
   } else if (process.argv.includes('--storage-retirement')) await checkStorageRetirement()
   else await checkSessionFiles()

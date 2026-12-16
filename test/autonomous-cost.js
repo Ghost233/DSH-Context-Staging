@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createPairedManifest, parsePairedManifest, verifyPairedRequest } from './paired-variants.js'
@@ -13,7 +13,34 @@ import { createAutonomousRecorder, reportAutonomousPair } from './autonomous-cos
 const here = dirname(fileURLToPath(import.meta.url))
 const bundle = resolve(here, '..')
 const route = 'http://127.0.0.1:3425/v1/chat/completions'
-const model = 'opencode-go/muse-ember-1.1-free'
+const defaultModel = 'opencode-go/muse-ember-1.1-free'
+const digest = bytes => createHash('sha256').update(bytes).digest('hex')
+
+async function snapshotSize(directory) {
+  let entries
+  try { entries = await readdir(directory, { withFileTypes: true }) }
+  catch (error) { if (error.code === 'ENOENT') return { files: 0, bytes: 0, directorySnapshots: 0, directorySnapshotBytes: 0 }; throw error }
+  let files = 0, bytes = 0, directorySnapshots = 0, directorySnapshotBytes = 0
+  for (const entry of entries) {
+    const path = join(directory, entry.name)
+    if (entry.isDirectory()) {
+      const total = await snapshotSize(path)
+      files += total.files
+      bytes += total.bytes
+      directorySnapshots += total.directorySnapshots
+      directorySnapshotBytes += total.directorySnapshotBytes
+    } else if (entry.isFile()) {
+      const { size } = await stat(path)
+      files++
+      bytes += size
+      if (entry.name.startsWith('directory-') && entry.name.endsWith('.json')) {
+        directorySnapshots++
+        directorySnapshotBytes += size
+      }
+    }
+  }
+  return { files, bytes, directorySnapshots, directorySnapshotBytes }
+}
 
 async function command(node, cli, args, cwd, env, onOutput) {
   const processGroup = process.platform !== 'win32'
@@ -53,8 +80,10 @@ async function command(node, cli, args, cwd, env, onOutput) {
   return { ...result, error, timedOut, stdout: Buffer.concat(out), stderr: Buffer.concat(err) }
 }
 
-// upstream is injectable only by an in-process test; the CLI always uses the fixed route.
-export async function runAutonomous({ manifest, root, reverse = false, upstream = fetch, replay }) {
+// Upstream is injectable in-process for offline checks. Both CLIs use the fixed loopback route.
+export async function runAutonomous({ manifest, root, reverse = false, upstream = fetch, replay,
+  model = defaultModel, prepareTask = prepareAutonomousTask, joint = false }) {
+  assert(/^[\w.-]+(?:\/[\w.:-]+)+$/.test(model), 'Expected an exact provider/model ID')
   assert(process.env.DSH_INSTALL_DIR, 'Set DSH_INSTALL_DIR to the installed DSH CLI package')
   manifest = parsePairedManifest(JSON.stringify(manifest))
   const regenerated = createPairedManifest(manifest.seed)
@@ -82,7 +111,7 @@ export async function runAutonomous({ manifest, root, reverse = false, upstream 
         saved.push(['install.out', install.stdout], ['install.err', install.stderr])
         assert.equal(install.code, 0, `Plugin installation failed: ${install.error ?? install.stderr}`)
       }
-      const task = await prepareAutonomousTask(cwd, manifest)
+      const task = await prepareTask(cwd, manifest)
       arm.files = task.files
       server = createServer(async (req, res) => {
         const disconnected = new AbortController()
@@ -94,7 +123,11 @@ export async function runAutonomous({ manifest, root, reverse = false, upstream 
           const body = Buffer.concat(chunks)
           const original = JSON.parse(body)
           row = recorder.request(activeTurn, original)
-          if (replay) {
+          if (joint) {
+            row.bodySha256 = digest(body)
+            row.requestBytes = body.length
+          }
+          if (replay || joint) {
             const path = join(basename(armRoot), `${activeTurn.label}.${row.number}.request.json`)
             requests.push({ arm: name, turn: activeTurn.label, request: row.number, path,
               bodySha256: createHash('sha256').update(body).digest('hex') })
@@ -114,19 +147,39 @@ export async function runAutonomous({ manifest, root, reverse = false, upstream 
           }
           row.httpStatus = response.status
           res.writeHead(response.status, { 'content-type': response.headers.get('content-type') || 'application/json' })
-          const failed = []
-          if (response.body) for await (const chunk of response.body) { const data = Buffer.from(chunk); if (!response.ok) failed.push(data); recorder.chunk(row, data); res.write(data) }
+          const failed = [], unverified = []
+          if (response.body) for await (const chunk of response.body) {
+            const data = Buffer.from(chunk)
+            if (!response.ok) failed.push(data)
+            recorder.chunk(row, data)
+            if (joint && response.ok) {
+              assert(!row.models.some(value => value !== model), 'Upstream reported an unauthorized response model')
+              if (!row.models.length) { unverified.push(data); continue }
+              for (const prefix of unverified.splice(0)) res.write(prefix)
+            }
+            if (response.ok && original.stream && row.completedStream) {
+              disconnected.signal.throwIfAborted()
+              // Complete the relay before the client closes and release the upstream body.
+              res.end(data)
+              break
+            }
+            res.write(data)
+          }
           if (!response.ok) row.failedHttpBody = Buffer.concat(failed).toString('utf8')
           recorder.endRequest(row)
           if (!response.ok) proxyError = `Upstream HTTP ${response.status}`
           if (response.ok && original.stream && !row.completedStream) proxyError = 'Incomplete upstream stream'
           if (row.models?.some(value => value !== model)) proxyError = `Unexpected response model: ${row.models.join(', ')}`
-          if (!row.models?.length) row.modelCoverage = 'uncovered'
-          res.end()
+          if (!row.models?.length) {
+            row.modelCoverage = 'uncovered'
+            if (joint) proxyError ??= 'Upstream response omitted the exact model identity'
+          }
+          if (!res.writableEnded) res.end()
         } catch (error) {
           proxyError = String(error)
           if (row) { row.error = proxyError; recorder.endRequest(row) }
-          if (!res.headersSent) res.writeHead(502); res.end(String(error))
+          if (res.headersSent) res.destroy()
+          else { res.writeHead(502); res.end(String(error)) }
         }
       })
       server.listen(0, '127.0.0.1'); await once(server, 'listening')
@@ -146,6 +199,7 @@ export async function runAutonomous({ manifest, root, reverse = false, upstream 
         recorder.endTurn(activeTurn, { code: result.code, signal: result.signal })
         saved.push([`${spec.label}.out`, result.stdout], [`${spec.label}.err`, result.stderr])
         activeTurn.assessment = { correct: null, evidence: spec.evidence }
+        if (joint && name === 'candidate') activeTurn.snapshot = await snapshotSize(join(home, 'storages', 'context-staging', 'evidence'))
         if (result.error || result.timedOut) throw new Error(`CLI failed: ${result.error ?? 'timeout'}`)
         if (proxyError) throw new Error(`Proxy failed: ${proxyError}`)
         const identity = activeTurn.events?.find(event => event.type === 'session')?.sessionId
@@ -167,17 +221,20 @@ export async function runAutonomous({ manifest, root, reverse = false, upstream 
     try { assert.deepEqual(arms[0].files, arms[1].files, 'Paired initial material differs') }
     catch (error) { for (const arm of arms) arm.error ??= String(error) }
   }
+  const records = []
   for (const [index, arm] of arms.entries()) {
     arm.configuration.observedTools = arm.turns[0]?.requests[0]?.body?.tools?.map(tool => tool.function.name) ?? null
     for (const [file, bytes] of artifacts[index]) await writeFile(join(arm.root, file), bytes, { mode: 0o600 })
-    await writeFile(join(arm.root, 'record.json'), JSON.stringify(arm, null, 2) + '\n', { mode: 0o600 })
+    const serialized = JSON.stringify(arm, null, 2) + '\n'
+    await writeFile(join(arm.root, 'record.json'), serialized, { mode: 0o600 })
+    if (joint) records.push(digest(serialized))
   }
   await writeFile(join(root, 'fixture-manifest.json'), JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600 })
-  if (replay) {
+  if (replay || joint) {
     const runs = arms.map(({ root }) => basename(root))
-    await writeFile(join(root, 'capture.json'), JSON.stringify({ manifestSha256: manifest.sha256, runs }, null, 2) + '\n', { mode: 0o600 })
+    await writeFile(join(root, 'capture.json'), JSON.stringify({ manifestSha256: manifest.sha256, runs, ...(joint ? { records } : {}) }, null, 2) + '\n', { mode: 0o600 })
     await writeFile(join(root, 'requests.json'), JSON.stringify(requests, null, 2) + '\n', { mode: 0o600 })
-    return { root, arms, requests }
+    if (replay) return { root, arms, requests }
   }
   const report = reportAutonomousPair(arms)
   await writeFile(join(root, 'report.json'), JSON.stringify({ manifestSha256: manifest.sha256, arms, report }, null, 2) + '\n', { mode: 0o600 })

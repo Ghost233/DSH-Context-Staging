@@ -347,7 +347,7 @@ test('failed release retains its anchor and a new daily mount revalidates before
   assert(!fs.existsSync(anchor) && !fs.existsSync(failedCopy))
 })
 
-for (const scenario of ['replacement', 'lease loss', 'lease unavailable']) test(`a ${scenario} during release retains all files`, async t => {
+for (const scenario of ['replacement', 'lease loss', 'lease unavailable']) test(`a ${scenario} during release retains all files`, { timeout: 5000 }, async t => {
   const root = await mkdtemp(join(import.meta.dirname, '.acceptance-session-files-fixture-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const cards = join(root, 'cards'); await mkdir(cards)
@@ -357,6 +357,14 @@ for (const scenario of ['replacement', 'lease loss', 'lease unavailable']) test(
   await writeFile(anchor, JSON.stringify({ sessionId: id })); await writeFile(copy, 'copy')
   const { applyFiles } = await import('../session-files.js')
   const persistence = { stat: async () => undefined }
+  const isRecord = name => name.startsWith(`${key}-daily-check-`) && name.endsWith('.json')
+  const receiptWritten = new Promise((resolve, reject) => {
+    const watcher = fs.watch(cards, () => {
+      if (fs.readdirSync(cards).some(isRecord)) resolve()
+    })
+    watcher.once('error', reject)
+    t.after(() => watcher.close())
+  })
   let stop, leaseValid = true
   const ctx = { sessions: { get() {} }, get: name => name === 'workspaceRegistry' ? { archivedSessionIds: [] } : undefined, on() {}, effect() {}, tools: { register() {} },
     inject(services, callback) { if (services.includes('sessionPersistence')) callback({ sessionPersistence: persistence, effect(fn) { stop = fn() } }) } }
@@ -370,8 +378,8 @@ for (const scenario of ['replacement', 'lease loss', 'lease unavailable']) test(
     revalidate: async () => { if (scenario === 'lease loss') leaseValid = false; return { scope: 'fixture', deleted: true, healthy: true, inUse: false, archived: false, restoring: false } },
   })
   t.after(() => stop?.())
-  for (let i = 0; i < 100 && !(await readdir(cards)).some(name => name.startsWith(`${key}-daily-check-`)); i++) await nextTick()
-  const record = (await readdir(cards)).find(name => name.startsWith(`${key}-daily-check-`))
+  await receiptWritten
+  const record = (await readdir(cards)).find(isRecord)
   assert(record)
   if (scenario === 'lease unavailable') assert.equal(JSON.parse(await readFile(join(cards, record), 'utf8')).release.reason, 'lease_unavailable')
   assert(fs.existsSync(copy))
@@ -919,7 +927,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
         const args = typeof input === 'string' ? { id: input, part: 1 } : input
         return tools.get('context_staging_read').execute(args, { agent, signal })
       },
-      async readTurn(input, { delivered = true, outcome = 'completed', interrupted = false, steering = false } = {}) {
+      async readTurn(input, { delivered = true, outcome = 'completed', interrupted = false, steering = false, sibling = false, failure = {} } = {}) {
         const live = session.navigationEvents ??= new Map()
         let step = 1
         const emit = (type, data, surfaceOp) => {
@@ -934,18 +942,32 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
           return event
         }
         emit('turn/start', {})
+        emit('step/start', {})
         await this.enter([], 'enter', { turn: 2, step })
+        const fail = () => emit('tool/result', { ...failure.data, message: { id: 'sibling', role: 'tool', source: { callId: 'sibling' }, content: [{ type: 'text', text: 'failed' }], isError: true, ...failure.message } }, 'append')
+        const separateFailure = () => {
+          emit('assistant/message', { message: { role: 'assistant', content: [{ type: 'tool-call', id: 'sibling', name: failure.name ?? 'fixture', arguments: '{}' }] } }, 'append')
+          if (!failure.missing) fail()
+          if (failure.duplicate) fail()
+          emit('step/end', {})
+          step++
+          emit('step/start', {})
+        }
+        if (sibling === 'before') separateFailure()
         const callId = 'historical-call'
         emit('assistant/message', { message: { role: 'assistant', content: [
           { type: 'text', text: 'Explain the source before comparison.' },
           { type: 'tool-call', id: callId, name: 'context_staging_read', arguments: JSON.stringify(input) },
+          ...(sibling === 'parallel' ? [{ type: 'tool-call', id: 'sibling', name: 'fixture', arguments: '{}' }] : []),
         ] } }, 'append')
+        if (sibling === 'parallel') fail()
         const content = await tools.get('context_staging_read').execute(input, { agent, signal, callId })
         const result = emit('tool/result', { interrupted, message: { id: callId, role: 'tool', source: { callId }, content, isError: false } }, 'append')
         emit('step/end', {})
         step++
         emit('step/start', {})
         listeners.get('llm/stream')?.({ sessionId: session.id, signal, messages: delivered ? session.messages : [] }, () => ({}))
+        if (sibling === 'after') separateFailure()
         emit('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'New conclusion.' }] },
           stream: [{ chunk: { type: 'finish', reason: { kind: 'stop' } } }],
         }, 'append')
@@ -1514,6 +1536,62 @@ test('retires served history only after a completed turn and replays the same pa
   assert.deepEqual(await reopened.read(receipt.reopen), original.data.message.content)
 })
 
+test('retires a delivered read despite an ordinary tool failure', async t => {
+  for (const [sibling, name, code, tool] of [
+    ['before', 'FsError', 'FS_NOT_FOUND'],
+    ['parallel', 'SandboxUnavailableError', 'SANDBOX_UNAVAILABLE'],
+    ['after', 'ToolArgsError', 'INVALID_ARGS'],
+    ['before', 'SearchError', 'SEARCH_INVALID_PATTERN', 'grep'],
+    ['after', 'SearchError', 'SEARCH_INVALID_PATTERN', 'grep'],
+  ]) await t.test(`${sibling}: ${code}`, async t => {
+    const { mount } = await fixture(t)
+    const first = mount()
+    const id = await first.publish()
+    await first.readTurn({ id, part: 1, selection: { maxBytes: 400 } }, { sibling, failure: { name: tool, data: { error: { name, code } } } })
+    const reopened = mount(first.session)
+    await reopened.enter([], 'enter', { turn: 3, step: 1 })
+    assert.equal(reopened.session.replacements.length, 1)
+  })
+})
+
+test('unverified failures and phase failures retain delivered reads', async t => {
+  for (const [label, failure] of [
+    ['interrupted', { data: { interrupted: true } }],
+    ['abort error', { data: { error: { name: 'AbortError', code: 'ABORT_ERR' } } }],
+    ['unknown error', { data: { error: { name: 'UnknownError', code: 'UNKNOWN' } } }],
+    ['aborted grep', { name: 'grep', data: { error: { name: 'SearchError', code: 'SEARCH_ABORTED' } } }],
+    ['search error returned by non-search tool', { name: 'read', data: { error: { name: 'SearchError', code: 'SEARCH_INVALID_PATTERN' } } }],
+    ['independent error', { data: { error: 'host failure' }, message: { isError: false } }],
+    ['wrong call', { message: { source: { callId: 'other' } } }],
+    ['wrong step', { data: { step: 99 } }],
+    ['duplicate result', { duplicate: true }],
+    ['malformed content', { message: { content: [] } }],
+    ['phase registration', { name: 'context_staging_phase' }],
+  ]) await t.test(label, async t => {
+    const { mount } = await fixture(t)
+    const first = mount()
+    const id = await first.publish()
+    await first.readTurn({ id, part: 1, selection: { maxBytes: 400 } }, { sibling: 'after', failure })
+    const reopened = mount(first.session)
+    await reopened.enter([], 'enter', { turn: 3, step: 1 })
+    assert.equal(reopened.session.replacements.length, 0)
+  })
+})
+
+test('keeps a delivered read when a sibling call has no result despite a completed turn', async t => {
+  const { mount } = await fixture(t)
+  const first = mount()
+  const id = await first.publish()
+  const readback = await first.readTurn({ id, part: 1, selection: { maxBytes: 400 } }, {
+    sibling: 'after', failure: { missing: true },
+  })
+  assert(JSON.parse(readback.data.message.content[0].text).pieces.length > 0)
+  const reopened = mount(first.session)
+  await reopened.enter([], 'enter', { turn: 3, step: 1 })
+  assert.deepEqual(reopened.session.replacements, [])
+  assert(reopened.session.surface.nodes.includes(readback.seq))
+})
+
 test('keeps history when the readback is unserved, retained, interrupted, or cannot be safely replayed', async t => {
   for (const [label, options] of [
     ['not sent', { delivered: false }],
@@ -1997,6 +2075,95 @@ test('selected display lines retain their exact line endings', async t => {
   await assert.rejects(() => first.read({ id, part: 1, selection: { ...selection, endColumn: 1050 } }), /column.*range/i)
 })
 
+test('implicit line block requires one actual text block', async t => {
+  const { mount } = await fixture(t, { multiple: true })
+  const owner = mount(undefined, { finalAnswerBatch: true })
+  const id = await owner.publish()
+  const selection = { startLine: 1, endLine: 1 }
+  const page = JSON.parse((await owner.read({ id, part: 2, selection }))[0].text)
+  assert.deepEqual(page.requested, { block: 1, ...selection })
+  assert.match(page.pieces[0].text, /^second result/)
+  await assert.rejects(() => owner.read({ id, part: 1, selection }), /block/i)
+})
+
+test('abbreviated continuations reuse the exact delivered next in the current turn only', async t => {
+  const { mount } = await fixture(t)
+  const owner = mount()
+  const id = await owner.publish()
+  const steps = owner.investigation()
+  await steps.start()
+  const [initial] = await steps.toolStep([['read', { id, part: 1, selection: { maxBytes: 12 }, retain: true }]])
+  const next = JSON.parse(initial[0].text).unread.next
+  assert(next?.retain)
+  await assert.rejects(() => owner.read({ cursor: next.cursor }), /continuation/i)
+  const [page1, page2, page3] = await steps.toolStep([
+    ['read', { cursor: next.cursor }],
+    ['read', { id, part: 1, cursor: next.cursor }],
+    ['read', { cursor: JSON.stringify(next) }],
+  ])
+  assert.deepEqual(page1, await owner.read(next))
+  assert.deepEqual(page1, page2)
+  assert.deepEqual(page1, page3)
+  assert.equal(JSON.parse(page1[0].text).unread.next.retain, true)
+  const foreign = mount(undefined, {}, { id: 'foreign' }).investigation()
+  await foreign.start()
+  await assert.rejects(() => foreign.toolStep([['read', { cursor: next.cursor }]]), /continuation/i)
+  await steps.finish('Done.')
+  const nextTurn = owner.investigation()
+  await nextTurn.start()
+  await assert.rejects(() => nextTurn.toolStep([['read', { cursor: next.cursor }]]), /continuation/i)
+  assert.deepEqual(await owner.read(next), page1, 'Full continuation stays compatible')
+})
+
+test('paging shorthand rejects undelivered and conflicting locators', async t => {
+  for (const [label, override, delivered = true] of [
+    ['undelivered', next => ({ cursor: next.cursor }), false],
+    ['conflicting part', next => ({ id: next.id, part: 2, cursor: next.cursor })],
+    ['conflicting selector', next => ({ cursor: next.cursor, observation: 1 })],
+    ['conflicting retention', next => ({ cursor: next.cursor, retain: false })],
+    ['modified serialized object', next => ({ cursor: JSON.stringify({ ...next, retain: false }) })],
+    ['changed cursor signature', next => ({ cursor: `${next.cursor.slice(0, -1)}x` })],
+  ]) await t.test(label, async t => {
+    const { mount } = await fixture(t)
+    const owner = mount()
+    const id = await owner.publish()
+    const turns = owner.investigation()
+    await turns.start()
+    const [initial] = await turns.toolStep([['read', { id, part: 1, selection: { maxBytes: 12 }, retain: true }]])
+    const next = JSON.parse(initial[0].text).unread.next
+    assert(next)
+    await assert.rejects(() => turns.toolStep([['read', override(next)]], { delivered }), /continuation/i)
+  })
+})
+
+test('a shared cursor cannot infer which delivered retention was intended', async t => {
+  const { mount } = await fixture(t)
+  const owner = mount()
+  const id = await owner.publish()
+  const turns = owner.investigation()
+  await turns.start()
+  const args = { id, part: 1, selection: { maxBytes: 12 } }
+  const first = await turns.toolStep([['read', args], ['read', { ...args, retain: true }]])
+  const [temporary, retained] = first.map(output => JSON.parse(output[0].text).unread.next)
+  assert.equal(temporary.cursor, retained.cursor)
+  assert.equal(retained.retain, true)
+  const [exact] = await turns.toolStep([['read', { cursor: JSON.stringify(retained) }]])
+  assert.equal(JSON.parse(exact[0].text).unread.next.retain, true)
+  await assert.rejects(() => turns.toolStep([['read', { cursor: temporary.cursor }]]), /continuation/i)
+})
+
+test('paging shorthand still verifies access to the historical display', async t => {
+  const { mount } = await fixture(t)
+  const owner = mount()
+  const id = await owner.publish()
+  const turns = owner.investigation()
+  await turns.start()
+  const [initial] = await turns.toolStep([['read', { id, part: 1, selection: { maxBytes: 12 } }]])
+  owner.session.sourceDenied = true
+  const { next } = JSON.parse(initial[0].text).unread
+  await assert.rejects(() => turns.toolStep([['read', { cursor: next.cursor }]]), /access denied/i)
+})
+
 test('display continuations bind the observation and reconstruct every block through copy invalidation', async t => {
   const { mount, root } = await fixture(t, { multiple: true })
   const owner = mount(undefined, { finalAnswerBatch: true })
@@ -2263,6 +2430,9 @@ test('an unconfirmed submission is unavailable by source and observation', async
   const reopened = mount(first.session, { enabled: false })
   await assert.rejects(() => reopened.read({ source: 'fixture #1' }), /not found/i)
   await assert.rejects(() => reopened.read({ observation: 3 }), /not found/i)
+  await assert.rejects(() => reopened.read({ id, part: 2 }), {
+    message: 'Unknown evidence part. Use the P in the shown ID P/N. Numbers can have gaps.',
+  })
   assert.deepEqual(await reopened.read(id), displayed)
 })
 
@@ -2482,13 +2652,21 @@ test('a single-result card saved by the first file format remains readable', asy
 })
 
 test('a short result left in place does not renumber later retained results', async t => {
-  const { mount } = await fixture(t, { multiple: true, shortFirst: true })
+  const { mount, ranges } = await fixture(t, { multiple: true, shortFirst: true })
   const first = mount(undefined, { finalAnswerBatch: true })
   const id = await first.publish()
   assert(id)
   assert.equal(first.session.replacements.length, 1)
   assert.match(first.session.replacements[0].content[0].text, /2\/2/)
-  await assert.rejects(() => first.read({ id, part: 1 }), /Unknown evidence part/i)
+  const message = 'Unknown evidence part. Use the P in the shown ID P/N. Numbers can have gaps.'
+  const reads = ranges.length
+  await assert.rejects(() => first.read({ id, part: 1 }), { message })
+  first.session.sourceDenied = true
+  await assert.rejects(() => first.read({ id, part: 1 }), { message })
+  assert.equal(ranges.length, reads, 'The hint does not read any other historical part')
+  first.session.sourceDenied = false
+  const foreign = mount(undefined, {}, { id: 'other-session' })
+  await assert.rejects(() => foreign.read({ id, part: 1 }), { message: 'Saved output ID not found in this session' })
   assert.deepEqual(await first.read({ id, part: 2 }), [{ type: 'text', text: 'second result '.repeat(80) }])
 })
 

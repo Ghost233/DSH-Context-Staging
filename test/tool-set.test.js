@@ -53,6 +53,24 @@ test('file mode exposes one fixed history tool set regardless of obsolete toolSe
   }
 })
 
+test('history tools explain direct references, alternative selectors and pagination', () => {
+  const { tools } = mount({ evidenceDir })
+  const read = tools.get('context_staging_read')
+  const browse = tools.get('context_staging_browse')
+  assert.match(read.description, /saved tool display.*file changed/)
+  assert.match(read.description, /context_staging_read ID P\/N.*id=ID and part=P directly/)
+  assert.match(read.description, /Use shown parts, which can have gaps/)
+  assert.match(read.description, /id without source, version or observation/)
+  assert.match(read.description, /exact source, display digest \(version\) or observation number/)
+  assert.match(read.parameters.properties.cursor.description, /unread\.next as the full arguments/)
+  assert.match(read.description, /Pass unread\.next unchanged/)
+  assert.match(read.description, /Read in parallel to compare/)
+  assert.match(browse.description, /when no short reference is available/)
+  assert.match(browse.description, /With an ID and part, call context_staging_read directly/)
+  assert.match(browse.description, /Native file search covers visible files only/)
+  assert.match(browse.parameters.properties.cursor.description, /returned next unchanged as full arguments/)
+})
+
 test('the default mount exposes file tools and no legacy storage route', t => {
   const app = mount({ evidenceDir }, t)
   assert.deepEqual(app.registered, full)
