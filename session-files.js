@@ -1287,41 +1287,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       return error.code === 'ENOENT' ? 'missing' : 'unavailable'
     }
   }
-  async function hasHistory(session) {
-    const unresolved = []
-    let unavailable = false
-    for (const seq of observationSeqs(routeFiles(session))) {
-      try {
-        const route = readRoute(session, seq)
-        if (!route) continue
-        if (directoryFileState(cardPath(session, route.id)) !== 'present') {
-          unavailable = true
-          continue
-        }
-        if (route.confirmed === true) return true
-        unresolved.push(route)
-      } catch (error) {
-        if (isAccessDenied(error)) throw error
-        if (error.code && error.code !== 'ELOOP') unavailable = true
-      }
-    }
-    // An interrupted registration may have a durable host receipt. Only
-    // check the receipt named by the saved submission, never the session log range.
-    for (const route of unresolved) {
-      try {
-        const latest = route.receiptOffset === undefined ? undefined : submission(session, route.id)
-        const status = await outcome(session, route, latest)
-        if (status === 'committed') return true
-        if (status === 'unknown') unavailable = true
-      } catch (error) {
-        if (isAccessDenied(error)) throw error
-        unavailable = true
-      }
-    }
-    // Cache only absence. A later admitted step can see storage or receipts
-    // that were temporarily unavailable during this check.
-    return unavailable ? undefined : false
-  }
+
   function directoryLeaf(session, record) {
     const { id, part, observation, source, version, sourceKind, displayBlocks, confirmed, copy } = record
     const gaps = ['source_extent_unknown']
@@ -1771,29 +1737,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       replaceResults(session, outputs, generation, 'readback retirement')
     } catch (error) { ctx.logger?.warn('Context staging retained the historical readbacks', error) }
   }
-  function hasProjectedEntry(session, state) {
-    const generation = session.surface.contentGeneration
-    if (state.entryGeneration !== generation) {
-      state.entryPresent = session.deriveMessages().some(isHistoryEntry)
-      state.entryGeneration = generation
-    }
-    return state.entryPresent
-  }
-  async function historyEntry(session, signal, messages = []) {
-    if (!active || signal?.aborted || messages.some(isHistoryEntry)) return
-    const state = stateFor(session)
-    if (state.compacting || state.noHistory) return
-    try {
-      if (hasProjectedEntry(session, state)) return
-      const generation = session.surface.contentGeneration
-      const available = await hasHistory(session)
-      if (!active || signal?.aborted || states.get(session) !== state || state.compacting ||
-          session.surface.contentGeneration !== generation || hasProjectedEntry(session, state)) return
-      state.noHistory = available === false
-      if (available) return { id: `cs-history-${randomUUID()}`, role: 'user', source: { kind: 'context-staging', entry: 'history' },
-        content: [{ type: 'text', text: historyEntryText }] }
-    } catch (error) { ctx.logger?.warn('Context staging history availability check failed', error) }
-  }
+
   ctx.effect(() => () => { active = false })
   ctx.on('session/disposed', session => { states.delete(session); clearStats(session.id) })
   ctx.on('workspace/session-archived', ({ sessionId }) => {
@@ -1852,27 +1796,14 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     if (paging && paging.id === payload.turn) paging.signal = signal
     await retireReadbacks(payload)
     await retireNavigation(payload, decision.messages)
-    const entry = await historyEntry(agent.session, signal, decision.messages)
-    return entry ? { ...decision, messages: [...decision.messages, entry] } : decision
+    return decision
   })
-  // An overflow retry rebuilds the request inside the same admitted step.
-  // Observe the native recovery decision even when its listener owns the retry.
-  ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
+  // Any request error makes the turn ineligible for readback retirement; the
+  // native retry proceeds without a synthetic history entry.
+  ctx.on('agent/request-error', async ({ agent, signal }, next) => {
     const turn = states.get(agent.session)?.turn
     if (turn && turn.signal === signal) { turn.ineligible = true; pauseBinding(turn) }
-    if (failure.code !== 'CONTEXT_WINDOW_EXCEEDED') return next()
-    const { session } = agent
-    const generation = session.surface.replaceGeneration
-    const decision = await next()
-    if (decision?.kind === 'retry' && session.surface.replaceGeneration > generation) {
-      const entry = await historyEntry(session, signal)
-      if (entry && active && !signal?.aborted) {
-        try { session.append('user/message', entry, { surfaceOp: 'append' }) } catch (error) {
-          ctx.logger?.warn('Context staging could not restore the history entry before retry', error)
-        }
-      }
-    }
-    return decision
+    return next()
   }, { prepend: true })
   ctx.on('session/event', async (session, event) => {
     if (!active) return
