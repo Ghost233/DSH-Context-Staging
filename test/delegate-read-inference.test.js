@@ -120,18 +120,38 @@ test('text is assembled by block index: block-end fallback, late deltas ignored'
   const only = await toolFor({ llm: blockOnly }).tool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)
   assert.equal(only.status, 'confirmed')
   assert.equal(only.summary, 'Beta follows alpha.')
-  const tail = '"summary":"assembled","evidence":[{"source":"notes.txt","version":"' + VERSION +
-    '","line":2,"endLine":2,"quote":"beta"}],"gaps":[]}'
+  const full = JSON.stringify(output({ summary: 'assembled' }))
   const mixed = scriptedLlm([
-    { type: 'text-delta', index: 0, text: '{"status":"confirmed",' },
-    { type: 'block-end', index: 0, block: { type: 'text', text: '{"status":"partial"' } },
+    { type: 'text-delta', index: 0, text: full.slice(0, 30) },
+    { type: 'text-delta', index: 0, text: 'STALE' },
+    { type: 'block-end', index: 0, block: { type: 'text', text: full } },
     { type: 'text-delta', index: 0, text: 'IGNORED' },
-    { type: 'block-end', index: 1, block: { type: 'text', text: tail } },
     { type: 'finish', reason: { kind: 'stop' } },
   ])
   const assembled = await toolFor({ llm: mixed }).tool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)
   assert.equal(assembled.status, 'confirmed')
   assert.equal(assembled.summary, 'assembled')
+})
+
+test('block-end text overrides earlier deltas, and non-text ends never close text', async () => {
+  const validJson = JSON.stringify(output({ summary: 'from block-end' }))
+  const blockOnlyWins = scriptedLlm([
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: '' },
+    { type: 'text-delta', index: 0, text: 'not json' },
+    { type: 'block-end', index: 0, block: { type: 'text', text: validJson } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  assert.equal((await toolFor({ llm: blockOnlyWins }).tool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)).summary, 'from block-end')
+  const heterogeneous = scriptedLlm([
+    { type: 'block-end', index: 0, block: { type: 'reasoning', text: 'thinking' } },
+    { type: 'text-delta', index: 0, text: validJson.slice(0, 20) },
+    { type: 'text-delta', index: 0, text: validJson.slice(20) },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const result = await toolFor({ llm: heterogeneous }).tool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)
+  assert.equal(result.status, 'confirmed')
+  assert.equal(result.summary, 'from block-end')
 })
 
 test('partial and unconfirmed answers keep their status and calculate coverage', () => {
@@ -203,7 +223,9 @@ test('malformed model output fails as invalid_output without a confirmed status'
   }
   const truncated = scriptedLlm([{ type: 'text-delta', index: 0, text: '{"status":"confirmed"' },
     { type: 'finish', reason: { kind: 'max-tokens' } }])
-  assert.equal((await toolFor({ llm: truncated }).tool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)).error.kind, 'invalid_output')
+  const truncatedResult = await toolFor({ llm: truncated }).tool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)
+  assert.equal(truncatedResult.error.kind, 'invalid_output')
+  assert.equal(truncatedResult.finish, 'max-tokens', 'Truncation stays distinguishable from malformed JSON')
   const noFinish = scriptedLlm([{ type: 'text-delta', index: 0, text: '{}' }])
   assert.equal((await toolFor({ llm: noFinish }).tool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)).error.kind, 'upstream_failed')
 })

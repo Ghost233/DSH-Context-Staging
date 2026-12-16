@@ -28,7 +28,7 @@ const systemPrompt = [
   'Reply with exactly one JSON object and no other text:',
   '{"status":"confirmed"|"partial"|"unconfirmed","summary":string,"evidence":[{"source":string,"version":string,"line":integer,"endLine":integer,"quote":string}],"gaps":[string]}',
   'version must be the exact VERSION shown for that source. Use confirmed only when the evidence fully supports the summary, partial when some evidence is missing, and unconfirmed when the material does not answer the task.',
-  'The caller computes coverage and verifies every quote; unverified evidence invalidates a confirmed status.',
+  'The caller computes coverage, verifies every quote, and attaches usage and finish metadata when available; unverified evidence invalidates a confirmed status.',
 ].join('\n')
 
 function userMessage(text) {
@@ -134,6 +134,8 @@ function facts({ usage, finish }) {
   }
 }
 
+// Keep finish on invalid_output too, so max-tokens truncation is distinct
+// from malformed JSON in a normal stop.
 function failed(error, coverage = [], measured = {}) {
   return { status: 'failed', summary: '', evidence: [], coverage, gaps: [], error, ...facts(measured) }
 }
@@ -187,10 +189,12 @@ async function readStream(stream, deadline, measured = {}) {
         deltas.push(chunk.text)
         parts.set(chunk.index, deltas)
       } else if (chunk?.type === 'block-end') {
-        if (chunk.block?.type === 'text' && typeof chunk.block.text === 'string' && !parts.has(chunk.index)) {
+        // The closed text block is authoritative over its earlier deltas;
+        // non-text blocks (e.g. reasoning) never close a text index.
+        if (chunk.block?.type === 'text' && typeof chunk.block.text === 'string') {
           parts.set(chunk.index, [chunk.block.text])
+          closed.add(chunk.index)
         }
-        closed.add(chunk.index)
       } else if (chunk?.type === 'usage') {
         // Keep a received usage even when the stream fails afterwards.
         usage = chunk.usage
@@ -272,7 +276,7 @@ export async function runDelegateInference({ llm, settings, materials, task, ses
     }
     const { text, usage, finish } = await readStream(call.stream(options), deadline, measured)
     const parsed = parseDelegateOutput(text)
-    if (!parsed.ok) return { ok: false, error: { kind: 'invalid_output', message: parsed.message }, usage }
+    if (!parsed.ok) return { ok: false, error: { kind: 'invalid_output', message: parsed.message }, usage, finish }
     return { ok: true, output: parsed.value, usage, finish }
   } catch (error) {
     return { ok: false, error: classifyDelegateError(error, { signal, timedOut: deadline.timedOut() }), usage: measured.usage }
