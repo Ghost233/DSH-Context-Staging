@@ -92,6 +92,70 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 输入统计覆盖本次打开会话后的模型请求、输入和缓存样本、最近 12 次请求，以及已确认的压缩与回读变化。关停、归档或重开后重新观察。用量缺失时显示不可用，压缩收益按宿主 token 计量估算。
 
+### 辅助阅读（可选）
+
+可选工具 `context_staging_delegate_read` 把指定文件或已保存的历史材料交给辅助模型，按具体问题提取结论和逐字原文证据，适用于大型材料的定向阅读。该能力默认关闭（`delegateRead.enabled: false`），仅全局生效：在 `workspaceOverrides` 中配置 `delegateRead` 会直接报错。可在 Web 的「通用设置 → 数据管理 → 压缩设置 → 辅助模型阅读」或 profile 中配置，保存并重载配置后对新请求生效；宿主未提供 `configEditor` 时设置只读。
+
+```yaml
+- id: context-staging
+  config:
+    delegateRead:
+      enabled: true
+      provider: opencode-go
+      model: subq-savant-1.4-free
+      maxInputBytes: 131072
+      maxOutputTokens: 2048
+      timeoutMs: 900000
+      reasoningEffort: low
+```
+
+- `enabled`：默认 `false`。
+- `provider`、`model`：必须成对填写非空字符串，启用时必填；配置不完整会在启动时报错，调用时缺少路由则返回 `no_model`，不会静默回退到主模型或其他提供方。
+- `maxInputBytes`：默认 `131072`，正整数，限制全部材料与 `task` 的合计 UTF-8 字节数。
+- `maxOutputTokens`：默认 `2048`，正整数，限制辅助模型的最大输出 Token。
+- `timeoutMs`：默认 `900000`，正整数且不超过 `2147483647`（`2^31 - 1`）。
+- `reasoningEffort`：默认 `'low'`；仅当模型元数据声明支持该档位时才随请求下发，否则保留路由默认档位。
+
+关闭态下插件不注册该工具、不注册任何 guidance、不注入用户或系统消息、不发起辅助模型调用，也不启动额外的后台扫描或轮询。开启但未调用时，主模型请求相比关闭态仅多 1 个工具定义，系统提示与消息列表不变；重载为关闭或卸载插件时会注销该工具。离线对照由 `test/delegate-read-surface.test.js` 核对（随 `env -u NODE_PATH npm test` 运行，不访问外部网络）。
+
+#### 材料与权限边界
+
+`sources` 接受 1～8 项，元素可为：
+
+- 工作区相对路径或工作区内绝对路径字符串；
+- `cs-file-…` 卡号字符串（单部分卡片）；
+- `{ id, part }`：`part` 为从 1 开始的正整数，多部分卡片须指定；
+- `{ source, version, observation, part? }`：按确切来源、64 位十六进制展示摘要 `version` 和非负整数观察事件序号 `observation` 定位。
+
+工作区文件仅通过宿主 `ctx.workingDirectory` 与 `ctx.fs`（已在 `inject` 中声明）读取，依次执行 `resolve`、`contains` 工作区包含检查、`stat` 和 `readText`，限制在当前会话工作区内。目录或其他非普通文件、二进制或非 UTF-8 内容（含 NUL 字节）、越界路径及被沙箱拒绝的路径均会被拒绝；宿主缺少受限文件系统公共接口时返回 `material_unavailable`，不绕过沙箱直接读取 `node:fs`。
+
+历史材料复用当前会话内的 `load`、`findRoutes` 和 `restoreDisplay`，核验卡片归属、提交状态与展示摘要，不读取其他会话的证据。材料头中的 `version` 保留已核验的展示版本摘要；`textDigest` 为拼接后纯文本的 SHA-256，仅作插件内部元数据，模型只能看到 `version`，证据核验也只接受 `version`。展示行号复用 `session-files.js` 的 `displayLines` 规则（从 1 开始，末尾换行保留一个空行）。任何一项导致材料与 `task` 合计超过 `maxInputBytes` 时返回 `window_exceeded`，不截断、不拆分，并停止读取后续材料。
+
+#### 执行、返回与错误分类
+
+每次委托只发起一次独立的无工具推理（`llm.prepareCall` 后单次 `stream`），请求顺序为 `system` → 材料（`user`）→ `task`（`user`），材料固定在前以便复用提供方前缀缓存。调用沿用当前会话 ID，不创建额外 DSH 会话、不复制主会话历史、不开放工具、不递归委托、不重试也不切换模型。
+
+工具返回 `status`（`confirmed`、`partial`、`unconfirmed` 或 `failed`）、`summary`、`evidence`（每项含 `source`、`version`、`line`、`endLine`、`quote`、`verified`）、`coverage`（每项含 `source`、`totalBytes`、`includedBytes`、`complete`，多部分卡片单独取一部分时 `complete` 为 `false`）和 `gaps`。成功或失败时，只要上游已发出 `usage` 或 `finish`，都会原样附带在结果中。证据逐条核对来源、展示版本、行号范围和逐字引用（`\r\n` 归一为 `\n`，容忍引用末尾多出一个换行）；`confirmed` 结论若没有证据或任一引用未通过核验，会降级为 `partial` 并在 `gaps` 中说明原因。
+
+失败时 `status` 为 `failed`，`error.kind` 取值如下：
+
+| `error.kind` | 含义 |
+| --- | --- |
+| `rate_limit` | 上游 429 或限流/配额错误；上游提供时附带 `retryAfterMs` |
+| `timeout` | 超过 `timeoutMs` 或上游返回超时 |
+| `aborted` | 调用方取消请求或上游中止 |
+| `invalid_output` | 辅助模型输出非合法 JSON 或缺少必填字段；保留 `finish` 以区分 `max-tokens` 截断与正常停止下的格式错误 |
+| `material_unavailable` | 材料读取或核验失败（不存在、目录/非普通文件、二进制/非 UTF-8、越界/权限拒绝、历史卡缺失/未提交/版本不符/多部分未指定等），具体原因保留在 `message` |
+| `window_exceeded` | 材料与任务合计超过 `maxInputBytes`，或上游返回上下文窗口超限 |
+| `no_model` | 未配置路由、缺少 LLM 服务或适配器、模型未知/不支持、缺少或无效凭据 |
+| `upstream_failed` | 连接失败、流式中断（含缺少 `finish` 的提前结束）或 5xx 等传输/服务端故障 |
+
+#### 已知限制与未验证项
+
+- 历史材料使用的 `restoreDisplay` 不接收 `signal`，取消检查在每项历史材料解析前后进行，无法中断单次进行中的本地证据读取。
+- 辅助调用的 Token 用量以所选提供方返回的 `usage` 为准，实际计费与缓存命中取决于该提供方。工具结果中的 `usage` 采用宿主 `TokenUsage` 口径：`inputTokens` 为未缓存输入，`cacheReadTokens` 为缓存命中输入，合计输入为两者之和（与网关原始 `prompt_tokens` 口径可能不同）。
+- 真实 SubQ 冒烟与 Live Fill B/C 定量对照因 OpenCode Go 429 冷却暂缓，**待 OpenCode Go 配额恢复且用户确认后执行**。当前仅通过离线单元测试与隔离 DSH 回环端到端验收，不宣称真实模型下的压缩收益或成本节省。
+
 ## 验收
 
 设置 `DSH_INSTALL_DIR` 为本机 DSH CLI 包目录，`DSH_NODE_EXECUTABLE` 为 DSH 使用的 Node。使用工作树内独立的 profile、脚本化环回响应器和合成资料执行。回退检查需显式指定旧包。可从固定基准离线解包到工作树内的隔离目录，再执行回退脚本。
