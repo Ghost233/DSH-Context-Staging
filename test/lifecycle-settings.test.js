@@ -9,8 +9,10 @@ import { apply, resolveSettings } from '../index.js'
 // valid after the SQLite runtime is removed. Storage-specific cleanup, orphan
 // checks and reopen behaviour live in session-files.test.js.
 
-test('defaults enable automatic staging', () => {
-  assert.deepEqual(resolveSettings({})(), { enabled: true, autoStage: true })
+const delegateRead = { enabled: false, maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low' }
+
+test('defaults enable automatic staging and keep assisted reading off', () => {
+  assert.deepEqual(resolveSettings({})(), { enabled: true, autoStage: true, delegateRead })
 })
 
 test('workspace overrides inherit switches while retired thresholds remain inert', () => {
@@ -20,9 +22,9 @@ test('workspace overrides inherit switches while retired thresholds remain inert
     '/manual-only': { autoStage: false, ...retired },
   } })
   const settings = cwd => settingsFor({ header: { cwd } })
-  assert.deepEqual(settings(), { enabled: true, autoStage: true })
-  assert.deepEqual(settings('/compression-off'), { enabled: false, autoStage: true })
-  assert.deepEqual(settings('/manual-only'), { enabled: true, autoStage: false })
+  assert.deepEqual(settings(), { enabled: true, autoStage: true, delegateRead })
+  assert.deepEqual(settings('/compression-off'), { enabled: false, autoStage: true, delegateRead })
+  assert.deepEqual(settings('/manual-only'), { enabled: true, autoStage: false, delegateRead })
 })
 
 test('invalid switches and workspace overrides are rejected', () => {

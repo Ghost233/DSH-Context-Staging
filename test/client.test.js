@@ -94,6 +94,7 @@ function createClient(cards, options = {}) {
   let storageView
   let cardDefinition
   let cardDictionary
+  let storageDictionary
   const requests = []
   const openedPanels = []
   const require = name => {
@@ -128,6 +129,7 @@ function createClient(cards, options = {}) {
     locale: {
       register(namespace, dictionary) {
         if (namespace === 'context-staging.cards') cardDictionary = dictionary
+        if (namespace === 'context-staging.storage') storageDictionary = dictionary
         return () => {}
       },
     },
@@ -161,7 +163,7 @@ function createClient(cards, options = {}) {
     if (vars) text = text.replace(/\{(\w+)\}/g, (_, name) => String(vars[name] ?? ''))
     return text
   }
-  return { runtime, cardView, recallView, dockView, storageView, cardDefinition, t, requests, openedPanels }
+  return { runtime, cardView, recallView, dockView, storageView, cardDefinition, storageDictionary, t, requests, openedPanels }
 }
 
 function makeReplacementEvent(cardId, seq, { archive = false } = {}) {
@@ -248,6 +250,91 @@ async function settle() {
   await new Promise(resolve => setTimeout(resolve, 0))
   await new Promise(resolve => setTimeout(resolve, 0))
 }
+
+async function openSettings(client) {
+  const t = key => client.storageDictionary.zh[key] ?? key
+  const shell = () => client.runtime.render(client.storageView, { t }, 'storage')
+  shell()
+  const inner = findElements(shell(), item => typeof item.type === 'function')[0]
+  assert.ok(inner, 'The settings panel renders a behavior settings component')
+  const renderBody = () => client.runtime.render(inner.type, inner.props, 'storage-body')
+  renderBody()
+  findElements(renderBody(), item => item.type === 'details')[0].props.onToggle({ currentTarget: { open: true } })
+  renderBody()
+  await settle()
+  return { renderBody, t }
+}
+
+const labeled = (tree, label) => findElements(tree, item => item.type === 'label' && item.children[0] === label)[0]
+
+test('assisted reading settings render bilingually, save globally, and stay out of workspace overrides', async () => {
+  const puts = []
+  const global = { enabled: true, autoStage: true, delegateRead: {
+    enabled: false, maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low',
+  } }
+  const client = createClient([], { fetch: async (url, init) => {
+    if (init?.method === 'PUT') {
+      const body = JSON.parse(init.body)
+      puts.push(body)
+      const read = body.values.delegateRead
+      const invalid = read && (read.enabled && (!read.provider || !read.model))
+      return invalid ? { ok: false, status: 400 } : { ok: true, json: async () => ({ saved: true }) }
+    }
+    return { ok: true, json: async () => ({ canSave: true, global, workspaces: [{ path: '/fixture', title: 'Fixture', overrides: {} }] }) }
+  } })
+  const { en, zh } = client.storageDictionary
+  for (const field of ['enabled', 'provider', 'model', 'maxInputBytes', 'maxOutputTokens', 'timeoutMs', 'reasoningEffort']) {
+    assert.equal(typeof en[`delegateRead.${field}`], 'string', field)
+    assert.equal(typeof zh[`delegateRead.${field}`], 'string', field)
+  }
+  assert.match(zh.delegateReadScopeHint, /仅全局生效/)
+  assert.match(zh.delegateReadScopeHint, /重载/)
+  assert.match(en.delegateReadScopeHint, /Global only/)
+  const { renderBody, t } = await openSettings(client)
+  let tree = renderBody()
+  assert.match(textOf(tree), /辅助模型阅读/)
+  assert.match(textOf(tree), /仅全局生效/)
+  assert.equal(labeled(tree, t('delegateRead.maxInputBytes')).children[1].props.value, 131072)
+  // Enabling without a complete route is rejected by the server and reported.
+  labeled(tree, t('delegateRead.enabled')).children[1].props.onChange({ target: { value: 'true' } })
+  tree = renderBody()
+  await findElements(tree, item => item.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await settle()
+  assert.deepEqual(puts[0].values.delegateRead, {
+    enabled: true, maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low',
+  })
+  assert.match(textOf(renderBody()), /请检查设置值与参数范围/)
+  // A complete route saves the whole object instead of a partial patch.
+  labeled(renderBody(), t('delegateRead.provider')).children[1].props.onChange({ target: { value: 'fixture' } })
+  labeled(renderBody(), t('delegateRead.model')).children[1].props.onChange({ target: { value: 'small' } })
+  tree = renderBody()
+  await findElements(tree, item => item.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await settle()
+  assert.equal(puts[1].values.delegateRead.provider, 'fixture')
+  assert.equal(puts[1].values.delegateRead.model, 'small')
+  assert.match(textOf(renderBody()), /已保存偏好/)
+  // Workspace scope never edits the global-only group.
+  const scope = findElements(renderBody(), item => item.type === 'label' && item.props.className === 'settings-scope')[0].children[1]
+  scope.props.onChange({ target: { value: '/fixture' } })
+  tree = renderBody()
+  assert.equal(labeled(tree, t('delegateRead.enabled')).children[1].props.disabled, true)
+  assert.equal(labeled(tree, t('delegateRead.provider')).children[1].props.disabled, true)
+})
+
+test('assisted reading settings are read-only without a config editor', async () => {
+  const client = createClient([], { fetch: async () => ({ ok: true, json: async () => ({
+    canSave: false,
+    global: { enabled: true, autoStage: true, delegateRead: {
+      enabled: false, maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low',
+    } },
+    workspaces: [],
+  }) }) })
+  const { renderBody, t } = await openSettings(client)
+  const tree = renderBody()
+  assert.equal(labeled(tree, t('delegateRead.enabled')).children[1].props.disabled, true)
+  assert.equal(labeled(tree, t('delegateRead.provider')).children[1].props.disabled, true)
+  assert.match(textOf(tree), /此配置仅支持读取设置/)
+})
 
 test('only valid file replacement locators are claimed', () => {
   const id = 'cs-file-11111111-1111-4111-8111-111111111111'

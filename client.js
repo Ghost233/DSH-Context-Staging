@@ -9,6 +9,8 @@ window.__ModuleLoader__.load({
     const settingsGroups = {
       compressionSettings: ['enabled', 'autoStage'],
     }
+    const delegateReadFields = ['enabled', 'provider', 'model', 'maxInputBytes', 'maxOutputTokens', 'timeoutMs', 'reasoningEffort']
+    const delegateReadLimits = new Set(['maxInputBytes', 'maxOutputTokens', 'timeoutMs'])
     const dictionaries = {
       en: {
         dockStorage: 'Session storage', dockUnknown: 'Unknown',
@@ -34,6 +36,16 @@ window.__ModuleLoader__.load({
         enabled: 'Enabled', disabled: 'Disabled',
         enabledLabel: 'Enable compression',
         autoStage: 'Stage automatically',
+        delegateReadSettings: 'Assisted model reading',
+        delegateReadScopeHint: 'Global only. Saved settings apply to new requests after the configuration is reloaded.',
+        delegateReadValidationHint: 'Enabling requires both provider and model; limits must be positive whole numbers.',
+        'delegateRead.enabled': 'Enable assisted reading',
+        'delegateRead.provider': 'Provider',
+        'delegateRead.model': 'Model',
+        'delegateRead.maxInputBytes': 'Max input bytes',
+        'delegateRead.maxOutputTokens': 'Max output tokens',
+        'delegateRead.timeoutMs': 'Timeout (ms)',
+        'delegateRead.reasoningEffort': 'Reasoning effort',
       },
       zh: {
         dockStorage: '会话存储', dockUnknown: '未知',
@@ -59,6 +71,16 @@ window.__ModuleLoader__.load({
         enabled: '启用', disabled: '停用',
         enabledLabel: '启用压缩',
         autoStage: '自动暂存',
+        delegateReadSettings: '辅助模型阅读',
+        delegateReadScopeHint: '仅全局生效；保存并重载配置后对新请求生效。',
+        delegateReadValidationHint: '启用时必须同时填写提供方与模型；上限必须是正整数。',
+        'delegateRead.enabled': '启用辅助阅读',
+        'delegateRead.provider': '提供方',
+        'delegateRead.model': '模型',
+        'delegateRead.maxInputBytes': '最大输入字节',
+        'delegateRead.maxOutputTokens': '最大输出 Token',
+        'delegateRead.timeoutMs': '超时（毫秒）',
+        'delegateRead.reasoningEffort': '推理强度',
       },
     }
     const styles = `
@@ -75,6 +97,7 @@ window.__ModuleLoader__.load({
       .context-staging-storage fieldset { border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; min-width: 0; margin: 10px 0; }
       .context-staging-storage .settings-scope { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 8px; }
       .context-staging-storage .settings-scope select { max-width: 100%; }
+      .context-staging-storage .settings-note { margin: 4px 0; font-size: 12px; color: var(--dsw-alias-label-secondary); }
     `
 
     const cardsLocale = 'context-staging.cards'
@@ -1077,15 +1100,29 @@ window.__ModuleLoader__.load({
         if (status === 'runtimeInvalid' || status === 'runtimeRejected') feedback.current?.focus()
       }, [status])
       const baseline = scopeValues(report, scope)
-      const changed = Object.fromEntries([...new Set([...Object.keys(baseline), ...Object.keys(draft)])]
-        .filter(key => draft[key] !== baseline[key]).map(key => [key, draft[key] ?? null]))
+      const changed = (() => {
+        const result = {}
+        for (const key of new Set([...Object.keys(baseline), ...Object.keys(draft)])) {
+          if (key === 'delegateRead') {
+            const before = baseline.delegateRead ?? {}
+            const after = draft.delegateRead ?? before
+            if (delegateReadFields.some(field => String(after[field] ?? '') !== String(before[field] ?? ''))) result.delegateRead = after
+          } else if (draft[key] !== baseline[key]) result[key] = draft[key] ?? null
+        }
+        return result
+      })()
       async function save(event) {
         event.preventDefault()
-        const values = Object.fromEntries(Object.entries(changed).map(([key, value]) => [key,
-          typeof report.global[key] === 'number' && value !== null ? Number(value) : value]))
-        if (Object.entries(changed).some(([key, value]) => typeof report.global[key] === 'number' && value === '')) {
+        if (Object.entries(changed).some(([key, value]) => key !== 'delegateRead' && typeof report.global[key] === 'number' && value === '')) {
           return setStatus('runtimeInvalid')
         }
+        if (changed.delegateRead && delegateReadFields.some(field => delegateReadLimits.has(field) && changed.delegateRead[field] === '')) {
+          return setStatus('runtimeInvalid')
+        }
+        const values = Object.fromEntries(Object.entries(changed).map(([key, value]) => [key,
+          key === 'delegateRead'
+            ? Object.fromEntries(Object.entries(value).map(([field, fieldValue]) => [field, delegateReadLimits.has(field) ? Number(fieldValue) : fieldValue]))
+            : typeof report.global[key] === 'number' && value !== null ? Number(value) : value]))
         const request = new AbortController()
         activeRequest.current = request
         setSaving(true)
@@ -1122,6 +1159,23 @@ window.__ModuleLoader__.load({
               else setDraft(({ [key]: ignored, ...previous }) => previous)
             } }), t('useWorkspaceValue'))))
       }
+      function delegateReadSetting(key) {
+        const label = t(`delegateRead.${key}`)
+        const inherited = report.global.delegateRead ?? {}
+        const current = draft.delegateRead?.[key] ?? inherited[key] ?? ''
+        const set = value => setDraft(previous => ({
+          ...previous,
+          delegateRead: { ...(previous.delegateRead ?? inherited), [key]: value },
+        }))
+        // v1 applies globally, so workspace scope never edits this group.
+        const disabled = Boolean(saving || !report.canSave || scope)
+        const control = key === 'enabled'
+          ? h('select', { value: String(current), disabled, onChange: event => set(event.target.value === 'true') },
+            h('option', { value: 'true' }, t('enabled')), h('option', { value: 'false' }, t('disabled')))
+          : h('input', { type: delegateReadLimits.has(key) ? 'number' : 'text', step: 'any',
+            value: current, disabled, onChange: event => set(event.target.value) })
+        return h('div', { key }, h('label', null, label, control))
+      }
       return h('details', { className: 'settings-panel', onToggle: event => {
         const next = event.currentTarget.open
         if (!next) { setScope(''); setReport(null); setSaving(false) }
@@ -1140,6 +1194,11 @@ window.__ModuleLoader__.load({
             ...report.workspaces.map(({ path, title }) => h('option', { key: path, value: path }, title === path ? title : `${title} · ${path}`)))),
           ...Object.entries(settingsGroups).map(([group, keys]) =>
             h('fieldset', { key: group }, h('legend', null, t(group)), h('div', { className: 'settings-form-grid settings-grid' }, ...keys.map(setting)))),
+          h('fieldset', { key: 'delegateRead' },
+            h('legend', null, t('delegateReadSettings')),
+            h('p', { className: 'settings-note' }, t('delegateReadScopeHint')),
+            h('p', { className: 'settings-note' }, t('delegateReadValidationHint')),
+            h('div', { className: 'settings-form-grid settings-grid' }, ...delegateReadFields.map(delegateReadSetting))),
           report.canSave ? h('button', { type: 'submit', disabled: saving || !Object.keys(changed).length }, t('saveRuntimeSettings')) :
             h('p', { role: 'status' }, t('runtimeReadOnly'))))
     }
