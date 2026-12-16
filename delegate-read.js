@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { displayLines } from './session-files.js'
 
 // Material resolution for context_staging_delegate_read (#128). This module is
 // pure logic: the host filesystem and the session's saved-output resolver are
@@ -14,60 +15,65 @@ const isObservation = value => Number.isSafeInteger(value) && value >= 0
 const isAborted = (error, signal) => signal?.aborted === true || error?.code === 'FS_ABORTED' || error?.name === 'AbortError'
 const sha256 = text => createHash('sha256').update(text, 'utf8').digest('hex')
 
+// One failure shape for top-level validation, file materials and history materials.
+const fail = (kind, message, extra = {}) => ({ ok: false, error: { kind, message, ...extra } })
+const rejected = failure => ({ status: 'failed', error: failure.error })
+
 export const utf8Bytes = text => Buffer.byteLength(text, 'utf8')
 
-// A material block is { source, version, totalBytes, text, lines, complete }:
-// version is the SHA-256 of the UTF-8 text (reproducible from the block), lines
-// is the 1-based displayed line count, and complete is true only when the whole
+// A material block is { source, version, textDigest, totalBytes, text, lines, complete }:
+// version is the source's verified version (the display digest for saved history, the
+// text SHA-256 for workspace files), textDigest is always the SHA-256 of the UTF-8 text,
+// lines is the 1-based display line count, and complete is true only when the whole
 // source was included (a multi-part saved display resolves one part and is false).
 
-// Number of displayed lines, counted like the rest of the plugin: CRLF, CR and
-// LF each end one line, and a trailing newline does not add an empty line.
+// 1-based display lines using exactly the session-files.js displayLines rule: a
+// trailing newline keeps a final empty line, and N is at index N - 1.
+export function splitDisplayLines(text) {
+  return displayLines(text).map(({ start, end }) => text.slice(start, end))
+}
+
 export function countLines(text) {
-  if (!text) return 0
-  let count = 0
-  for (const _ of text.matchAll(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g)) count++
-  return count
+  return displayLines(text).length
 }
 
 function normalizeSource(entry) {
   if (typeof entry === 'string') {
-    if (!entry || entry.includes('\0')) return { error: 'Sources must be non-empty strings without NUL bytes' }
+    if (!entry || entry.includes('\0')) return fail('invalid_sources', 'Sources must be non-empty strings without NUL bytes')
     if (entry.startsWith('cs-file-')) {
-      if (!idPattern.test(entry)) return { error: `Invalid saved output ID: ${entry}` }
-      return { value: { kind: 'card', id: entry } }
+      if (!idPattern.test(entry)) return fail('invalid_sources', `Invalid saved output ID: ${entry}`)
+      return { ok: true, value: { kind: 'card', id: entry } }
     }
-    return { value: { kind: 'file', path: entry } }
+    return { ok: true, value: { kind: 'file', path: entry } }
   }
-  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return { error: 'Sources must be strings or locator objects' }
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return fail('invalid_sources', 'Sources must be strings or locator objects')
   if (Object.hasOwn(entry, 'id')) {
-    if (Object.keys(entry).some(key => key !== 'id' && key !== 'part')) return { error: 'A card locator accepts only id and part' }
-    if (typeof entry.id !== 'string' || !idPattern.test(entry.id)) return { error: `Invalid saved output ID: ${String(entry.id)}` }
-    if (!isPart(entry.part)) return { error: 'A card locator requires a positive integer part' }
-    return { value: { kind: 'card', id: entry.id, part: entry.part } }
+    if (Object.keys(entry).some(key => key !== 'id' && key !== 'part')) return fail('invalid_sources', 'A card locator accepts only id and part')
+    if (typeof entry.id !== 'string' || !idPattern.test(entry.id)) return fail('invalid_sources', `Invalid saved output ID: ${String(entry.id)}`)
+    if (!isPart(entry.part)) return fail('invalid_sources', 'A card locator requires a positive integer part')
+    return { ok: true, value: { kind: 'card', id: entry.id, part: entry.part } }
   }
   if (Object.keys(entry).some(key => !['source', 'version', 'observation', 'part'].includes(key))) {
-    return { error: 'A history locator accepts only source, version, observation and part' }
+    return fail('invalid_sources', 'A history locator accepts only source, version, observation and part')
   }
-  if (typeof entry.source !== 'string' || !entry.source) return { error: 'A history locator requires a non-empty source' }
-  if (typeof entry.version !== 'string' || !digestPattern.test(entry.version)) return { error: 'A history locator requires a SHA-256 version' }
-  if (!isObservation(entry.observation)) return { error: 'A history locator requires a non-negative observation' }
-  if (entry.part !== undefined && !isPart(entry.part)) return { error: 'A history locator part must be a positive integer' }
-  return { value: { kind: 'selector', source: entry.source, version: entry.version, observation: entry.observation,
+  if (typeof entry.source !== 'string' || !entry.source) return fail('invalid_sources', 'A history locator requires a non-empty source')
+  if (typeof entry.version !== 'string' || !digestPattern.test(entry.version)) return fail('invalid_sources', 'A history locator requires a SHA-256 version')
+  if (!isObservation(entry.observation)) return fail('invalid_sources', 'A history locator requires a non-negative observation')
+  if (entry.part !== undefined && !isPart(entry.part)) return fail('invalid_sources', 'A history locator part must be a positive integer')
+  return { ok: true, value: { kind: 'selector', source: entry.source, version: entry.version, observation: entry.observation,
     ...(entry.part === undefined ? {} : { part: entry.part }) } }
 }
 
 function classifyFsError(error, signal) {
-  const failed = (kind, message) => ({ ok: false, error: { kind, message } })
-  if (isAborted(error, signal)) return failed('aborted', 'The request was cancelled')
+  if (isAborted(error, signal)) return fail('aborted', 'The request was cancelled')
   switch (error?.code) {
-    case 'FS_NOT_FOUND': case 'ENOENT': return failed('not_found', 'The requested file does not exist')
-    case 'FS_NOT_REGULAR_FILE': case 'EISDIR': return failed('not_regular_file', 'The requested path is not a regular file')
-    case 'FS_NOT_TEXT': return failed('binary_content', 'The requested file is not UTF-8 text')
-    case 'FS_TOO_LARGE': return failed('window_exceeded', 'The requested file exceeds the input limit')
+    case 'FS_NOT_FOUND': case 'ENOENT': return fail('not_found', 'The requested file does not exist')
+    case 'FS_NOT_REGULAR_FILE': case 'EISDIR': return fail('not_regular_file', 'The requested path is not a regular file')
+    case 'FS_NOT_TEXT': return fail('binary_content', 'The requested file is not UTF-8 text')
+    case 'FS_TOO_LARGE': return fail('window_exceeded', 'The requested file exceeds the input limit')
     case 'FS_PERMISSION_DENIED': case 'FS_SANDBOX_DENIED': case 'EACCES': case 'EPERM':
-      return failed('path_denied', 'The requested path was denied by the filesystem policy')
-    default: return failed('material_unavailable', error?.message ?? 'The material could not be read')
+      return fail('path_denied', 'The requested path was denied by the filesystem policy')
+    default: return fail('material_unavailable', error?.message ?? 'The material could not be read')
   }
 }
 
@@ -78,107 +84,118 @@ function classifyFsError(error, signal) {
 // ctx.workingDirectory.ensure() + ctx.fs.resolve/stat/readText, and the plugin's
 // inject list declares ['tools', 'fs', 'systemPrompt', 'workingDirectory']. No
 // bare node:fs access to a model-supplied path exists in this module.
-async function resolveFileSource(ctx, exec, path, { maxInputBytes, taskBytes, signal }) {
-  const failed = (kind, message, extra = {}) => ({ ok: false, error: { kind, message, ...extra } })
+async function resolveFileSource(ctx, exec, path, { maxInputBytes, usedBytes, signal }) {
   const fs = ctx?.fs
   if (!fs || typeof fs.resolve !== 'function' || typeof fs.stat !== 'function' || typeof fs.readText !== 'function' ||
       typeof fs.contains !== 'function' || typeof ctx?.workingDirectory?.ensure !== 'function') {
-    return failed('material_unavailable', 'Workspace file reading requires the host filesystem and working directory services')
+    return fail('material_unavailable', 'Workspace file reading requires the host filesystem and working directory services')
   }
-  if (!exec?.agent) return failed('material_unavailable', 'Workspace file reading requires the calling agent')
+  if (!exec?.agent) return fail('material_unavailable', 'Workspace file reading requires the calling agent')
   let cwd
   try { cwd = await ctx.workingDirectory.ensure(exec.agent, signal) } catch (error) {
     if (isAborted(error, signal)) throw error
-    return failed('material_unavailable', `The session working directory is unavailable: ${error?.message ?? error}`)
+    return fail('material_unavailable', `The session working directory is unavailable: ${error?.message ?? error}`)
   }
-  if (typeof cwd !== 'string' || !cwd) return failed('material_unavailable', 'The session working directory is unavailable')
+  if (typeof cwd !== 'string' || !cwd) return fail('material_unavailable', 'The session working directory is unavailable')
   let root, target
   try {
     root = await fs.resolve(cwd, { cwd, signal })
     target = await fs.resolve(path, { cwd, signal })
   } catch (error) { return classifyFsError(error, signal) }
-  if (!fs.contains(root, target)) return failed('path_outside_workspace', `${path} is outside the session workspace`)
+  if (!fs.contains(root, target)) return fail('path_outside_workspace', `${path} is outside the session workspace`)
   let info
   try { info = await fs.stat(target, signal) } catch (error) { return classifyFsError(error, signal) }
-  if (!info) return failed('not_found', `${path} does not exist`)
-  if (info.type !== 'file') return failed('not_regular_file', `${path} is not a regular file`)
-  // Refuse oversized files before buffering them into the delegate window.
-  if (Number.isFinite(info.size) && info.size + taskBytes > maxInputBytes) {
-    return failed('window_exceeded', `${path} alone exceeds the input limit`, { maxInputBytes, totalBytes: info.size + taskBytes, taskBytes })
+  if (!info) return fail('not_found', `${path} does not exist`)
+  if (info.type !== 'file') return fail('not_regular_file', `${path} is not a regular file`)
+  // Refuse files that cannot fit in the remaining window before buffering them.
+  if (Number.isFinite(info.size) && usedBytes + info.size > maxInputBytes) {
+    return fail('window_exceeded', `${path} does not fit in the remaining input window`, { maxInputBytes, totalBytes: usedBytes + info.size, usedBytes })
   }
   let text
   try { text = await fs.readText(target, signal) } catch (error) { return classifyFsError(error, signal) }
-  if (typeof text !== 'string') return failed('material_unavailable', `${path} could not be decoded as text`)
-  if (text.includes('\0')) return failed('binary_content', `${path} contains binary content`)
+  if (typeof text !== 'string') return fail('material_unavailable', `${path} could not be decoded as text`)
+  if (text.includes('\0')) return fail('binary_content', `${path} contains binary content`)
   const totalBytes = utf8Bytes(text)
-  if (totalBytes + taskBytes > maxInputBytes) {
-    return failed('window_exceeded', `${path} alone exceeds the input limit`, { maxInputBytes, totalBytes: totalBytes + taskBytes, taskBytes })
+  if (usedBytes + totalBytes > maxInputBytes) {
+    return fail('window_exceeded', `${path} does not fit in the remaining input window`, { maxInputBytes, totalBytes: usedBytes + totalBytes, usedBytes })
   }
-  return { ok: true, material: { source: path, version: sha256(text), totalBytes, text, lines: countLines(text), complete: true } }
+  const digest = sha256(text)
+  return { ok: true, material: { source: path, version: digest, textDigest: digest, totalBytes, text, lines: countLines(text), complete: true } }
 }
 
 // The saved-output resolver reads local evidence without a signal, so
 // cancellation is observed before and after each history resolution.
 async function resolveHistoryEntry(exec, entry, resolveHistorySource) {
-  const failed = (reason, message) => ({ ok: false, error: { kind: 'history_unavailable', reason, message } })
   const session = exec?.agent?.session
-  if (!session) return failed('no_session', 'History materials require the calling session')
+  if (!session) return fail('history_unavailable', 'History materials require the calling session', { reason: 'no_session' })
   if (typeof resolveHistorySource !== 'function') {
-    return failed('resolver_missing', 'History materials are unavailable because no saved-output resolver is registered')
+    return fail('history_unavailable', 'History materials are unavailable because no saved-output resolver is registered', { reason: 'resolver_missing' })
   }
   let material
   try { material = await resolveHistorySource(session, entry) } catch (error) {
-    return failed(typeof error?.reason === 'string' ? error.reason : 'unavailable', error?.message ?? 'The saved output is unavailable')
+    return fail('history_unavailable', error?.message ?? 'The saved output is unavailable',
+      { reason: typeof error?.reason === 'string' ? error.reason : 'unavailable' })
   }
-  if (!material || typeof material.text !== 'string') return failed('invalid_material', 'The saved-output resolver returned no text')
+  if (!material || typeof material.text !== 'string') {
+    return fail('history_unavailable', 'The saved-output resolver returned no text', { reason: 'invalid_material' })
+  }
+  if (typeof material.version !== 'string' || !digestPattern.test(material.version)) {
+    return fail('history_unavailable', 'The saved-output resolver returned no verified version', { reason: 'invalid_material' })
+  }
   const text = material.text
   const fallback = entry.kind === 'card' ? entry.id : entry.source
   const source = typeof material.source === 'string' && material.source ? material.source : fallback
-  return { ok: true, material: { source, version: sha256(text), totalBytes: utf8Bytes(text), text,
+  return { ok: true, material: { source, version: material.version, textDigest: sha256(text), totalBytes: utf8Bytes(text), text,
     lines: countLines(text), complete: material.complete === true } }
 }
 
-// Resolve 1..8 sources into versioned material blocks, then enforce the whole
-// input window (materials plus task). Nothing is truncated or split.
+// Resolve 1..8 sources into versioned material blocks, stopping before reading a
+// later source once the accumulated window is exceeded. Nothing is truncated or split.
 export async function resolveSources(sources, { task = '', maxInputBytes, ctx, exec, resolveHistorySource, signal = exec?.signal } = {}) {
-  const failed = (kind, message, extra = {}) => ({ status: 'failed', error: { kind, message, ...extra } })
   if (!Array.isArray(sources) || sources.length < 1 || sources.length > maxDelegateSources) {
-    return failed('invalid_sources', `Provide 1 to ${maxDelegateSources} sources`)
+    return rejected(fail('invalid_sources', `Provide 1 to ${maxDelegateSources} sources`))
   }
-  if (typeof task !== 'string') return failed('invalid_task', 'The task must be a string')
-  if (!Number.isSafeInteger(maxInputBytes) || maxInputBytes <= 0) return failed('invalid_limit', 'maxInputBytes must be a positive integer')
+  if (typeof task !== 'string') return rejected(fail('invalid_task', 'The task must be a string'))
+  if (!Number.isSafeInteger(maxInputBytes) || maxInputBytes <= 0) return rejected(fail('invalid_limit', 'maxInputBytes must be a positive integer'))
   const entries = []
   for (const [index, source] of sources.entries()) {
     const normalized = normalizeSource(source)
-    if (normalized.error) return failed('invalid_sources', normalized.error, { index })
+    if (!normalized.ok) return rejected({ ...normalized, error: { ...normalized.error, index } })
     entries.push(normalized.value)
   }
   const taskBytes = utf8Bytes(task)
   const materials = []
+  let usedBytes = taskBytes
   for (const [index, entry] of entries.entries()) {
-    if (signal?.aborted) return failed('aborted', 'The request was cancelled')
+    if (signal?.aborted) return rejected(fail('aborted', 'The request was cancelled'))
     const label = entry.kind === 'file' ? entry.path : entry.kind === 'card' ? entry.id : entry.source
     let resolved
     try {
       resolved = entry.kind === 'file'
-        ? await resolveFileSource(ctx, exec, entry.path, { maxInputBytes, taskBytes, signal })
+        ? await resolveFileSource(ctx, exec, entry.path, { maxInputBytes, usedBytes, signal })
         : await resolveHistoryEntry(exec, entry, resolveHistorySource)
     } catch (error) {
-      if (isAborted(error, signal)) return failed('aborted', 'The request was cancelled')
-      return failed('material_unavailable', error?.message ?? 'The material could not be read', { index, source: label })
+      if (isAborted(error, signal)) return rejected(fail('aborted', 'The request was cancelled'))
+      return rejected(fail('material_unavailable', error?.message ?? 'The material could not be read', { index, source: label }))
     }
-    if (signal?.aborted) return failed('aborted', 'The request was cancelled')
-    if (!resolved.ok) return { status: 'failed', error: { ...resolved.error, index, source: label } }
+    if (signal?.aborted) return rejected(fail('aborted', 'The request was cancelled'))
+    if (!resolved.ok) {
+      const error = { ...resolved.error, index, source: label }
+      if (error.kind === 'window_exceeded') {
+        error.taskBytes = taskBytes
+        error.remaining = entries.length - index - 1
+      }
+      return rejected({ ok: false, error })
+    }
     materials.push(resolved.material)
+    usedBytes += resolved.material.totalBytes
+    if (usedBytes > maxInputBytes) {
+      return rejected(fail('window_exceeded', `Sources and task total ${usedBytes} UTF-8 bytes so far, over the ${maxInputBytes} byte limit`, {
+        maxInputBytes, totalBytes: usedBytes, taskBytes, remaining: entries.length - index - 1,
+      }))
+    }
   }
-  const totalBytes = taskBytes + materials.reduce((sum, material) => sum + material.totalBytes, 0)
-  if (totalBytes > maxInputBytes) {
-    return failed('window_exceeded', `Sources and task total ${totalBytes} UTF-8 bytes, over the ${maxInputBytes} byte limit`, {
-      maxInputBytes, totalBytes, taskBytes,
-      sources: materials.map(material => ({ source: material.source, totalBytes: material.totalBytes })),
-    })
-  }
-  return { status: 'ok', materials, taskBytes, totalBytes }
+  return { status: 'ok', materials, taskBytes, totalBytes: usedBytes }
 }
 
 // Keeps the session-files seam and the later tool registration in one object.
@@ -190,7 +207,10 @@ export function createDelegateSources() {
       resolveHistorySource = resolver
     },
     resolve(sources, options = {}) {
-      return resolveSources(sources, { ...options, resolveHistorySource })
+      // An explicit option always wins; the slot only supplies a missing resolver.
+      return resolveSources(sources, options.resolveHistorySource !== undefined || resolveHistorySource === undefined
+        ? options
+        : { ...options, resolveHistorySource })
     },
   }
 }

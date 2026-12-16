@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { applyFiles } from './session-files.js'
 import { createDelegateSources } from './delegate-read.js'
 
-export const inject = ['sessions', 'tools', 'tokenMeter']
+export const inject = ['sessions', 'tools', 'tokenMeter', 'fs', 'workingDirectory']
 
 const digest = text => createHash('sha256').update(text).digest('hex')
 const messageDigest = message => digest(JSON.stringify(message ?? null))

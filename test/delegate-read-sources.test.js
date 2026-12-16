@@ -3,13 +3,25 @@ import { createHash } from 'node:crypto'
 import { dirname, join, resolve, sep } from 'node:path'
 import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import test from 'node:test'
-import { countLines, createDelegateSources, resolveSources } from '../delegate-read.js'
+import { countLines, createDelegateSources, resolveSources, splitDisplayLines } from '../delegate-read.js'
+import { inject } from '../index.js'
 
 const CARD = 'cs-file-11111111-1111-4111-8111-111111111111'
 const CARD_TWO = 'cs-file-22222222-2222-4222-8222-222222222222'
 const sha256 = text => createHash('sha256').update(text, 'utf8').digest('hex')
 const bytes = text => Buffer.byteLength(text, 'utf8')
 const exec = () => ({ agent: { session: { id: 'fixture-session' } } })
+
+// Mirrors the Cordis context proxy: an undeclared service access is a hard error.
+function injectContext(declared, services) {
+  return new Proxy({}, {
+    get(_target, property) {
+      if (typeof property !== 'string' || property === 'then' || property === 'toJSON') return undefined
+      if (!declared.includes(property)) throw new Error(`cannot get property "${property}" without inject`)
+      return services[property]
+    },
+  })
+}
 
 async function workspace(t, files = {}) {
   const root = await mkdtemp(join(import.meta.dirname, '.delegate-read-fixture-'))
@@ -63,13 +75,16 @@ const failure = result => {
   return result.error
 }
 
-test('line counting is 1-based over the displayed lines', () => {
-  assert.equal(countLines(''), 0)
+test('line counting and splitting follow the plugin display rule exactly', () => {
+  assert.equal(countLines(''), 1)
   assert.equal(countLines('one'), 1)
   assert.equal(countLines('one\ntwo'), 2)
-  assert.equal(countLines('one\ntwo\n'), 2)
-  assert.equal(countLines('one\r\ntwo\r\n'), 2)
-  assert.equal(countLines('\n'), 1)
+  assert.equal(countLines('one\ntwo\n'), 3)
+  assert.equal(countLines('one\r\ntwo\r\n'), 3)
+  assert.equal(countLines('\n'), 2)
+  assert.deepEqual(splitDisplayLines('one\ntwo\n'), ['one', 'two', ''])
+  assert.deepEqual(splitDisplayLines(''), [''])
+  assert.deepEqual(splitDisplayLines('one\r\ntwo'), ['one', 'two'])
 })
 
 test('resolves one workspace file with stable SHA-256, byte count and line count', async t => {
@@ -80,13 +95,27 @@ test('resolves one workspace file with stable SHA-256, byte count and line count
   assert.deepEqual(material, {
     source: 'build.log',
     version: sha256('line one\nline two\n'),
+    textDigest: sha256('line one\nline two\n'),
     totalBytes: bytes('line one\nline two\n'),
     text: 'line one\nline two\n',
-    lines: 2,
+    lines: 3,
     complete: true,
   })
   assert.equal(result.taskBytes, 4)
   assert.equal(result.totalBytes, bytes('line one\nline two\n') + 4)
+})
+
+test('file sources require fs and workingDirectory in the plugin inject list', async t => {
+  const { fs, workingDirectory } = await workspace(t, { 'build.log': 'text\n' })
+  assert.ok(inject.includes('fs'), 'ctx.fs must be declared in inject')
+  assert.ok(inject.includes('workingDirectory'), 'ctx.workingDirectory must be declared in inject')
+  const declared = injectContext(inject, { fs, workingDirectory })
+  const result = ok(await resolveSources(['build.log'], { ctx: declared, exec: exec(), maxInputBytes: 100, task: '' }))
+  assert.equal(result.materials[0].text, 'text\n')
+  const withoutFs = injectContext(inject.filter(name => name !== 'fs'), { fs, workingDirectory })
+  assert.equal(failure(await resolveSources(['build.log'], { ctx: withoutFs, exec: exec(), maxInputBytes: 100, task: '' })).kind, 'material_unavailable')
+  const withoutWorkingDirectory = injectContext(inject.filter(name => name !== 'workingDirectory'), { fs, workingDirectory })
+  assert.equal(failure(await resolveSources(['build.log'], { ctx: withoutWorkingDirectory, exec: exec(), maxInputBytes: 100, task: '' })).kind, 'material_unavailable')
 })
 
 test('resolves multiple files in order, including UTF-8 text and an absolute in-workspace path', async t => {
@@ -94,7 +123,7 @@ test('resolves multiple files in order, including UTF-8 text and an absolute in-
   const result = ok(await resolveSources(['a.txt', join(root, 'nested/b.txt')], { ctx, exec: exec(), maxInputBytes: 4096, task: '' }))
   assert.deepEqual(result.materials.map(material => material.text), ['alpha\n', '错误：证书加载失败\n'])
   assert.equal(result.materials[1].totalBytes, bytes('错误：证书加载失败\n'))
-  assert.equal(result.materials[1].lines, 1)
+  assert.equal(result.materials[1].lines, 2)
   assert.equal(result.totalBytes, bytes('alpha\n') + bytes('错误：证书加载失败\n'))
 })
 
@@ -152,7 +181,17 @@ test('aggregates materials and task against maxInputBytes without truncating', a
   assert.equal(error.maxInputBytes, 8)
   assert.equal(error.totalBytes, 9)
   assert.equal(error.taskBytes, 2)
-  assert.deepEqual(error.sources, [{ source: 'a.txt', totalBytes: 3 }, { source: 'b.txt', totalBytes: 4 }])
+  assert.equal(error.index, 1)
+  assert.equal(error.source, 'b.txt')
+})
+
+test('stops reading later sources once the accumulated window is exceeded', async t => {
+  // c.bin would fail as binary if it were read; the budget must stop before that.
+  const { ctx } = await workspace(t, { 'a.txt': 'abc', 'b.txt': 'defg', 'c.bin': Buffer.from([0x61, 0x00]) })
+  const error = failure(await resolveSources(['a.txt', 'b.txt', 'c.bin'], { ctx, exec: exec(), maxInputBytes: 8, task: '' }))
+  assert.equal(error.kind, 'window_exceeded')
+  assert.equal(error.totalBytes, 9)
+  assert.equal(error.remaining, 0)
 })
 
 test('responds to an AbortSignal before and during material reads', async t => {
@@ -171,7 +210,7 @@ test('history stubs receive normalized locators and materials carry a uniform sh
   const callExec = exec()
   const resolveHistorySource = async (session, entry) => {
     seen.push([session, entry])
-    return { source: 'saved source', text: 'alpha\nbeta\n', complete: true }
+    return { source: 'saved source', version: 'c'.repeat(64), text: 'alpha\nbeta\n', complete: true }
   }
   const result = ok(await resolveSources([CARD, { id: CARD, part: 2 }, { source: 'read #2', version: 'a'.repeat(64), observation: 42 },
     { source: 'read #2', version: 'b'.repeat(64), observation: 43, part: 1 }],
@@ -184,8 +223,9 @@ test('history stubs receive normalized locators and materials carry a uniform sh
   ])
   assert(seen.every(([session]) => session === callExec.agent.session))
   for (const material of result.materials) {
-    assert.deepEqual(Object.keys(material).sort(), ['complete', 'lines', 'source', 'text', 'totalBytes', 'version'])
-    assert.equal(material.version, sha256(material.text))
+    assert.deepEqual(Object.keys(material).sort(), ['complete', 'lines', 'source', 'text', 'textDigest', 'totalBytes', 'version'])
+    assert.equal(material.version, 'c'.repeat(64))
+    assert.equal(material.textDigest, sha256(material.text))
     assert.equal(material.totalBytes, bytes(material.text))
     assert.equal(material.lines, countLines(material.text))
     assert.equal(material.complete, true)
@@ -210,14 +250,14 @@ test('history failures map to explicit classifications', async () => {
   const plain = failure(await run(async () => { throw new Error('disk on fire') }))
   assert.equal(plain.reason, 'unavailable')
   assert.match(plain.message, /disk on fire/)
-  const invalid = failure(await run(async () => ({ source: 'x' })))
-  assert.equal(invalid.reason, 'invalid_material')
+  assert.equal(failure(await run(async () => ({ source: 'x' }))).reason, 'invalid_material')
+  assert.equal(failure(await run(async () => ({ text: 'x' }))).reason, 'invalid_material')
 })
 
 test('the delegate source slot carries the registered history resolver', async () => {
   const slot = createDelegateSources()
   assert.throws(() => slot.registerHistoryResolver('nope'), /must be a function/)
-  slot.registerHistoryResolver(async (_session, entry) => ({ source: entry.id, text: 'saved\n', complete: true }))
+  slot.registerHistoryResolver(async (_session, entry) => ({ source: entry.id, version: 'd'.repeat(64), text: 'saved\n', complete: true }))
   const result = ok(await slot.resolve([CARD], { exec: exec(), maxInputBytes: 100, task: '' }))
   assert.equal(result.materials[0].source, CARD)
   assert.equal(result.materials[0].text, 'saved\n')
@@ -241,16 +281,18 @@ async function historySeam(t) {
   assert.equal(typeof resolver, 'function')
   const sessionId = 'seam-session'
   const key = createHash('sha256').update(sessionId).digest('hex')
+  const SINGLE = 'cs-file-55555555-5555-4555-8555-555555555555'
   const contents = {
     [CARD]: [{ type: 'text', text: 'first historical line\nsecond historical line\n' }],
     [CARD_TWO]: [{ type: 'text', text: 'other card\n' }],
+    [SINGLE]: [{ type: 'text', text: 'single card\n' }],
   }
   const digests = Object.fromEntries(Object.entries(contents).map(([id, content]) => [id, sha256(JSON.stringify(content))]))
-  const events = new Map([[3, contents[CARD]], [4, contents[CARD_TWO]]])
+  const events = new Map([[3, contents[CARD]], [4, contents[CARD_TWO]], [5, contents[SINGLE]]])
   const session = {
     id: sessionId,
     seq: 10,
-    surface: { nodes: [3, 4] },
+    surface: { nodes: [3, 4, 5] },
     async readEvents(seq) {
       const content = events.get(seq)
       if (!content) return []
@@ -262,26 +304,34 @@ async function historySeam(t) {
     { seq: 3, part: 1, total: 2, digest: digests[CARD], source: 'fixture #1', content: contents[CARD] },
     { seq: 4, part: 2, total: 2, digest: digests[CARD_TWO], source: 'fixture #1', content: contents[CARD_TWO] },
   ] }))
+  await writeFile(join(evidenceDir, `${key}-${SINGLE}.json`), JSON.stringify({ version: 2, id: SINGLE, sessionId, results: [
+    { seq: 5, part: 1, total: 1, digest: digests[SINGLE], source: 'single #1', content: contents[SINGLE] },
+  ] }))
   await mkdir(join(evidenceDir, `${key}-observations`), { recursive: true })
   await writeFile(join(evidenceDir, `${key}-observations`, '3.json'), JSON.stringify({
     sessionId, id: CARD, part: 1, observation: 3, source: 'fixture #1', version: digests[CARD],
     confirmed: true, receiptOffset: 0, replacementDigest: 'a'.repeat(64),
   }))
-  return { resolver, session, evidenceDir, key, digests }
+  return { resolver, session, evidenceDir, key, digests, SINGLE }
 }
 
 test('the session-files seam resolves card parts and validates multi-part materials', async t => {
-  const { resolver, session } = await historySeam(t)
+  const { resolver, session, digests, SINGLE } = await historySeam(t)
   const run = entry => resolver(session, entry)
   const ambiguous = await run({ kind: 'card', id: CARD }).then(() => undefined, error => error)
   assert.equal(ambiguous.reason, 'ambiguous')
   const first = await run({ kind: 'card', id: CARD, part: 1 })
   assert.equal(first.source, 'fixture #1')
   assert.equal(first.text, 'first historical line\nsecond historical line\n')
-  assert.equal(first.complete, false)
+  assert.equal(first.version, digests[CARD], 'history keeps the verified display version')
+  assert.equal(first.complete, false, 'one part of a multi-part display is not complete')
   const second = await run({ kind: 'card', id: CARD, part: 2 })
-  assert.notEqual(first.version ?? sha256(first.text), second.version ?? sha256(second.text))
+  assert.equal(second.version, digests[CARD_TWO])
+  assert.notEqual(first.version, second.version)
   assert.equal(sha256(second.text), sha256('other card\n'))
+  const single = await run({ kind: 'card', id: SINGLE })
+  assert.equal(single.complete, true, 'a one-part display is complete')
+  assert.equal(single.version, digests[SINGLE])
   const missingPart = await run({ kind: 'card', id: CARD, part: 3 }).then(() => undefined, error => error)
   assert.equal(missingPart.reason, 'part_not_found')
 })
@@ -292,6 +342,7 @@ test('the session-files seam resolves selectors and rejects version mismatches',
   const material = await resolver(session, route)
   assert.equal(material.source, 'fixture #1')
   assert.equal(material.text, 'first historical line\nsecond historical line\n')
+  assert.equal(material.version, digests[CARD])
   const mismatch = await resolver(session, { ...route, version: 'b'.repeat(64) }).then(() => undefined, error => error)
   assert.equal(mismatch.reason, 'version_mismatch')
 })
@@ -312,14 +363,16 @@ test('the session-files seam refuses cards outside this session and damaged card
 })
 
 test('delegate materials over the real seam are stable across repeated resolution', async t => {
-  const { resolver, session } = await historySeam(t)
+  const { resolver, session, digests } = await historySeam(t)
   const run = async part => ok(await resolveSources([{ id: CARD, part }], { exec: { agent: { session } }, maxInputBytes: 4096, task: 'summarize', resolveHistorySource: resolver }))
   const first = await run(1)
   const second = await run(1)
   assert.deepEqual(first.materials, second.materials)
-  assert.equal(first.materials[0].version, sha256(first.materials[0].text))
+  assert.equal(first.materials[0].version, digests[CARD])
+  assert.equal(first.materials[0].textDigest, sha256(first.materials[0].text))
   const other = await run(2)
   assert.equal(other.materials[0].source, first.materials[0].source)
+  assert.equal(other.materials[0].version, digests[CARD_TWO])
   assert.notEqual(other.materials[0].version, first.materials[0].version)
 })
 

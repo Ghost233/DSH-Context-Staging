@@ -59,7 +59,7 @@ function validateSelection(selection = {}) {
   return Object.fromEntries(selectionFields.filter(key => selection[key] !== undefined).map(key => [key, selection[key]]))
 }
 
-function displayLines(text) {
+export function displayLines(text) {
   const lines = []
   let start = 0
   for (const match of text.matchAll(/\r\n|\r|\n/g)) {
@@ -1566,8 +1566,9 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       }
       return {
         source: typeof result.source === 'string' && result.source ? result.source : id,
+        version: result.digest,
         text: historyText(content),
-        complete: results.length === 1 && result.part === 1,
+        complete: result.total === 1,
       }
     }
     if (entry?.kind === 'selector') {
@@ -1584,10 +1585,20 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       if (found.routes.length > 1) throw historyFailure('ambiguous', 'Multiple saved outputs match; add a part')
       if (!found.routes.length) {
         if (found.pending.length) throw historyFailure('pending', 'The matching observation is not committed yet')
-        let near
-        try { near = await findRoutes(session, { source, observation }) } catch { near = undefined }
-        if (near?.routes?.some(route => route.version !== version)) throw historyFailure('version_mismatch', 'No saved output matches that version')
-        if (near?.routes?.some(route => route.version === version && part !== undefined && route.part !== part)) throw historyFailure('part_not_found', `No saved output matches part ${part}`)
+        // Classify from the stored route only: a second findRoutes would repeat the
+        // outcome/flush pass, and its failures must not be swallowed.
+        let stored
+        try {
+          stored = readRoute(session, observation)
+        } catch (error) {
+          if (isAccessDenied(error)) throw historyFailure('unavailable', 'Historical observation access was denied')
+          throw historyFailure('invalid', error?.message ?? 'Historical observation is invalid')
+        }
+        if (stored && stored.source === source) {
+          if (stored.version !== version) throw historyFailure('version_mismatch', 'No saved output matches that version')
+          if (part !== undefined && stored.part !== part) throw historyFailure('part_not_found', `No saved output matches part ${part}`)
+          throw historyFailure('unconfirmed', 'The matching observation is not committed yet')
+        }
         throw historyFailure('not_found', 'No saved output matches the selector in this session')
       }
       const [route] = found.routes
@@ -1606,7 +1617,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         if (isAccessDenied(error)) throw historyFailure('unavailable', 'Saved output access was denied')
         throw historyFailure('unavailable', 'Saved output content is missing or unavailable')
       }
-      return { source: route.source, text: historyText(content), complete: results.length === 1 && result.part === 1 }
+      return { source: route.source, version: route.version, text: historyText(content), complete: result.total === 1 }
     }
     throw historyFailure('invalid', 'Unsupported history source')
   }
