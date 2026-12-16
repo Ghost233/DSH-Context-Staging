@@ -653,6 +653,44 @@ async function crashBundle(anchors) {
   return target
 }
 
+async function checkSparsePart() {
+  const tool = 'staging_sparse_fixture'
+  const text = 'sparse-original-secret-'.repeat(1000)
+  await writeFile(boundedFixture, [
+    "export const inject = ['tools']",
+    "export function apply(ctx) { ctx.tools.register({",
+    `name: '${tool}', description: 'Return a short or long synthetic result.',`,
+    "parameters: { type: 'object', properties: { long: { type: 'boolean' } } },",
+    "output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },",
+    `execute({ long }) { return long ? ${JSON.stringify(text)} : 'short' },`,
+    "}) }",
+  ].join('\n'))
+  const dir = evidenceDir
+  const origin = await session('sparse-origin', dir, [{ name: tool, args: { long: false } },
+    { name: tool, args: { long: true } }, conclusion], undefined, { bounded: true, finalAnswerBatch: true, finalAnswerTools: [tool] })
+  assert.equal(toolOutput(origin.requests[1], 'sparse-origin-0'), 'short')
+  assert.equal(toolOutput(origin.requests[2], 'sparse-origin-1'), text)
+  const file = (await readdir(dir)).find(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name))
+  assert(file, 'Expected a saved evidence card')
+  const card = JSON.parse(await readFile(join(dir, file), 'utf8'))
+  assert.deepEqual(card.results.map(result => result.part), [2])
+  const readPart = part => ({ name: 'context_staging_read', args: { id: card.id, part } })
+  const result = await session('sparse-read', dir, [readPart(1), readPart(2), 'Checked.'], origin.id, { enabled: false })
+  const error = toolOutput(result.requests[1], 'sparse-read-0')
+  assert.equal(error, 'Error: Unknown evidence part. Use the P in the shown ID P/N. Numbers can have gaps.')
+  assert(!error.includes(tool) && !error.includes('sparse-original-secret'))
+  const page = JSON.parse(toolOutput(result.requests[2], 'sparse-read-1'))
+  assert.equal(page.origin.part, 2)
+  assert.equal(page.pieces[0].text, text.slice(0, 8192))
+  assert(page.unread.next)
+  const foreign = await session('sparse-foreign', dir, [readPart(1), 'Checked.'], undefined, { enabled: false })
+  const denied = toolOutput(foreign.requests[1], 'sparse-foreign-0')
+  assert.equal(denied, 'Error: Saved output ID not found in this session')
+  assert(!denied.includes(tool) && !denied.includes('sparse-original-secret'))
+  assert.deepEqual(nonChatRequests, [])
+  console.log(JSON.stringify({ scenario: 'sparse-part', root, sessionId: origin.id, parts: [2] }))
+}
+
 async function checkSingleBlockContinuation() {
   const tool = 'staging_single_block_fixture'
   const selected = '中🌱'.repeat(100) + '\r\n'
@@ -1595,7 +1633,7 @@ try {
   const longSession = process.argv.includes('--long-session-31')
   const versionFidelity = process.argv.includes('--version-fidelity-five-stages')
   if (pairedManifest) assert(longSession !== versionFidelity, 'A paired arm runs exactly one fixture scenario')
-  const isolatedBundle = versionFidelity || longSession || ordinaryFailure || process.argv.includes('--default-install') || fixedTools || hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || conclusionCorrection || process.argv.includes('--bounded') || process.argv.includes('--single-block-continuation') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
+  const isolatedBundle = versionFidelity || longSession || ordinaryFailure || process.argv.includes('--default-install') || fixedTools || hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || conclusionCorrection || process.argv.includes('--bounded') || process.argv.includes('--sparse-part') || process.argv.includes('--single-block-continuation') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
     'before-save': 'save(cardPath(session, id),',
     'before-arm': 'save(submissionPath(session, routes[0].id, attempt),',
     'before-replace': "const receipts = replaceResults(session, outputs, generation, 'replacement')",
@@ -1650,6 +1688,7 @@ try {
     else if (process.argv.includes('--navigation-retirement')) await checkNavigationRetirement()
     else if (process.argv.includes('--shared-read-window')) await checkSharedReadWindow()
     else if (process.argv.includes('--single-block-continuation')) await checkSingleBlockContinuation()
+    else if (process.argv.includes('--sparse-part')) await checkSparsePart()
     else console.log(JSON.stringify(await checkBoundedReads()))
   } else if (process.argv.includes('--storage-retirement')) await checkStorageRetirement()
   else await checkSessionFiles()

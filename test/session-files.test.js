@@ -2414,6 +2414,9 @@ test('an unconfirmed submission is unavailable by source and observation', async
   const reopened = mount(first.session, { enabled: false })
   await assert.rejects(() => reopened.read({ source: 'fixture #1' }), /not found/i)
   await assert.rejects(() => reopened.read({ observation: 3 }), /not found/i)
+  await assert.rejects(() => reopened.read({ id, part: 2 }), {
+    message: 'Unknown evidence part. Use the P in the shown ID P/N. Numbers can have gaps.',
+  })
   assert.deepEqual(await reopened.read(id), displayed)
 })
 
@@ -2633,13 +2636,21 @@ test('a single-result card saved by the first file format remains readable', asy
 })
 
 test('a short result left in place does not renumber later retained results', async t => {
-  const { mount } = await fixture(t, { multiple: true, shortFirst: true })
+  const { mount, ranges } = await fixture(t, { multiple: true, shortFirst: true })
   const first = mount(undefined, { finalAnswerBatch: true })
   const id = await first.publish()
   assert(id)
   assert.equal(first.session.replacements.length, 1)
   assert.match(first.session.replacements[0].content[0].text, /2\/2/)
-  await assert.rejects(() => first.read({ id, part: 1 }), /Unknown evidence part/i)
+  const message = 'Unknown evidence part. Use the P in the shown ID P/N. Numbers can have gaps.'
+  const reads = ranges.length
+  await assert.rejects(() => first.read({ id, part: 1 }), { message })
+  first.session.sourceDenied = true
+  await assert.rejects(() => first.read({ id, part: 1 }), { message })
+  assert.equal(ranges.length, reads, 'The hint does not read any other historical part')
+  first.session.sourceDenied = false
+  const foreign = mount(undefined, {}, { id: 'other-session' })
+  await assert.rejects(() => foreign.read({ id, part: 1 }), { message: 'Saved output ID not found in this session' })
   assert.deepEqual(await first.read({ id, part: 2 }), [{ type: 'text', text: 'second result '.repeat(80) }])
 })
 

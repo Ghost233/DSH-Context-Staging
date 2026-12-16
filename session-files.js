@@ -2346,7 +2346,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   })
   ctx.tools.register({
     name: readToolName,
-    description: 'Read the saved tool display, even if the file changed. For "context_staging_read ID P/N", pass id=ID and part=P directly. Use id without source, version or observation. Otherwise use exact source, display digest (version) or observation number. Pass unread.next unchanged. Page text: pieces[].text. Read in parallel to compare.',
+    description: 'Read the saved tool display, even if the file changed. For "context_staging_read ID P/N", pass id=ID and part=P directly. Use shown parts, which can have gaps. Use id without source, version or observation. Alternatives: exact source, display digest (version) or observation number. Pass unread.next unchanged. Text: pieces[].text. Read in parallel to compare.',
     parameters: { type: 'object', additionalProperties: false, properties: {
       id: { type: 'string' }, part: { type: 'integer', minimum: 1 }, source: { type: 'string' },
       version: { type: 'string' }, observation: { type: 'integer', minimum: 0 },
@@ -2416,7 +2416,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
             throw new Error('Saved output ID not found in this session')
           }
           candidates = results.filter(result => part === undefined || result.part === part).map(result => locator(id, result))
-          if (!candidates.length) throw new Error('Unknown evidence part')
+          if (!candidates.length) throw new Error('Unknown evidence part. Use the P in the shown ID P/N. Numbers can have gaps.')
         } else {
           if (source === undefined && version === undefined && observation === undefined) throw new Error('A card ID or historical selector is required')
           const { routes, pending } = await findRoutes(session, { source, version, observation, part })

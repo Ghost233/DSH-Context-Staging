@@ -59,6 +59,7 @@ test('history tools explain direct references, alternative selectors and paginat
   const browse = tools.get('context_staging_browse')
   assert.match(read.description, /saved tool display.*file changed/)
   assert.match(read.description, /context_staging_read ID P\/N.*id=ID and part=P directly/)
+  assert.match(read.description, /Use shown parts, which can have gaps/)
   assert.match(read.description, /id without source, version or observation/)
   assert.match(read.description, /exact source, display digest \(version\) or observation number/)
   assert.match(read.parameters.properties.cursor.description, /unread\.next as the full arguments/)
