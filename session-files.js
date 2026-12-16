@@ -228,7 +228,7 @@ function displayPage(sessionKey, selected, content, selection, cursor, fits, { p
   const last = selection.block ?? content.length
   const checkpoint = (block, offset) => `${block}.${offset}.${hash(JSON.stringify([sessionKey, selected, selection, block, offset]))}`
   const [block, offset] = cursor === undefined ? [first, undefined] : cursor.split('.', 2).map(Number)
-  if (!isPart(block) || block < first || block > last || block > content.length) throw new Error('Display block is out of range')
+  if (!isPart(block) || block < first || block > last || block > content.length) throw new Error(`Display block is out of range: this result has ${content.length} display block(s); pass block between 1 and ${content.length}`)
   const text = content[block - 1].text
   const lines = displayLines(text)
   const from = lines[(selection.startLine ?? 1) - 1]
@@ -238,7 +238,7 @@ function displayPage(sessionKey, selected, content, selection, cursor, fits, { p
   const end = selection.endColumn === undefined ? to.next : columnOffset(text, to, selection.endColumn)
   if (end < start) throw new Error('Display columns are out of order')
   if (cursor !== undefined && (!isObservation(offset) || offset < start || offset > end || cursor !== checkpoint(block, offset))) {
-    throw new Error('Display continuation does not match this observation and range')
+    throw new Error('Display continuation does not match this observation and range: pass unread.next unchanged')
   }
   const begin = offset ?? start
   const fromPosition = displayPosition(text, lines, begin)

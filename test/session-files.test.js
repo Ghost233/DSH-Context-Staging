@@ -2077,6 +2077,17 @@ test('implicit line block requires one actual text block', async t => {
   await assert.rejects(() => owner.read({ id, part: 1, selection }), /block/i)
 })
 
+test('out-of-range display selections report the actual block bounds', async t => {
+  const { mount } = await fixture(t)
+  const owner = mount()
+  const id = await owner.publish()
+  await assert.rejects(() => owner.read({ id, part: 1, selection: { block: 99 } }), error => {
+    assert.match(error.message, /this result has 2 display block\(s\)/)
+    assert.match(error.message, /pass block between 1 and 2/)
+    return true
+  })
+})
+
 test('abbreviated continuations reuse the exact delivered next in the current turn only', async t => {
   const { mount } = await fixture(t)
   const owner = mount()
@@ -2176,7 +2187,11 @@ test('display continuations bind the observation and reconstruct every block thr
   assert.equal((await stat(file)).ino, initialStat.ino)
   const next = initial.unread.next
   await assert.rejects(() => owner.read({ ...next, part: 2 }), /continuation/i)
-  await assert.rejects(() => owner.read({ ...next, selection: { maxBytes: 16 } }), /continuation/i)
+  await assert.rejects(() => owner.read({ ...next, selection: { maxBytes: 16 } }), error => {
+    assert.match(error.message, /pass unread\.next unchanged/)
+    assert.doesNotMatch(error.message, /only its cursor/)
+    return true
+  })
   const other = mount(undefined, {}, { id: 'another-session' })
   await assert.rejects(() => other.read(next), /not found/i)
   await unlink(file)
