@@ -2059,6 +2059,95 @@ test('selected display lines retain their exact line endings', async t => {
   await assert.rejects(() => first.read({ id, part: 1, selection: { ...selection, endColumn: 1050 } }), /column.*range/i)
 })
 
+test('implicit line block requires one actual text block', async t => {
+  const { mount } = await fixture(t, { multiple: true })
+  const owner = mount(undefined, { finalAnswerBatch: true })
+  const id = await owner.publish()
+  const selection = { startLine: 1, endLine: 1 }
+  const page = JSON.parse((await owner.read({ id, part: 2, selection }))[0].text)
+  assert.deepEqual(page.requested, { block: 1, ...selection })
+  assert.match(page.pieces[0].text, /^second result/)
+  await assert.rejects(() => owner.read({ id, part: 1, selection }), /block/i)
+})
+
+test('abbreviated continuations reuse the exact delivered next in the current turn only', async t => {
+  const { mount } = await fixture(t)
+  const owner = mount()
+  const id = await owner.publish()
+  const steps = owner.investigation()
+  await steps.start()
+  const [initial] = await steps.toolStep([['read', { id, part: 1, selection: { maxBytes: 12 }, retain: true }]])
+  const next = JSON.parse(initial[0].text).unread.next
+  assert(next?.retain)
+  await assert.rejects(() => owner.read({ cursor: next.cursor }), /continuation/i)
+  const [page1, page2, page3] = await steps.toolStep([
+    ['read', { cursor: next.cursor }],
+    ['read', { id, part: 1, cursor: next.cursor }],
+    ['read', { cursor: JSON.stringify(next) }],
+  ])
+  assert.deepEqual(page1, await owner.read(next))
+  assert.deepEqual(page1, page2)
+  assert.deepEqual(page1, page3)
+  assert.equal(JSON.parse(page1[0].text).unread.next.retain, true)
+  const foreign = mount(undefined, {}, { id: 'foreign' }).investigation()
+  await foreign.start()
+  await assert.rejects(() => foreign.toolStep([['read', { cursor: next.cursor }]]), /continuation/i)
+  await steps.finish('Done.')
+  const nextTurn = owner.investigation()
+  await nextTurn.start()
+  await assert.rejects(() => nextTurn.toolStep([['read', { cursor: next.cursor }]]), /continuation/i)
+  assert.deepEqual(await owner.read(next), page1, 'Full continuation stays compatible')
+})
+
+test('paging shorthand rejects undelivered and conflicting locators', async t => {
+  for (const [label, override, delivered = true] of [
+    ['undelivered', next => ({ cursor: next.cursor }), false],
+    ['conflicting part', next => ({ id: next.id, part: 2, cursor: next.cursor })],
+    ['conflicting selector', next => ({ cursor: next.cursor, observation: 1 })],
+    ['conflicting retention', next => ({ cursor: next.cursor, retain: false })],
+    ['modified serialized object', next => ({ cursor: JSON.stringify({ ...next, retain: false }) })],
+    ['changed cursor signature', next => ({ cursor: `${next.cursor.slice(0, -1)}x` })],
+  ]) await t.test(label, async t => {
+    const { mount } = await fixture(t)
+    const owner = mount()
+    const id = await owner.publish()
+    const turns = owner.investigation()
+    await turns.start()
+    const [initial] = await turns.toolStep([['read', { id, part: 1, selection: { maxBytes: 12 }, retain: true }]])
+    const next = JSON.parse(initial[0].text).unread.next
+    assert(next)
+    await assert.rejects(() => turns.toolStep([['read', override(next)]], { delivered }), /continuation/i)
+  })
+})
+
+test('a shared cursor cannot infer which delivered retention was intended', async t => {
+  const { mount } = await fixture(t)
+  const owner = mount()
+  const id = await owner.publish()
+  const turns = owner.investigation()
+  await turns.start()
+  const args = { id, part: 1, selection: { maxBytes: 12 } }
+  const first = await turns.toolStep([['read', args], ['read', { ...args, retain: true }]])
+  const [temporary, retained] = first.map(output => JSON.parse(output[0].text).unread.next)
+  assert.equal(temporary.cursor, retained.cursor)
+  assert.equal(retained.retain, true)
+  const [exact] = await turns.toolStep([['read', { cursor: JSON.stringify(retained) }]])
+  assert.equal(JSON.parse(exact[0].text).unread.next.retain, true)
+  await assert.rejects(() => turns.toolStep([['read', { cursor: temporary.cursor }]]), /continuation/i)
+})
+
+test('paging shorthand still verifies access to the historical display', async t => {
+  const { mount } = await fixture(t)
+  const owner = mount()
+  const id = await owner.publish()
+  const turns = owner.investigation()
+  await turns.start()
+  const [initial] = await turns.toolStep([['read', { id, part: 1, selection: { maxBytes: 12 } }]])
+  owner.session.sourceDenied = true
+  const { next } = JSON.parse(initial[0].text).unread
+  await assert.rejects(() => turns.toolStep([['read', { cursor: next.cursor }]]), /access denied/i)
+})
+
 test('display continuations bind the observation and reconstruct every block through copy invalidation', async t => {
   const { mount, root } = await fixture(t, { multiple: true })
   const owner = mount(undefined, { finalAnswerBatch: true })

@@ -101,8 +101,21 @@ function pageEnd(text, start, end, maxBytes) {
   return offset
 }
 
+function implicitLineBlock(selection) {
+  return selection?.block === undefined && selection?.startLine !== undefined && selection?.endLine !== undefined
+}
+
 function requestedRange(args) {
-  return args?.cursor !== undefined || args?.selection?.block !== undefined
+  return args?.cursor !== undefined || args?.selection?.block !== undefined || implicitLineBlock(args?.selection)
+}
+
+function recordContinuation(paging, next) {
+  const delivered = paging.delivered ??= new Map()
+  const serialized = JSON.stringify(next)
+  const previous = delivered.get(next.cursor)
+  // The cursor signs the location and range, while retain is carried separately.
+  delivered.set(next.cursor, previous === undefined || JSON.stringify(previous) === serialized ? next : null)
+  delivered.set(serialized, next)
 }
 
 function boundedInterval(args) {
@@ -1832,8 +1845,11 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     const { agent, signal } = payload
     const decision = await next()
     if (decision.kind !== 'enter') return decision
-    const turn = states.get(agent.session)?.turn
+    const state = states.get(agent.session)
+    const turn = state?.turn
     if (turn && turn.id === payload.turn) turn.signal = signal
+    const paging = state?.paging
+    if (paging && paging.id === payload.turn) paging.signal = signal
     await retireReadbacks(payload)
     await retireNavigation(payload, decision.messages)
     const entry = await historyEntry(agent.session, signal, decision.messages)
@@ -1863,6 +1879,8 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     observeStats(session, event)
     const state = stateFor(session)
     observeNavigation(state, event)
+    if (event.type === 'turn/start') state.paging = isObservation(event.data.turn) ? { id: event.data.turn } : undefined
+    if (event.type === 'turn/end' && state.paging && state.paging.id === event.data.turn) state.paging = undefined
     if (event.type === 'assistant/message' && event.surfaceOp === 'append') state.readBatch = readBatch(event.data)
     const batch = state.readBatch
     if (batch && batch.turn === event.data.turn && batch.step === event.data.step) {
@@ -1870,14 +1888,23 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         const { message, interrupted, error } = event.data
         const callId = message.source.callId
         const prepared = batch.pending.get(callId)?.prepared
-        if (prepared && state.turn?.id === batch.turn && typeof message.id === 'string' && !interrupted && !error && message.isError === false &&
-            hash(JSON.stringify(message.content)) === prepared.display) {
-          state.turn.unserved ??= new Map()
-          const { trace: details, reopen, originDigest } = prepared
-          const trace = { ...details, seq: event.seq, delivery: 'unserved' }
-          state.turn.trace ??= []
-          state.turn.trace.push(trace)
-          state.turn.unserved.set(message.id, { seq: event.seq, digest: messageDigest(message), trace, reopen, originDigest })
+        const turn = state.turn?.id === batch.turn ? state.turn : undefined
+        const paging = state.paging?.id === batch.turn ? state.paging : undefined
+        if (prepared && (turn || (paging && prepared.next)) && typeof message.id === 'string' && !interrupted && !error &&
+            message.isError === false && hash(JSON.stringify(message.content)) === prepared.display) {
+          const digest = messageDigest(message)
+          if (paging && prepared.next) {
+            paging.unserved ??= new Map()
+            paging.unserved.set(message.id, { digest, next: prepared.next })
+          }
+          if (turn) {
+            turn.unserved ??= new Map()
+            const { trace: details, reopen, originDigest } = prepared
+            const trace = { ...details, seq: event.seq, delivery: 'unserved' }
+            turn.trace ??= []
+            turn.trace.push(trace)
+            turn.unserved.set(message.id, { seq: event.seq, digest, trace, reopen, originDigest })
+          }
         }
         batch.pending.delete(callId)
       }
@@ -1999,7 +2026,19 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   })
   ctx.on('llm/stream', (request, next) => {
     const session = request.sessionId && ctx.sessions.get(request.sessionId)
-    const turn = session && states.get(session)?.turn
+    const state = session && states.get(session)
+    const paging = state?.paging
+    if (paging?.unserved?.size && request.signal && request.signal === paging.signal && !request.signal.aborted) {
+      for (const message of request.messages) {
+        const expected = paging.unserved.get(message.id)
+        if (expected && message.role === 'tool' && messageDigest(message) === expected.digest) {
+          recordContinuation(paging, expected.next)
+          paging.unserved.delete(message.id)
+        }
+        if (!paging.unserved.size) break
+      }
+    }
+    const turn = state?.turn
     const outstanding = turn?.unserved
     if (turn && !turn.ended && request.signal && request.signal === turn.signal && !request.signal.aborted) {
       if (turn.browseUnserved?.size) for (const message of request.messages) {
@@ -2328,7 +2367,21 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       try {
         const session = exec.agent?.session
         if (!session) throw new Error('A session is required')
-        const range = validateSelection(selection)
+        const state = states.get(session)
+        if (typeof cursor === 'string' && selection === undefined && pageBytes === undefined) {
+          const paging = state?.paging
+          const batch = state?.readBatch
+          const next = paging && batch?.turn === paging.id && batch.pending.get(exec.callId)?.read
+            ? paging.delivered?.get(cursor) : undefined
+          if (!next || exec.parent || source !== undefined || version !== undefined || observation !== undefined ||
+              (id !== undefined && id !== next.id) || (part !== undefined && part !== next.part) ||
+              (retain !== undefined && retain !== (next.retain ?? false))) {
+            throw new Error('Invalid display continuation')
+          }
+          ({ id, part, selection, cursor, retain } = next)
+        }
+        const inferredBlock = cursor === undefined && pageBytes === undefined && implicitLineBlock(selection)
+        const range = validateSelection(inferredBlock ? { ...selection, block: 1 } : selection)
         if (pageBytes !== undefined && (!isPart(pageBytes) || pageBytes > (range.maxBytes ?? maxPageBytes) ||
             selection === undefined || id === undefined || !isPart(part))) throw new Error('Invalid replay page size')
         if (cursor !== undefined && (typeof cursor !== 'string' || !/^\d+\.\d+\.[a-f0-9]{64}$/.test(cursor) ||
@@ -2342,9 +2395,9 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         const allowanceNow = knownLocator => readAllowance(exec, states.get(session)?.readBatch, ctx.tokenMeter, explicit, knownLocator)
         const fits = (content, allowance) => allowance > 0 && ctx.tokenMeter.estimateMessage(toolMessage(callId, content)) <= allowance
         const sibling = states.get(session)?.readBatch?.pending.get(exec.callId)
-        const prepare = (output, trace, replay) => {
+        const prepare = (output, trace, replay, next) => {
           if (sibling?.read && states.get(session)?.readBatch?.pending.get(exec.callId) === sibling) {
-            sibling.prepared = { display: hash(JSON.stringify(output)), trace, ...replay }
+            sibling.prepared = { display: hash(JSON.stringify(output)), trace, ...replay, next }
           }
           return output
         }
@@ -2389,11 +2442,12 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         if (!(initialAllowance > 0)) return capacityNotice()
         const content = await restoreDisplay(session, result)
         exec.signal?.throwIfAborted()
+        if (inferredBlock && (content.length !== 1 || content[0].type !== 'text')) throw new Error('Display range requires a block for multi-block evidence')
         const allowance = session.seq === revision ? initialAllowance : allowanceNow(knownLocator)
         const reopen = { id: selected.id, part: selected.part }
-        const prepared = (output, pieces, replayable = true) => {
+        const prepared = (output, pieces, replayable = true, next) => {
           const trace = { kind: 'read', origin: selected, pieces }
-          return prepare(output, trace, replayable && !retain ? { reopen, originDigest: hash(JSON.stringify(selected)) } : undefined)
+          return prepare(output, trace, replayable && !retain ? { reopen, originDigest: hash(JSON.stringify(selected)) } : undefined, next)
         }
         if (selection === undefined && content.reduce((total, block) => total + Buffer.byteLength(block.text), 0) <= maxPageBytes && fits(content, allowance)) {
           const pieces = content.map(({ text }, index) => ({ block: index + 1, start: { line: 1, column: 1 },
@@ -2409,10 +2463,10 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
             throw new Error('Could not prepare the read-only history copy')
           }
         }
-        const [{ block, start, end, text }] = JSON.parse(page[0].text).pieces
+        const { pieces: [{ block, start, end, text }], unread: { next } } = JSON.parse(page[0].text)
         const bytes = Buffer.byteLength(text)
         if (bytes) Object.assign(reopen, { selection: range, ...(cursor === undefined ? {} : { cursor }), pageBytes: bytes })
-        return prepared(page, [{ block, start, end }], bytes > 0)
+        return prepared(page, [{ block, start, end }], bytes > 0, next)
       } catch (error) {
         if (isAccessDenied(error)) throw new Error('Historical evidence access denied')
         throw error

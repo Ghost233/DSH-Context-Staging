@@ -653,6 +653,64 @@ async function crashBundle(anchors) {
   return target
 }
 
+async function checkSingleBlockContinuation() {
+  const tool = 'staging_single_block_fixture'
+  const selected = '中🌱'.repeat(100) + '\r\n'
+  const text = 'before'.repeat(3000) + '\r\n' + selected + 'after'
+  await writeFile(boundedFixture, [
+    "export const inject = ['tools']",
+    "export function apply(ctx) { ctx.tools.register({",
+    `name: '${tool}', description: 'Return a single historical display block.',`,
+    "parameters: { type: 'object', properties: {} },",
+    "output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },",
+    `execute() { return ${JSON.stringify(text)} },`,
+    "}) }",
+  ].join('\n'))
+  const dir = join(home, 'single-block-evidence')
+  const origin = await session('single-origin', dir, [{ name: tool, args: {} }, conclusion], undefined,
+    { bounded: true, finalAnswerTools: [tool] })
+  assert.equal(toolOutput(origin.requests[1], 'single-origin-0'), text)
+  const file = (await readdir(dir)).find(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name))
+  const cardBytes = await readFile(join(dir, file))
+  const card = JSON.parse(cardBytes)
+  const cardsBefore = (await readdir(dir)).filter(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name))
+  let first, next
+  const result = await session('single-continuation', dir, [
+    { name: 'context_staging_read', args: { id: card.id, part: 1, selection: { startLine: 2, endLine: 2, maxBytes: 400 } } },
+    requests => {
+      first = JSON.parse(toolOutput(requests[1], 'single-continuation-0'))
+      assert(first.unread?.next, 'First model request must receive the complete continuation')
+      next = JSON.parse(JSON.stringify(first.unread.next))
+      assert.equal(typeof next.cursor, 'string')
+      return [
+        { name: 'context_staging_read', args: { cursor: JSON.stringify(next) } },
+        { name: 'context_staging_read', args: { id: card.id, part: 1, cursor: next.cursor } },
+      ]
+    },
+    requests => {
+      assert.deepEqual(JSON.parse(toolOutput(requests[1], 'single-continuation-0')).unread.next, next)
+      const continued = JSON.parse(toolOutput(requests[2], 'single-continuation-1'))
+      assert(!continued.unread.next)
+      const firstText = first.pieces.map(piece => piece.text).join('')
+      assert(firstText && selected.startsWith(firstText), 'First delivery must be an exact prefix')
+      assert.equal(continued.pieces.map(piece => piece.text).join(''), selected.slice(firstText.length))
+      assert.deepEqual(JSON.parse(toolOutput(requests[2], 'single-continuation-1-1')), continued)
+      return 'Checked.'
+    },
+  ], origin.id, { bounded: true, enabled: false })
+  const originalReference = toolOutput(result.requests[0], 'single-origin-0')
+  assert.match(originalReference, /context_staging_read cs-file-/)
+  for (const request of result.requests) assert.equal(toolOutput(request, 'single-origin-0'), originalReference)
+  const denied = await session('single-foreign', dir, [{ name: 'context_staging_read', args: { cursor: JSON.stringify(next) } }, 'Checked.'], undefined, { bounded: true, enabled: false })
+  const foreign = toolOutput(denied.requests[1], 'single-foreign-0')
+  assert.equal(foreign, 'Error: Invalid display continuation')
+  assert.doesNotMatch(foreign, /中🌱/)
+  assert.deepEqual((await readdir(dir)).filter(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name)), cardsBefore)
+  assert.deepEqual(await readFile(join(dir, file)), cardBytes)
+  assert.deepEqual(nonChatRequests, [])
+  console.log(JSON.stringify({ scenario: 'single-block-continuation', root, sessionId: origin.id, requests: result.requests.length }))
+}
+
 async function checkBoundedReads() {
   const tool = 'staging_bounded_fixture'
   const crlf = String.fromCharCode(13, 10)
@@ -1537,7 +1595,7 @@ try {
   const longSession = process.argv.includes('--long-session-31')
   const versionFidelity = process.argv.includes('--version-fidelity-five-stages')
   if (pairedManifest) assert(longSession !== versionFidelity, 'A paired arm runs exactly one fixture scenario')
-  const isolatedBundle = versionFidelity || longSession || ordinaryFailure || process.argv.includes('--default-install') || fixedTools || hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || conclusionCorrection || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
+  const isolatedBundle = versionFidelity || longSession || ordinaryFailure || process.argv.includes('--default-install') || fixedTools || hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || conclusionCorrection || process.argv.includes('--bounded') || process.argv.includes('--single-block-continuation') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
     'before-save': 'save(cardPath(session, id),',
     'before-arm': 'save(submissionPath(session, routes[0].id, attempt),',
     'before-replace': "const receipts = replaceResults(session, outputs, generation, 'replacement')",
@@ -1591,6 +1649,7 @@ try {
     else if (process.argv.includes('--readback-retirement')) await checkReadbackRetirement()
     else if (process.argv.includes('--navigation-retirement')) await checkNavigationRetirement()
     else if (process.argv.includes('--shared-read-window')) await checkSharedReadWindow()
+    else if (process.argv.includes('--single-block-continuation')) await checkSingleBlockContinuation()
     else console.log(JSON.stringify(await checkBoundedReads()))
   } else if (process.argv.includes('--storage-retirement')) await checkStorageRetirement()
   else await checkSessionFiles()
