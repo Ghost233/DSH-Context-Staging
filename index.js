@@ -154,7 +154,7 @@ export function resolveDelegateRead(value = {}) {
   return settings
 }
 
-// The single switch later tool registration and guidance read (#129).
+// The single switch every assisted-reading consumer reads (#129).
 export function isDelegateReadEnabled(settings) {
   return settings?.delegateRead?.enabled === true
 }
@@ -404,9 +404,9 @@ export function apply(ctx, config = {}) {
   // Assisted reading is global and optional: no registration, guidance or
   // message is added unless it is enabled. The effect owns the disposer, so a
   // config reload that disables it or a plugin unload unregisters the tool.
-  const delegateSettings = resolveSettings(config)()
-  if (isDelegateReadEnabled(delegateSettings)) {
-    ctx.effect(() => ctx.tools.register(createDelegateReadTool({ ctx, sources: delegateSources, settings: delegateSettings.delegateRead })))
+  const delegateSettings = resolveDelegateRead(config.delegateRead)
+  if (delegateSettings.enabled) {
+    ctx.effect(() => ctx.tools.register(createDelegateReadTool({ ctx, sources: delegateSources, settings: delegateSettings })))
   }
   registerSettings(ctx, config)
 }

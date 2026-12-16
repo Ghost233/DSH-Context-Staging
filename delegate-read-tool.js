@@ -9,6 +9,10 @@ import { splitDisplayLines } from './delegate-read.js'
 // retries a failed call.
 
 export const delegateReadToolName = 'context_staging_delegate_read'
+// The host declares purposes by merging into LlmRequestPurposeMap, an open
+// declaration-merged interface; at runtime purpose is only a string key that
+// adapters may forward as transport metadata. This plugin has zero runtime
+// dependencies and cannot import @deepseek-ai/*, so the key is a literal.
 export const delegateReadPurpose = 'context-staging-delegate-read'
 
 const messageSource = { kind: 'context-staging-delegate-read' }
@@ -38,7 +42,9 @@ export function renderMaterials(materials) {
   return materials.map((material, index) => {
     const lines = splitDisplayLines(material.text)
     const body = lines.map((line, offset) => `${offset + 1}: ${line}\n`).join('')
-    return [`MATERIAL ${index + 1}`, `SOURCE: ${material.source}`, `VERSION: ${material.version}`,
+    // A source is a path or display label the model supplied, so it is quoted
+    // to keep CR/LF out of the header block.
+    return [`MATERIAL ${index + 1}`, `SOURCE: ${JSON.stringify(material.source)}`, `VERSION: ${material.version}`,
       `BYTES: ${material.totalBytes}`, `COMPLETE: ${material.complete}`, `LINES: ${lines.length}`, body].join('\n')
   }).join('\n')
 }
@@ -82,7 +88,9 @@ export function verifyEvidence(materials, evidence) {
     const label = `Evidence ${index + 1} (${entry.source || 'missing source'} lines ${line}-${endLine})`
     const material = materials.find(candidate => candidate.source === entry.source)
     if (!material) { gaps.push(`${label} cites a source that was not provided.`); return entry }
-    if (entry.version !== material.version && entry.version !== material.textDigest) {
+    // Only the published version is shown to the model; textDigest is internal
+    // metadata and accepting it would verify a summary the model never saw.
+    if (entry.version !== material.version) {
       gaps.push(`${label} cites a version that does not match the provided material.`); return entry
     }
     if (line < 1 || endLine < line || endLine > material.lines) {
@@ -117,8 +125,17 @@ export function assembleDelegateResult(materials, output) {
   return { status, summary: output.summary, evidence: checked.evidence, coverage: coverageOf(materials), gaps }
 }
 
-function failed(error, coverage = []) {
-  return { status: 'failed', summary: '', evidence: [], coverage, gaps: [], error }
+// Token usage and the terminal finish reason ride on the tool result so later
+// accounting (#130) can meter the auxiliary call without another request.
+function facts({ usage, finish }) {
+  return {
+    ...(finish === undefined ? {} : { finish }),
+    ...(usage === undefined ? {} : { usage }),
+  }
+}
+
+function failed(error, coverage = [], measured = {}) {
+  return { status: 'failed', summary: '', evidence: [], coverage, gaps: [], error, ...facts(measured) }
 }
 
 function timeoutError() {
@@ -152,31 +169,53 @@ function finishFailure(finish) {
   return error
 }
 
-// Collect text deltas in block order and keep the usage and finish facts. A
-// terminal error or abort is raised as a failure, never returned as text.
-async function readStream(stream, deadline) {
-  const parts = []
+// Collect text in block order with the host BlockAssembler's semantics: a
+// block-end closes its index, supplies the text when no delta was seen for
+// it, and any later delta for that index is ignored. A terminal error or
+// abort is raised as a failure, never returned as text. The request buffer
+// is released in finally.
+async function readStream(stream, deadline, measured = {}) {
+  const parts = new Map()
+  const closed = new Set()
   let usage, finish
-  for await (const chunk of stream) {
+  try {
+    for await (const chunk of stream) {
+      if (deadline.signal.aborted) throw deadline.signal.reason ?? Object.assign(new Error('The request was cancelled'), { name: 'AbortError' })
+      if (chunk?.type === 'text-delta') {
+        if (closed.has(chunk.index)) continue
+        const deltas = parts.get(chunk.index) ?? []
+        deltas.push(chunk.text)
+        parts.set(chunk.index, deltas)
+      } else if (chunk?.type === 'block-end') {
+        if (chunk.block?.type === 'text' && typeof chunk.block.text === 'string' && !parts.has(chunk.index)) {
+          parts.set(chunk.index, [chunk.block.text])
+        }
+        closed.add(chunk.index)
+      } else if (chunk?.type === 'usage') {
+        // Keep a received usage even when the stream fails afterwards.
+        usage = chunk.usage
+        measured.usage = usage
+      } else if (chunk?.type === 'finish') finish = chunk.reason
+    }
     if (deadline.signal.aborted) throw deadline.signal.reason ?? Object.assign(new Error('The request was cancelled'), { name: 'AbortError' })
-    if (chunk?.type === 'text-delta') parts.push({ index: chunk.index, text: chunk.text })
-    else if (chunk?.type === 'usage') usage = chunk.usage
-    else if (chunk?.type === 'finish') finish = chunk.reason
+    if (finish === undefined) throw Object.assign(new Error('The auxiliary model stream ended without a finish reason'), { code: 'STREAM_CLOSED' })
+    if (finish.kind === 'error') throw finishFailure(finish)
+    if (finish.kind === 'aborted') {
+      if (deadline.timedOut()) throw timeoutError()
+      throw Object.assign(finishFailure(finish), { code: 'ABORTED' })
+    }
+    const text = [...parts.entries()].sort(([a], [b]) => a - b).map(([, deltas]) => deltas.join('')).join('')
+    return { text, usage, finish: finish.kind }
+  } finally {
+    parts.clear()
+    closed.clear()
   }
-  if (deadline.signal.aborted) throw deadline.signal.reason ?? Object.assign(new Error('The request was cancelled'), { name: 'AbortError' })
-  if (finish === undefined) throw Object.assign(new Error('The auxiliary model stream ended without a finish reason'), { code: 'STREAM_CLOSED' })
-  if (finish.kind === 'error') throw finishFailure(finish)
-  if (finish.kind === 'aborted') {
-    if (deadline.timedOut()) throw timeoutError()
-    throw Object.assign(finishFailure(finish), { code: 'ABORTED' })
-  }
-  const text = parts.sort((a, b) => a.index - b.index).map(part => part.text).join('')
-  return { text, usage, finish: finish.kind }
 }
 
-// Map one thrown value onto the published error taxonomy. Transport, server and
-// stream failures leave the auxiliary model unusable for this call, so they
-// share no_model with an unavailable route; the message keeps them distinct.
+// Map one thrown value onto the published error taxonomy. no_model is
+// reserved for a route that cannot be used at all; upstream connection,
+// stream and server failures are upstream_failed so the main model can tell
+// them apart from a missing configuration.
 export function classifyDelegateError(error, { signal, timedOut = false } = {}) {
   if (timedOut) return { kind: 'timeout', message: 'The auxiliary model request timed out' }
   if (signal?.aborted || error?.name === 'AbortError' || error?.code === 'ABORTED') {
@@ -189,13 +228,15 @@ export function classifyDelegateError(error, { signal, timedOut = false } = {}) 
     .find(value => Number.isFinite(value) && value >= 0)
   const message = typeof failure?.message === 'string' && failure.message ? failure.message
     : typeof error?.message === 'string' && error.message ? error.message : 'The auxiliary model request failed'
-  if (code === 'RATE_LIMIT' || code === 'QUOTA' || status === 429) {
+  if (code === 'RATE_LIMIT' || code === 'QUOTA' || code === 'ACCOUNT_QUOTA' || status === 429) {
     return { kind: 'rate_limit', message, ...(retryAfterMs === undefined ? {} : { retryAfterMs }) }
   }
   if (code === 'TIMEOUT') return { kind: 'timeout', message }
   if (code === 'CONTEXT_WINDOW_EXCEEDED') return { kind: 'window_exceeded', message }
   if (code === 'EMPTY_RESPONSE' || code === 'MALFORMED_RESPONSE' || code === 'INVALID_RESPONSE') return { kind: 'invalid_output', message }
-  return { kind: 'no_model', message }
+  if (code === 'NO_ADAPTER' || code === 'UNKNOWN_MODEL' || code === 'MODEL_NOT_FOUND' || code === 'MODEL_UNSUPPORTED' ||
+      code === 'MISSING_CREDENTIAL' || code === 'INVALID_CREDENTIAL') return { kind: 'no_model', message }
+  return { kind: 'upstream_failed', message }
 }
 
 // One independent tool-less inference. It never retries and never switches
@@ -208,6 +249,7 @@ export async function runDelegateInference({ llm, settings, materials, task, ses
     return { ok: false, error: { kind: 'no_model', message: 'The LLM service is unavailable' } }
   }
   const deadline = createDeadline(signal, settings.timeoutMs)
+  const measured = {}
   try {
     // Like the host's own auxiliary callers, select the reasoning effort from
     // the resolved model metadata: a model that does not advertise the
@@ -228,23 +270,29 @@ export async function runDelegateInference({ llm, settings, materials, task, ses
       purpose: delegateReadPurpose,
       signal: deadline.signal,
     }
-    const { text, usage, finish } = await readStream(call.stream(options), deadline)
+    const { text, usage, finish } = await readStream(call.stream(options), deadline, measured)
     const parsed = parseDelegateOutput(text)
-    if (!parsed.ok) return { ok: false, error: { kind: 'invalid_output', message: parsed.message }, usage, finish }
+    if (!parsed.ok) return { ok: false, error: { kind: 'invalid_output', message: parsed.message }, usage }
     return { ok: true, output: parsed.value, usage, finish }
   } catch (error) {
-    return { ok: false, error: classifyDelegateError(error, { signal, timedOut: deadline.timedOut() }) }
+    return { ok: false, error: classifyDelegateError(error, { signal, timedOut: deadline.timedOut() }), usage: measured.usage }
   } finally {
     deadline.dispose()
   }
 }
 
+// Material failures keep their own classification: a denied path or a broken
+// source is never reported as a model failure.
 function materialError(error, signal) {
   const kind = typeof error?.kind === 'string' ? error.kind : undefined
+  const code = typeof error?.code === 'string' ? error.code : undefined
   const message = typeof error?.message === 'string' && error.message ? error.message : 'The material could not be read'
-  if (kind === 'aborted' || signal?.aborted) return { kind: 'aborted', message: 'The request was cancelled' }
-  if (kind === 'window_exceeded') return { kind: 'window_exceeded', message }
-  return { kind: 'material_unavailable', message: kind && kind !== 'material_unavailable' ? `${kind}: ${message}` : message }
+  if (kind === 'aborted' || signal?.aborted || error?.name === 'AbortError' || code === 'FS_ABORTED' || code === 'ABORTED') {
+    return { kind: 'aborted', message: 'The request was cancelled' }
+  }
+  if (kind === 'window_exceeded' || code === 'FS_TOO_LARGE') return { kind: 'window_exceeded', message }
+  const detail = kind ?? code
+  return { kind: 'material_unavailable', message: detail && detail !== 'material_unavailable' ? `${detail}: ${message}` : message }
 }
 
 // The tool is registered only while assisted reading is enabled. sources is the
@@ -287,19 +335,18 @@ export function createDelegateReadTool({ ctx, sources, settings }) {
       const { sources: requested, task } = args ?? {}
       if (typeof task !== 'string' || !task.trim()) throw new Error('A non-empty task is required')
       const signal = exec.signal
-      if (!settings?.provider || !settings?.model) return failed({ kind: 'no_model', message: 'Assisted reading has no provider or model configured' })
       const session = exec.agent?.session
       if (!session?.id) return failed({ kind: 'no_model', message: 'The calling session is unavailable' })
       let resolved
       try {
         resolved = await sources.resolve(requested, { task, maxInputBytes: settings.maxInputBytes, ctx, exec, signal })
       } catch (error) {
-        return failed(classifyDelegateError(error, { signal }))
+        return failed(materialError(error, signal))
       }
       if (resolved?.status !== 'ok') return failed(materialError(resolved?.error, signal))
       const inference = await runDelegateInference({ llm: ctx?.llm, settings, materials: resolved.materials, task, sessionId: session.id, signal })
-      if (!inference.ok) return failed(inference.error, coverageOf(resolved.materials))
-      return assembleDelegateResult(resolved.materials, inference.output)
+      if (!inference.ok) return failed(inference.error, coverageOf(resolved.materials), inference)
+      return { ...assembleDelegateResult(resolved.materials, inference.output), ...facts(inference) }
     },
   }
 }

@@ -100,12 +100,13 @@ test('delegated reading is registered, tool-less and evidence-verified only when
     (wire, all) => {
       delegateWire = wire
       assert.equal(wire.tools, undefined, 'The auxiliary request carries no tools')
-      const texts = wire.messages.map(message => JSON.stringify(message.content))
+      const texts = wire.messages.map(message => typeof message.content === 'string' ? message.content
+        : (message.content ?? []).map(block => block.text ?? '').join(''))
       const materialIndex = texts.findIndex(text => text.includes('MATERIAL 1'))
       const taskIndex = texts.findIndex(text => text.includes('Which line has the marker?'))
       assert.ok(materialIndex >= 0, 'The material block is sent')
       assert.ok(taskIndex > materialIndex, 'The question follows the material for prefix reuse')
-      assert.ok(texts[materialIndex].includes('SOURCE: records.txt'))
+      assert.ok(texts[materialIndex].includes('SOURCE: "records.txt"'))
       assert.ok(texts[materialIndex].includes(`VERSION: ${version}`))
       assert.ok(texts[materialIndex].includes('3: gamma marker-9f3'))
       const systemIndex = wire.messages.findIndex(message => message.role === 'system')
