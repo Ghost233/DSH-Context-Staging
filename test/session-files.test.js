@@ -1624,7 +1624,7 @@ test('keeps history when the readback is unserved, retained, interrupted, or can
   })
 })
 
-test('restores a missing fixed history entry after compactions and reopen', async t => {
+test('does not inject a history entry after publication, compaction or reopen', async t => {
   const { mount, ranges } = await fixture(t, { projected: true })
   const first = mount()
   assert.deepEqual((await first.enter()).messages, [])
@@ -1634,27 +1634,21 @@ test('restores a missing fixed history entry after compactions and reopen', asyn
   const user = { id: 'user-verbatim', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: marker }] }
   first.admit([user])
   assert.deepEqual((await first.enter([], 'reject')).messages, [])
-  const hint = (await first.enter()).messages[0]
-  assert.deepEqual(hint?.content, [{ type: 'text', text: marker }])
-  assert.notEqual(hint.source.kind, 'user')
-  assert.equal((await first.enter([hint])).messages.length, 1, 'do not duplicate a hint from the current decision')
-  first.admit([hint])
+  assert.deepEqual((await first.enter()).messages, [], 'a verbatim user marker must not trigger an entry')
+  const legacy = { id: 'legacy-entry', role: 'user', source: { kind: 'context-staging', entry: 'history' }, content: [{ type: 'text', text: marker }] }
+  first.admit([legacy])
   assert.deepEqual((await first.enter()).messages, [])
-  first.compact([hint])
-  assert.deepEqual((await first.enter()).messages, [], 'native compaction can retain the fixed entry')
+  first.compact([legacy])
+  assert.deepEqual((await first.enter()).messages, [], 'a retained legacy entry is left untouched')
   first.compact([user])
-  const afterCompact = (await first.enter()).messages
-  assert.equal(afterCompact.length, 1)
-  first.admit(afterCompact)
+  assert.deepEqual((await first.enter()).messages, [])
   first.compact([])
   first.stop()
   assert.deepEqual((await first.enter()).messages, [])
   const reopened = mount(first.session, { enabled: false, autoStage: false })
-  const afterReopen = (await reopened.enter()).messages
-  assert.equal(afterReopen.length, 1)
-  reopened.admit(afterReopen)
+  assert.deepEqual((await reopened.enter()).messages, [])
   assert.deepEqual((await mount(reopened.session).enter()).messages, [])
-  assert.equal(ranges.length, before, 'fixed entry discovery must not read host history')
+  assert.equal(ranges.length, before, 'silent entry must not read host history')
 })
 
 test('two requested ranges share one native request allowance and both have a continuation', async t => {
@@ -1755,7 +1749,7 @@ test('does not advertise a pending submission or another session’s evidence', 
   const reopened = mount(first.session, { enabled: false })
   assert.deepEqual((await reopened.enter()).messages, [])
   reopened.session.flush = async () => true
-  assert.equal((await reopened.enter()).messages.length, 1, 'a temporarily unavailable receipt must be rechecked')
+  assert.deepEqual((await reopened.enter()).messages, [], 'a temporarily unavailable receipt must not advertise an entry')
   const foreign = mount(undefined, {}, { id: 'foreign-session' })
   assert.deepEqual((await foreign.enter()).messages, [])
 })
@@ -1768,30 +1762,27 @@ test('one corrupt observation does not hide valid history in the same session', 
   const routes = join(root, 'cards', `${createHash('sha256').update(first.session.id).digest('hex')}-observations`)
   await writeFile(join(routes, '0.json'), '{')
   const reopened = mount(first.session)
-  assert.equal((await reopened.enter()).messages.length, 1)
+  assert.deepEqual((await reopened.enter()).messages, [])
   await rm(join(routes, '3.json'))
   assert.deepEqual((await mount(first.session).enter()).messages, [])
   assert.equal(ranges.length, before)
 })
 
-test('a native overflow retry restores the entry only after a committed replacement', async t => {
+test('a native overflow retry does not inject a history entry', async t => {
   const { mount } = await fixture(t, { projected: true })
   const first = mount()
   assert(await first.publish())
-  const { messages } = await first.enter()
-  first.admit(messages)
+  assert.deepEqual((await first.enter()).messages, [])
   const retry = { kind: 'retry' }
   const overflow = 'CONTEXT_WINDOW_EXCEEDED'
-  assert.equal(await first.onRequestError(overflow, async () => { first.compact(messages); return retry }), retry)
-  assert.deepEqual(first.session.messages, messages)
-  assert.equal(await first.onRequestError(overflow, async () => { first.compact([]) }), undefined)
+  assert.equal(await first.onRequestError(overflow, async () => { first.compact([]); return retry }), retry)
+  assert.deepEqual(first.session.messages, [])
+  assert.equal(await first.onRequestError(overflow, async () => undefined), undefined)
   assert.deepEqual(first.session.messages, [])
   assert.equal(await first.onRequestError(overflow, async () => retry), retry)
   assert.deepEqual(first.session.messages, [])
   assert.equal(await first.onRequestError('UNKNOWN', async () => retry), retry)
   assert.deepEqual(first.session.messages, [])
-  assert.equal(await first.onRequestError(overflow, async () => { first.compact([]); return retry }), retry)
-  assert.deepEqual(first.session.messages.map(message => message.content), messages.map(message => message.content))
   assert.deepEqual((await first.enter()).messages, [])
 })
 
@@ -2601,9 +2592,8 @@ test('a durable replacement remains discoverable when final route confirmation c
   }
   const reopened = mount(first.session, { enabled: false })
   const before = ranges.length
-  assert.equal((await reopened.enter()).messages.length, 1)
-  const [receiptSeq] = first.session.receipts.keys()
-  assert.deepEqual(ranges.slice(before), [[receiptSeq, receiptSeq + 1]])
+  assert.deepEqual((await reopened.enter()).messages, [])
+  assert.deepEqual(ranges.slice(before), [], 'silent entry must not recheck the host receipt')
   assert.deepEqual(await reopened.read({ observation: 3 }), displayed)
   assert.deepEqual(await reopened.read({ source: 'fixture #1' }), displayed)
 })

@@ -1208,7 +1208,9 @@ async function checkSessionFiles() {
   await writeFile(input, 'New file version.\n')
   const reopen = await session('reopen', evidenceDir, ['Reopen complete.'], first.id)
   const request = reopen.requests[0]
-  assert(JSON.stringify(request.messages).includes(notice), 'Reopening saved history must expose the fixed directory entry')
+  for (const projected of reopen.requests) {
+    assert(!JSON.stringify(projected.messages).includes(notice), 'No projected request may contain a synthetic history entry')
+  }
   const staged = toolOutput(request, 'initial-0')
   const id = staged?.match(/context_staging_read (cs-file-[a-f0-9-]+) 1\/1/)?.[1]
   assert(id, 'The reopened request must contain the new-format card and result number')
@@ -1388,7 +1390,7 @@ async function checkSessionFiles() {
   const spillCard = spillFiles.find(name => name.endsWith('.json'))
   assert(spillCard, 'The official Spill preview must be staged')
   const { id: previewId } = JSON.parse(await readFile(join(spillDir, spillCard), 'utf8'))
-  // The official compactor must remove the old projected entry before it is restored.
+  // No synthetic history entry is projected; native compaction summarizes the real span.
   const reopenedWorkspace = await realpath(cwd)
   const compacted = await session('native-compaction', spillDir, [
     { name: 'staging_pressure_fixture', args: {} }, browse({}), browse({}), 'Directory checked.',
@@ -1400,7 +1402,7 @@ async function checkSessionFiles() {
   const afterCheckpoint = compacted.requests.filter(request => JSON.stringify(request.messages).includes(checkpoint))
   assert(afterCheckpoint.length >= 2, 'Inspect sequential requests after the native checkpoint')
   for (const request of afterCheckpoint) {
-    assert.equal(JSON.stringify(request.messages).split(notice).length - 1, 1, 'Each projected request must have one fixed entry')
+    assert.equal(JSON.stringify(request.messages).split(notice).length - 1, 0, 'No projected request may contain a synthetic history entry')
     assert.doesNotMatch(JSON.stringify(request.messages), /Context Staging recall \(/)
     assert(request.tools.some(tool => tool.function.name === 'context_staging_browse'))
     assert(!JSON.stringify(request.messages).includes(omitted), 'Never inject undelivered content')
@@ -1419,15 +1421,15 @@ async function checkSessionFiles() {
   assert.equal(overflow.requests.length, 4, 'Expected overflow, summary, retry and tool continuation')
   const [refused, summary, retry, afterBrowse] = overflow.requests
   assert(JSON.stringify(summary.messages.at(-1)?.content).includes('Output only the checkpoint text'))
-  assert(JSON.stringify(summary.messages).includes(notice), 'Native overflow selected the earlier entry for compaction')
+  assert(!JSON.stringify(summary.messages).includes(notice), 'Native overflow summary must not contain a synthetic history entry')
   assert(JSON.stringify(retry.messages).includes(checkpoint))
   for (const request of [refused, retry, afterBrowse]) {
-    assert.equal(JSON.stringify(request.messages).split(notice).length - 1, 1)
+    assert.equal(JSON.stringify(request.messages).split(notice).length - 1, 0, 'No projected request may contain a synthetic history entry')
     assert.deepEqual(request.tools, refused.tools)
   }
   assert.deepEqual(JSON.parse(toolOutput(afterBrowse, 'native-overflow-0')).entries.map(entry => entry.path), ['tasks', 'versions', 'recent'])
   const reopenedSpill = await session('spill-reopen', spillDir, [query({ id: previewId, part: 1 }), 'Preview recovered.'], spill.id, { enabled: false })
-  assert.equal(JSON.stringify(reopenedSpill.requests[0].messages).split(notice).length - 1, 1)
+  assert.equal(JSON.stringify(reopenedSpill.requests[0].messages).split(notice).length - 1, 0, 'No projected request may contain a synthetic history entry')
   assert.equal(toolOutput(reopenedSpill.requests[1], 'spill-reopen-0'), preview)
   const previewRange = await session('spill-read-page', spillDir, [query({ id: previewId, part: 1, selection: { block: 1, maxBytes: 80 } }), 'Preview page recovered.'], spill.id, { enabled: false })
   const previewPage = JSON.parse(toolOutput(previewRange.requests[1], 'spill-read-page-0'))
