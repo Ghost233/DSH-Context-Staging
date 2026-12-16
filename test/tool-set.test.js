@@ -152,7 +152,9 @@ test('the settings API validates keys and scopes through the config editor', asy
   const call = (method, body) => app.settings(method, body)
   const initial = await call('GET')
   assert.equal(initial.body.canSave, true)
-  assert.deepEqual(initial.body.global, { enabled: true, autoStage: true })
+  assert.deepEqual(initial.body.global, { enabled: true, autoStage: true, delegateRead: {
+    enabled: false, maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low',
+  } })
   assert.deepEqual(initial.body.workspaces, [{ path: '/fixture', title: 'Fixture', overrides: { autoStage: false } }])
   assert.equal((await call('PUT', { values: { toolSet: 'full' } })).status, 400)
   assert.equal((await call('PUT', { values: { enabled: 'yes' } })).status, 400)
@@ -168,6 +170,30 @@ test('the settings API validates keys and scopes through the config editor', asy
   assert.equal((await call('PUT', { workspace: '/fixture', values: { autoStage: null } })).status, 200)
   assert.equal(app.writes(), 2)
 })
+
+test('the settings API reads and saves assisted reading configuration', async t => {
+  const app = mount({ evidenceDir }, t)
+  const call = (method, body) => app.settings(method, body)
+  const initial = await call('GET')
+  assert.equal(initial.status, 200)
+  assert.deepEqual(initial.body.global.delegateRead, {
+    enabled: false, maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low',
+  })
+  assert.equal((await call('PUT', { values: { delegateRead: { enabled: true } } })).status, 400, 'enabled needs a route')
+  assert.equal((await call('PUT', { values: { delegateRead: { enabled: true, provider: 'fixture' } } })).status, 400, 'provider needs model')
+  assert.equal((await call('PUT', { values: { delegateRead: { enabled: true, model: 'small' } } })).status, 400, 'model needs provider')
+  assert.equal((await call('PUT', { values: { delegateRead: { maxInputBytes: 0 } } })).status, 400)
+  assert.equal((await call('PUT', { values: { delegateRead: { maxOutputTokens: -1 } } })).status, 400)
+  assert.equal((await call('PUT', { values: { delegateRead: { timeoutMs: 2 ** 31 } } })).status, 400)
+  assert.equal((await call('PUT', { values: { delegateRead: { reasoningEffort: '' } } })).status, 400)
+  assert.equal((await call('PUT', { workspace: '/fixture', values: { delegateRead: { enabled: true } } })).status, 400, 'global only')
+  assert.equal(app.writes(), 0, 'Rejected requests never reach the editor')
+  assert.equal((await call('PUT', { values: { delegateRead: {
+    enabled: true, provider: 'fixture', model: 'small', maxInputBytes: 4096, maxOutputTokens: 16, timeoutMs: 5000, reasoningEffort: 'high',
+  } } })).status, 200)
+  assert.equal(app.writes(), 1)
+})
+
 test('installed DSH advertises the fixed file-mode tool surface in an isolated profile', {
   skip: !process.env.DSH_INSTALL_DIR && 'Set DSH_INSTALL_DIR to run isolated host acceptance',
 }, async t => {

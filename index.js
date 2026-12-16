@@ -103,6 +103,60 @@ const retiredSettings = new Set([
   'batchRatio', 'batchMinTokens', 'batchMaxTokens', 'nativePressureRatio',
 ]);
 
+// The host timer limit is Node's maximum setTimeout delay.
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1
+
+const delegateReadDefaults = {
+  enabled: false,
+  maxInputBytes: 131_072,
+  maxOutputTokens: 2_048,
+  timeoutMs: 900_000,
+  reasoningEffort: 'low',
+}
+
+const delegateReadKeys = new Set(['enabled', 'provider', 'model', 'maxInputBytes', 'maxOutputTokens', 'timeoutMs', 'reasoningEffort'])
+const delegateReadLimits = ['maxInputBytes', 'maxOutputTokens', 'timeoutMs']
+
+// Assisted reading is optional and global. A partial route is never repaired
+// from another source: enabling it requires both provider and model.
+export function resolveDelegateRead(value = {}) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('delegateRead must be an object')
+  }
+  const unknown = Object.keys(value).find(key => !delegateReadKeys.has(key))
+  if (unknown) throw new Error(`Unknown delegateRead setting: ${unknown}`)
+  const settings = { ...delegateReadDefaults, ...value }
+  if (typeof settings.enabled !== 'boolean') throw new Error('delegateRead.enabled must be boolean')
+  for (const key of ['provider', 'model']) {
+    if (settings[key] !== undefined && (typeof settings[key] !== 'string' || !settings[key].trim())) {
+      throw new Error(`delegateRead.${key} must be a non-empty string`)
+    }
+  }
+  if ((settings.provider === undefined) !== (settings.model === undefined)) {
+    throw new Error('delegateRead.provider and delegateRead.model must be set together')
+  }
+  if (settings.enabled && settings.provider === undefined) {
+    throw new Error('delegateRead.provider and delegateRead.model are required when enabled')
+  }
+  for (const key of delegateReadLimits) {
+    if (!Number.isSafeInteger(settings[key]) || settings[key] <= 0) {
+      throw new Error(`delegateRead.${key} must be a positive integer`)
+    }
+  }
+  if (settings.timeoutMs > MAX_TIMER_DELAY_MS) {
+    throw new Error(`delegateRead.timeoutMs must not exceed ${MAX_TIMER_DELAY_MS}`)
+  }
+  if (typeof settings.reasoningEffort !== 'string' || !settings.reasoningEffort.trim()) {
+    throw new Error('delegateRead.reasoningEffort must be a non-empty string')
+  }
+  return settings
+}
+
+// The single switch later tool registration and guidance read (#129).
+export function isDelegateReadEnabled(settings) {
+  return settings?.delegateRead?.enabled === true
+}
+
 function compressionSettings(config) {
   return Object.fromEntries(Object.entries(config).filter(([key]) => Object.hasOwn(defaults, key)))
 }
@@ -115,15 +169,22 @@ function validateSettings({ enabled, autoStage }) {
 
 export function resolveSettings(config = {}) {
   const { workspaceOverrides = {} } = config
-  const inherited = { ...defaults, ...compressionSettings(config) }
+  const inherited = { ...defaults, ...compressionSettings(config), delegateRead: resolveDelegateRead(config.delegateRead) }
   validateSettings(inherited)
   if (!workspaceOverrides || typeof workspaceOverrides !== 'object' || Array.isArray(workspaceOverrides)) {
     throw new Error('Configure context staging workspaceOverrides as a map of absolute paths')
   }
   const workspaces = new Map()
   for (const [path, override] of Object.entries(workspaceOverrides)) {
-    if (!isAbsolute(path) || !override || typeof override !== 'object' || Array.isArray(override) ||
-      Object.keys(override).some(key => !Object.hasOwn(defaults, key) && !retiredSettings.has(key))) {
+    if (!override || typeof override !== 'object' || Array.isArray(override)) {
+      throw new Error('Invalid context staging workspace override')
+    }
+    // Assisted reading is global in v1, so a workspace entry would silently
+    // fail to turn it off (or on) and is rejected instead.
+    if (Object.hasOwn(override, 'delegateRead')) {
+      throw new Error('delegateRead applies globally and cannot be overridden per workspace')
+    }
+    if (!isAbsolute(path) || Object.keys(override).some(key => !Object.hasOwn(defaults, key) && !retiredSettings.has(key))) {
       throw new Error('Invalid context staging workspace override')
     }
     const settings = { ...inherited, ...compressionSettings(override) }
@@ -244,7 +305,10 @@ function settingsView(ctx, config, canSave) {
   for (const [path, overrides] of Object.entries(config.workspaceOverrides ?? {})) {
     workspaces.set(path, { path, title: workspaces.get(path)?.title ?? path, overrides: compressionSettings(overrides) })
   }
-  const global = Object.fromEntries(Object.entries(defaults).map(([key, value]) => [key, config[key] ?? value]))
+  const global = {
+    ...Object.fromEntries(Object.entries(defaults).map(([key, value]) => [key, config[key] ?? value])),
+    delegateRead: resolveDelegateRead(config.delegateRead),
+  }
   return { global, workspaces: [...workspaces.values()], canSave }
 }
 
@@ -301,6 +365,11 @@ function registerSettings(ctx, config) {
             return reply(400, { error: 'settings-invalid' })
           }
           for (const [key, value] of Object.entries(values)) {
+            if (key === 'delegateRead') {
+              if (workspace !== undefined) return reply(400, { error: 'settings-invalid' })
+              try { resolveDelegateRead(value) } catch { return reply(400, { error: 'settings-invalid' }) }
+              continue
+            }
             const defaultValue = Object.hasOwn(defaults, key) ? defaults[key] : undefined
             if (defaultValue === undefined || (typeof value !== typeof defaultValue && !(workspace !== undefined && value === null))) {
               return reply(400, { error: 'settings-invalid' })
