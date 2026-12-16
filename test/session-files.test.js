@@ -919,7 +919,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
         const args = typeof input === 'string' ? { id: input, part: 1 } : input
         return tools.get('context_staging_read').execute(args, { agent, signal })
       },
-      async readTurn(input, { delivered = true, outcome = 'completed', interrupted = false, steering = false } = {}) {
+      async readTurn(input, { delivered = true, outcome = 'completed', interrupted = false, steering = false, sibling = false, failure = {} } = {}) {
         const live = session.navigationEvents ??= new Map()
         let step = 1
         const emit = (type, data, surfaceOp) => {
@@ -934,18 +934,32 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
           return event
         }
         emit('turn/start', {})
+        emit('step/start', {})
         await this.enter([], 'enter', { turn: 2, step })
+        const fail = () => emit('tool/result', { ...failure.data, message: { id: 'sibling', role: 'tool', source: { callId: 'sibling' }, content: [{ type: 'text', text: 'failed' }], isError: true, ...failure.message } }, 'append')
+        const separateFailure = () => {
+          emit('assistant/message', { message: { role: 'assistant', content: [{ type: 'tool-call', id: 'sibling', name: failure.name ?? 'fixture', arguments: '{}' }] } }, 'append')
+          if (!failure.missing) fail()
+          if (failure.duplicate) fail()
+          emit('step/end', {})
+          step++
+          emit('step/start', {})
+        }
+        if (sibling === 'before') separateFailure()
         const callId = 'historical-call'
         emit('assistant/message', { message: { role: 'assistant', content: [
           { type: 'text', text: 'Explain the source before comparison.' },
           { type: 'tool-call', id: callId, name: 'context_staging_read', arguments: JSON.stringify(input) },
+          ...(sibling === 'parallel' ? [{ type: 'tool-call', id: 'sibling', name: 'fixture', arguments: '{}' }] : []),
         ] } }, 'append')
+        if (sibling === 'parallel') fail()
         const content = await tools.get('context_staging_read').execute(input, { agent, signal, callId })
         const result = emit('tool/result', { interrupted, message: { id: callId, role: 'tool', source: { callId }, content, isError: false } }, 'append')
         emit('step/end', {})
         step++
         emit('step/start', {})
         listeners.get('llm/stream')?.({ sessionId: session.id, signal, messages: delivered ? session.messages : [] }, () => ({}))
+        if (sibling === 'after') separateFailure()
         emit('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'New conclusion.' }] },
           stream: [{ chunk: { type: 'finish', reason: { kind: 'stop' } } }],
         }, 'append')
@@ -1512,6 +1526,54 @@ test('retires served history only after a completed turn and replays the same pa
   assert.equal(reopened.stats().readback.count, 1)
   assert(reopened.stats().readback.estimatedTokens > 0)
   assert.deepEqual(await reopened.read(receipt.reopen), original.data.message.content)
+})
+
+test('retires a delivered read despite an ordinary tool failure', async t => {
+ for (const [sibling, name, code] of [['before', 'FsError', 'FS_NOT_FOUND'], ['parallel', 'SandboxUnavailableError', 'SANDBOX_UNAVAILABLE'], ['after', 'ToolArgsError', 'INVALID_ARGS']]) await t.test(sibling, async t => {
+  const { mount } = await fixture(t)
+  const first = mount()
+  const id = await first.publish()
+  await first.readTurn({ id, part: 1, selection: { maxBytes: 400 } }, { sibling, failure: { data: { error: { name, code } } } })
+  const reopened = mount(first.session)
+  await reopened.enter([], 'enter', { turn: 3, step: 1 })
+  assert.equal(reopened.session.replacements.length, 1)
+ })
+})
+
+test('unverified failures and phase failures retain delivered reads', async t => {
+  for (const [label, failure] of [
+    ['interrupted', { data: { interrupted: true } }],
+    ['abort error', { data: { error: { name: 'AbortError', code: 'ABORT_ERR' } } }],
+    ['unknown error', { data: { error: { name: 'UnknownError', code: 'UNKNOWN' } } }],
+    ['independent error', { data: { error: 'host failure' }, message: { isError: false } }],
+    ['wrong call', { message: { source: { callId: 'other' } } }],
+    ['wrong step', { data: { step: 99 } }],
+    ['duplicate result', { duplicate: true }],
+    ['malformed content', { message: { content: [] } }],
+    ['phase registration', { name: 'context_staging_phase' }],
+  ]) await t.test(label, async t => {
+    const { mount } = await fixture(t)
+    const first = mount()
+    const id = await first.publish()
+    await first.readTurn({ id, part: 1, selection: { maxBytes: 400 } }, { sibling: 'after', failure })
+    const reopened = mount(first.session)
+    await reopened.enter([], 'enter', { turn: 3, step: 1 })
+    assert.equal(reopened.session.replacements.length, 0)
+  })
+})
+
+test('keeps a delivered read when a sibling call has no result despite a completed turn', async t => {
+  const { mount } = await fixture(t)
+  const first = mount()
+  const id = await first.publish()
+  const readback = await first.readTurn({ id, part: 1, selection: { maxBytes: 400 } }, {
+    sibling: 'after', failure: { missing: true },
+  })
+  assert(JSON.parse(readback.data.message.content[0].text).pieces.length > 0)
+  const reopened = mount(first.session)
+  await reopened.enter([], 'enter', { turn: 3, step: 1 })
+  assert.deepEqual(reopened.session.replacements, [])
+  assert(reopened.session.surface.nodes.includes(readback.seq))
 })
 
 test('keeps history when the readback is unserved, retained, interrupted, or cannot be safely replayed', async t => {

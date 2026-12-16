@@ -997,6 +997,71 @@ async function checkReadbackRetirement() {
   console.log(JSON.stringify({ root, locators, deliveredSha256: delivered.map(sha256), requestBytes: Object.fromEntries(Object.entries(runs).map(([label, result]) => [label, result.requestBytes])), processMeasurements, measurement: 'HTTP request body bytes and CLI peak RSS; model token usage not measured' }))
 }
 
+async function checkOrdinaryResultFailure() {
+  const config = { finalAnswerBatch: true, captureEvents: true, expectedOutcome: 'completed' }
+  const missing = { name: 'read', args: { file_path: join(cwd, 'missing-records.txt') } }
+  const initial = await session('ordinary-initial', evidenceDir, [[missing, read], conclusion], undefined, config)
+  const initialFailure = 'ordinary-initial-0', originalCall = 'ordinary-initial-0-1'
+  const original = toolOutput(initial.requests[1], originalCall)
+  const initialError = toolOutput(initial.requests[1], initialFailure)
+  assert(original?.includes(marker))
+  assert(initialError && initial.events.some(event => event.type === 'tool_result' && event.callId === initialFailure && event.status === 'error'))
+  const returnedCall = 'ordinary-readback-0', laterFailure = 'ordinary-readback-1'
+  let id, part
+  const recovered = await session('ordinary-readback', evidenceDir, [requests => {
+    const first = requests[0]
+    assert.equal(toolOutput(first, initialFailure), initialError, 'The failed tool result must stay verbatim')
+    const short = toolOutput(first, originalCall)
+    const locator = short?.match(/context_staging_read (cs-file-[a-f0-9-]+) (\d+)\/\d+/)
+    assert(locator && !short.includes(marker), 'An ordinary sibling error must not veto independent native staging')
+    id = locator[1]
+    part = Number(locator[2])
+    return { name: 'context_staging_read', args: { id, part } }
+  }, missing, 'Readback complete.'], initial.id, config)
+  const recalled = toolOutput(recovered.requests[1], returnedCall)
+  const laterError = toolOutput(recovered.requests[2], laterFailure)
+  assert.equal(recalled, original)
+  assert.equal(toolOutput(recovered.requests[2], returnedCall), original)
+  assert(laterError && recovered.events.some(event => event.type === 'tool_result' && event.callId === laterFailure && event.status === 'error'))
+  const after = await session('ordinary-after', evidenceDir, ['Follow-up complete.'], initial.id, config)
+  const first = after.requests[0]
+  assert.equal(toolOutput(first, initialFailure), initialError)
+  assert.equal(toolOutput(first, laterFailure), laterError)
+  for (const callId of [initialFailure, originalCall, returnedCall, laterFailure]) {
+    assert(first.messages.some(message => message.role === 'assistant' && message.tool_calls?.some(call => call.id === callId)))
+  }
+  for (const text of ['I will inspect the evidence.', conclusion, 'Readback complete.']) {
+    assert(first.messages.some(message => message.role === 'assistant' && message.content === text))
+  }
+  for (const text of ['User instruction ordinary-initial.', 'User instruction ordinary-readback.']) {
+    assert(first.messages.some(message => message.role === 'user' && (message.content === text ||
+      Array.isArray(message.content) && message.content.some(block => block.type === 'text' && block.text === text))))
+  }
+  const retirement = toolOutput(first, returnedCall)
+  assert(retirement?.length < recalled.length, 'A successfully delivered readback must retire after normal completion')
+  const receipt = JSON.parse(retirement)
+  assert.equal(receipt.retired, true)
+  assert.equal(receipt.reopen.id, id)
+  assert.equal(receipt.reopen.part, part)
+  for (const [label, plan, errorStep, successStep] of [
+    ['ordinary-before', [missing, read, conclusion], 0, 1],
+    ['ordinary-later', [read, missing, conclusion], 1, 0],
+  ]) {
+    const turn = await session(label, evidenceDir, plan, undefined, config)
+    const failedCall = `${label}-${errorStep}`, successfulCall = `${label}-${successStep}`
+    const failure = toolOutput(turn.requests[errorStep + 1], failedCall)
+    assert(failure && turn.events.some(event => event.type === 'tool_result' && event.callId === failedCall && event.status === 'error'))
+    assert(toolOutput(turn.requests[successStep + 1], successfulCall)?.includes(marker))
+    const followup = await session(`${label}-after`, evidenceDir, ['Follow-up complete.'], turn.id, config)
+    assert.equal(toolOutput(followup.requests[0], failedCall), failure)
+    const reduced = toolOutput(followup.requests[0], successfulCall)
+    assert.match(reduced, /context_staging_read cs-file-/)
+    assert(!reduced.includes(marker))
+  }
+  console.log(JSON.stringify({ scenario: 'ordinary-result-failure', originalSha256: sha256(original), readbackSha256: sha256(recalled),
+    initialErrorSha256: sha256(initialError), laterErrorSha256: sha256(laterError), readbackBytes: Buffer.byteLength(recalled), retiredBytes: Buffer.byteLength(retirement) }))
+}
+
 async function checkSessionFiles() {
   const first = await session('initial', evidenceDir, [read, conclusion])
   const notice = 'Session history is available. Use context_staging_browse with no arguments to open the directory.'
@@ -1456,10 +1521,11 @@ try {
   const nestedEvidenceMerge = process.argv.includes('--nested-evidence-merge')
   const conclusionCorrection = process.argv.includes('--conclusion-correction')
   const fixedTools = process.argv.includes('--fixed-tools')
+  const ordinaryFailure = process.argv.includes('--ordinary-result-failure')
   const longSession = process.argv.includes('--long-session-31')
   const versionFidelity = process.argv.includes('--version-fidelity-five-stages')
   if (pairedManifest) assert(longSession !== versionFidelity, 'A paired arm runs exactly one fixture scenario')
-  const isolatedBundle = versionFidelity || longSession || process.argv.includes('--default-install') || fixedTools || hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || conclusionCorrection || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
+  const isolatedBundle = versionFidelity || longSession || ordinaryFailure || process.argv.includes('--default-install') || fixedTools || hostPruneSpill || citedConclusion || pausedConclusion || nestedEvidenceMerge || conclusionCorrection || process.argv.includes('--bounded') || process.argv.includes('--shared-read-window') || process.argv.includes('--navigation-retirement') || process.argv.includes('--readback-retirement') ? bundle : await crashBundle({
     'before-save': 'save(cardPath(session, id),',
     'before-arm': 'save(submissionPath(session, routes[0].id, attempt),',
     'before-replace': "const receipts = replaceResults(session, outputs, generation, 'replacement')",
@@ -1503,6 +1569,7 @@ try {
       console.log(`${scenario} completed`)
     } else if (process.argv.includes('--default-install')) await checkDefaultInstall()
     else if (fixedTools) await checkFixedTools()
+    else if (ordinaryFailure) await checkOrdinaryResultFailure()
     else if (hostPruneSpill) {
       await checkPtcDisplay()
       await checkDisabledHistory()

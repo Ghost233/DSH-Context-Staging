@@ -39,11 +39,11 @@ function ptcDisplayMatches(original, blocks) {
     Buffer.byteLength(text) - Buffer.byteLength(head) - Buffer.byteLength(tail) === Number(omitted))
 }
 
-function pauseBinding(turn) {
+function pauseBinding(turn, keepReads = true) {
   turn.registrationCall = undefined
   turn.selection = undefined
   turn.conclusion = undefined
-  turn.keepReads = true
+  if (keepReads) turn.keepReads = true
 }
 
 function validateSelection(selection = {}) {
@@ -1900,13 +1900,31 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     const settings = settingsFor(session)
     if (event.type === 'turn/start') state.turn = settings.enabled && settings.autoStage ? { id: event.data.turn } : undefined
     const turn = state.turn
+    let ordinaryFailure = false
     if (turn) {
       const { type, data, surfaceOp } = event
+      if (type === 'tool/result' && surfaceOp === 'append') {
+        const id = data.message?.source?.callId
+        const call = turn.retirementCalls?.get(id)
+        const owned = typeof id === 'string' && id.length > 0 && Number.isSafeInteger(data.step) &&
+          data.turn === turn.id && data.step === turn.step && call?.step === data.step
+        ordinaryFailure = owned && call.name !== 'run_code' && call.name !== phaseToolName &&
+          !turn.selection && !turn.registrationCall && data.message?.role === 'tool' &&
+          data.message.isError === true && !data.interrupted &&
+          (!data.error || (typeof data.error === 'object' &&
+            ((data.error.name === 'FsError' && data.error.code === 'FS_NOT_FOUND') ||
+             (data.error.name === 'SandboxUnavailableError' && data.error.code === 'SANDBOX_UNAVAILABLE') ||
+             (data.error.name === 'ToolArgsError' && data.error.code === 'INVALID_ARGS')))) &&
+          Array.isArray(data.message.content) && data.message.content.length > 0 &&
+          data.message.content.every(block => block?.type === 'text' && typeof block.text === 'string')
+        if (!owned || data.message?.role !== 'tool') turn.keepReads = true
+        if (call !== undefined) turn.retirementCalls.set(id, null)
+      }
       if (type === 'compaction/start' || type === 'assistant/attempt' ||
           (type === 'agent/inbox/spliced' && data.inserted?.some(isRequirement)) ||
           (admitsRequirement && (turn.trace?.length || turn.registrationCall)) ||
           ((type === 'tool/result' || type === 'assistant/message') && surfaceOp === 'append' &&
-            (data.interrupted || data.error || data.message.isError))) pauseBinding(turn)
+            (data.interrupted || data.error || data.message?.isError))) pauseBinding(turn, !ordinaryFailure)
       if (type === 'step/start') {
         turn.step = data.step
         turn.registrationCall = undefined
@@ -1914,6 +1932,15 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       }
       if (type === 'assistant/message' && surfaceOp === 'append') {
         const calls = data.message.content.filter(block => block.type === 'tool-call')
+        turn.retirementCalls ??= new Map()
+        for (const call of calls) {
+          if (data.message.role !== 'assistant' || data.interrupted || data.error || data.message.isError ||
+              typeof call.id !== 'string' || !call.id || typeof call.name !== 'string' || !call.name ||
+              !Number.isSafeInteger(data.step) || turn.retirementCalls.has(call.id) || data.turn !== turn.id || data.step !== turn.step) {
+            turn.keepReads = true
+            if (typeof call.id === 'string') turn.retirementCalls.set(call.id, null)
+          } else turn.retirementCalls.set(call.id, { step: data.step, name: call.name })
+        }
         const registration = calls.length === 1 && calls[0].name === phaseToolName
         if (calls.length && (turn.selection || (!registration && calls.some(call => call.name === phaseToolName)))) pauseBinding(turn)
         if (registration && !data.interrupted && !data.error && !data.message.isError) turn.registrationCall = calls[0].id
@@ -1937,7 +1964,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       }
       if (type === 'step/end') turn.closedStep = data.step
     }
-    if (settings.enabled && settings.autoStage) observeAnswer(state.turn, event, config, approved, ctx)
+    if (settings.enabled && settings.autoStage) observeAnswer(state.turn, event, config, approved, ctx, ordinaryFailure)
     else state.turn = undefined
     if (event.type === 'turn/end' && state.turn?.id === event.data.turn) {
       const pending = state.turn
@@ -2034,6 +2061,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     await stageFreshResults(payload, state, pending, settings)
     if (active && settings.enabled && settings.autoStage && states.get(session) === state && state?.turn === pending &&
         pending?.id === turn && !pending.keepReads && !pending.ended &&
+        !Array.from(pending.retirementCalls?.values() ?? []).some(Boolean) &&
         !state.compacting && !signal?.aborted && !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length &&
         pending.readReply !== undefined && pending.readReply === pending.closedStep && pending.reads?.length) {
       // The stop hook can still be followed by steering or cancellation. The

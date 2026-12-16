@@ -134,7 +134,7 @@ export function resolveSettings(config = {}) {
 }
 
 // Only explicitly designated tools. Observe the current turn in order, never scan history.
-function observeAnswer(turn, event, config, finalAnswerTools, ctx) {
+function observeAnswer(turn, event, config, finalAnswerTools, ctx, ordinaryFailure = false) {
   if (!turn || turn.ended || turn.ineligible || !finalAnswerTools.size ||
     (config.finalAnswerKeepFirst && turn.id === 1)) return
   const { type, data, surfaceOp } = event
@@ -157,7 +157,7 @@ function observeAnswer(turn, event, config, finalAnswerTools, ctx) {
   if (surfaceOp.op === 'replace') return
   if (!turn.calls && type !== 'assistant/message') return
   const { message, interrupted, step } = data
-  if (surfaceOp !== 'append' || interrupted || data.error || message?.isError || data.turn !== turn.id || turn.reply) return reject('interrupted, failed or unowned event')
+  if (surfaceOp !== 'append' || interrupted || ((data.error || message?.isError) && !(type === 'tool/result' && ordinaryFailure)) || data.turn !== turn.id || turn.reply) return reject('interrupted, failed or unowned event')
   if (type === 'assistant/message') {
     if (message?.role !== 'assistant' || turn.calls?.size) return reject('assistant message or call ownership cannot be verified')
     const blocks = message.content.filter(block => block.type !== 'reasoning')
@@ -181,6 +181,11 @@ function observeAnswer(turn, event, config, finalAnswerTools, ctx) {
     const id = message.source?.callId
     const call = turn.calls.get(id)
     if (!call || step !== call.step || message.role !== 'tool') return reject('result ownership cannot be verified')
+    if (message.isError) {
+      if (!ordinaryFailure || message.isError !== true || call.ptc || !Array.isArray(message.content) || !message.content.length || !message.content.every(isText)) return reject('failed result cannot be verified')
+      turn.calls.delete(id)
+      return
+    }
     turn.calls.delete(id)
     const bound = call.ptcDisplay && call.ptcDisplay === digest(JSON.stringify(message.content))
     const name = call.ptc && (call.unverified || !bound) ? undefined : call.dispatch?.name ?? call.name
