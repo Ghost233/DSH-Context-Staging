@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { applyFiles } from './session-files.js'
+import { createDelegateSources } from './delegate-read.js'
 
 export const inject = ['sessions', 'tools', 'tokenMeter']
 
@@ -391,9 +392,13 @@ function registerSettings(ctx, config) {
 }
 
 export function apply(ctx, config = {}) {
+  // Saved history is resolved by session-files.js; delegate-read.js only consumes
+  // the registered resolver, so card, copy and digest checks stay in one place.
+  const delegateSources = createDelegateSources()
   applyFiles(ctx, { ...config, evidenceDir: resolveEvidenceDir(config) }, {
     resolveSettings, answerSettings, observeAnswer, matchesSurface, replaceAt,
     shortenedOutput, extractDisplay, messageDigest,
+    registerDelegateHistoryResolver: resolver => delegateSources.registerHistoryResolver(resolver),
   })
   registerSettings(ctx, config)
 }
