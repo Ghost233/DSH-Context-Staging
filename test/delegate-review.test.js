@@ -2219,3 +2219,102 @@ test('planA-5: a reviewer quote whose text itself starts with the display number
   assert.equal(result.review.verdict, 'corrected')
   assert.equal(result.status, 'confirmed')
 })
+
+test('planA-6: samePairs checks full set equality symmetrically and does not fall through to word overlap', async () => {
+  const { substantiveConflicts } = await import('../delegate-review.js')
+  const m = material('mode=fast mode=slow\nenv=prod debug=on\n')
+  const read = (summary, line, quote) => ({ status: 'confirmed', summary, coverage: [], gaps: [],
+    evidence: [{ source: 'notes.txt', version: m.version, line, endLine: line, quote, verified: true }] })
+  const a1 = read('mode=fast', 1, 'mode=fast mode=slow')
+  const b1 = read('mode=fast, mode=slow', 1, 'mode=fast mode=slow')
+  assert.ok(substantiveConflicts(a1, b1).length > 0, 'subset pair must not auto-merge')
+  assert.ok(substantiveConflicts(b1, a1).length > 0, 'superset pair must not auto-merge')
+  const a2 = read('env=prod', 2, 'env=prod debug=on')
+  const b2 = read('env=prod and debug=on', 2, 'env=prod debug=on')
+  assert.ok(substantiveConflicts(a2, b2).length > 0, 'extra key on same line must not fall through to word overlap')
+  assert.ok(substantiveConflicts(b2, a2).length > 0, 'reverse extra key must not fall through')
+})
+
+test('planA-7: dual adjudication citing unrelated, bare-mismatched, or uncertain evidence is downgraded', async () => {
+  const m = material('first port=80\nhello world\n80\nenv=prod\n')
+  const cases = [
+    ['unrelated line for bare answer', '443', 2, 'hello world'],
+    ['truncated quote for bare answer', '443', 1, 'first port'],
+    ['bare numeric line mismatch', '443', 3, '80'],
+    ['unrelated key=value for prose answer', 'port is 443', 4, 'env=prod'],
+    ['uncertain summary after adjudication', 'not sure', 1, 'first port=80'],
+  ]
+  for (const [label, summary, line, quote] of cases) {
+    let reads = 0
+    const llm = routedLlm(options => {
+      const stage = stageOf(options.system)
+      if (stage === 'read') {
+        reads += 1
+        return textChunks({ status: 'confirmed', summary: reads === 1 ? '80' : '443',
+          evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'first port=80' }], gaps: [] }, [{ delayMs: 2 }])
+      }
+      if (stage === 'adjudicate') {
+        return textChunks({ status: 'confirmed', summary,
+          evidence: [{ source: 'notes.txt', version: m.version, line, endLine: line, quote }], gaps: [] })
+      }
+      return textChunks('unexpected')
+    })
+    const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+    const result = await tool.execute({ sources: ['notes.txt'], task: 'What is the port?' }, EXEC)
+    assert.equal(result.status, 'partial', `${label}: must be capped at partial`)
+    assert.equal(result.review.verdict, 'downgraded', `${label}: must be downgraded`)
+  }
+})
+
+test('planA-8: tight budget never emits VIEW NOTE without full material, drops truncation gaps, or drops counter-evidence excerpts first', async () => {
+  const rows = Array.from({ length: 12 }, (_, i) => `row ${i + 1} ${i === 1 ? 'old=aaa' : i === 10 ? 'new=bbb' : 'z'.repeat(80)}\n`)
+  const m = material(rows.join(''), 'large.txt')
+  const base = renderTestMaterials([m])
+  const jev = { ...jevDefaults, enabled: true, minInputBytes: 1, chunkBytes: 256, timeoutMs: 5000 }
+  const { fetchImpl } = systemOneFetch({ screening: c => (c.startLine <= 1 && c.endLine >= 1 ? 'exclude' : 'include') })
+  const longSummary = 'summary '.repeat(350)
+  let reviewPrompt = ''
+  let correctionPrompt = ''
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'review') {
+      reviewPrompt = options.messages.map(msg => msg.content.map(b => b.text).join('')).join('\n')
+      return textChunks({ verdict: 'issues_found', issues: [{ kind: 'unsupported_claim', detail: 'Line 11 has new=bbb.',
+        counterEvidence: [{ source: 'large.txt', version: m.version, line: 11, endLine: 11, quote: rows[10].trim() }] }] })
+    }
+    if (stage === 'correct') {
+      correctionPrompt = options.messages.map(msg => msg.content.map(b => b.text).join('')).join('\n')
+      return textChunks({ status: 'confirmed', summary: 'new=bbb',
+        evidence: [{ source: 'large.txt', version: m.version, line: 11, endLine: 11, quote: rows[10].trim() }], gaps: [] })
+    }
+    return textChunks({ status: 'partial', summary: longSummary,
+      evidence: [{ source: 'large.txt', version: m.version, line: 2, endLine: 2, quote: rows[1].trim() }], gaps: [] })
+  })
+  // Just above base + task + 4096, so the naive 4096 reserve thinks fullFits=true
+  // even though system prompt + long reader summary + full material exceed maxInputBytes.
+  const maxInputBytes = Buffer.byteLength(base) + 4200
+  const tool = toolFor({ llm, materials: [m], settings: { ...SETTINGS, maxInputBytes, jev,
+    review: resolveReviewSettings({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big', maxObjectionBytes: 240 }) }, fetchImpl })
+  const result = await tool.execute({ sources: ['large.txt'], task: 'check rows' }, EXEC)
+  if (reviewPrompt.includes('VIEW NOTE:')) {
+    assert.match(reviewPrompt, /MATERIAL \(complete unscreened material\):/, 'VIEW NOTE must only appear when complete material is included')
+  }
+  assert.doesNotMatch(reviewPrompt, /READER RESULT:\s*\n\nMATERIAL/, 'READER RESULT heading must never be left dangling without its JSON')
+  if (!reviewPrompt.includes('MATERIAL (complete unscreened material):') && !reviewPrompt.includes('1: row 1 ')) {
+    assert.ok(result.gaps.some(g => /limited by the input budget/.test(g)), 'dropped omitted ranges must be declared in gaps')
+  }
+  assert.match(correctionPrompt, /new=bbb/, 'tight-budget correction fallback must keep counter-evidence excerpts ahead of old reader evidence')
+})
+
+test('planA-9: assembleBoundedInput reports truncated when dropping a middle section to keep the view', async () => {
+  const { assembleBoundedInput } = await import('../delegate-review.js')
+  const built = assembleBoundedInput({
+    system: 'sys', task: 'q',
+    sections: [`READER RESULT:\n${'x'.repeat(200)}`],
+    concerns: [], ranges: [], materials: [],
+    materialView: 'short body',
+    maxInputBytes: 120,
+  })
+  assert.equal(built.ok, true)
+  assert.equal(built.truncated, true)
+})
