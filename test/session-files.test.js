@@ -2717,3 +2717,29 @@ test('modest delivered results can share one card with exact retained ranges', a
     assert(replacement.content[0].text.includes(`${batch} ${index + 1}/3`))
   }
 })
+
+test('context_staging_phase rejects out-of-bound citation and selection integers in an active turn (#148)', async t => {
+  const { mount } = await fixture(t)
+  const owner = mount()
+  const id = await owner.publish()
+  assert(id)
+  const investigation = owner.investigation()
+  await investigation.start()
+  const root = owner.browse()
+  const [{ observation, version }] = owner.browse({ snapshot: root.snapshot, parent: 'recent' }).entries
+  const selection = { block: 1, startLine: 2, endLine: 2, startColumn: 1, endColumn: 9 }
+  await investigation.toolStep([['read', { id, part: 1, selection }]])
+  const valid = { id, part: 1, observation, version, selection }
+  const record = citation => ['phase', { action: 'record', citations: [citation] }]
+
+  for (const patch of [{ part: 0 }, { observation: -1 }]) {
+    const [receipt] = await investigation.toolStep([record({ ...valid, ...patch })])
+    assert.deepEqual(receipt, { status: 'skipped', reason: 'invalid citation' }, JSON.stringify(patch))
+  }
+  for (const field of ['block', 'startLine', 'endLine', 'startColumn', 'endColumn']) {
+    const [receipt] = await investigation.toolStep([record({ ...valid, selection: { ...selection, [field]: 0 } })])
+    assert.deepEqual(receipt, { status: 'skipped', reason: 'citation unavailable' }, field)
+  }
+  const [ok] = await investigation.toolStep([record(valid)])
+  assert.deepEqual(ok, { status: 'registered' })
+})

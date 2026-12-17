@@ -2210,8 +2210,8 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     parameters: { type: 'object', additionalProperties: false, required: ['action', 'citations'], properties: {
       action: { type: 'string', enum: ['record'] },
       citations: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id', 'part', 'observation', 'version'], properties: {
-        id: { type: 'string' }, part: { type: 'integer', minimum: 1 }, observation: { type: 'integer', minimum: 0 }, version: { type: 'string' },
-        selection: { type: 'object', additionalProperties: false, properties: { block: { type: 'integer', minimum: 1 }, startLine: { type: 'integer', minimum: 1 }, endLine: { type: 'integer', minimum: 1 }, startColumn: { type: 'integer', minimum: 1 }, endColumn: { type: 'integer', minimum: 1 } } },
+        id: { type: 'string' }, part: { type: 'integer', description: '1-based part number (positive integer).' }, observation: { type: 'integer', description: 'Non-negative observation sequence number.' }, version: { type: 'string' },
+        selection: { type: 'object', additionalProperties: false, properties: { block: { type: 'integer', description: 'Display block, starting at 1.' }, startLine: { type: 'integer', description: 'First display line, starting at 1.' }, endLine: { type: 'integer', description: 'Last display line, inclusive, starting at 1.' }, startColumn: { type: 'integer', description: 'Start column within startLine, starting at 1.' }, endColumn: { type: 'integer', description: 'Exclusive end column within endLine, starting at 1.' } } },
       } } }, openItems: { type: 'array', items: { type: 'string' } },
       correction: { type: 'object', additionalProperties: false, required: ['corrects', 'change'], properties: {
         corrects: { type: 'string', description: 'Published conclusion ID from this session. Browse conclusions/<id> to inspect it.' },
@@ -2359,7 +2359,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       snapshot: { type: 'string', description: 'Reuse the root page’s snapshot to open a child. Omit to start at the root.' },
       parent: { type: 'string', description: 'Branch path from the directory. Defaults to root.' },
       cursor: { type: 'string', description: 'Pass the returned next unchanged as full arguments.' },
-      limit: { type: 'integer', minimum: 1, maximum: 20 },
+      limit: { type: 'integer', description: 'Maximum entries per page (1 to 20, default 10).' },
       retirePrevious: { type: 'boolean', description: 'Set true only when the previous directory page is no longer needed. Applies to a successful direct child or next page in the same turn and snapshot.' },
     } },
     output: { schema: { type: 'object', required: ['snapshot', 'parent', 'entries'], properties: {
@@ -2376,18 +2376,18 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     name: readToolName,
     description: 'Read the saved tool display, even if the file changed. For "context_staging_read ID P/N", pass id=ID and part=P directly. Use shown parts, which can have gaps. Use id without source, version or observation. Alternatives: exact source, display digest (version) or observation number. Pass unread.next unchanged. Text: pieces[].text. Read in parallel to compare.',
     parameters: { type: 'object', additionalProperties: false, properties: {
-      id: { type: 'string' }, part: { type: 'integer', minimum: 1 }, source: { type: 'string' },
-      version: { type: 'string' }, observation: { type: 'integer', minimum: 0 },
+      id: { type: 'string' }, part: { type: 'integer', description: '1-based part number (positive integer).' }, source: { type: 'string' },
+      version: { type: 'string' }, observation: { type: 'integer', description: 'Non-negative observation sequence number.' },
       selection: { type: 'object', additionalProperties: false, properties: {
-        block: { type: 'integer', minimum: 1, description: 'Display block, starting at 1. Omit for the whole result.' },
-        startLine: { type: 'integer', minimum: 1, description: 'First display line, starting at 1. Use with endLine and block.' },
-        endLine: { type: 'integer', minimum: 1, description: 'Last display line, inclusive, including its newline by default.' },
-        startColumn: { type: 'integer', minimum: 1, description: 'Start column within startLine, in Unicode code points.' },
-        endColumn: { type: 'integer', minimum: 1, description: 'Exclusive end column within endLine, in Unicode code points.' },
-        maxBytes: { type: 'integer', minimum: 1, maximum: maxPageBytes, description: 'Maximum UTF-8 text bytes per page, subject to host capacity.' },
+        block: { type: 'integer', description: 'Display block, starting at 1. Omit for the whole result.' },
+        startLine: { type: 'integer', description: 'First display line, starting at 1. Use with endLine and block.' },
+        endLine: { type: 'integer', description: 'Last display line, inclusive, starting at 1, including its newline by default.' },
+        startColumn: { type: 'integer', description: 'Start column within startLine, starting at 1, in Unicode code points.' },
+        endColumn: { type: 'integer', description: 'Exclusive end column within endLine, starting at 1, in Unicode code points.' },
+        maxBytes: { type: 'integer', description: `Maximum UTF-8 text bytes per page (1 to ${maxPageBytes}), subject to host capacity.` },
       } },
       cursor: { type: 'string', description: 'Use unread.next as the full arguments.' },
-      pageBytes: { type: 'integer', minimum: 1, maximum: maxPageBytes, description: 'Replay the exact page size from a retired result’s reopen arguments.' },
+      pageBytes: { type: 'integer', description: `Replay the exact page size (1 to ${maxPageBytes}) from a retired result’s reopen arguments.` },
       retain: { type: 'boolean', description: 'Keep this historical display in later requests when the user explicitly requires the original text.' },
     } },
     output: { schema: { type: 'array', items: { type: 'object', required: ['type', 'text'], properties: { type: { type: 'string', const: 'text' }, text: { type: 'string' } } } }, render: (_args, content) => content },
