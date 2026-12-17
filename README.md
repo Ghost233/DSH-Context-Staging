@@ -4,7 +4,7 @@
 
 ## 使用
 
-在 DSH 0.3.0-rc.1 或 0.3.0-rc.2 的插件管理器中添加这个包目录，或在目标 profile 中离线安装本地目录。
+在 DSH 插件管理器中添加这个包目录，或在目标 profile 中离线安装本地目录。插件不限制 DSH 版本（已在 0.3.0-rc.1～0.3.0-rc.3 实测；后续版本如遇不兼容再单独处理）。
 
 ```sh
 dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
