@@ -182,6 +182,29 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 | `no_model` | 未配置路由、缺少 LLM 服务或适配器、模型未知/不支持、缺少或无效凭据，或调用会话不可用 |
 | `upstream_failed` | 连接失败、流式中断（含缺少 `finish` 的提前结束）或 5xx 等传输/服务端故障 |
 
+#### 在原生 PTC 中调用
+
+宿主启用 PTC 根注册表（如 Station 的 `ptc` 模式）时，主模型直接在 `run_code` 中调用 `tools.context_staging_delegate_read`，无需插件增加任何开关或批量工具。工具声明了 `isConcurrencySafe: () => true`：多个相互独立的只读委托可通过 `Promise.all` 或 `Promise.allSettled` 并行执行，并发上限沿用宿主 PTC 配置（默认 `maxParallelSubCalls: 10`）；辅助阅读关闭时，该绑定不会出现在生成的 TypeScript SDK 中。
+
+返回值带有精确的 `output.schema`，程序可直接按字段筛选、合并和去重，只把必要结论与证据 `inspect(...)` 给主模型：
+
+```ts
+const tasks = [
+  { sources: ['OrderService.java'], task: '梳理订单创建和状态变化' },
+  { sources: ['RetryService.java'], task: '分析重试条件及退出机制' },
+  { sources: ['error.log'], task: '提取相关错误及原始证据' },
+]
+const results = await Promise.allSettled(
+  tasks.map(task => tools.context_staging_delegate_read(task)),
+)
+const confirmed = results
+  .filter(r => r.status === 'fulfilled' && r.value.status === 'confirmed')
+  .map(r => ({ summary: r.value.summary, evidence: r.value.evidence.filter(e => e.verified) }))
+inspect(confirmed)
+```
+
+PTC 嵌套调用的原始材料、辅助模型完整 JSON 与 `console` 输出只留在程序执行环境及会话的 `tool/ptc-dispatch` 日志中，不会作为工具消息进入后续主模型请求；只有外层 `run_code` 显式 `inspect` 或渲染的内容才返回主模型。注意外层 `run_code` 自身有执行时限（Node 运行时默认 120 秒、上限 600 秒，包含所有并行子调用的排队与推理时间）；多路大材料委托接近该预算时，可在 `run_code` 调用中显式传入更大的 `timeoutMs`。
+
 #### 已知限制与未验证项
 
 - 历史材料使用的 `restoreDisplay` 不接收 `signal`，取消检查在每项历史材料解析前后进行，无法中断单次进行中的本地证据读取。
