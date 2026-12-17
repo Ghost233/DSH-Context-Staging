@@ -745,7 +745,7 @@ test('dual review cancellation settles both reads without leaking streams', asyn
 
 test('maxObjectionBytes trims an overlong correction header instead of sending it whole', async () => {
   const m = material('alpha\nbeta\ngamma\n')
-  const issues = [1, 2, 3].map(n => ({ kind: 'wrong_citation',
+  const issues = [1, 2, 3].map(n => ({ kind: 'unsupported_claim',
     detail: `Concern ${n}: line ${n} was overlooked by the reader's summary`,
     counterEvidence: [{ source: 'notes.txt', version: m.version, line: n, endLine: n, quote: ['alpha', 'beta', 'gamma'][n - 1] }] }))
   const llm = routedLlm(options => {
@@ -1226,7 +1226,7 @@ test('a dual adjudication that still contradicts verified evidence cannot be cor
 
 test('a 7-character whole-line counter-evidence quote like port=80 is valid', async () => {
   const m = material('port=80\nport=443\n')
-  const issue = { kind: 'wrong_citation', detail: 'Line 2 is port=443.',
+  const issue = { kind: 'unsupported_claim', detail: 'Line 2 is port=443.',
     counterEvidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'port=80' }] }
   const llm = routedLlm(options => {
     const stage = stageOf(options.system)
@@ -1437,7 +1437,7 @@ test('assembleBoundedInput refuses when even task plus the first objection canno
 test('sliceSummary, whole-line numeric counter-evidence and JEV unsupported resolution', async () => {
   // Whole line is just a number: valid counter-evidence.
   const numeric = material('443\n')
-  const issue = { kind: 'wrong_citation', detail: 'Line 1 is 443.',
+  const issue = { kind: 'unsupported_claim', detail: 'Line 1 is 443.',
     counterEvidence: [{ source: 'notes.txt', version: numeric.version, line: 1, endLine: 1, quote: '443' }] }
   const llm = routedLlm(options => {
     const stage = stageOf(options.system)
@@ -1470,6 +1470,54 @@ function recordingSystemOne({ screening, review, usage = { inputTokens: 7 } } = 
   }
   return { calls, fetchImpl }
 }
+
+test('a reviewer objection that contradicts program-verified display-line coordinates is rejected', async () => {
+  const m = material('184: 181: WARN ledger drift turn=2 n=0\n185: 182: INFO ok\n')
+  const issue = { kind: 'wrong_citation', detail: 'The task asks for N; it should report 181 rather than 184.',
+    counterEvidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: '181: WARN ledger drift turn=2 n=0' }] }
+  const llm = routedLlm(options => stageOf(options.system) === 'review'
+    ? textChunks({ verdict: 'issues_found', issues: [issue] })
+    : textChunks({ status: 'confirmed', summary: 'The WARN row is at display line 1 (internal line 181).',
+      evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: '181: WARN ledger drift turn=2 n=0' }], gaps: [] }))
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'Give the display line N' }, EXEC)
+  assert.equal(result.review.rejectedObjectionCount, 1)
+  assert.equal(result.review.validObjectionCount, 0)
+  assert.equal(result.review.correctionRounds, 0)
+  assert.equal(llm.calls.stream.length, 2, 'No correction for a program-verified coordinate pair')
+  assert.equal(result.status, 'confirmed')
+  assert.match(result.summary, /display line 1/)
+  assert.equal(result.evidence[0].verified, true)
+  const reviewCall = llm.calls.stream[1]
+  assert.match(reviewCall.system, /Display line numbers are the outer 1-based "N: " prefixes/)
+  assert.match(reviewCall.system, /NOT the display line number/)
+  assert.match(reviewCall.system, /Never object to a verified citation merely because the original text carries its own internal line numbers/)
+  assert.match(reviewCall.system, /at most 8 issues/)
+})
+
+test('a genuine wrong_citation on a different line still triggers one correction', async () => {
+  const m = material('184: 181: WARN ledger drift turn=2 n=0\n185: 182: INFO ok\n')
+  // The read cites the WARN quote at the wrong display line (line 2), so
+  // program verification marks it unverified and the reviewer supplies line 1.
+  const issue = { kind: 'wrong_citation', detail: 'The WARN text is on display line 1, not line 2.',
+    counterEvidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: '181: WARN ledger drift turn=2 n=0' }] }
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'review') return textChunks({ verdict: 'issues_found', issues: [issue] })
+    if (stage === 'correct') {
+      return textChunks({ status: 'confirmed', summary: 'The WARN row is at display line 1.',
+        evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: '181: WARN ledger drift turn=2 n=0' }], gaps: [] })
+    }
+    return textChunks({ status: 'confirmed', summary: 'The WARN row is at display line 2.',
+      evidence: [{ source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote: '181: WARN ledger drift turn=2 n=0' }], gaps: [] })
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'Give the display line N' }, EXEC)
+  assert.equal(result.review.validObjectionCount >= 1, true)
+  assert.equal(result.review.correctionRounds, 1)
+  assert.equal(result.review.verdict, 'corrected')
+  assert.equal(result.evidence[0].line, 1)
+})
 
 function systemOneFetch({ screening, review, usage = { inputTokens: 7 } } = {}) {
   const calls = []
