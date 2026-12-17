@@ -2118,3 +2118,104 @@ test('round2 H1: a valid reviewer counter-quote that accidentally repeats the ou
   assert.equal(result.review.verdict, 'corrected')
   assert.equal(result.status, 'confirmed')
 })
+
+// --- Plan A subtraction fixes (#144 / PR #146) ---
+
+test('planA-1: numeric summary compatibility is order independent', async () => {
+  const { substantiveConflicts } = await import('../delegate-review.js')
+  const m = material('line a\nline b\n')
+  const read = (summary, line, quote) => ({ status: 'confirmed', summary, coverage: [], gaps: [],
+    evidence: [{ source: 'notes.txt', version: m.version, line, endLine: line, quote, verified: true }] })
+  const a = read('There are 5 warnings', 1, 'line a')
+  const b = read('There are 5 warnings, last at line 212', 2, 'line b')
+  assert.ok(substantiveConflicts(a, b).length > 0, 'A,B must not auto-merge')
+  assert.ok(substantiveConflicts(b, a).length > 0, 'B,A must not auto-merge')
+})
+
+test('planA-2: disjoint prose conclusions that merely share a word are adjudicated', async () => {
+  const m = material('Alpha failed\nBeta failed\n')
+  let reads = 0
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'read') {
+      reads += 1
+      return textChunks({ status: 'confirmed', summary: reads === 1 ? 'Alpha failed.' : 'Beta failed.',
+        evidence: [{ source: 'notes.txt', version: m.version, line: reads, endLine: reads, quote: reads === 1 ? 'Alpha failed' : 'Beta failed' }], gaps: [] }, [{ delayMs: 2 }])
+    }
+    if (stage === 'adjudicate') return textChunks({ status: 'confirmed', summary: 'Beta failed.',
+      evidence: [{ source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote: 'Beta failed' }], gaps: [] })
+    return textChunks('unexpected')
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'Which component failed?' }, EXEC)
+  assert.equal(result.review.correctionRounds, 1)
+  assert.equal(result.review.verdict, 'corrected')
+  assert.equal(result.summary, 'Beta failed.')
+})
+
+test('planA-3: a dual adjudication citing a third line neither read cited is accepted', async () => {
+  const m = material('status=pending\nstatus=retrying\nstatus=completed\n')
+  let reads = 0
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'read') {
+      reads += 1
+      return textChunks({ status: 'confirmed', summary: reads === 1 ? 'status is pending' : 'status is retrying',
+        evidence: [{ source: 'notes.txt', version: m.version, line: reads, endLine: reads, quote: reads === 1 ? 'status=pending' : 'status=retrying' }], gaps: [] }, [{ delayMs: 2 }])
+    }
+    if (stage === 'adjudicate') return textChunks({ status: 'confirmed', summary: 'status is completed',
+      evidence: [{ source: 'notes.txt', version: m.version, line: 3, endLine: 3, quote: 'status=completed' }], gaps: [] })
+    return textChunks('unexpected')
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'What is the final status?' }, EXEC)
+  assert.equal(result.review.correctionRounds, 1)
+  assert.equal(result.review.verdict, 'corrected')
+  assert.equal(result.status, 'confirmed')
+  assert.equal(result.summary, 'status is completed')
+  assert.equal(result.evidence[0].line, 3)
+})
+
+test('planA-4: full unscreened view is labelled as such and omitted ranges are not appended twice', async () => {
+  const rows = Array.from({ length: 20 }, (_, i) => `row ${i + 1} ${'z'.repeat(80)}\n`)
+  const m = material(rows.join(''), 'large.txt')
+  const jev = { ...jevDefaults, enabled: true, minInputBytes: 1, chunkBytes: 512, timeoutMs: 5000 }
+  const { fetchImpl } = systemOneFetch({ screening: c => c.startLine <= 1 && c.endLine >= 1 ? 'exclude' : 'include' })
+  let reviewPrompt = ''
+  const llm = routedLlm(options => {
+    if (stageOf(options.system) === 'review') {
+      reviewPrompt = options.messages.map(msg => msg.content.map(b => b.text).join('')).join('\n')
+      return textChunks({ verdict: 'pass', issues: [] })
+    }
+    return textChunks({ status: 'partial', summary: 'Visible rows checked.',
+      evidence: [{ source: 'large.txt', version: m.version, line: 6, endLine: 6, quote: rows[5].trim() }], gaps: ['rows 1-5 omitted'] })
+  })
+  const tool = toolFor({ llm, materials: [m], settings: { ...SETTINGS, maxInputBytes: 65536, jev,
+    review: resolveReviewSettings({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }) }, fetchImpl })
+  await tool.execute({ sources: ['large.txt'], task: 'check rows' }, EXEC)
+  assert.match(reviewPrompt, /VIEW NOTE:/)
+  assert.match(reviewPrompt, /OMITTED BY SCREENING/)
+  assert.match(reviewPrompt, /MATERIAL \(complete unscreened material\):/)
+  assert.doesNotMatch(reviewPrompt, /MATERIAL \(same view as the first read\):/)
+  assert.doesNotMatch(reviewPrompt, /EXCERPTS \(original 1-based display line numbers\):/)
+})
+
+test('planA-5: a reviewer quote whose text itself starts with the display number is kept whole', async () => {
+  const m = material('1: ok\n2: other\n')
+  const issue = { kind: 'omitted_fact', detail: 'Line 1 matters.',
+    counterEvidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: '1: ok' }] }
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'review') return textChunks({ verdict: 'issues_found', issues: [issue] })
+    if (stage === 'correct') return textChunks({ status: 'confirmed', summary: 'Line 1 is ok.',
+      evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: '1: ok' }], gaps: [] })
+    return textChunks({ status: 'confirmed', summary: 'Line 2 is other.',
+      evidence: [{ source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote: '2: other' }], gaps: [] })
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'What matters?' }, EXEC)
+  assert.equal(result.review.validObjectionCount, 1)
+  assert.equal(result.review.rejectedObjectionCount, 0)
+  assert.equal(result.review.verdict, 'corrected')
+  assert.equal(result.status, 'confirmed')
+})

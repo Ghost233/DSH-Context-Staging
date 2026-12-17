@@ -261,7 +261,7 @@ export function requestBytes(system, userText) {
 // Every candidate keeps task + the fitting valid objections; there is no
 // objection-less fallback.
 export function assembleBoundedInput({ system = '', task, sections = [], concerns = [], materials = [], ranges = [],
-  fallbackRanges = ranges, materialView, maxObjectionBytes = reviewDefaults.maxObjectionBytes, maxInputBytes }) {
+  fallbackRanges = ranges, materialView, materialHeader = 'MATERIAL (same view as the first read):', maxObjectionBytes = reviewDefaults.maxObjectionBytes, maxInputBytes }) {
   const systemBytes = utf8Bytes(system)
   const room = Number.isSafeInteger(maxInputBytes) && maxInputBytes > 0 ? maxInputBytes - systemBytes : maxInputBytes
   const objectionCap = Number.isSafeInteger(maxObjectionBytes) && maxObjectionBytes > 0 ? maxObjectionBytes : reviewDefaults.maxObjectionBytes
@@ -310,7 +310,7 @@ export function assembleBoundedInput({ system = '', task, sections = [], concern
   for (const candidate of candidates) {
     const parts = [taskBlock, concernBlock, ...candidate.middle].filter(Boolean)
     const view = candidate.includeView && typeof materialView === 'string'
-      ? `MATERIAL (same view as the first read):\n${materialView}` : ''
+      ? `${materialHeader}\n${materialView}` : ''
     if (view) {
       const withView = [...parts, view].join('\n\n')
       const viewBytes = utf8Bytes(withView)
@@ -543,7 +543,8 @@ function summariesCompatible(first, second) {
   const numbersOf = text => new Set([...text.matchAll(/(?<!\d)-?\d+(?:\.\d+)?(?!\d)/g)].map(match => match[0]))
   const numsA = numbersOf(a)
   const numsB = numbersOf(b)
-  if (numsA.size > 0 && numsB.size > 0 && [...numsA].some(num => !numsB.has(num))) return false
+  if ((numsA.size > 0 || numsB.size > 0) &&
+      ([...numsA].some(num => !numsB.has(num)) || [...numsB].some(num => !numsA.has(num)))) return false
   // Reads citing disjoint verified lines with distinct structured keys state
   // complementary facts (e.g. "Alpha is first." + "Beta is second.").
   const pointsOf = result => new Set(verifiedEvidence(result).map(item => JSON.stringify([item.source, item.version, item.line, item.endLine])))
@@ -553,12 +554,18 @@ function summariesCompatible(first, second) {
   if (disjoint && fa.pairs.size > 0 && fb.pairs.size > 0) return true
   if (fa.pairs.size > 0 && fb.pairs.size > 0) {
     const samePairs = fa.pairs.size === fb.pairs.size &&
-      [...fa.pairs].every(([key, values]) => [...values].some(value => fb.pairs.get(key)?.has(value)))
+      [...fa.pairs].every(([key, values]) => {
+        const other = fb.pairs.get(key)
+        return other?.size === values.size && [...values].every(value => other.has(value))
+      })
     if (samePairs) return true
   }
   // Complementary or paraphrased prose (e.g. "Beta 在 alpha 之后。" vs
   // "Beta follows alpha.", or a richer partial read) shares a concrete topic
   // and cites evidence without contradicting any value.
+  // Reads that cite entirely different lines are different claims, not
+  // paraphrases: a shared word is not enough, so they go to adjudication.
+  if (disjoint) return false
   const wordsA = contentWordsOf(a)
   const wordsB = contentWordsOf(b)
   return [...wordsA].some(word => [...wordsB].some(other => word === other || word.includes(other) || other.includes(word)))
@@ -669,6 +676,8 @@ function normalizeReviewerQuote(materials, item) {
   const endLine = Number.isSafeInteger(item.endLine) && item.endLine >= item.line ? item.endLine : item.line
   if (item.line < 1 || endLine > material.lines) return item
   const range = splitDisplayLines(material.text).slice(item.line - 1, endLine).join('\n')
+  // A quote that already matches the cited lines verbatim is never rewritten.
+  if (range.includes(item.quote)) return item
   return range.includes(stripped) ? { ...item, quote: stripped } : item
 }
 
@@ -1005,9 +1014,13 @@ export async function runDelegateReview(options) {
     const viewNote = fullFits && omittedBySource.length
       ? `VIEW NOTE: You are given the COMPLETE unscreened material so you can check ranges that JEV screening omitted from the reader. The reader ONLY saw a filtered view with these display-line ranges omitted: ${omittedBySource.join('; ')}. Do not fault the reader for conservatively capping status at partial over those omitted ranges; instead, use the complete material to confirm or refute the conclusion across those ranges and cite the actual business fact lines.`
       : ''
+    const materialHeader = viewNote ? 'MATERIAL (complete unscreened material):' : 'MATERIAL (same view as the first read):'
+    const omittedSection = omittedBySource.length
+      ? (fullFits ? `OMITTED BY SCREENING (original line numbers):\n${omittedBySource.map(entry => `- ${entry}`).join('\n')}` : 'OMITTED BY SCREENING (original line numbers):')
+      : ''
     const reviewInput = assembleBoundedInput({ system: reviewSystemPrompt, task,
-      sections: [viewNote, 'OMITTED BY SCREENING (original line numbers):', 'READER RESULT:', compactResultJson(initial.assembled)],
-      concerns: [], ranges: omittedRanges, materials,
+      sections: [viewNote, omittedSection, 'READER RESULT:', compactResultJson(initial.assembled)],
+      concerns: [], ranges: fullFits ? [] : omittedRanges, fallbackRanges: omittedRanges, materials, materialHeader,
       maxObjectionBytes: review.maxObjectionBytes, maxInputBytes: settings.maxInputBytes, materialView: materialText })
     if (!fullFits && ranges.length && reviewInput.truncated) {
       gaps.push('The omitted ranges sent to the independent review were limited by the input budget; the remaining lines were not checked.')
@@ -1059,8 +1072,8 @@ export async function runDelegateReview(options) {
       ? `\n\nREVIEW-CITED LINES (original line numbers):\n${citedExcerpts.text}` : ''}`
     const built = assembleBoundedInput({ system: correctionSystemPrompt, task,
       sections: [`CURRENT RESULT:\n${compactResultJson(initial.assembled)}`],
-      concerns, ranges: correctionRanges, fallbackRanges: [...initial.assembled.evidence.filter(item => item.verified), ...correctionRanges, ...ranges],
-      materials, maxObjectionBytes: review.maxObjectionBytes, maxInputBytes: settings.maxInputBytes, materialView })
+      concerns, ranges: fullFits ? [] : correctionRanges, fallbackRanges: [...initial.assembled.evidence.filter(item => item.verified), ...correctionRanges, ...ranges],
+      materials, materialHeader, maxObjectionBytes: review.maxObjectionBytes, maxInputBytes: settings.maxInputBytes, materialView })
     const objections = [
       ...program.map(description => ({ kind: 'program', description })),
       ...valid.slice(0, built.includedConcerns ?? valid.length).map(issue => ({ kind: 'counterEvidence', verifiedEvidence: issue.verifiedEvidence,
@@ -1139,8 +1152,6 @@ export async function runDelegateReview(options) {
         const bad = read.evidence.filter(item => !item.verified)
         return bad.length ? [{ kind: 'program', description: 'Read had unverified evidence that must be replaced or dropped' }] : []
       }),
-      { kind: 'counterEvidence', verifiedEvidence: [...verifiedEvidence(first.assembled), ...verifiedEvidence(second.assembled)],
-        description: 'Verified evidence from both reads' },
     ]
     return settleCorrection(assemble(materials, adjudicated.output, screening.materials), built.truncated, facts, objections)
   }
