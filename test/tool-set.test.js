@@ -6,6 +6,7 @@ import { createServer } from 'node:http'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { apply, resolveEvidenceDir } from '../index.js'
+import { jevDefaults } from '../delegate-jev.js'
 import { hostCli, isolatedEnv, model, runCommand } from './ui-harness.js'
 
 const names = suffixes => suffixes.map(name => 'context_staging_' + name)
@@ -153,7 +154,7 @@ test('the settings API validates keys and scopes through the config editor', asy
   const initial = await call('GET')
   assert.equal(initial.body.canSave, true)
   assert.deepEqual(initial.body.global, { enabled: true, autoStage: true, delegateRead: {
-    enabled: false, maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low',
+    enabled: false, maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low', jev: jevDefaults,
   } })
   assert.deepEqual(initial.body.workspaces, [{ path: '/fixture', title: 'Fixture', overrides: { autoStage: false } }])
   assert.equal((await call('PUT', { values: { toolSet: 'full' } })).status, 400)
@@ -177,7 +178,7 @@ test('the settings API reads and saves assisted reading configuration', async t 
   const initial = await call('GET')
   assert.equal(initial.status, 200)
   assert.deepEqual(initial.body.global.delegateRead, {
-    enabled: false, maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low',
+    enabled: false, maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low', jev: jevDefaults,
   })
   assert.equal((await call('PUT', { values: { delegateRead: { enabled: true } } })).status, 400, 'enabled needs a route')
   assert.equal((await call('PUT', { values: { delegateRead: { enabled: true, provider: 'fixture' } } })).status, 400, 'provider needs model')
@@ -186,10 +187,14 @@ test('the settings API reads and saves assisted reading configuration', async t 
   assert.equal((await call('PUT', { values: { delegateRead: { maxOutputTokens: -1 } } })).status, 400)
   assert.equal((await call('PUT', { values: { delegateRead: { timeoutMs: 2 ** 31 } } })).status, 400)
   assert.equal((await call('PUT', { values: { delegateRead: { reasoningEffort: '' } } })).status, 400)
+  for (const jev of ['yes', { unknown: 1 }, { endpoint: 'http://example.com/x' }, { chunkBytes: 511 }, { maxCandidates: 65 }]) {
+    assert.equal((await call('PUT', { values: { delegateRead: { jev } } })).status, 400, JSON.stringify(jev))
+  }
   assert.equal((await call('PUT', { workspace: '/fixture', values: { delegateRead: { enabled: true } } })).status, 400, 'global only')
   assert.equal(app.writes(), 0, 'Rejected requests never reach the editor')
   assert.equal((await call('PUT', { values: { delegateRead: {
     enabled: true, provider: 'fixture', model: 'small', maxInputBytes: 4096, maxOutputTokens: 16, timeoutMs: 5000, reasoningEffort: 'high',
+    jev: { enabled: true, maxCandidates: 40 },
   } } })).status, 200)
   assert.equal(app.writes(), 1)
 })

@@ -29,6 +29,18 @@ async function withTimerSpy(timers, fn) {
   }
 }
 
+// Records any fetch the plugin would make, so a JEV request can never hide in
+// an idle mount or a main-model request.
+async function withFetchSpy(fetches, fn) {
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (...args) => { fetches.push(args); return Promise.reject(new Error('Unexpected fetch')) }
+  try {
+    return await fn()
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+}
+
 // Minimal Cordis-like context: undeclared service reads throw like the host
 // proxy, and every registration surface is recorded for off/on comparison.
 async function mountSurface(config, { evidenceDir }) {
@@ -38,6 +50,7 @@ async function mountSurface(config, { evidenceDir }) {
   const effects = []
   const llmCalls = []
   const timers = []
+  const fetches = []
   const llm = new Proxy({}, {
     get(_target, property) {
       if (property === 'then' || property === 'toJSON') return undefined
@@ -82,13 +95,14 @@ async function mountSurface(config, { evidenceDir }) {
       return Reflect.get(object, property, receiver)
     },
   })
-  await withTimerSpy(timers, () => apply(ctx, { evidenceDir, ...config }))
+  await withFetchSpy(fetches, () => withTimerSpy(timers, () => apply(ctx, { evidenceDir, ...config })))
   return {
     tools,
     listeners,
     injections,
     llmCalls,
     timers,
+    fetches,
     async dispose() {
       for (const dispose of effects.splice(0).reverse()) await dispose()
     },
@@ -134,10 +148,24 @@ test('delegateRead off vs enabled-uncalled adds only one tool definition and no 
     autoStage: true,
     delegateRead: { enabled: true, provider: 'opencode-go', model: 'subq-savant-1.4-free' },
   }, { evidenceDir: join(root, 'on') })
+  // The JEV switch is nested under delegateRead; it must not change anything the
+  // main model sees, and it must not register without assisted reading.
+  const jevOn = await mountSurface({
+    enabled: true,
+    autoStage: true,
+    delegateRead: { enabled: true, provider: 'opencode-go', model: 'subq-savant-1.4-free', jev: { enabled: true } },
+  }, { evidenceDir: join(root, 'jev-on') })
+  const disabledWithJev = await mountSurface({
+    enabled: true,
+    autoStage: true,
+    delegateRead: { enabled: false, jev: { enabled: true } },
+  }, { evidenceDir: join(root, 'disabled-jev') })
   t.after(async () => {
     await off.dispose()
     await legacy.dispose()
     await on.dispose()
+    await jevOn.dispose()
+    await disabledWithJev.dispose()
   })
 
   // Omitted config and explicit enabled:false expose the exact same base tools.
@@ -149,20 +177,28 @@ test('delegateRead off vs enabled-uncalled adds only one tool definition and no 
     assert.equal(tool.guidance, undefined, `${tool.name} must not register tool guidance`)
   }
 
-  // Registration surface: identical hooks, injections and zero timers or LLM calls.
+  // JEV on/off is invisible to the main model and disabled assisted reading
+  // registers no tool even when JEV itself is enabled.
+  assert.deepEqual([...disabledWithJev.tools.keys()].sort(), baseToolNames)
+  assert.equal(disabledWithJev.tools.has(delegateReadToolName), false)
+  assert.deepEqual(toolDefinition(jevOn.tools.get(delegateReadToolName)), toolDefinition(on.tools.get(delegateReadToolName)))
+
+  // Registration surface: identical hooks, injections and zero timers, LLM or JEV calls.
   const hookShape = mounted => mounted.listeners.map(({ event, options }) => ({ event, prepend: options?.prepend === true }))
-  assert.deepEqual(hookShape(on), hookShape(off))
-  assert.deepEqual(on.injections, off.injections)
-  assert.deepEqual(on.timers, [])
-  assert.deepEqual(off.timers, [])
-  assert.deepEqual(on.llmCalls, [])
-  assert.deepEqual(off.llmCalls, [])
+  for (const mounted of [on, off, jevOn, disabledWithJev]) {
+    assert.deepEqual(hookShape(mounted), hookShape(off))
+    assert.deepEqual(mounted.injections, off.injections)
+    assert.deepEqual(mounted.timers, [], 'No timers while idle')
+    assert.deepEqual(mounted.llmCalls, [], 'No LLM calls while idle')
+    assert.deepEqual(mounted.fetches, [], 'No JEV calls while idle')
+  }
 
   // Simulated main-model request: system, user messages and pre-step output
   // stay identical; tools gain exactly the one delegateRead definition.
   // The timer spy also covers hook execution, not just the synchronous mount.
-  const offSurface = await withTimerSpy(off.timers, () => mainRequestSurface(off, session))
-  const onSurface = await withTimerSpy(on.timers, () => mainRequestSurface(on, session))
+  const offSurface = await withFetchSpy(off.fetches, () => withTimerSpy(off.timers, () => mainRequestSurface(off, session)))
+  const onSurface = await withFetchSpy(on.fetches, () => withTimerSpy(on.timers, () => mainRequestSurface(on, session)))
+  const jevOnSurface = await withFetchSpy(jevOn.fetches, () => withTimerSpy(jevOn.timers, () => mainRequestSurface(jevOn, session)))
   assert.deepEqual(onSurface.preStep, offSurface.preStep)
   assert.deepEqual(onSurface.request.system, offSurface.request.system)
   assert.deepEqual(onSurface.request.messages, offSurface.request.messages)
@@ -171,10 +207,15 @@ test('delegateRead off vs enabled-uncalled adds only one tool definition and no 
   assert.deepEqual(onSurface.request.tools.filter(tool => tool.name !== delegateReadToolName), offSurface.request.tools)
   assert.equal(onSurface.request.tools.length, offSurface.request.tools.length + 1)
   assert.equal(added[0].parameters.properties.sources.maxItems, 8)
-  assert.deepEqual(on.llmCalls, [])
-  assert.deepEqual(off.llmCalls, [])
-  assert.deepEqual(on.timers, [], 'Enabled but uncalled must not schedule timers during hooks')
-  assert.deepEqual(off.timers, [], 'Disabled must not schedule timers during hooks')
+  // JEV on/off produces byte-identical main-model surfaces.
+  assert.deepEqual(jevOnSurface.preStep, onSurface.preStep)
+  assert.deepEqual(jevOnSurface.request, onSurface.request)
+  assert.equal(JSON.stringify(jevOnSurface.request), JSON.stringify(onSurface.request))
+  for (const mounted of [on, off, jevOn, disabledWithJev]) {
+    assert.deepEqual(mounted.llmCalls, [])
+    assert.deepEqual(mounted.fetches, [], 'No JEV request during hooks')
+    assert.deepEqual(mounted.timers, [], 'Idle hooks schedule no timers')
+  }
 
   // Reload/unload runs the effect disposer and removes the delegate tool.
   await on.dispose()

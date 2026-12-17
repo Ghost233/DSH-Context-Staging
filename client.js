@@ -11,6 +11,8 @@ window.__ModuleLoader__.load({
     }
     const delegateReadFields = ['enabled', 'provider', 'model', 'maxInputBytes', 'maxOutputTokens', 'timeoutMs', 'reasoningEffort']
     const delegateReadLimits = new Set(['maxInputBytes', 'maxOutputTokens', 'timeoutMs'])
+    const jevFields = ['enabled', 'endpoint', 'model', 'apiKeyEnv', 'timeoutMs', 'minInputBytes', 'chunkBytes', 'maxCandidates']
+    const jevLimits = new Set(['timeoutMs', 'minInputBytes', 'chunkBytes', 'maxCandidates'])
     const dictionaries = {
       en: {
         dockStorage: 'Session storage', dockUnknown: 'Unknown',
@@ -46,6 +48,16 @@ window.__ModuleLoader__.load({
         'delegateRead.maxOutputTokens': 'Max output tokens',
         'delegateRead.timeoutMs': 'Timeout (ms)',
         'delegateRead.reasoningEffort': 'Reasoning effort',
+        jevSettings: 'Smart material filtering (JEV)',
+        jevHint: 'Off by default. When enabled, one local SystemOne screening of large delegated material runs before the auxiliary model reads it; uncertain answers and any failure keep the full material.',
+        'delegateRead.jev.enabled': 'Enable JEV screening',
+        'delegateRead.jev.endpoint': 'SystemOne endpoint',
+        'delegateRead.jev.model': 'JEV model',
+        'delegateRead.jev.apiKeyEnv': 'API key environment variable',
+        'delegateRead.jev.timeoutMs': 'Screening timeout (ms)',
+        'delegateRead.jev.minInputBytes': 'Minimum input bytes',
+        'delegateRead.jev.chunkBytes': 'Chunk bytes',
+        'delegateRead.jev.maxCandidates': 'Max candidates',
       },
       zh: {
         dockStorage: '会话存储', dockUnknown: '未知',
@@ -81,6 +93,16 @@ window.__ModuleLoader__.load({
         'delegateRead.maxOutputTokens': '最大输出 Token',
         'delegateRead.timeoutMs': '超时（毫秒）',
         'delegateRead.reasoningEffort': '推理强度',
+        jevSettings: '智能材料筛选（JEV）',
+        jevHint: '默认关闭。启用后在大型委托材料进入辅助模型前，先由本地 SystemOne 做一次筛选；不确定的答案和任何失败都会保留完整材料。',
+        'delegateRead.jev.enabled': '启用 JEV 筛选',
+        'delegateRead.jev.endpoint': 'SystemOne 地址',
+        'delegateRead.jev.model': 'JEV 模型',
+        'delegateRead.jev.apiKeyEnv': 'API 密钥环境变量',
+        'delegateRead.jev.timeoutMs': '筛选超时（毫秒）',
+        'delegateRead.jev.minInputBytes': '最小输入字节',
+        'delegateRead.jev.chunkBytes': '分块字节',
+        'delegateRead.jev.maxCandidates': '最大候选数',
       },
     }
     const styles = `
@@ -1106,7 +1128,16 @@ window.__ModuleLoader__.load({
           if (key === 'delegateRead') {
             const before = baseline.delegateRead ?? {}
             const after = draft.delegateRead ?? before
-            if (delegateReadFields.some(field => String(after[field] ?? '') !== String(before[field] ?? ''))) result.delegateRead = after
+            const { jev: draftJev, ...flatAfter } = after
+            const beforeJev = before.jev ?? {}
+            const afterJev = draftJev ?? beforeJev
+            // jev is nested, so a plain String(value) comparison would collapse
+            // every edit to '[object Object]' and never report a change.
+            const flatChanged = delegateReadFields.some(field => String(flatAfter[field] ?? '') !== String(before[field] ?? ''))
+            const jevChanged = jevFields.some(field => String(afterJev[field] ?? '') !== String(beforeJev[field] ?? ''))
+            if (flatChanged || jevChanged) {
+              result.delegateRead = { ...flatAfter, ...(jevChanged || Object.keys(afterJev).length ? { jev: afterJev } : {}) }
+            }
           } else if (draft[key] !== baseline[key]) result[key] = draft[key] ?? null
         }
         return result
@@ -1116,12 +1147,15 @@ window.__ModuleLoader__.load({
         if (Object.entries(changed).some(([key, value]) => key !== 'delegateRead' && typeof report.global[key] === 'number' && value === '')) {
           return setStatus('runtimeInvalid')
         }
-        if (changed.delegateRead && delegateReadFields.some(field => delegateReadLimits.has(field) && changed.delegateRead[field] === '')) {
+        if (changed.delegateRead && (delegateReadFields.some(field => delegateReadLimits.has(field) && changed.delegateRead[field] === '') ||
+          jevFields.some(field => jevLimits.has(field) && changed.delegateRead.jev?.[field] === ''))) {
           return setStatus('runtimeInvalid')
         }
         const values = Object.fromEntries(Object.entries(changed).map(([key, value]) => [key,
           key === 'delegateRead'
-            ? Object.fromEntries(Object.entries(value).map(([field, fieldValue]) => [field, delegateReadLimits.has(field) ? Number(fieldValue) : fieldValue]))
+            ? Object.fromEntries(Object.entries(value).map(([field, fieldValue]) => [field, field === 'jev'
+              ? Object.fromEntries(Object.entries(fieldValue).map(([jevField, jevValue]) => [jevField, jevLimits.has(jevField) ? Number(jevValue) : jevValue]))
+              : delegateReadLimits.has(field) ? Number(fieldValue) : fieldValue]))
             : typeof report.global[key] === 'number' && value !== null ? Number(value) : value]))
         const request = new AbortController()
         activeRequest.current = request
@@ -1176,6 +1210,24 @@ window.__ModuleLoader__.load({
             value: current, disabled, onChange: event => set(event.target.value) })
         return h('div', { key }, h('label', null, label, control))
       }
+      function jevSetting(key) {
+        const label = t(`delegateRead.jev.${key}`)
+        const inherited = report.global.delegateRead ?? {}
+        const inheritedJev = inherited.jev ?? {}
+        const current = draft.delegateRead?.jev?.[key] ?? inheritedJev[key] ?? ''
+        const set = value => setDraft(previous => ({
+          ...previous,
+          delegateRead: { ...(previous.delegateRead ?? inherited), jev: { ...(previous.delegateRead?.jev ?? inheritedJev), [key]: value } },
+        }))
+        // JEV is part of the global-only assisted reading group.
+        const disabled = Boolean(saving || !report.canSave || scope)
+        const control = key === 'enabled'
+          ? h('select', { value: String(current), disabled, onChange: event => set(event.target.value === 'true') },
+            h('option', { value: 'true' }, t('enabled')), h('option', { value: 'false' }, t('disabled')))
+          : h('input', { type: jevLimits.has(key) ? 'number' : 'text', step: 'any',
+            value: current, disabled, onChange: event => set(event.target.value) })
+        return h('div', { key }, h('label', null, label, control))
+      }
       return h('details', { className: 'settings-panel', onToggle: event => {
         const next = event.currentTarget.open
         if (!next) { setScope(''); setReport(null); setSaving(false) }
@@ -1198,7 +1250,11 @@ window.__ModuleLoader__.load({
             h('legend', null, t('delegateReadSettings')),
             h('p', { className: 'settings-note' }, t('delegateReadScopeHint')),
             h('p', { className: 'settings-note' }, t('delegateReadValidationHint')),
-            h('div', { className: 'settings-form-grid settings-grid' }, ...delegateReadFields.map(delegateReadSetting))),
+            h('div', { className: 'settings-form-grid settings-grid' }, ...delegateReadFields.map(delegateReadSetting)),
+            h('fieldset', { key: 'jev' },
+              h('legend', null, t('jevSettings')),
+              h('p', { className: 'settings-note' }, t('jevHint')),
+              h('div', { className: 'settings-form-grid settings-grid' }, ...jevFields.map(jevSetting)))),
           report.canSave ? h('button', { type: 'submit', disabled: saving || !Object.keys(changed).length }, t('saveRuntimeSettings')) :
             h('p', { role: 'status' }, t('runtimeReadOnly'))))
     }

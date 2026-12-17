@@ -107,6 +107,15 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
       maxOutputTokens: 2048
       timeoutMs: 900000
       reasoningEffort: low
+      jev:
+        enabled: false
+        endpoint: http://127.0.0.1:3425/v1/systemone
+        model: group/jev
+        apiKeyEnv: MAGPIE_GATEWAY_KEY
+        timeoutMs: 30000
+        minInputBytes: 16384
+        chunkBytes: 4096
+        maxCandidates: 32
 ```
 
 - `enabled`：默认 `false`。
@@ -115,6 +124,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 - `maxOutputTokens`：默认 `2048`，正整数，限制辅助模型的最大输出 Token。
 - `timeoutMs`：默认 `900000`，正整数且不超过 `2147483647`（`2^31 - 1`）。
 - `reasoningEffort`：默认 `'low'`；仅当模型元数据声明支持该档位时才随请求下发，否则保留路由默认档位。
+- `jev`：可选嵌套对象，默认关闭；字段、校验与筛选规则见下文「JEV 智能材料筛选」。未知字段、非法地址或非正整数会直接报错。
 
 关闭态下插件不注册该工具、不注册任何 guidance、不注入用户或系统消息、不发起辅助模型调用，也不启动额外的后台扫描或轮询。开启但未调用时，主模型请求相比关闭态仅多 1 个工具定义，系统提示与消息列表不变；重载为关闭或卸载插件时会注销该工具。离线对照由 `test/delegate-read-surface.test.js` 核对（随 `env -u NODE_PATH npm test` 运行，不访问外部网络）。
 
@@ -131,11 +141,33 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 历史材料复用当前会话内的 `load`、`findRoutes` 和 `restoreDisplay`，核验卡片归属、提交状态与展示摘要，不读取其他会话的证据。材料头中的 `version` 保留已核验的展示版本摘要；`textDigest` 为拼接后纯文本的 SHA-256，仅作插件内部元数据，模型只能看到 `version`，证据核验也只接受 `version`。展示行号复用 `session-files.js` 的 `displayLines` 规则（从 1 开始，末尾换行保留一个空行）。任何一项导致材料与 `task` 合计超过 `maxInputBytes` 时返回 `window_exceeded`，不截断、不拆分，并停止读取后续材料。
 
+#### JEV 智能材料筛选（可选）
+
+`delegateRead.jev` 默认关闭（`enabled: false`）。关闭或未配置时，委托阅读不发起任何 JEV 请求，工具返回结构与不带该功能时完全一致，也不附带 `jev` 字段。辅助阅读本身关闭（`delegateRead.enabled: false`）时，即使 `jev.enabled: true` 也只是保存配置：不注册工具、不发起 JEV 请求。
+
+- `endpoint`：默认 `http://127.0.0.1:3425/v1/systemone`，仅接受无内嵌用户名/密码、无 query/hash 的回环 HTTP(S) 地址（`127.0.0.1`、`localhost`、`[::1]`）。
+- `model`：默认 `group/jev`，作为 SystemOne 请求的 `model`。
+- `apiKeyEnv`：默认 `MAGPIE_GATEWAY_KEY`；从该环境变量读取 Bearer 密钥，未设置时使用网关默认值 `magpie`。
+- `timeoutMs`：默认 `30000`，单次筛选请求的超时，正整数且不超过 `2147483647`。
+- `minInputBytes`：默认 `16384`；材料总字节不超过该值时不筛选。
+- `chunkBytes`：默认 `4096`，最小 `512`；按累计 UTF-8 字节切连续展示行块，单行超长时独立成块，绝不拆断单行。
+- `maxCandidates`：默认 `32`，最大 `64`；待判断的非锚点块超过该值时直接回退全量，不拆成多轮请求。
+
+每次委托最多发起一次 SystemOne `POST`（`redirect: 'error'`、`content-type: application/json`），请求体为 `{ model, state: { task, alreadyKeptAnchors, candidates }, questions }`，`alreadyKeptAnchors` 是已由程序保留、无需 JEV 再选的锚点块数；每个候选块对应一个 `choice` 问题，instructions 说明锚点已保留，并要求对无法影响答案的重复心跳/常规调试/模板行选 `exclude`、含具体事实或必要上下文选 `include`、拿不准选 `uncertain`。响应必须是 JSON 对象（拒绝 SSE），且每个候选块都有合法的 `answers[id].choice ∈ { include, exclude, uncertain }`。
+
+锚点块始终保留、不交给 JEV：含 `WARN/WARNING/NOTICE/ERROR/FATAL/CRITICAL`、`hidden` 或 `E123` 形式错误码的块，以及 `task` 中引号包裹的字面量或技术标识符（含 `_`、`.`、`/` 或数字的 token，常见 schema 词除外）。JEV 只判断非锚点块：`include` 与 `uncertain` 保留，只有明确的 `exclude` 才省略。超时、取消、网络/HTTP/协议错误，或最终没有任何内容（连锚点都没有）可送辅助模型时回退全量材料并记录 `fallbackReason`；已有锚点保留时，即使非锚点候选全部被排除，也按筛选后的材料发送。
+
+筛选后没有任何块被省略时按 `skipped`（`reason: 'no_omissions'`）处理，材料保持完整；`jev` 指标仍如实记录本次调用。
+
+实际省略行时，材料头标注 `FILTERED: true`，被省略区间以 `[... omitted lines X-Y: excluded by JEV screening; not read ...]` 占位，保留行仍使用原始 1 基行号；`coverage` 中对应材料输出真实 `includedBytes`、`filtered: true` 与 `omittedRanges`。未筛选（关闭、跳过或回退）时 `coverage` 保持原来的 `{ source, totalBytes, includedBytes: totalBytes, complete }` 形状。证据核验始终对照完整原始材料，因此行号不会因筛选漂移。
+
+工具结果在 `jev.enabled: true` 时附带 `jev` 指标：是否调用、请求/响应模型、候选/锚点/保留/不确定/排除计数、筛选前后字节数、上游 `usage`、耗时与回退原因。主模型、辅助模型与 JEV 三路开销分别记账：`usage` 是辅助模型用量，`jev.usage` 是 JEV 用量，主模型请求只多这一个工具定义和上述结果字段。
+
 #### 执行、返回与错误分类
 
 每次委托只发起一次独立的无工具推理（`llm.prepareCall` 后单次 `stream`），请求顺序为 `system` → 材料（`user`）→ `task`（`user`），材料固定在前以便复用提供方前缀缓存。调用沿用当前会话 ID，不创建额外 DSH 会话、不复制主会话历史、不开放工具、不递归委托、不重试也不切换模型。
 
-工具返回 `status`（`confirmed`、`partial`、`unconfirmed` 或 `failed`）、`summary`、`evidence`（每项含 `source`、`version`、`line`、`endLine`、`quote`、`verified`）、`coverage`（每项含 `source`、`totalBytes`、`includedBytes`、`complete`，多部分卡片单独取一部分时 `complete` 为 `false`）和 `gaps`。成功或 `invalid_output` 失败时附带终止原因字符串 `finish`（如 `stop`、`max-tokens`）；只要上游已发出 `usage`（包括之后失败的情形）都会原样附带在结果中；上游错误或中止（`error`/`aborted`）导致的失败不附带 `finish`。证据逐条核对来源、展示版本、行号范围和逐字引用（`\r\n` 归一为 `\n`，容忍引用末尾多出一个换行），材料按来源与展示版本联合定位，同名来源的不同版本互不混淆；`confirmed` 结论若没有证据或任一引用未通过核验，会降级为 `partial` 并在 `gaps` 中说明原因。
+工具返回 `status`（`confirmed`、`partial`、`unconfirmed` 或 `failed`）、`summary`、`evidence`（每项含 `source`、`version`、`line`、`endLine`、`quote`、`verified`）、`coverage`（每项含 `source`、`totalBytes`、`includedBytes`、`complete`，多部分卡片单独取一部分时 `complete` 为 `false`；JEV 实际筛选的材料另带 `filtered: true` 与 `omittedRanges`，`includedBytes` 为真实保留字节数）和 `gaps`。成功或 `invalid_output` 失败时附带终止原因字符串 `finish`（如 `stop`、`max-tokens`）；只要上游已发出 `usage`（包括之后失败的情形）都会原样附带在结果中；上游错误或中止（`error`/`aborted`）导致的失败不附带 `finish`。证据逐条核对来源、展示版本、行号范围和逐字引用（`\r\n` 归一为 `\n`，容忍引用末尾多出一个换行），材料按来源与展示版本联合定位，同名来源的不同版本互不混淆；`confirmed` 结论若没有证据或任一引用未通过核验，会降级为 `partial` 并在 `gaps` 中说明原因。
 
 失败时 `status` 为 `failed`，`error.kind` 取值如下：
 

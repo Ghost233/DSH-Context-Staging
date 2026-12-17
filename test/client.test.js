@@ -287,6 +287,13 @@ test('assisted reading settings render bilingually, save globally, and stay out 
     assert.equal(typeof en[`delegateRead.${field}`], 'string', field)
     assert.equal(typeof zh[`delegateRead.${field}`], 'string', field)
   }
+  for (const field of ['enabled', 'endpoint', 'model', 'apiKeyEnv', 'timeoutMs', 'minInputBytes', 'chunkBytes', 'maxCandidates']) {
+    assert.equal(typeof en[`delegateRead.jev.${field}`], 'string', field)
+    assert.equal(typeof zh[`delegateRead.jev.${field}`], 'string', field)
+  }
+  assert.match(zh.jevSettings, /智能材料筛选/)
+  assert.match(zh.jevHint, /默认关闭/)
+  assert.match(en.jevSettings, /JEV/)
   assert.match(zh.delegateReadScopeHint, /仅全局生效/)
   assert.match(zh.delegateReadScopeHint, /重载/)
   assert.match(en.delegateReadScopeHint, /Global only/)
@@ -319,6 +326,35 @@ test('assisted reading settings render bilingually, save globally, and stay out 
   tree = renderBody()
   assert.equal(labeled(tree, t('delegateRead.enabled')).children[1].props.disabled, true)
   assert.equal(labeled(tree, t('delegateRead.provider')).children[1].props.disabled, true)
+})
+
+test('nested JEV screening edits are detected and saved with numeric fields', async () => {
+  const puts = []
+  const jev = { enabled: false, endpoint: 'http://127.0.0.1:3425/v1/systemone', model: 'group/jev',
+    apiKeyEnv: 'MAGPIE_GATEWAY_KEY', timeoutMs: 30000, minInputBytes: 16384, chunkBytes: 4096, maxCandidates: 32 }
+  const global = { enabled: true, autoStage: true, delegateRead: {
+    enabled: false, maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low', jev,
+  } }
+  const client = createClient([], { fetch: async (url, init) => {
+    if (init?.method === 'PUT') { puts.push(JSON.parse(init.body)); return { ok: true, json: async () => ({ saved: true }) } }
+    return { ok: true, json: async () => ({ canSave: true, global, workspaces: [] }) }
+  } })
+  const { renderBody, t } = await openSettings(client)
+  // Only a nested field changes: comparing String(object) would report nothing.
+  labeled(renderBody(), t('delegateRead.jev.maxCandidates')).children[1].props.onChange({ target: { value: '40' } })
+  let tree = renderBody()
+  await findElements(tree, item => item.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await settle()
+  assert.equal(puts.length, 1, 'A JEV-only edit is a real change')
+  assert.equal(puts[0].values.delegateRead.jev.maxCandidates, 40)
+  assert.equal(typeof puts[0].values.delegateRead.jev.maxCandidates, 'number')
+  assert.equal(puts[0].values.delegateRead.jev.chunkBytes, 4096)
+  // The nested boolean is detected and stays a boolean.
+  labeled(renderBody(), t('delegateRead.jev.enabled')).children[1].props.onChange({ target: { value: 'true' } })
+  tree = renderBody()
+  await findElements(tree, item => item.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await settle()
+  assert.equal(puts[1].values.delegateRead.jev.enabled, true)
 })
 
 test('assisted reading settings are read-only without a config editor', async () => {

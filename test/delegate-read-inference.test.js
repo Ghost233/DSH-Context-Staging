@@ -5,10 +5,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { apply, inject } from '../index.js'
+import { countLines, splitDisplayLines } from '../delegate-read.js'
 import {
   assembleDelegateResult, classifyDelegateError, createDelegateReadTool, delegateReadPurpose,
   delegateReadToolName, parseDelegateOutput, renderMaterials, runDelegateInference, verifyEvidence,
 } from '../delegate-read-tool.js'
+import { chunkMaterials, jevDefaults } from '../delegate-jev.js'
 
 const sha256 = text => createHash('sha256').update(text, 'utf8').digest('hex')
 const TEXT = 'alpha\nbeta\ngamma\n'
@@ -19,6 +21,8 @@ const MATERIALS = [MATERIAL]
 const SETTINGS = { enabled: true, provider: 'fixture', model: 'small', maxInputBytes: 4096,
   maxOutputTokens: 256, timeoutMs: 5000, reasoningEffort: 'low' }
 const EXEC = { agent: { session: { id: 'fixture-session' } } }
+const material = (text, source) => ({ source, version: sha256(text), textDigest: sha256(text),
+  totalBytes: Buffer.byteLength(text, 'utf8'), text, lines: countLines(text), complete: true })
 
 const output = (overrides = {}) => ({ status: 'confirmed', summary: 'Beta follows alpha.',
   evidence: [{ source: 'notes.txt', version: VERSION, line: 2, endLine: 2, quote: 'beta' }], gaps: [], ...overrides })
@@ -62,10 +66,10 @@ function scriptedLlm(chunks, { prepareError, streamError } = {}) {
   }
 }
 
-function toolFor({ llm, resolve, settings = SETTINGS, materials = MATERIALS }) {
+function toolFor({ llm, resolve, settings = SETTINGS, materials = MATERIALS, fetchImpl }) {
   const reads = []
   const tool = createDelegateReadTool({
-    ctx: { llm },
+    ctx: { llm }, fetchImpl,
     sources: { resolve: resolve ?? (async (sources, options) => {
       reads.push({ sources, options })
       return { status: 'ok', materials, taskBytes: Buffer.byteLength(options.task), totalBytes: 0 }
@@ -408,6 +412,102 @@ test('the published tool schema accepts 1-8 sources and a non-empty task', async
   const rendered = tool.output.render({}, { status: 'unconfirmed', summary: 's', evidence: [], coverage: [], gaps: [] })
   assert.deepEqual(rendered, [{ type: 'text', text: '{"status":"unconfirmed","summary":"s","evidence":[],"coverage":[],"gaps":[]}' }])
   await assert.rejects(tool.execute({ sources: ['notes.txt'], task: '  ' }, EXEC), /non-empty task/)
+})
+
+test('JEV screening sends only kept ranges with original line numbers and reports real coverage', async () => {
+  const rows = Array.from({ length: 10 }, (_, index) => `row ${index + 1} ${'z'.repeat(190)}\n`)
+  const text = rows.join('')
+  const large = material(text, 'large.txt')
+  const version = large.version
+  const jev = { ...jevDefaults, enabled: true, minInputBytes: 1, chunkBytes: 512, timeoutMs: 5000 }
+  const chunks = chunkMaterials([large], { chunkBytes: jev.chunkBytes })
+  assert.ok(chunks.length > 2)
+  const choices = Object.fromEntries(chunks.map((chunk, index) => [chunk.id, index === 1 ? 'exclude' : index === 3 ? 'uncertain' : 'include']))
+  const fetchCalls = []
+  const fetchImpl = async (url, init) => {
+    fetchCalls.push({ url, init })
+    return { status: 200, headers: { get: () => 'application/json' },
+      json: async () => ({ answers: Object.fromEntries(Object.entries(choices).map(([id, choice]) => [id, { choice }])), model: 'group/jev-2026' }) }
+  }
+  const quote = rows[2].trim()
+  const llm = scriptedLlm(chunksFor(output({ summary: 'Row three is relevant.',
+    evidence: [{ source: 'large.txt', version, line: 3, endLine: 3, quote }] })))
+  const { tool } = toolFor({ llm, materials: [large], settings: { ...SETTINGS, jev }, fetchImpl })
+  const result = await tool.execute({ sources: ['large.txt'], task: 'summarize the rows' }, EXEC)
+  assert.equal(fetchCalls.length, 1, 'Exactly one JEV screening request')
+  assert.equal(fetchCalls[0].url, jev.endpoint)
+  assert.equal(result.status, 'confirmed', 'Evidence is verified against the complete material')
+  assert.equal(result.evidence[0].verified, true)
+  const [materialMessage] = llm.calls.stream[0].messages
+  const rendered = materialMessage.content[0].text
+  assert.match(rendered, /FILTERED: true/)
+  assert.match(rendered, /\[\[?\.\.\. omitted lines 3-4: excluded by JEV screening; not read \.\.\.\]/, 'The omitted range has a placeholder')
+  assert.doesNotMatch(rendered, /^3: /m)
+  assert.doesNotMatch(rendered, /^4: /m)
+  assert.match(rendered, /^5: row 5 /m, 'Kept lines keep their original 1-based numbers')
+  // Included bytes are summed per contiguous kept range, never across an
+  // omitted boundary.
+  const keptRanges = chunks.filter((_, index) => index !== 1)
+    .map(chunk => [chunk.startLine, chunk.endLine])
+    .reduce((merged, range) => {
+      const previous = merged.at(-1)
+      if (previous && range[0] <= previous[1] + 1) previous[1] = range[1]
+      else merged.push(range)
+      return merged
+    }, [])
+  const display = splitDisplayLines(large.text)
+  const expectedIncluded = keptRanges.reduce((sum, [start, end]) =>
+    sum + Buffer.byteLength(display.slice(start - 1, end).join('\n'), 'utf8'), 0)
+  assert.deepEqual(result.coverage, [{ source: 'large.txt', totalBytes: large.totalBytes, includedBytes: expectedIncluded,
+    complete: true, filtered: true, omittedRanges: [[3, 4]] }])
+  assert.equal(result.jev.called, true)
+  assert.equal(result.jev.requestedModel, jev.model)
+  assert.equal(result.jev.responseModel, 'group/jev-2026')
+  assert.equal(result.jev.candidateCount, chunks.length)
+  assert.equal(result.jev.excludedCount, 1)
+  assert.equal(result.jev.uncertainCount, 1)
+  assert.equal(result.jev.inputBytesBefore, large.totalBytes)
+  assert.equal(result.jev.inputBytesAfter, expectedIncluded)
+  assert.match(result.gaps.join('\n'), /JEV screening omitted unselected lines 3-4 of "large\.txt"/)
+})
+
+test('JEV skip and fallback keep the legacy coverage shape and add no omission gaps', async () => {
+  const jev = { ...jevDefaults, enabled: true, minInputBytes: 1, chunkBytes: 512, timeoutMs: 5000 }
+  // Small material: screening is skipped, so coverage stays complete and unfiltered.
+  const smallLlm = scriptedLlm(chunksFor(output()))
+  let smallFetches = 0
+  const small = toolFor({ llm: smallLlm, settings: { ...SETTINGS, jev: { ...jev, minInputBytes: 16384 } },
+    fetchImpl: async () => { smallFetches += 1; throw new Error('must not be called') } })
+  const smallResult = await small.tool.execute({ sources: ['notes.txt'], task: 'Where is beta?' }, EXEC)
+  assert.equal(smallFetches, 0, 'Small material makes no JEV request')
+  assert.deepEqual(smallResult.coverage, [{ source: 'notes.txt', totalBytes: MATERIAL.totalBytes, includedBytes: MATERIAL.totalBytes, complete: true }])
+  assert.deepEqual(smallResult.gaps, [])
+  assert.equal(smallResult.jev.called, false)
+  // HTTP failure: the tool falls back to the full material with legacy coverage.
+  const rows = Array.from({ length: 10 }, (_, index) => `row ${index + 1} ${'z'.repeat(190)}\n`)
+  const large = material(rows.join(''), 'large.txt')
+  let fallbackFetches = 0
+  const fallback = toolFor({ llm: scriptedLlm(chunksFor(output({ evidence: [{ source: 'large.txt', version: large.version, line: 1, endLine: 1, quote: rows[0].trim() }] }))),
+    materials: [large], settings: { ...SETTINGS, jev },
+    fetchImpl: async () => { fallbackFetches += 1; return { status: 500, headers: { get: () => 'application/json' }, json: async () => ({}) } } })
+  const fallbackResult = await fallback.tool.execute({ sources: ['large.txt'], task: 'summarize the rows' }, EXEC)
+  assert.equal(fallbackFetches, 1)
+  assert.deepEqual(fallbackResult.coverage, [{ source: 'large.txt', totalBytes: large.totalBytes, includedBytes: large.totalBytes, complete: true }])
+  assert.deepEqual(fallbackResult.gaps, [], 'Fallback never claims omitted lines')
+  assert.equal(fallbackResult.jev.called, true)
+  assert.equal(fallbackResult.jev.fallbackReason, 'http')
+  assert.match(fallbackResult.jev.requestedModel, /jev/)
+})
+
+test('with JEV off the result keeps the legacy shape and makes no screening request', async () => {
+  let fetchCalls = 0
+  const llm = scriptedLlm(chunksFor(output()))
+  const { tool } = toolFor({ llm, fetchImpl: async () => { fetchCalls += 1; throw new Error('must not be called') } })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'Where is beta?' }, EXEC)
+  assert.equal(result.status, 'confirmed')
+  assert.equal(Object.hasOwn(result, 'jev'), false, 'No jev field when screening is off')
+  assert.deepEqual(result.coverage, [{ source: 'notes.txt', totalBytes: MATERIAL.totalBytes, includedBytes: MATERIAL.totalBytes, complete: true }])
+  assert.equal(fetchCalls, 0)
 })
 
 test('one-shot inference returns usage and finish facts', async () => {
