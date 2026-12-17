@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { isDelegateReadEnabled, resolveDelegateRead, resolveSettings } from '../index.js'
 import { jevDefaults } from '../delegate-jev.js'
+import { reviewDefaults } from '../delegate-review.js'
 
 const defaults = {
   enabled: false,
@@ -10,6 +11,7 @@ const defaults = {
   timeoutMs: 900000,
   reasoningEffort: 'low',
   jev: jevDefaults,
+  review: reviewDefaults,
 }
 
 test('assisted reading is disabled by default and for legacy configuration', () => {
@@ -17,6 +19,7 @@ test('assisted reading is disabled by default and for legacy configuration', () 
   assert.deepEqual(legacy.delegateRead, defaults)
   assert.equal(legacy.delegateRead.enabled, false)
   assert.equal(legacy.delegateRead.jev.enabled, false, 'JEV screening defaults to off')
+  assert.equal(legacy.delegateRead.review.enabled, false, 'Internal review defaults to off')
   assert.equal(isDelegateReadEnabled(legacy), false)
   assert.equal(isDelegateReadEnabled(undefined), false)
   assert.equal(isDelegateReadEnabled({ delegateRead: { enabled: 'yes' } }), false)

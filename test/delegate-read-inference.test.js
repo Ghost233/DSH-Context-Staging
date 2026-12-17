@@ -432,7 +432,7 @@ test('JEV screening sends only kept ranges with original line numbers and report
   const quote = rows[2].trim()
   const llm = scriptedLlm(chunksFor(output({ summary: 'Row three is relevant.',
     evidence: [{ source: 'large.txt', version, line: 3, endLine: 3, quote }] })))
-  const { tool } = toolFor({ llm, materials: [large], settings: { ...SETTINGS, jev }, fetchImpl })
+  const { tool } = toolFor({ llm, materials: [large], settings: { ...SETTINGS, maxInputBytes: 65536, jev }, fetchImpl })
   const result = await tool.execute({ sources: ['large.txt'], task: 'summarize the rows' }, EXEC)
   assert.equal(fetchCalls.length, 1, 'Exactly one JEV screening request')
   assert.equal(fetchCalls[0].url, jev.endpoint)

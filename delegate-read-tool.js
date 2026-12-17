@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { splitDisplayLines } from './delegate-read.js'
 import { filterDelegateMaterials } from './delegate-jev.js'
+import { noEvidenceGap, runDelegateReview } from './delegate-review.js'
 
 // The one-shot auxiliary reading call behind context_staging_delegate_read
 // (#129). delegate-read.js resolves the material; this module sends one
@@ -29,6 +30,7 @@ const systemPrompt = [
   'Reply with exactly one JSON object and no other text:',
   '{"status":"confirmed"|"partial"|"unconfirmed","summary":string,"evidence":[{"source":string,"version":string,"line":integer,"endLine":integer,"quote":string}],"gaps":[string]}',
   'version must be the exact VERSION shown for that source. Use confirmed only when the evidence fully supports the summary, partial when some evidence is missing, and unconfirmed when the material does not answer the task.',
+  'When the task asks for a count, the first/last match, or a boundary in repetitive lines, scan every line to the end of the available view and verify the actual first and last matching lines before answering; never extrapolate positions or counts from a regular pattern. Keep values in the summary identical to the cited quotes.',
   'The caller computes coverage, verifies every quote, and attaches usage and finish metadata when available; unverified evidence invalidates a confirmed status.',
 ].join('\n')
 
@@ -131,8 +133,17 @@ export function verifyEvidence(materials, evidence) {
     const range = splitDisplayLines(material.text).slice(line - 1, endLine).join('\n')
     const normalized = entry.quote.replace(/\r\n/g, '\n')
     const candidate = normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized
-    if (!candidate || !range.includes(candidate)) { gaps.push(`${label} does not match the material verbatim.`); return entry }
-    return { ...entry, verified: true }
+    if (candidate && range.includes(candidate)) return { ...entry, verified: true }
+    // Models sometimes copy the outer display prefix "N: " into the quote even
+    // when citing the right line (e.g. line 1 shown as "1: 301: INFO ...").
+    // Strip only that exact outer prefix when the remainder matches verbatim;
+    // any internal "M: " line number belonging to the text is preserved.
+    const prefix = `${line}: `
+    if (candidate.startsWith(prefix)) {
+      const stripped = candidate.slice(prefix.length)
+      if (stripped && range.includes(stripped)) return { ...entry, quote: stripped, verified: true }
+    }
+    gaps.push(`${label} does not match the material verbatim.`); return entry
   })
   return { evidence: verified, gaps }
 }
@@ -153,7 +164,7 @@ export function assembleDelegateResult(materials, output, coverageMaterials = ma
   const gaps = [...output.gaps, ...checked.gaps]
   let status = output.status
   if (status === 'confirmed' && (!checked.evidence.length || checked.evidence.some(item => !item.verified))) {
-    if (!checked.evidence.length) gaps.push('No evidence was provided for the confirmed conclusion.')
+    if (!checked.evidence.length) gaps.push(noEvidenceGap)
     status = 'partial'
   }
   return { status, summary: output.summary, evidence: checked.evidence, coverage: coverageOf(coverageMaterials), gaps }
@@ -277,46 +288,55 @@ export function classifyDelegateError(error, { signal, timedOut = false } = {}) 
   return { kind: 'upstream_failed', message }
 }
 
-// One independent tool-less inference. It never retries and never switches
-// models; the caller keeps the main session and its native tools untouched.
-export async function runDelegateInference({ llm, settings, materials, task, sessionId, signal }) {
-  if (typeof settings?.provider !== 'string' || !settings.provider || typeof settings?.model !== 'string' || !settings.model) {
+// One independent tool-less request with an explicit route, system prompt and
+// messages. The read, the reviewer, the bounded correction and the dual
+// adjudication share it; each call owns its deadline and never retries.
+export async function runAuxiliaryInference({ llm, route, system, messages, sessionId, signal }) {
+  if (typeof route?.provider !== 'string' || !route.provider || typeof route?.model !== 'string' || !route.model) {
     return { ok: false, error: { kind: 'no_model', message: 'Assisted reading has no provider or model configured' } }
   }
   if (!llm || typeof llm.prepareCall !== 'function') {
     return { ok: false, error: { kind: 'no_model', message: 'The LLM service is unavailable' } }
   }
-  const deadline = createDeadline(signal, settings.timeoutMs)
+  const deadline = createDeadline(signal, route.timeoutMs)
   const measured = {}
   try {
     // Like the host's own auxiliary callers, select the reasoning effort from
     // the resolved model metadata: a model that does not advertise the
     // configured effort (or any reasoning) keeps its route default instead of
     // failing every delegated read.
-    const call = await llm.prepareCall({ provider: settings.provider, model: settings.model, maxTokens: settings.maxOutputTokens },
+    const call = await llm.prepareCall({ provider: route.provider, model: route.model, maxTokens: route.maxOutputTokens },
       deadline.signal, (controls, model) => ({
         ...controls,
-        ...(typeof settings.reasoningEffort === 'string' && settings.reasoningEffort &&
-          model?.reasoning?.efforts?.some(item => item.id === settings.reasoningEffort)
-          ? { reasoningEffort: settings.reasoningEffort } : {}),
+        ...(typeof route.reasoningEffort === 'string' && route.reasoningEffort &&
+          model?.reasoning?.efforts?.some(item => item.id === route.reasoningEffort)
+          ? { reasoningEffort: route.reasoningEffort } : {}),
       }))
     const options = {
       ...call.config,
-      messages: buildDelegateMessages(materials, task),
-      system: systemPrompt,
+      messages,
+      system,
       sessionId,
       purpose: delegateReadPurpose,
       signal: deadline.signal,
     }
     const { text, usage, finish } = await readStream(call.stream(options), deadline, measured)
-    const parsed = parseDelegateOutput(text)
-    if (!parsed.ok) return { ok: false, error: { kind: 'invalid_output', message: parsed.message }, usage, finish }
-    return { ok: true, output: parsed.value, usage, finish }
+    return { ok: true, text, usage, finish }
   } catch (error) {
     return { ok: false, error: classifyDelegateError(error, { signal, timedOut: deadline.timedOut() }), usage: measured.usage }
   } finally {
     deadline.dispose()
   }
+}
+
+// The initial read: the shared request plus the delegate output contract.
+export async function runDelegateInference({ llm, settings, materials, task, sessionId, signal }) {
+  const attempted = await runAuxiliaryInference({ llm, route: settings, system: systemPrompt,
+    messages: buildDelegateMessages(materials, task), sessionId, signal })
+  if (!attempted.ok) return attempted
+  const parsed = parseDelegateOutput(attempted.text)
+  if (!parsed.ok) return { ok: false, error: { kind: 'invalid_output', message: parsed.message }, usage: attempted.usage, finish: attempted.finish }
+  return { ok: true, output: parsed.value, usage: attempted.usage, finish: attempted.finish }
 }
 
 // Material failures keep their own classification: a denied path or a broken
@@ -398,6 +418,20 @@ const delegateOutputSchema = {
         responseModel: { type: 'string' }, usage: { type: 'object' }, fallbackReason: { type: 'string' },
       },
     },
+    // Internal-review observation metadata (#144), present only when review is
+    // enabled. usage stays an open object: every call is normalized to host
+    // TokenUsage field names (camelCase) and summed.
+    review: {
+      type: 'object', additionalProperties: false,
+      required: ['mode', 'verdict', 'correctionRounds', 'objectionCount', 'validObjectionCount', 'rejectedObjectionCount', 'calls', 'elapsedMs'],
+      properties: {
+        mode: { type: 'string', enum: ['jev', 'llm', 'dual'] },
+        verdict: { type: 'string', enum: ['pass', 'corrected', 'downgraded', 'failed'] },
+        correctionRounds: { type: 'integer' }, objectionCount: { type: 'integer' },
+        validObjectionCount: { type: 'integer' }, rejectedObjectionCount: { type: 'integer' },
+        calls: { type: 'integer' }, elapsedMs: { type: 'number' }, usage: { type: 'object' },
+      },
+    },
   },
 }
 
@@ -462,10 +496,47 @@ export function createDelegateReadTool({ ctx, sources, settings, fetchImpl = glo
         ? await filterDelegateMaterials(resolved.materials, { task, settings, fetchImpl, signal })
         : { materials: resolved.materials, gaps: [], metrics: undefined }
       const jev = jevEnabled ? { jev: screening.metrics } : {}
-      const inference = await runDelegateInference({ llm: ctx?.llm, settings, materials: screening.materials, task, sessionId: session.id, signal })
-      if (!inference.ok) return { ...failed(inference.error, coverageOf(screening.materials), inference), gaps: [...screening.gaps], ...jev }
-      const assembled = assembleDelegateResult(resolved.materials, inference.output, screening.materials)
-      return { ...assembled, gaps: [...assembled.gaps, ...screening.gaps], ...jev, ...facts(inference) }
+      const runRead = route => runDelegateInference({ llm: ctx?.llm, settings: route ?? settings, materials: screening.materials, task, sessionId: session.id, signal })
+      const review = settings.review
+      if (review?.enabled !== true) {
+        const inference = await runRead()
+        if (!inference.ok) return { ...failed(inference.error, coverageOf(screening.materials), inference), gaps: [...screening.gaps], ...jev }
+        const assembled = assembleDelegateResult(resolved.materials, inference.output, screening.materials)
+        return { ...assembled, gaps: [...assembled.gaps, ...screening.gaps], ...jev, ...facts(inference) }
+      }
+      // The review runs inside this same execute() closure. Its drafts, its
+      // objections and the model reasoning never leave this scope: only the
+      // final program-verified result and the compact review metadata return.
+      let initial
+      if (review.mode !== 'dual') {
+        const inference = await runRead()
+        if (!inference.ok) {
+          // "Enabled means returned": a failed first read still reports the
+          // minimal review metadata, with no review call made.
+          return { ...failed(inference.error, coverageOf(screening.materials), inference), gaps: [...screening.gaps], ...jev,
+            review: { mode: review.mode, verdict: 'failed', correctionRounds: 0, objectionCount: 0, validObjectionCount: 0,
+              rejectedObjectionCount: 0, calls: 0, elapsedMs: 0 } }
+        }
+        initial = { inference, assembled: assembleDelegateResult(resolved.materials, inference.output, screening.materials) }
+      }
+      const reviewed = await runDelegateReview({
+        mode: review.mode, task, materials: resolved.materials, screening, settings, review,
+        signal, fetchImpl,
+        readRoute: settings, runRead,
+        runRaw: ({ route, system, userText }) => runAuxiliaryInference({ llm: ctx?.llm, route, system,
+          messages: [userMessage(userText)], sessionId: session.id, signal }),
+        parseOutput: parseDelegateOutput,
+        assemble: assembleDelegateResult,
+        verify: verifyEvidence,
+        renderMaterials,
+        initial,
+      })
+      if (reviewed.failure) {
+        const result = failed(reviewed.failure, coverageOf(screening.materials), reviewed.facts ?? {})
+        return { ...result, gaps: [...result.gaps, ...screening.gaps], ...jev, review: reviewed.review }
+      }
+      return { ...reviewed.assembled, gaps: [...reviewed.assembled.gaps, ...screening.gaps], ...jev,
+        ...facts(reviewed.facts ?? {}), review: reviewed.review }
     },
   }
 }

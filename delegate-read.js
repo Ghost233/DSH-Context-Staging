@@ -8,6 +8,10 @@ import { displayLines } from './session-files.js'
 
 export const maxDelegateSources = 8
 
+// The host timer limit is Node's maximum setTimeout delay; every deadline
+// validator in the plugin shares this one value.
+export const MAX_TIMER_DELAY_MS = 2 ** 31 - 1
+
 const idPattern = /^cs-file-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const digestPattern = /^[a-f0-9]{64}$/
 const isPart = value => Number.isSafeInteger(value) && value > 0

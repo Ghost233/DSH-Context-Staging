@@ -291,9 +291,16 @@ test('assisted reading settings render bilingually, save globally, and stay out 
     assert.equal(typeof en[`delegateRead.jev.${field}`], 'string', field)
     assert.equal(typeof zh[`delegateRead.jev.${field}`], 'string', field)
   }
+  for (const field of ['enabled', 'mode', 'provider', 'model', 'maxOutputTokens', 'timeoutMs', 'reasoningEffort', 'maxObjectionBytes']) {
+    assert.equal(typeof en[`delegateRead.review.${field}`], 'string', field)
+    assert.equal(typeof zh[`delegateRead.review.${field}`], 'string', field)
+  }
   assert.match(zh.jevSettings, /智能材料筛选/)
   assert.match(zh.jevHint, /默认关闭/)
   assert.match(en.jevSettings, /JEV/)
+  assert.match(zh.reviewSettings, /内部审查/)
+  assert.match(zh.reviewHint, /默认关闭/)
+  assert.match(en.reviewSettings, /review/i)
   assert.match(zh.delegateReadScopeHint, /仅全局生效/)
   assert.match(zh.delegateReadScopeHint, /重载/)
   assert.match(en.delegateReadScopeHint, /Global only/)
@@ -332,8 +339,9 @@ test('nested JEV screening edits are detected and saved with numeric fields', as
   const puts = []
   const jev = { enabled: false, endpoint: 'http://127.0.0.1:3425/v1/systemone', model: 'group/jev',
     apiKeyEnv: 'MAGPIE_GATEWAY_KEY', timeoutMs: 30000, minInputBytes: 16384, chunkBytes: 4096, maxCandidates: 32 }
+  const review = { enabled: false, mode: 'jev', maxOutputTokens: 2048, timeoutMs: 300000, reasoningEffort: 'low', maxObjectionBytes: 32768 }
   const global = { enabled: true, autoStage: true, delegateRead: {
-    enabled: false, maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low', jev,
+    enabled: false, maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low', jev, review,
   } }
   const client = createClient([], { fetch: async (url, init) => {
     if (init?.method === 'PUT') { puts.push(JSON.parse(init.body)); return { ok: true, json: async () => ({ saved: true }) } }
@@ -355,6 +363,20 @@ test('nested JEV screening edits are detected and saved with numeric fields', as
   await findElements(tree, item => item.type === 'form')[0].props.onSubmit({ preventDefault() {} })
   await settle()
   assert.equal(puts[1].values.delegateRead.jev.enabled, true)
+  // Review is the second nested group: its edits are detected the same way,
+  // its numeric limits are converted, and the untouched JEV group rides along.
+  labeled(renderBody(), t('delegateRead.review.mode')).children[1].props.onChange({ target: { value: 'dual' } })
+  tree = renderBody()
+  await findElements(tree, item => item.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await settle()
+  assert.equal(puts[2].values.delegateRead.review.mode, 'dual')
+  assert.equal(puts[2].values.delegateRead.jev.maxCandidates, 32, 'The unchanged sibling group is sent complete')
+  labeled(renderBody(), t('delegateRead.review.maxObjectionBytes')).children[1].props.onChange({ target: { value: '4096' } })
+  tree = renderBody()
+  await findElements(tree, item => item.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await settle()
+  assert.equal(puts[3].values.delegateRead.review.maxObjectionBytes, 4096)
+  assert.equal(typeof puts[3].values.delegateRead.review.maxObjectionBytes, 'number')
 })
 
 test('assisted reading settings are read-only without a config editor', async () => {
