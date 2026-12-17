@@ -333,12 +333,84 @@ function materialError(error, signal) {
   return { kind: 'material_unavailable', message: detail && detail !== 'material_unavailable' ? `${detail}: ${message}` : message }
 }
 
+// Canonical return contract (#141). Uses only the host's enforced JSON Schema
+// subset (type/properties/required/additionalProperties/items/enum/oneOf) so
+// PTC generates precise TypeScript types for programmatic result filtering.
+const tokenUsageSchema = {
+  type: 'object', additionalProperties: false, required: ['inputTokens', 'outputTokens'],
+  properties: {
+    inputTokens: { type: 'number' }, outputTokens: { type: 'number' }, totalTokens: { type: 'number' },
+    cacheReadTokens: { type: 'number' }, cacheWriteTokens: { type: 'number' }, reasoningTokens: { type: 'number' },
+  },
+}
+
+const delegateOutputSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['status', 'summary', 'evidence', 'coverage', 'gaps'],
+  properties: {
+    status: { type: 'string', enum: ['confirmed', 'partial', 'unconfirmed', 'failed'] },
+    summary: { type: 'string' },
+    evidence: {
+      type: 'array',
+      items: {
+        type: 'object', additionalProperties: false,
+        required: ['source', 'version', 'line', 'endLine', 'quote', 'verified'],
+        properties: {
+          source: { type: 'string' }, version: { type: 'string' },
+          line: { type: 'integer' }, endLine: { type: 'integer' },
+          quote: { type: 'string' }, verified: { type: 'boolean' },
+        },
+      },
+    },
+    coverage: {
+      type: 'array',
+      items: {
+        type: 'object', additionalProperties: false,
+        required: ['source', 'totalBytes', 'includedBytes', 'complete'],
+        properties: {
+          source: { type: 'string' }, totalBytes: { type: 'integer' }, includedBytes: { type: 'integer' },
+          complete: { type: 'boolean' }, filtered: { type: 'boolean' },
+          omittedRanges: { type: 'array', items: { type: 'array', items: { type: 'integer' } } },
+        },
+      },
+    },
+    gaps: { type: 'array', items: { type: 'string' } },
+    error: {
+      type: 'object', additionalProperties: false, required: ['kind', 'message'],
+      properties: {
+        kind: { type: 'string', enum: ['timeout', 'aborted', 'rate_limit', 'window_exceeded', 'invalid_output', 'no_model', 'upstream_failed', 'material_unavailable'] },
+        message: { type: 'string' }, retryAfterMs: { type: 'number' },
+      },
+    },
+    usage: tokenUsageSchema,
+    finish: { type: 'string' },
+    jev: {
+      type: 'object', additionalProperties: false,
+      required: ['called', 'requestedModel', 'candidateCount', 'anchorCount', 'includedCount', 'uncertainCount', 'excludedCount', 'inputBytesBefore', 'inputBytesAfter', 'elapsedMs'],
+      properties: {
+        called: { type: 'boolean' }, requestedModel: { type: 'string' },
+        candidateCount: { type: 'integer' }, anchorCount: { type: 'integer' },
+        includedCount: { type: 'integer' }, uncertainCount: { type: 'integer' }, excludedCount: { type: 'integer' },
+        inputBytesBefore: { type: 'integer' }, inputBytesAfter: { type: 'integer' }, elapsedMs: { type: 'number' },
+        // jev.usage is forwarded verbatim from the SystemOne response (not
+        // normalized to host TokenUsage), so keep it an open object.
+        responseModel: { type: 'string' }, usage: { type: 'object' }, fallbackReason: { type: 'string' },
+      },
+    },
+  },
+}
+
 // The tool is registered only while assisted reading is enabled. sources is the
 // createDelegateSources() slot and settings is the resolved delegateRead config.
 // fetchImpl is injectable so JEV screening can be tested without the network.
 export function createDelegateReadTool({ ctx, sources, settings, fetchImpl = globalThis.fetch }) {
   return {
     name: delegateReadToolName,
+    // Every call only reads workspace files or session-owned history cards,
+    // screens local copies, and runs one stateless inference; nothing mutates
+    // parent-owned state, so native batches and PTC Promise.all may overlap.
+    isConcurrencySafe: () => true,
     description: '将指定文件或已保存的历史材料交给辅助模型，根据具体问题提取结论和原文证据。适用于大型材料的定向阅读和分析。需要逐字原文或精确定位时，可直接使用现有读取工具。',
     parameters: {
       type: 'object',
@@ -369,7 +441,7 @@ export function createDelegateReadTool({ ctx, sources, settings, fetchImpl = glo
         task: { type: 'string', minLength: 1, description: 'The concrete question or extraction goal for the auxiliary model.' },
       },
     },
-    output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
+    output: { schema: delegateOutputSchema, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
     async execute(args = {}, exec = {}) {
       const { sources: requested, task } = args ?? {}
       if (typeof task !== 'string' || !task.trim()) throw new Error('A non-empty task is required')
