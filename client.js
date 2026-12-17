@@ -13,6 +13,14 @@ window.__ModuleLoader__.load({
     const delegateReadLimits = new Set(['maxInputBytes', 'maxOutputTokens', 'timeoutMs'])
     const jevFields = ['enabled', 'endpoint', 'model', 'apiKeyEnv', 'timeoutMs', 'minInputBytes', 'chunkBytes', 'maxCandidates']
     const jevLimits = new Set(['timeoutMs', 'minInputBytes', 'chunkBytes', 'maxCandidates'])
+    const reviewFields = ['enabled', 'mode', 'provider', 'model', 'maxOutputTokens', 'timeoutMs', 'reasoningEffort', 'maxObjectionBytes']
+    const reviewLimits = new Set(['maxOutputTokens', 'timeoutMs', 'maxObjectionBytes'])
+    const reviewModes = ['jev', 'llm', 'dual']
+    // Both nested groups are compared and converted field by field.
+    const nestedGroups = [
+      { key: 'jev', fields: jevFields, limits: jevLimits },
+      { key: 'review', fields: reviewFields, limits: reviewLimits },
+    ]
     const dictionaries = {
       en: {
         dockStorage: 'Session storage', dockUnknown: 'Unknown',
@@ -58,6 +66,16 @@ window.__ModuleLoader__.load({
         'delegateRead.jev.minInputBytes': 'Minimum input bytes',
         'delegateRead.jev.chunkBytes': 'Chunk bytes',
         'delegateRead.jev.maxCandidates': 'Max candidates',
+        reviewSettings: 'Internal review of delegated reads',
+        reviewHint: 'Off by default. One review stage runs inside the same delegate read: JEV checks the draft and screened-away lines, a small model re-reads independently, or two parallel reads are compared. At most one bounded correction follows.',
+        'delegateRead.review.enabled': 'Enable internal review',
+        'delegateRead.review.mode': 'Review mode',
+        'delegateRead.review.provider': 'Review provider',
+        'delegateRead.review.model': 'Review model',
+        'delegateRead.review.maxOutputTokens': 'Review max output tokens',
+        'delegateRead.review.timeoutMs': 'Review timeout (ms)',
+        'delegateRead.review.reasoningEffort': 'Review reasoning effort',
+        'delegateRead.review.maxObjectionBytes': 'Max objection bytes',
       },
       zh: {
         dockStorage: '会话存储', dockUnknown: '未知',
@@ -103,6 +121,16 @@ window.__ModuleLoader__.load({
         'delegateRead.jev.minInputBytes': '最小输入字节',
         'delegateRead.jev.chunkBytes': '分块字节',
         'delegateRead.jev.maxCandidates': '最大候选数',
+        reviewSettings: '委托阅读内部审查',
+        reviewHint: '默认关闭。启用后在同一次委托阅读内部增加一道审查：JEV 复核初读结论与被筛掉的行，小模型独立复审，或并行双读比对；最多执行一次有界纠正。',
+        'delegateRead.review.enabled': '启用内部审查',
+        'delegateRead.review.mode': '审查模式',
+        'delegateRead.review.provider': '审查提供方',
+        'delegateRead.review.model': '审查模型',
+        'delegateRead.review.maxOutputTokens': '审查最大输出 Token',
+        'delegateRead.review.timeoutMs': '审查超时（毫秒）',
+        'delegateRead.review.reasoningEffort': '审查推理强度',
+        'delegateRead.review.maxObjectionBytes': '最大异议字节',
       },
     }
     const styles = `
@@ -1128,16 +1156,20 @@ window.__ModuleLoader__.load({
           if (key === 'delegateRead') {
             const before = baseline.delegateRead ?? {}
             const after = draft.delegateRead ?? before
-            const { jev: draftJev, ...flatAfter } = after
-            const beforeJev = before.jev ?? {}
-            const afterJev = draftJev ?? beforeJev
-            // jev is nested, so a plain String(value) comparison would collapse
-            // every edit to '[object Object]' and never report a change.
+            const flatAfter = Object.fromEntries(Object.entries(after).filter(([field]) => !nestedGroups.some(({ key: group }) => group === field)))
+            // Nested groups are compared field by field: a plain String(object)
+            // comparison would collapse every edit to '[object Object]'.
             const flatChanged = delegateReadFields.some(field => String(flatAfter[field] ?? '') !== String(before[field] ?? ''))
-            const jevChanged = jevFields.some(field => String(afterJev[field] ?? '') !== String(beforeJev[field] ?? ''))
-            if (flatChanged || jevChanged) {
-              result.delegateRead = { ...flatAfter, ...(jevChanged || Object.keys(afterJev).length ? { jev: afterJev } : {}) }
+            const nested = {}
+            let nestedChanged = false
+            for (const { key: group, fields } of nestedGroups) {
+              const beforeGroup = before[group] ?? {}
+              const afterGroup = after[group] ?? beforeGroup
+              const groupChanged = fields.some(field => String(afterGroup[field] ?? '') !== String(beforeGroup[field] ?? ''))
+              if (groupChanged) nestedChanged = true
+              if (groupChanged || Object.keys(afterGroup).length) nested[group] = afterGroup
             }
+            if (flatChanged || nestedChanged) result.delegateRead = { ...flatAfter, ...nested }
           } else if (draft[key] !== baseline[key]) result[key] = draft[key] ?? null
         }
         return result
@@ -1148,14 +1180,20 @@ window.__ModuleLoader__.load({
           return setStatus('runtimeInvalid')
         }
         if (changed.delegateRead && (delegateReadFields.some(field => delegateReadLimits.has(field) && changed.delegateRead[field] === '') ||
-          jevFields.some(field => jevLimits.has(field) && changed.delegateRead.jev?.[field] === ''))) {
+          nestedGroups.some(({ key: group, limits }) => (changed.delegateRead[group] ? Object.entries(changed.delegateRead[group]) : [])
+            .some(([field, value]) => limits.has(field) && value === '')))) {
           return setStatus('runtimeInvalid')
         }
         const values = Object.fromEntries(Object.entries(changed).map(([key, value]) => [key,
           key === 'delegateRead'
-            ? Object.fromEntries(Object.entries(value).map(([field, fieldValue]) => [field, field === 'jev'
-              ? Object.fromEntries(Object.entries(fieldValue).map(([jevField, jevValue]) => [jevField, jevLimits.has(jevField) ? Number(jevValue) : jevValue]))
-              : delegateReadLimits.has(field) ? Number(fieldValue) : fieldValue]))
+            ? Object.fromEntries(Object.entries(value).map(([field, fieldValue]) => {
+              const nestedGroup = nestedGroups.find(({ key: group }) => group === field)
+              if (nestedGroup) {
+                return [field, Object.fromEntries(Object.entries(fieldValue).map(([nestedField, nestedValue]) =>
+                  [nestedField, nestedGroup.limits.has(nestedField) ? Number(nestedValue) : nestedValue]))]
+              }
+              return [field, delegateReadLimits.has(field) ? Number(fieldValue) : fieldValue]
+            }))
             : typeof report.global[key] === 'number' && value !== null ? Number(value) : value]))
         const request = new AbortController()
         activeRequest.current = request
@@ -1228,6 +1266,27 @@ window.__ModuleLoader__.load({
             value: current, disabled, onChange: event => set(event.target.value) })
         return h('div', { key }, h('label', null, label, control))
       }
+      function reviewSetting(key) {
+        const label = t(`delegateRead.review.${key}`)
+        const inherited = report.global.delegateRead ?? {}
+        const inheritedReview = inherited.review ?? {}
+        const current = draft.delegateRead?.review?.[key] ?? inheritedReview[key] ?? ''
+        const set = value => setDraft(previous => ({
+          ...previous,
+          delegateRead: { ...(previous.delegateRead ?? inherited), review: { ...(previous.delegateRead?.review ?? inheritedReview), [key]: value } },
+        }))
+        // Review is part of the global-only assisted reading group.
+        const disabled = Boolean(saving || !report.canSave || scope)
+        const control = key === 'enabled'
+          ? h('select', { value: String(current), disabled, onChange: event => set(event.target.value === 'true') },
+            h('option', { value: 'true' }, t('enabled')), h('option', { value: 'false' }, t('disabled')))
+          : key === 'mode'
+            ? h('select', { value: String(current), disabled, onChange: event => set(event.target.value) },
+              ...reviewModes.map(mode => h('option', { key: mode, value: mode }, mode)))
+            : h('input', { type: reviewLimits.has(key) ? 'number' : 'text', step: 'any',
+              value: current, disabled, onChange: event => set(event.target.value) })
+        return h('div', { key }, h('label', null, label, control))
+      }
       return h('details', { className: 'settings-panel', onToggle: event => {
         const next = event.currentTarget.open
         if (!next) { setScope(''); setReport(null); setSaving(false) }
@@ -1254,7 +1313,11 @@ window.__ModuleLoader__.load({
             h('fieldset', { key: 'jev' },
               h('legend', null, t('jevSettings')),
               h('p', { className: 'settings-note' }, t('jevHint')),
-              h('div', { className: 'settings-form-grid settings-grid' }, ...jevFields.map(jevSetting)))),
+              h('div', { className: 'settings-form-grid settings-grid' }, ...jevFields.map(jevSetting))),
+            h('fieldset', { key: 'review' },
+              h('legend', null, t('reviewSettings')),
+              h('p', { className: 'settings-note' }, t('reviewHint')),
+              h('div', { className: 'settings-form-grid settings-grid' }, ...reviewFields.map(reviewSetting)))),
           report.canSave ? h('button', { type: 'submit', disabled: saving || !Object.keys(changed).length }, t('saveRuntimeSettings')) :
             h('p', { role: 'status' }, t('runtimeReadOnly'))))
     }

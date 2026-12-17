@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": { "test": "node --test \"test/*.test.js\"" },
   "exports": { ".": "./index.js", "./client": "./client.js", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg" },
-  "files": ["index.js", "delegate-read.js", "delegate-read-tool.js", "delegate-jev.js", "session-files.js", "session-daily-check.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg"],
+  "files": ["index.js", "delegate-read.js", "delegate-read-tool.js", "delegate-jev.js", "delegate-review.js", "session-files.js", "session-daily-check.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg"],
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": { "platform": "web", "immediately": true, "inject": ["@deepseek-ai/dsh-client-ui-settings-general", "@deepseek-ai/dsh-client-ui-conversation", "@deepseek-ai/dsh-client-ui-chat"] }

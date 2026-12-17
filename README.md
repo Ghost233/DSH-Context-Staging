@@ -116,6 +116,15 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
         minInputBytes: 16384
         chunkBytes: 4096
         maxCandidates: 32
+      review:
+        enabled: false
+        mode: jev
+        provider: opencode-go
+        model: subq-savant-1.4-free
+        maxOutputTokens: 2048
+        timeoutMs: 300000
+        reasoningEffort: low
+        maxObjectionBytes: 32768
 ```
 
 - `enabled`：默认 `false`。
@@ -125,6 +134,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 - `timeoutMs`：默认 `900000`，正整数且不超过 `2147483647`（`2^31 - 1`）。
 - `reasoningEffort`：默认 `'low'`；仅当模型元数据声明支持该档位时才随请求下发，否则保留路由默认档位。
 - `jev`：可选嵌套对象，默认关闭；字段、校验与筛选规则见下文「JEV 智能材料筛选」。未知字段、非法地址或非正整数会直接报错。
+- `review`：可选嵌套对象，默认关闭；字段、三种审查模式与有界纠正规则见下文「内部审查」。`provider`/`model` 与 `delegateRead` 的路由相互独立，`llm`/`dual` 模式启用时必须单独提供。
 
 关闭态下插件不注册该工具、不注册任何 guidance、不注入用户或系统消息、不发起辅助模型调用，也不启动额外的后台扫描或轮询。开启但未调用时，主模型请求相比关闭态仅多 1 个工具定义，系统提示与消息列表不变；重载为关闭或卸载插件时会注销该工具。离线对照由 `test/delegate-read-surface.test.js` 核对（随 `env -u NODE_PATH npm test` 运行，不访问外部网络）。
 
@@ -163,9 +173,36 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 工具结果在 `jev.enabled: true` 时附带 `jev` 指标：是否调用、请求/响应模型、候选/锚点/保留/不确定/排除计数、筛选前后字节数、上游 `usage`、耗时与回退原因。主模型、辅助模型与 JEV 三路开销分别记账：`usage` 是辅助模型用量，`jev.usage` 是 JEV 用量，主模型请求只多这一个工具定义和上述结果字段。
 
+#### 内部审查（可选）
+
+`delegateRead.review` 默认关闭（`enabled: false`）。开关与模式只影响 `context_staging_delegate_read` 内部的阶段：工具名、描述、参数和 `isConcurrencySafe` 在任何配置下都与未启用审查时逐字节一致，主模型始终只传 `{ sources, task }`。初读草稿、复审意见、被否决的中间稿和模型推理过程不进入主模型上下文，只返回最终 `{ status, summary, evidence, coverage, gaps }` 和紧凑的 `review` 元数据。审查不创建 DSH 会话、不创建持久子代理、不后台轮询。
+
+- `mode`：`jev`（默认）、`llm` 或 `dual`。
+- `provider`、`model`：审查模型路由，必须成对；不继承 `delegateRead.provider/model`。`llm`/`dual` 模式启用时必须显式配置，否则启动报错。
+- `maxOutputTokens`：默认 `2048`，审查请求的最大输出 Token。
+- `timeoutMs`：默认 `300000`，审查请求超时，正整数且不超过 `2147483647`。
+- `reasoningEffort`：默认 `'low'`，仅在审查模型声明支持该档位时下发。
+- `maxObjectionBytes`：默认 `32768`，纠正/裁决输入的字节上限；超出时保守保留能放下的原文切片，并在 `gaps` 说明。
+
+三种模式共用前置阶段：解析材料 →（仅 `jev.enabled: true` 时）JEV 筛选 → 小模型初读 → 程序逐字校验。初读失败直接返回，不进入审查。
+
+- `jev`：复用 `delegateRead.jev` 的 `endpoint`/`model`/`apiKeyEnv`/`timeoutMs`（不要求 `jev.enabled: true`）。一次 SystemOne 请求对初读结论和每条已核验证据做 `supported`/`unsupported`/`uncertain` 判断，并对被筛选省略的区间分块判断 `covered`/`missed_fact`/`uncertain`。全部 supported 且无 missed_fact 时 `verdict: 'pass'`；出现 unsupported 或 missed_fact 时执行唯一一次定向纠正，再由程序复验。uncertain 不会推翻已有逐字证据支持的结论。
+- `llm`：用 `review.provider/model` 发起一次全新上下文的独立复审（不带主会话历史和初读推理过程），输入为 task、同一材料视图、初读结果和被省略的原文区间（受预算约束）。复审必须返回严格 JSON：
+
+  ```json
+  {"verdict":"pass"|"issues_found","issues":[{"kind":"unsupported_claim"|"wrong_citation"|"omitted_fact"|"status_overstated","detail":"…","counterEvidence":[{"source":"…","version":"…","line":1,"endLine":1,"quote":"…"}]}]}
+  ```
+
+  程序对每条异议的 `counterEvidence` 逐字核验；未命中真实原文的异议一律丢弃并计入 `rejectedObjectionCount`，不会触发修改。有效异议 > 0 时执行唯一一次定向纠正并复验。
+- `dual`：`Promise.allSettled` 并行两路相互隔离的初读（同一材料视图与 task，互不可见），两路都经程序校验。两路一致 → `pass`；存在关键事实、行号、状态或覆盖范围分歧 → 唯一一次定向裁决/纠正并复验；单路失败 → 隔离失败路，以存活路结果继续（`downgraded`）；两路都失败 → `failed`。
+
+有界收敛：每次调用 `correctionRounds` 只能是 `0` 或 `1`；纠正/裁决复验后仍无法确认的事实写入 `gaps`，状态封顶 `partial`，不会进入第二轮。复审/裁决本身不重试；超时、取消、限流或非法 JSON 时 `review.verdict` 为 `failed`，返回初读经程序校验后的结果。
+
+`review.enabled: true` 时结果附带 `review`：`mode`、`verdict`（`pass`/`corrected`/`downgraded`/`failed`）、`correctionRounds`、`objectionCount`、`validObjectionCount`、`rejectedObjectionCount`、`calls`（本次审查阶段发起的模型/SystemOne 请求数）与 `elapsedMs`，可选 `usage`（LLM 调用归一化为宿主 TokenUsage，JEV 为上游原始用量透传）。审查开销只发生在辅助模型/JEV 侧，主模型请求不变。
+
 #### 执行、返回与错误分类
 
-每次委托只发起一次独立的无工具推理（`llm.prepareCall` 后单次 `stream`），请求顺序为 `system` → 材料（`user`）→ `task`（`user`），材料固定在前以便复用提供方前缀缓存。调用沿用当前会话 ID，不创建额外 DSH 会话、不复制主会话历史、不开放工具、不递归委托、不重试也不切换模型。
+审查关闭时每次委托只发起一次独立的无工具推理（`llm.prepareCall` 后单次 `stream`），请求顺序为 `system` → 材料（`user`）→ `task`（`user`），材料固定在前以便复用提供方前缀缓存。启用内部审查后，同一次调用内最多再有界地发起审查/纠正请求（见「内部审查」）。调用沿用当前会话 ID，不创建额外 DSH 会话、不复制主会话历史、不开放工具、不递归委托；失败请求不重试也不切换模型。
 
 工具返回 `status`（`confirmed`、`partial`、`unconfirmed` 或 `failed`）、`summary`、`evidence`（每项含 `source`、`version`、`line`、`endLine`、`quote`、`verified`）、`coverage`（每项含 `source`、`totalBytes`、`includedBytes`、`complete`，多部分卡片单独取一部分时 `complete` 为 `false`；JEV 实际筛选的材料另带 `filtered: true` 与 `omittedRanges`，`includedBytes` 为真实保留字节数）和 `gaps`。成功或 `invalid_output` 失败时附带终止原因字符串 `finish`（如 `stop`、`max-tokens`）；只要上游已发出 `usage`（包括之后失败的情形）都会原样附带在结果中；上游错误或中止（`error`/`aborted`）导致的失败不附带 `finish`。证据逐条核对来源、展示版本、行号范围和逐字引用（`\r\n` 归一为 `\n`，容忍引用末尾多出一个换行），材料按来源与展示版本联合定位，同名来源的不同版本互不混淆；`confirmed` 结论若没有证据或任一引用未通过核验，会降级为 `partial` 并在 `gaps` 中说明原因。
 
@@ -186,7 +223,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 宿主启用 PTC 根注册表（如 Station 的 `ptc` 模式）时，主模型直接在 `run_code` 中调用 `tools.context_staging_delegate_read`，无需插件增加任何开关或批量工具。工具声明了 `isConcurrencySafe: () => true`：多个相互独立的只读委托可通过 `Promise.all` 或 `Promise.allSettled` 并行执行，并发上限沿用宿主 PTC 配置（默认 `maxParallelSubCalls: 10`）；辅助阅读关闭时，该绑定不会出现在生成的 TypeScript SDK 中。
 
-返回值带有精确的 `output.schema`，字段为 `status`（`confirmed` / `partial` / `unconfirmed` / `failed`）、`summary`、`evidence[]`（`source`、`version`、`line`、`endLine`、`quote`、`verified`）、`coverage[]`（`source`、`totalBytes`、`includedBytes`、`complete`，筛选时含 `filtered` 与 `omittedRanges`）、`gaps[]`，以及可选的 `error`（`kind`、`message`、`retryAfterMs`）、`usage`、`finish` 和 `jev`（筛选指标，其中 `jev.usage` 为上游 SystemOne 原始用量透传）。程序可直接按字段筛选、合并和去重，只把必要结论与证据 `inspect(...)` 给主模型：
+返回值带有精确的 `output.schema`，字段为 `status`（`confirmed` / `partial` / `unconfirmed` / `failed`）、`summary`、`evidence[]`（`source`、`version`、`line`、`endLine`、`quote`、`verified`）、`coverage[]`（`source`、`totalBytes`、`includedBytes`、`complete`，筛选时含 `filtered` 与 `omittedRanges`）、`gaps[]`，以及可选的 `error`（`kind`、`message`、`retryAfterMs`）、`usage`、`finish`、`jev`（筛选指标，其中 `jev.usage` 为上游 SystemOne 原始用量透传）和 `review`（内部审查元数据，仅 `review.enabled: true` 时返回）。程序可直接按字段筛选、合并和去重，只把必要结论与证据 `inspect(...)` 给主模型：
 
 ```ts
 const tasks = [

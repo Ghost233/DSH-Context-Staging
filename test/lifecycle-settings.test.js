@@ -5,12 +5,13 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { apply, resolveSettings } from '../index.js'
 import { jevDefaults } from '../delegate-jev.js'
+import { reviewDefaults } from '../delegate-review.js'
 
 // Settings resolution is shared by both storage modes, so these checks stay
 // valid after the SQLite runtime is removed. Storage-specific cleanup, orphan
 // checks and reopen behaviour live in session-files.test.js.
 
-const delegateRead = { enabled: false, maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low', jev: jevDefaults }
+const delegateRead = { enabled: false, maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low', jev: jevDefaults, review: reviewDefaults }
 
 test('defaults enable automatic staging and keep assisted reading off', () => {
   assert.deepEqual(resolveSettings({})(), { enabled: true, autoStage: true, delegateRead })

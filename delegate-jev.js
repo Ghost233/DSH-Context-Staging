@@ -153,60 +153,70 @@ function failure(reason, started, extra = {}) {
 
 // One POST to the SystemOne endpoint. Caller cancellation and the request
 // deadline share one controller; the timer and listener are always released.
-export async function requestJevScreening({ chunks, task, settings, fetchImpl = globalThis.fetch, signal, anchorCount = 0, env = globalThis.process?.env ?? {} }) {
+// Material screening and the internal JEV review share this transport so the
+// timeout, abort and response checks exist once.
+export async function requestSystemOne({ endpoint, model, apiKeyEnv, timeoutMs, state, questions, fetchImpl = globalThis.fetch, signal, env = globalThis.process?.env ?? {} }) {
   const started = Date.now()
   if (typeof fetchImpl !== 'function') return failure('fetch_unavailable', started, { message: 'fetch is not available' })
   const controller = new AbortController()
   let timedOut = false
-  const timer = setTimeout(() => { timedOut = true; controller.abort() }, settings.timeoutMs)
+  const timer = setTimeout(() => { timedOut = true; controller.abort() }, timeoutMs)
   timer?.unref?.()
   const forward = () => controller.abort(signal?.reason)
   if (signal?.aborted) forward()
   else signal?.addEventListener('abort', forward, { once: true })
   try {
-    const key = env?.[settings.apiKeyEnv] || 'magpie'
-    const body = {
-      model: settings.model,
-      state: { task, alreadyKeptAnchors: anchorCount, candidates: chunks.map(({ id, source, version, startLine, endLine, text, bytes }) => ({ id, source, version, startLine, endLine, text, bytes })) },
-      questions: Object.fromEntries(chunks.map(chunk => [chunk.id, { type: 'choice', instructions, criteria }])),
-    }
-    const response = await fetchImpl(settings.endpoint, {
+    const key = env?.[apiKeyEnv] || 'magpie'
+    const response = await fetchImpl(endpoint, {
       method: 'POST',
       redirect: 'error',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ model, state, questions }),
       signal: controller.signal,
     })
-    if (timedOut) return failure('timeout', started, { message: 'The JEV request timed out' })
+    if (timedOut) return failure('timeout', started, { message: 'The SystemOne request timed out' })
     if (signal?.aborted) return failure('aborted', started, { message: 'The request was cancelled' })
     const status = response?.status
     if (!Number.isInteger(status) || status < 200 || status >= 300) {
-      return failure('http', started, { status, message: `JEV returned HTTP ${status ?? 'unknown'}` })
+      return failure('http', started, { status, message: `SystemOne returned HTTP ${status ?? 'unknown'}` })
     }
     const contentType = response.headers?.get?.('content-type') ?? ''
-    if (/text\/event-stream/i.test(contentType)) return failure('protocol', started, { message: 'JEV returned an SSE response' })
+    if (/text\/event-stream/i.test(contentType)) return failure('protocol', started, { message: 'SystemOne returned an SSE response' })
     let value
-    try { value = await response.json() } catch { return failure('protocol', started, { message: 'JEV returned invalid JSON' }) }
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return failure('protocol', started, { message: 'JEV returned non-object JSON' })
-    const answers = value.answers
-    if (!answers || typeof answers !== 'object' || Array.isArray(answers)) return failure('protocol', started, { message: 'JEV returned no answers' })
-    const resolved = {}
-    for (const chunk of chunks) {
-      const choice = answers[chunk.id]?.choice
-      if (!choices.has(choice)) return failure('protocol', started, { message: `JEV returned no valid answer for ${chunk.id}` })
-      resolved[chunk.id] = choice
-    }
-    return { ok: true, choices: resolved, elapsedMs: elapsedSince(started),
-      ...(typeof value.model === 'string' ? { responseModel: value.model } : {}),
-      ...(value.usage === undefined ? {} : { usage: value.usage }) }
+    try { value = await response.json() } catch { return failure('protocol', started, { message: 'SystemOne returned invalid JSON' }) }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return failure('protocol', started, { message: 'SystemOne returned non-object JSON' })
+    return { ok: true, value, elapsedMs: elapsedSince(started) }
   } catch (error) {
-    if (timedOut) return failure('timeout', started, { message: 'The JEV request timed out' })
+    if (timedOut) return failure('timeout', started, { message: 'The SystemOne request timed out' })
     if (signal?.aborted || error?.name === 'AbortError') return failure('aborted', started, { message: 'The request was cancelled' })
-    return failure('network', started, { message: error?.message ?? 'The JEV request failed' })
+    return failure('network', started, { message: error?.message ?? 'The SystemOne request failed' })
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', forward)
   }
+}
+
+export async function requestJevScreening({ chunks, task, settings, fetchImpl = globalThis.fetch, signal, anchorCount = 0, env = globalThis.process?.env ?? {} }) {
+  const sent = await requestSystemOne({
+    endpoint: settings.endpoint, model: settings.model, apiKeyEnv: settings.apiKeyEnv, timeoutMs: settings.timeoutMs,
+    state: { task, alreadyKeptAnchors: anchorCount, candidates: chunks.map(({ id, source, version, startLine, endLine, text, bytes }) => ({ id, source, version, startLine, endLine, text, bytes })) },
+    questions: Object.fromEntries(chunks.map(chunk => [chunk.id, { type: 'choice', instructions, criteria }])),
+    fetchImpl, signal, env,
+  })
+  if (!sent.ok) return sent
+  const answers = sent.value.answers
+  if (!answers || typeof answers !== 'object' || Array.isArray(answers)) {
+    return { ok: false, reason: 'protocol', message: 'JEV returned no answers', elapsedMs: sent.elapsedMs }
+  }
+  const resolved = {}
+  for (const chunk of chunks) {
+    const choice = answers[chunk.id]?.choice
+    if (!choices.has(choice)) return { ok: false, reason: 'protocol', message: `JEV returned no valid answer for ${chunk.id}`, elapsedMs: sent.elapsedMs }
+    resolved[chunk.id] = choice
+  }
+  return { ok: true, choices: resolved, elapsedMs: sent.elapsedMs,
+    ...(typeof sent.value.model === 'string' ? { responseModel: sent.value.model } : {}),
+    ...(sent.value.usage === undefined ? {} : { usage: sent.value.usage }) }
 }
 
 // Merge anchored and JEV-kept chunks back into per-material line ranges. Only an

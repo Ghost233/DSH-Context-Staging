@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { apply, resolveEvidenceDir } from '../index.js'
 import { jevDefaults } from '../delegate-jev.js'
+import { reviewDefaults } from '../delegate-review.js'
 import { hostCli, isolatedEnv, model, runCommand } from './ui-harness.js'
 
 const names = suffixes => suffixes.map(name => 'context_staging_' + name)
@@ -154,7 +155,7 @@ test('the settings API validates keys and scopes through the config editor', asy
   const initial = await call('GET')
   assert.equal(initial.body.canSave, true)
   assert.deepEqual(initial.body.global, { enabled: true, autoStage: true, delegateRead: {
-    enabled: false, maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low', jev: jevDefaults,
+    enabled: false, maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low', jev: jevDefaults, review: reviewDefaults,
   } })
   assert.deepEqual(initial.body.workspaces, [{ path: '/fixture', title: 'Fixture', overrides: { autoStage: false } }])
   assert.equal((await call('PUT', { values: { toolSet: 'full' } })).status, 400)
@@ -178,7 +179,7 @@ test('the settings API reads and saves assisted reading configuration', async t 
   const initial = await call('GET')
   assert.equal(initial.status, 200)
   assert.deepEqual(initial.body.global.delegateRead, {
-    enabled: false, maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low', jev: jevDefaults,
+    enabled: false, maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low', jev: jevDefaults, review: reviewDefaults,
   })
   assert.equal((await call('PUT', { values: { delegateRead: { enabled: true } } })).status, 400, 'enabled needs a route')
   assert.equal((await call('PUT', { values: { delegateRead: { enabled: true, provider: 'fixture' } } })).status, 400, 'provider needs model')
@@ -189,6 +190,11 @@ test('the settings API reads and saves assisted reading configuration', async t 
   assert.equal((await call('PUT', { values: { delegateRead: { reasoningEffort: '' } } })).status, 400)
   for (const jev of ['yes', { unknown: 1 }, { endpoint: 'http://example.com/x' }, { chunkBytes: 511 }, { maxCandidates: 65 }]) {
     assert.equal((await call('PUT', { values: { delegateRead: { jev } } })).status, 400, JSON.stringify(jev))
+  }
+  // Review mode llm/dual needs its own route and never inherits delegateRead's.
+  for (const review of ['yes', { unknown: 1 }, { mode: 'both' }, { maxObjectionBytes: 0 }, { timeoutMs: 2 ** 31 },
+    { enabled: true, mode: 'llm' }, { enabled: true, mode: 'dual' }]) {
+    assert.equal((await call('PUT', { values: { delegateRead: { enabled: true, provider: 'fixture', model: 'small', review } } })).status, 400, JSON.stringify(review))
   }
   assert.equal((await call('PUT', { workspace: '/fixture', values: { delegateRead: { enabled: true } } })).status, 400, 'global only')
   assert.equal(app.writes(), 0, 'Rejected requests never reach the editor')

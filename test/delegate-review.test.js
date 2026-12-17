@@ -1,0 +1,589 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import test from 'node:test'
+import { resolveDelegateRead } from '../index.js'
+import { countLines } from '../delegate-read.js'
+import { jevDefaults } from '../delegate-jev.js'
+import { createDelegateReadTool } from '../delegate-read-tool.js'
+import { parseReviewOutput, resolveReviewSettings, reviewDefaults } from '../delegate-review.js'
+
+const sha256 = text => createHash('sha256').update(text, 'utf8').digest('hex')
+const material = (text, source = 'notes.txt') => ({ source, version: sha256(text), textDigest: sha256(text),
+  totalBytes: Buffer.byteLength(text, 'utf8'), text, lines: countLines(text), complete: true })
+
+const SETTINGS = { enabled: true, provider: 'fixture', model: 'small', maxInputBytes: 65536,
+  maxOutputTokens: 256, timeoutMs: 5000, reasoningEffort: 'low', jev: { ...jevDefaults } }
+const EXEC = { agent: { session: { id: 'review-session' } } }
+const settingsWith = (review, extra = {}) => ({ ...SETTINGS, review: resolveReviewSettings(review), ...extra })
+
+function textChunks(value, extra = []) {
+  const text = typeof value === 'string' ? value : JSON.stringify(value)
+  return [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text },
+    { type: 'block-end', index: 0, block: { type: 'text', text } },
+    ...extra,
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]
+}
+const usageChunks = usage => [{ type: 'usage', usage }]
+
+const draft = (m, overrides = {}) => ({ status: 'confirmed', summary: 'Beta follows alpha.',
+  evidence: [{ source: m.source, version: m.version, line: 2, endLine: 2, quote: 'beta' }], gaps: [], ...overrides })
+
+// Distinguishes the internal stages by their system prompt so one scripted
+// model can answer the initial read, the reviewer, a correction or the dual
+// adjudication without knowing call order.
+function stageOf(system = '') {
+  if (system.includes('adjudicating two independent reads')) return 'adjudicate'
+  if (system.includes('correcting one delegated read')) return 'correct'
+  if (system.includes('independent reviewer')) return 'review'
+  return 'read'
+}
+
+function routedLlm(route) {
+  const calls = { prepare: [], stream: [] }
+  let active = 0
+  let maxActive = 0
+  const llm = {
+    calls,
+    get maxActive() { return maxActive },
+    get active() { return active },
+    async prepareCall(config, signal, configure) {
+      calls.prepare.push({ config, signal })
+      const controls = configure ? configure({ ...config }, { id: config.model, reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }) : config
+      return {
+        config: { ...config, ...controls },
+        async *stream(options) {
+          calls.stream.push(options)
+          active += 1
+          maxActive = Math.max(maxActive, active)
+          try {
+            for (const chunk of route(options, calls.stream.length)) {
+              if (chunk === 'WAIT') {
+                await new Promise((_resolve, reject) => {
+                  const onAbort = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+                  if (options.signal?.aborted) onAbort()
+                  else options.signal?.addEventListener('abort', onAbort, { once: true })
+                })
+              } else if (chunk?.delayMs) {
+                await new Promise((resolve, reject) => {
+                  const onAbort = () => { clearTimeout(timer); reject(Object.assign(new Error('aborted'), { name: 'AbortError' })) }
+                  const timer = setTimeout(() => { options.signal?.removeEventListener('abort', onAbort); resolve() }, chunk.delayMs)
+                  options.signal?.addEventListener('abort', onAbort, { once: true })
+                })
+              } else yield chunk
+            }
+          } finally { active -= 1 }
+        },
+      }
+    },
+  }
+  return llm
+}
+
+function jsonResponse(value, { status = 200 } = {}) {
+  return { status, headers: { get: () => 'application/json' }, json: async () => value }
+}
+
+function toolFor({ llm, materials, settings = SETTINGS, fetchImpl, resolve }) {
+  return createDelegateReadTool({
+    ctx: { llm }, fetchImpl,
+    sources: { resolve: resolve ?? (async () => ({ status: 'ok', materials, taskBytes: 1, totalBytes: 1 })) },
+    settings,
+  })
+}
+
+// Minimal recursive validator for the keywords used by delegateOutputSchema.
+function validateSchema(value, schema, path = '$') {
+  const errors = []
+  if (schema.enum && !schema.enum.includes(value)) errors.push(`${path}: not in enum`)
+  if (schema.type === 'object') {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return [`${path}: expected object`]
+    for (const key of schema.required ?? []) if (!Object.hasOwn(value, key)) errors.push(`${path}.${key}: missing required`)
+    for (const [key, val] of Object.entries(value)) {
+      if (schema.properties?.[key]) errors.push(...validateSchema(val, schema.properties[key], `${path}.${key}`))
+      else if (schema.additionalProperties === false) errors.push(`${path}.${key}: unexpected property`)
+    }
+  } else if (schema.type === 'array') {
+    if (!Array.isArray(value)) return [`${path}: expected array`]
+    if (schema.items) value.forEach((item, i) => errors.push(...validateSchema(item, schema.items, `${path}[${i}]`)))
+  } else if (schema.type === 'integer') {
+    if (!Number.isSafeInteger(value)) errors.push(`${path}: expected integer`)
+  } else if (schema.type === 'number') {
+    if (typeof value !== 'number' || !Number.isFinite(value)) errors.push(`${path}: expected number`)
+  } else if (schema.type === 'string') {
+    if (typeof value !== 'string') errors.push(`${path}: expected string`)
+  } else if (schema.type === 'boolean') {
+    if (typeof value !== 'boolean') errors.push(`${path}: expected boolean`)
+  }
+  return errors
+}
+
+const BASELINE_DESCRIPTION = '将指定文件或已保存的历史材料交给辅助模型，根据具体问题提取结论和原文证据。适用于大型材料的定向阅读和分析。需要逐字原文或精确定位时，可直接使用现有读取工具。'
+const BASELINE_PARAMETERS = {
+  type: 'object', additionalProperties: false, required: ['sources', 'task'],
+  properties: {
+    sources: { type: 'array', minItems: 1, maxItems: 8, description: 'Workspace files, saved output cards, or history locators to read together.',
+      items: { oneOf: [
+        { type: 'string', description: 'A workspace-relative file path or a saved output ID.' },
+        { type: 'object', additionalProperties: false, required: ['id', 'part'], properties: { id: { type: 'string', description: 'Saved output ID, cs-file-...' }, part: { type: 'integer', minimum: 1 } } },
+        { type: 'object', additionalProperties: false, required: ['source', 'version', 'observation'], properties: { source: { type: 'string' }, version: { type: 'string', description: 'SHA-256 display version.' }, observation: { type: 'integer', minimum: 0 }, part: { type: 'integer', minimum: 1 } } },
+      ] } },
+    task: { type: 'string', minLength: 1, description: 'The concrete question or extraction goal for the auxiliary model.' },
+  },
+}
+test('review settings default to disabled and validate every field', () => {
+  assert.deepEqual(resolveReviewSettings(undefined), reviewDefaults)
+  assert.deepEqual(resolveReviewSettings({}), reviewDefaults)
+  assert.equal(reviewDefaults.enabled, false)
+  assert.equal(reviewDefaults.mode, 'jev')
+  assert.equal(reviewDefaults.maxOutputTokens, 2048)
+  assert.equal(reviewDefaults.timeoutMs, 300000)
+  assert.equal(reviewDefaults.reasoningEffort, 'low')
+  assert.equal(reviewDefaults.maxObjectionBytes, 32768)
+  assert.equal(resolveReviewSettings({ enabled: true, mode: 'llm', provider: 'p', model: 'm', maxObjectionBytes: 1024 }).maxObjectionBytes, 1024)
+  for (const value of [null, [], 'nope', 3]) assert.throws(() => resolveReviewSettings(value), /review must be an object/)
+  // Only plain objects are accepted; class instances would smuggle extra state.
+  for (const value of [new Date(), new Map(), new Set(), Object.create({}), new (class Options {})()]) {
+    assert.throws(() => resolveReviewSettings(value), /review must be a plain object/, Object.prototype.toString.call(value))
+  }
+  assert.equal(resolveReviewSettings(Object.assign(Object.create(null), { enabled: true, mode: 'jev' })).enabled, true)
+  assert.throws(() => resolveReviewSettings({ unknown: 1 }), /Unknown delegateRead\.review setting: unknown/)
+  assert.throws(() => resolveReviewSettings({ enabled: 'yes' }), /enabled must be boolean/)
+  assert.throws(() => resolveReviewSettings({ mode: 'both' }), /mode must be 'jev', 'llm' or 'dual'/)
+  for (const key of ['maxOutputTokens', 'timeoutMs', 'maxObjectionBytes']) {
+    for (const value of [0, -1, 1.5, '1', null]) assert.throws(() => resolveReviewSettings({ [key]: value }), /must be a positive integer/, `${key}=${String(value)}`)
+  }
+  assert.throws(() => resolveReviewSettings({ timeoutMs: 2 ** 31 }), /must not exceed/)
+  assert.throws(() => resolveReviewSettings({ reasoningEffort: '' }), /reasoningEffort must be a non-empty string/)
+  for (const key of ['provider', 'model']) {
+    for (const value of ['', '   ', 1]) assert.throws(() => resolveReviewSettings({ [key]: value }), /must be a non-empty string/, `${key}=${String(value)}`)
+  }
+  assert.throws(() => resolveReviewSettings({ provider: 'p' }), /must be set together/)
+  assert.throws(() => resolveReviewSettings({ model: 'm' }), /must be set together/)
+  // llm and dual review need their own route; jev review reuses delegateRead.jev.
+  assert.throws(() => resolveReviewSettings({ enabled: true, mode: 'llm' }), /delegateRead\.review\.provider/)
+  assert.throws(() => resolveReviewSettings({ enabled: true, mode: 'dual' }), /delegateRead\.review\.provider/)
+  assert.doesNotThrow(() => resolveReviewSettings({ enabled: true, mode: 'jev' }))
+  assert.doesNotThrow(() => resolveReviewSettings({ enabled: false, mode: 'llm' }))
+  assert.doesNotThrow(() => resolveReviewSettings({ enabled: true, mode: 'llm', provider: 'p', model: 'm' }))
+})
+
+test('review routing is never inherited from delegateRead', () => {
+  assert.throws(() => resolveDelegateRead({ enabled: true, provider: 'fixture', model: 'small', review: { enabled: true, mode: 'llm' } }), /delegateRead\.review\.provider/)
+  assert.throws(() => resolveDelegateRead({ enabled: true, provider: 'fixture', model: 'small', review: { enabled: true, mode: 'dual' } }), /delegateRead\.review\.provider/)
+  const jev = resolveDelegateRead({ enabled: true, provider: 'fixture', model: 'small', review: { enabled: true, mode: 'jev' } })
+  assert.equal(jev.review.enabled, true)
+  assert.equal(jev.review.provider, undefined)
+  assert.equal(jev.review.model, undefined)
+  assert.deepEqual(resolveDelegateRead({}).review, reviewDefaults)
+  assert.deepEqual(resolveDelegateRead({ review: {} }).review, reviewDefaults)
+  assert.deepEqual(resolveDelegateRead({ review: { provider: 'p', model: 'm' } }).review, { ...reviewDefaults, provider: 'p', model: 'm' })
+})
+
+test('the main-model tool surface stays byte-identical in every review mode', () => {
+  for (const review of [undefined, { enabled: false }, { enabled: true, mode: 'jev' },
+    { enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' },
+    { enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }]) {
+    const tool = toolFor({ llm: routedLlm(() => []), materials: [], settings: settingsWith(review ?? {}) })
+    assert.equal(tool.name, 'context_staging_delegate_read')
+    assert.equal(tool.description, BASELINE_DESCRIPTION)
+    assert.equal(JSON.stringify(tool.parameters), JSON.stringify(BASELINE_PARAMETERS), JSON.stringify(review))
+    assert.equal(tool.isConcurrencySafe({ sources: ['a.log'], task: 'x' }), true)
+  }
+})
+
+test('review JSON is parsed strictly', () => {
+  assert.deepEqual(parseReviewOutput(JSON.stringify({ verdict: 'pass', issues: [] })).value, { verdict: 'pass', issues: [] })
+  assert.deepEqual(parseReviewOutput(JSON.stringify({ verdict: 'pass' })).value.issues, [])
+  assert.equal(parseReviewOutput('not json').ok, false)
+  assert.equal(parseReviewOutput(JSON.stringify({ verdict: 'maybe' })).ok, false)
+  assert.equal(parseReviewOutput(JSON.stringify({ verdict: 'issues_found', issues: 'no' })).ok, false)
+  // A fenced object is tolerated exactly like the reading parser tolerates it.
+  assert.equal(parseReviewOutput('```json\n{"verdict":"pass","issues":[]}\n```').ok, true)
+})
+
+test('jev review passes a verified read whose claims and summary are supported', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  const llm = routedLlm(() => textChunks(draft(m)))
+  const { calls, fetchImpl } = systemOneFetch()
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'jev' }), fetchImpl })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'Where is beta?' }, EXEC)
+  assert.equal(result.status, 'confirmed')
+  assert.equal(result.review.mode, 'jev')
+  assert.equal(result.review.verdict, 'pass')
+  assert.equal(result.review.correctionRounds, 0)
+  assert.equal(result.review.calls, 1)
+  assert.equal(result.review.objectionCount, 0)
+  assert.ok(Number.isFinite(result.review.elapsedMs))
+  assert.deepEqual(result.review.usage, { inputTokens: 7 })
+  assert.deepEqual(validateSchema(result, tool.output.schema), [])
+  assert.equal(calls.length, 1)
+  const [body] = calls
+  assert.equal(body.state.task, 'Where is beta?')
+  assert.equal(body.state.summary, 'Beta follows alpha.')
+  assert.equal(body.state.claims.length, 1)
+  assert.match(body.state.claims[0].excerpt, /^2: beta$/m)
+  assert.equal(body.questions.summary.type, 'choice')
+  assert.deepEqual(Object.keys(body.questions.summary.criteria).sort(), ['supported', 'uncertain', 'unsupported'])
+  // mode 'jev' reuses delegateRead.jev even while screening itself is disabled.
+  assert.equal(calls[0].model, jevDefaults.model)
+})
+
+test('jev review corrects an unsupported claim exactly once', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  const llm = routedLlm(options => stageOf(options.system) === 'correct'
+    ? textChunks(draft(m))
+    : textChunks(draft(m, { summary: 'Gamma is missing.' })))
+  const { calls, fetchImpl } = systemOneFetch({ review: id => (id === 'summary' ? 'unsupported' : 'supported') })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'jev' }), fetchImpl })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'Where is beta?' }, EXEC)
+  assert.equal(calls.length, 1)
+  assert.equal(result.review.verdict, 'corrected')
+  assert.equal(result.review.correctionRounds, 1)
+  assert.equal(result.review.objectionCount, 1)
+  assert.equal(result.review.validObjectionCount, 1)
+  assert.equal(result.review.calls, 2)
+  assert.equal(result.summary, 'Beta follows alpha.')
+  assert.equal(result.status, 'confirmed')
+  const correction = llm.calls.stream.find(options => stageOf(options.system) === 'correct')
+  const prompt = correction.messages.map(message => message.content.map(block => block.text).join('')).join('\n')
+  assert.match(prompt, /concern/i)
+  assert.match(prompt, /2: beta/m)
+  assert.deepEqual(validateSchema(result, tool.output.schema), [])
+})
+
+test('jev review catches a fact that JEV screening omitted and corrects it', async () => {
+  const rows = Array.from({ length: 10 }, (_, index) => `row ${index + 1} ${'z'.repeat(190)}\n`)
+  const large = material(rows.join(''), 'large.txt')
+  const jev = { ...jevDefaults, enabled: true, minInputBytes: 1, chunkBytes: 512, timeoutMs: 5000 }
+  const { calls, fetchImpl } = systemOneFetch({
+    screening: candidate => (candidate.startLine <= 4 && candidate.endLine >= 3 ? 'exclude' : 'include'),
+    review: id => (id.startsWith('m') ? 'missed_fact' : 'supported'),
+  })
+  const llm = routedLlm(options => {
+    if (stageOf(options.system) === 'correct') {
+      return textChunks({ status: 'confirmed', summary: 'Row three matters.',
+        evidence: [{ source: 'large.txt', version: large.version, line: 3, endLine: 3, quote: rows[2].trim() }], gaps: [] })
+    }
+    return textChunks({ status: 'confirmed', summary: 'Rows are present.',
+      evidence: [{ source: 'large.txt', version: large.version, line: 5, endLine: 5, quote: rows[4].trim() }], gaps: [] })
+  })
+  const tool = toolFor({ llm, materials: [large], settings: settingsWith({ enabled: true, mode: 'jev' }, { jev }), fetchImpl })
+  const result = await tool.execute({ sources: ['large.txt'], task: 'summarize the rows' }, EXEC)
+  assert.equal(calls.length, 2, 'screening and JEV review each sent one request')
+  assert.ok(calls[1].state.omitted.length > 0, 'The omitted range was sent to the review')
+  assert.equal(result.review.verdict, 'corrected')
+  assert.equal(result.review.correctionRounds, 1)
+  assert.equal(result.evidence[0].verified, true)
+  assert.equal(result.evidence[0].line, 3)
+  assert.equal(result.status, 'confirmed')
+  const correction = llm.calls.stream.find(options => stageOf(options.system) === 'correct')
+  const prompt = correction.messages.map(message => message.content.map(block => block.text).join('')).join('\n')
+  assert.match(prompt, /3: row 3 /)
+})
+
+test('llm review passes a verified read and uses the independent review route', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  const llm = routedLlm(options => stageOf(options.system) === 'review' ? textChunks({ verdict: 'pass', issues: [] }) : textChunks(draft(m)))
+  const review = { enabled: true, mode: 'llm', provider: 'reviewer', model: 'big', maxOutputTokens: 128, timeoutMs: 4000, reasoningEffort: 'high' }
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith(review) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'Where is beta?' }, EXEC)
+  assert.equal(result.review.mode, 'llm')
+  assert.equal(result.review.verdict, 'pass')
+  assert.equal(result.review.correctionRounds, 0)
+  assert.equal(result.review.calls, 1)
+  assert.deepEqual(llm.calls.prepare.map(call => call.config), [
+    { provider: 'fixture', model: 'small', maxTokens: 256 },
+    { provider: 'reviewer', model: 'big', maxTokens: 128 },
+  ])
+  const [read, reviewed] = llm.calls.stream
+  assert.equal(read.reasoningEffort, 'low')
+  assert.equal(reviewed.reasoningEffort, 'high')
+  assert.match(reviewed.messages.map(message => message.content.map(block => block.text).join('')).join('\n'), /1: alpha\n2: beta/)
+  assert.deepEqual(validateSchema(result, tool.output.schema), [])
+})
+
+test('llm review applies one correction for a valid objection', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  const issue = { kind: 'unsupported_claim', detail: 'Line 2 contains beta, so the summary is wrong.',
+    counterEvidence: [{ source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote: 'beta' }] }
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'review') return textChunks({ verdict: 'issues_found', issues: [issue] })
+    if (stage === 'correct') return textChunks(draft(m))
+    return textChunks(draft(m, { summary: 'Beta is missing.' }))
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'Where is beta?' }, EXEC)
+  assert.equal(result.review.verdict, 'corrected')
+  assert.equal(result.review.correctionRounds, 1)
+  assert.equal(result.review.objectionCount, 1)
+  assert.equal(result.review.validObjectionCount, 1)
+  assert.equal(result.review.rejectedObjectionCount, 0)
+  assert.equal(result.review.calls, 2)
+  assert.equal(result.summary, 'Beta follows alpha.')
+  assert.equal(llm.calls.stream.length, 3)
+  const correction = llm.calls.stream[2]
+  const prompt = correction.messages.map(message => message.content.map(block => block.text).join('')).join('\n')
+  assert.match(prompt, /Line 2 contains beta/)
+  assert.match(prompt, /2: beta/m)
+})
+
+test('llm review discards hallucinated counter-evidence without touching a correct read', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  const issue = { kind: 'wrong_citation', detail: 'The cited line says delta.',
+    counterEvidence: [{ source: 'notes.txt', version: m.version, line: 3, endLine: 3, quote: 'delta' }] }
+  const llm = routedLlm(options => stageOf(options.system) === 'review'
+    ? textChunks({ verdict: 'issues_found', issues: [issue] })
+    : textChunks(draft(m)))
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'Where is beta?' }, EXEC)
+  assert.equal(result.review.verdict, 'pass')
+  assert.equal(result.review.correctionRounds, 0)
+  assert.equal(result.review.objectionCount, 1)
+  assert.equal(result.review.validObjectionCount, 0)
+  assert.equal(result.review.rejectedObjectionCount, 1)
+  assert.equal(result.summary, 'Beta follows alpha.')
+  assert.equal(result.status, 'confirmed')
+  assert.equal(llm.calls.stream.length, 2, 'A rejected objection never starts a correction')
+})
+
+test('a correction that stays wrong is capped after exactly one round', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  const issue = { kind: 'unsupported_claim', detail: 'Beta exists.',
+    counterEvidence: [{ source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote: 'beta' }] }
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'review') return textChunks({ verdict: 'issues_found', issues: [issue] })
+    if (stage === 'correct') {
+      return textChunks({ status: 'confirmed', summary: 'Still wrong.',
+        evidence: [{ source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote: 'gamma' }], gaps: [] })
+    }
+    return textChunks(draft(m, { summary: 'Beta is missing.' }))
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'Where is beta?' }, EXEC)
+  assert.equal(result.review.verdict, 'downgraded')
+  assert.equal(result.review.correctionRounds, 1)
+  assert.equal(result.status, 'partial')
+  assert.match(result.gaps.join('\n'), /one bounded correction|capped at partial/)
+  assert.equal(llm.calls.stream.length, 3, 'No second correction round')
+})
+
+test('an unusable review keeps the program-verified first read', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  const invalid = routedLlm(options => stageOf(options.system) === 'review' ? ['not json'] : textChunks(draft(m)))
+  const invalidTool = toolFor({ llm: invalid, materials: [m], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }) })
+  const invalidResult = await invalidTool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)
+  assert.equal(invalidResult.status, 'confirmed')
+  assert.equal(invalidResult.summary, 'Beta follows alpha.')
+  assert.equal(invalidResult.review.verdict, 'failed')
+  assert.equal(invalidResult.review.correctionRounds, 0)
+  const slow = routedLlm(options => stageOf(options.system) === 'review' ? ['WAIT'] : textChunks(draft(m)))
+  const slowTool = toolFor({ llm: slow, materials: [m], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big', timeoutMs: 25 }) })
+  const slowResult = await slowTool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)
+  assert.equal(slowResult.status, 'confirmed')
+  assert.equal(slowResult.review.verdict, 'failed')
+  const reviewCall = slow.calls.stream.find(options => stageOf(options.system) === 'review')
+  assert.equal(reviewCall.signal.aborted, true)
+})
+
+test('dual review passes two agreeing isolated reads', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  let reads = 0
+  const llm = routedLlm(options => {
+    if (stageOf(options.system) !== 'read') return textChunks('unexpected stage')
+    reads += 1
+    return textChunks(draft(m), [{ delayMs: 5 }])
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'Where is beta?' }, EXEC)
+  assert.equal(reads, 2)
+  assert.ok(llm.maxActive >= 2, 'The two reads really ran in parallel')
+  assert.equal(result.review.mode, 'dual')
+  assert.equal(result.review.verdict, 'pass')
+  assert.equal(result.review.correctionRounds, 0)
+  assert.equal(result.review.calls, 2)
+  assert.deepEqual(validateSchema(result, tool.output.schema), [])
+})
+
+test('dual review adjudicates a disagreement exactly once', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  let reads = 0
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'read') {
+      reads += 1
+      return reads === 1
+        ? textChunks({ status: 'confirmed', summary: 'Alpha is first.', evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'alpha' }], gaps: [] }, [{ delayMs: 2 }])
+        : textChunks({ status: 'confirmed', summary: 'Beta is second.', evidence: [{ source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote: 'beta' }], gaps: [] }, [{ delayMs: 2 }])
+    }
+    if (stage === 'adjudicate') {
+      return textChunks({ status: 'confirmed', summary: 'Alpha then beta.',
+        evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 2, quote: 'alpha\nbeta' }], gaps: [] })
+    }
+    return textChunks('unexpected stage')
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'Order the lines' }, EXEC)
+  assert.equal(reads, 2)
+  assert.equal(result.review.verdict, 'corrected')
+  assert.equal(result.review.correctionRounds, 1)
+  assert.equal(result.review.calls, 3)
+  assert.equal(result.summary, 'Alpha then beta.')
+  assert.equal(result.status, 'confirmed')
+  const adjudication = llm.calls.stream.find(options => stageOf(options.system) === 'adjudicate')
+  const prompt = adjudication.messages.map(message => message.content.map(block => block.text).join('')).join('\n')
+  assert.match(prompt, /Alpha is first/)
+  assert.match(prompt, /Beta is second/)
+})
+
+test('dual review degrades on one failed read and fails when both fail', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  let reads = 0
+  const mixed = routedLlm(options => {
+    if (stageOf(options.system) !== 'read') return textChunks('unexpected stage')
+    reads += 1
+    return reads === 1 ? ['not json'] : textChunks(draft(m))
+  })
+  const survivorTool = toolFor({ llm: mixed, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+  const survivor = await survivorTool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)
+  assert.equal(survivor.status, 'confirmed')
+  assert.equal(survivor.summary, 'Beta follows alpha.')
+  assert.equal(survivor.review.verdict, 'downgraded')
+  assert.equal(survivor.review.correctionRounds, 0)
+  assert.match(survivor.gaps.join('\n'), /one of the two parallel reads|surviving/i)
+  const broken = routedLlm(() => [{ type: 'finish', reason: { kind: 'error', failure: { code: 'RATE_LIMIT', status: 429, message: 'slow down' } } }])
+  const brokenTool = toolFor({ llm: broken, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+  const both = await brokenTool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)
+  assert.equal(both.status, 'failed')
+  assert.equal(both.error.kind, 'rate_limit')
+  assert.equal(both.review.verdict, 'failed')
+  assert.equal(both.review.calls, 2)
+  assert.deepEqual(validateSchema(both, brokenTool.output.schema), [])
+})
+
+test('parallel reviewed delegates keep their own materials and results', async () => {
+  const names = ['one', 'two', 'three', 'four']
+  const materials = names.map(name => material(`${name} alpha\n${name} beta\n`, `${name}.txt`))
+  const byVersion = new Map(materials.map(m => [m.version, m]))
+  const llm = routedLlm(options => {
+    const text = options.messages.map(message => message.content.map(block => block.text).join('')).join('\n')
+    const version = text.match(/VERSION: ([a-f0-9]{64})/)?.[1]
+    const m = byVersion.get(version)
+    assert.ok(m, 'Every prompt names one of the four materials')
+    if (stageOf(options.system) === 'review') return textChunks({ verdict: 'pass', issues: [] }, [{ delayMs: 10 }])
+    const name = m.source.replace('.txt', '')
+    return textChunks({ status: 'confirmed', summary: `summary-${name}`,
+      evidence: [{ source: m.source, version: m.version, line: 2, endLine: 2, quote: `${name} beta` }], gaps: [] }, [{ delayMs: 10 }])
+  })
+  const tool = toolFor({ llm, materials,
+    settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }),
+    resolve: async sources => ({ status: 'ok', materials: sources.map(source => materials.find(m => m.source === source)) }) })
+  const results = await Promise.all(names.map(name => tool.execute({ sources: [`${name}.txt`], task: `read ${name}` }, EXEC)))
+  for (const [index, result] of results.entries()) {
+    assert.equal(result.summary, `summary-${names[index]}`)
+    assert.equal(result.evidence[0].source, `${names[index]}.txt`)
+    assert.equal(result.review.verdict, 'pass')
+  }
+  assert.ok(llm.maxActive >= 4, `all four reviewed delegates overlapped: ${llm.maxActive}`)
+})
+
+test('outer cancellation aborts the review request and leaves no active stream', async () => {
+  const m = material('alpha\nbeta\n')
+  let reviewSignal
+  const llm = routedLlm(options => {
+    if (stageOf(options.system) === 'review') { reviewSignal = options.signal; return ['WAIT'] }
+    return textChunks(draft(m))
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }) })
+  const controller = new AbortController()
+  const pending = tool.execute({ sources: ['notes.txt'], task: 'q' }, { ...EXEC, signal: controller.signal })
+  setTimeout(() => controller.abort(), 15)
+  const result = await pending
+  assert.equal(result.status, 'confirmed')
+  assert.equal(result.review.verdict, 'failed')
+  assert.equal(reviewSignal.aborted, true)
+  assert.equal(llm.active, 0)
+})
+
+test('review requests clear every deadline timer', async () => {
+  const m = material('alpha\nbeta\n')
+  const llm = routedLlm(options => stageOf(options.system) === 'review'
+    ? textChunks({ verdict: 'pass', issues: [] })
+    : textChunks(draft(m)))
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }) })
+  const originalSetTimeout = globalThis.setTimeout
+  const originalClearTimeout = globalThis.clearTimeout
+  let created = 0
+  let cleared = 0
+  globalThis.setTimeout = (...args) => { created += 1; return originalSetTimeout(...args) }
+  globalThis.clearTimeout = (...args) => { cleared += 1; return originalClearTimeout(...args) }
+  try { await tool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC) } finally {
+    globalThis.setTimeout = originalSetTimeout
+    globalThis.clearTimeout = originalClearTimeout
+  }
+  assert.equal(created, 2, 'one deadline per model request')
+  assert.equal(cleared, created)
+})
+
+test('no review field is returned while review is disabled', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  const tool = toolFor({ llm: routedLlm(() => textChunks(draft(m))), materials: [m] })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)
+  assert.equal(Object.hasOwn(result, 'review'), false)
+})
+
+test('delegate-review has no runtime dependencies and ships with the plugin', async () => {
+  const source = await readFile(new URL('../delegate-review.js', import.meta.url), 'utf8')
+  assert.doesNotMatch(source, /@deepseek-ai\//)
+  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.ok(pkg.files.includes('delegate-review.js'))
+})
+
+test('llm review sees screened-away lines and corrects an omitted fact', async () => {
+  const rows = Array.from({ length: 10 }, (_, index) => `row ${index + 1} ${'z'.repeat(190)}\n`)
+  const large = material(rows.join(''), 'large.txt')
+  const jev = { ...jevDefaults, enabled: true, minInputBytes: 1, chunkBytes: 512, timeoutMs: 5000 }
+  const { fetchImpl } = systemOneFetch({ screening: candidate => (candidate.startLine <= 4 && candidate.endLine >= 3 ? 'exclude' : 'include') })
+  const issue = { kind: 'omitted_fact', detail: 'The screened-away lines contain row 3.',
+    counterEvidence: [{ source: 'large.txt', version: large.version, line: 3, endLine: 3, quote: rows[2].trim() }] }
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'review') return textChunks({ verdict: 'issues_found', issues: [issue] })
+    if (stage === 'correct') {
+      return textChunks({ status: 'confirmed', summary: 'Row three matters.',
+        evidence: [{ source: 'large.txt', version: large.version, line: 3, endLine: 3, quote: rows[2].trim() }], gaps: [] })
+    }
+    return textChunks({ status: 'confirmed', summary: 'Rows are present.',
+      evidence: [{ source: 'large.txt', version: large.version, line: 5, endLine: 5, quote: rows[4].trim() }], gaps: [] })
+  })
+  const tool = toolFor({ llm, materials: [large], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }, { jev }), fetchImpl })
+  const result = await tool.execute({ sources: ['large.txt'], task: 'summarize the rows' }, EXEC)
+  const reviewCall = llm.calls.stream.find(options => stageOf(options.system) === 'review')
+  const prompt = reviewCall.messages.map(message => message.content.map(block => block.text).join('')).join('\n')
+  assert.match(prompt, /OMITTED BY SCREENING/)
+  assert.match(prompt, /3: row 3 /, 'The reviewer sees the omitted original lines')
+  assert.equal(result.review.verdict, 'corrected')
+  assert.equal(result.review.validObjectionCount, 1)
+  assert.equal(result.evidence[0].line, 3)
+  assert.equal(result.evidence[0].verified, true)
+})
+
+function systemOneFetch({ screening, review } = {}) {
+  const calls = []
+  const fetchImpl = async (_url, init) => {
+    const body = JSON.parse(init.body)
+    calls.push(body)
+    if (body.state.candidates) {
+      return jsonResponse({ answers: Object.fromEntries(body.state.candidates.map(candidate => [candidate.id, { choice: screening?.(candidate) ?? 'include' }])) })
+    }
+    const answers = Object.fromEntries(Object.keys(body.questions).map(id => [id, { choice: review?.(id, body) ??
+      (id === 'summary' || id.startsWith('evidence-') ? 'supported' : 'covered') }]))
+    return jsonResponse({ answers, model: 'group/jev', usage: { inputTokens: 7 } })
+  }
+  return { calls, fetchImpl }
+}
