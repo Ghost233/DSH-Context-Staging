@@ -574,9 +574,6 @@ export async function runDelegateReview(options) {
     const quoteText = verifiedEvidence(reassembled).map(item => item.quote).join('\n')
     const unresolved = objections.filter(objection => {
       if (objection.kind === 'counterEvidence' && objection.verifiedEvidence?.length) {
-        // Program-verified coordinates are authoritative: never treat internal
-        // numbers inside a verbatim quote as a replacement for display lines.
-        if (objection.subKind === 'wrong_citation' && objection.coordinateVerified) return false
         const counterQuote = objection.verifiedEvidence.map(item => item.quote).join('\n')
         const contradicts = factConflicts(reassembled.summary, counterQuote).length > 0
         // Resolved when the corrected summary agrees with the counter-evidence
@@ -758,13 +755,10 @@ export async function runDelegateReview(options) {
     const verifiedCoordinates = new Set(readVerified.map(coordinateKey))
     const checked = issues.map(issue => ({ ...issue,
       verifiedEvidence: verify(materials, issue.counterEvidence.filter(item => isInformativeQuote(materials, item))).evidence.filter(item => item.verified) }))
-    // Program verification owns (source, version, line, endLine, quote). An
-    // objection that merely disputes those exact coordinates (for example
-    // confusing an internal "M: " inside the text with the outer "N: ") is
-    // rejected instead of triggering a correction.
-    // A wrong_citation objection that supplies the exact coordinates the
-    // program already verified is disputing the coordinate convention itself
-    // (e.g. confusing an internal "M: " with the outer "N: "), not the facts.
+    // Program verification owns (source, version, line, endLine, quote). A
+    // wrong_citation objection that supplies only the exact coordinates the
+    // program already verified (e.g. confusing an internal "M: " with the outer
+    // "N: ") disputes the coordinate convention, not the facts, and is rejected.
     const isCoordinateDispute = issue => issue.kind === 'wrong_citation' && issue.verifiedEvidence.length > 0 &&
       issue.verifiedEvidence.every(item => verifiedCoordinates.has(coordinateKey(item))) &&
       issue.verifiedEvidence.length === issue.counterEvidence.filter(item => isInformativeQuote(materials, item)).length
@@ -783,8 +777,7 @@ export async function runDelegateReview(options) {
       materials, maxObjectionBytes: review.maxObjectionBytes, maxInputBytes: settings.maxInputBytes, materialView })
     const objections = [
       ...program.map(description => ({ kind: 'program', description })),
-      ...valid.map(issue => ({ kind: 'counterEvidence', subKind: issue.kind,
-        coordinateVerified: isCoordinateDispute(issue), verifiedEvidence: issue.verifiedEvidence,
+      ...valid.map(issue => ({ kind: 'counterEvidence', verifiedEvidence: issue.verifiedEvidence,
         description: `${issue.kind}: ${issue.detail}` })),
     ]
     const correction = built.ok
