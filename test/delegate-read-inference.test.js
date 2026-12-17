@@ -445,7 +445,8 @@ test('JEV screening sends only kept ranges with original line numbers and report
   assert.doesNotMatch(rendered, /^3: /m)
   assert.doesNotMatch(rendered, /^4: /m)
   assert.match(rendered, /^5: row 5 /m, 'Kept lines keep their original 1-based numbers')
-  const expectedIncluded = chunks.filter((_, index) => index !== 1).reduce((sum, chunk) => sum + chunk.bytes, 0)
+  const keptText = chunks.filter((_, index) => index !== 1).map(chunk => chunk.text).join('\n')
+  const expectedIncluded = Buffer.byteLength(keptText, 'utf8')
   assert.deepEqual(result.coverage, [{ source: 'large.txt', totalBytes: large.totalBytes, includedBytes: expectedIncluded,
     complete: true, filtered: true, omittedRanges: [[3, 4]] }])
   assert.equal(result.jev.called, true)
@@ -457,6 +458,34 @@ test('JEV screening sends only kept ranges with original line numbers and report
   assert.equal(result.jev.inputBytesBefore, large.totalBytes)
   assert.equal(result.jev.inputBytesAfter, expectedIncluded)
   assert.match(result.gaps.join('\n'), /JEV screening omitted unselected lines 3-4 of "large\.txt"/)
+})
+
+test('JEV skip and fallback keep the legacy coverage shape and add no omission gaps', async () => {
+  const jev = { ...jevDefaults, enabled: true, minInputBytes: 1, chunkBytes: 512, timeoutMs: 5000 }
+  // Small material: screening is skipped, so coverage stays complete and unfiltered.
+  const smallLlm = scriptedLlm(chunksFor(output()))
+  let smallFetches = 0
+  const small = toolFor({ llm: smallLlm, settings: { ...SETTINGS, jev: { ...jev, minInputBytes: 16384 } },
+    fetchImpl: async () => { smallFetches += 1; throw new Error('must not be called') } })
+  const smallResult = await small.tool.execute({ sources: ['notes.txt'], task: 'Where is beta?' }, EXEC)
+  assert.equal(smallFetches, 0, 'Small material makes no JEV request')
+  assert.deepEqual(smallResult.coverage, [{ source: 'notes.txt', totalBytes: MATERIAL.totalBytes, includedBytes: MATERIAL.totalBytes, complete: true }])
+  assert.deepEqual(smallResult.gaps, [])
+  assert.equal(smallResult.jev.called, false)
+  // HTTP failure: the tool falls back to the full material with legacy coverage.
+  const rows = Array.from({ length: 10 }, (_, index) => `row ${index + 1} ${'z'.repeat(190)}\n`)
+  const large = material(rows.join(''), 'large.txt')
+  let fallbackFetches = 0
+  const fallback = toolFor({ llm: scriptedLlm(chunksFor(output({ evidence: [{ source: 'large.txt', version: large.version, line: 1, endLine: 1, quote: rows[0].trim() }] }))),
+    materials: [large], settings: { ...SETTINGS, jev },
+    fetchImpl: async () => { fallbackFetches += 1; return { status: 500, headers: { get: () => 'application/json' }, json: async () => ({}) } } })
+  const fallbackResult = await fallback.tool.execute({ sources: ['large.txt'], task: 'summarize the rows' }, EXEC)
+  assert.equal(fallbackFetches, 1)
+  assert.deepEqual(fallbackResult.coverage, [{ source: 'large.txt', totalBytes: large.totalBytes, includedBytes: large.totalBytes, complete: true }])
+  assert.deepEqual(fallbackResult.gaps, [], 'Fallback never claims omitted lines')
+  assert.equal(fallbackResult.jev.called, true)
+  assert.equal(fallbackResult.jev.fallbackReason, 'http')
+  assert.match(fallbackResult.jev.requestedModel, /jev/)
 })
 
 test('with JEV off the result keeps the legacy shape and makes no screening request', async () => {

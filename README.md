@@ -153,7 +153,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 - `chunkBytes`：默认 `4096`，最小 `512`；按累计 UTF-8 字节切连续展示行块，单行超长时独立成块，绝不拆断单行。
 - `maxCandidates`：默认 `32`，最大 `64`；待判断的非锚点块超过该值时直接回退全量，不拆成多轮请求。
 
-每次委托最多发起一次 SystemOne `POST`（`redirect: 'error'`、`content-type: application/json`），请求体为 `{ model, state: { task, candidates }, questions }`，每个候选块对应一个 `choice` 问题。响应必须是 JSON 对象（拒绝 SSE），且每个候选块都有合法的 `answers[id].choice ∈ { include, exclude, uncertain }`。
+每次委托最多发起一次 SystemOne `POST`（`redirect: 'error'`、`content-type: application/json`），请求体为 `{ model, state: { task, alreadyKeptAnchors, candidates }, questions }`，`alreadyKeptAnchors` 是已由程序保留、无需 JEV 再选的锚点块数；每个候选块对应一个 `choice` 问题，instructions 说明锚点已保留，并要求对无法影响答案的重复心跳/常规调试/模板行选 `exclude`、含具体事实或必要上下文选 `include`、拿不准选 `uncertain`。响应必须是 JSON 对象（拒绝 SSE），且每个候选块都有合法的 `answers[id].choice ∈ { include, exclude, uncertain }`。
 
 锚点块始终保留、不交给 JEV：含 `WARN/WARNING/NOTICE/ERROR/FATAL/CRITICAL`、`hidden` 或 `E123` 形式错误码的块，以及 `task` 中引号包裹的字面量或技术标识符（含 `_`、`.`、`/` 或数字的 token，常见 schema 词除外）。JEV 只判断非锚点块：`include` 与 `uncertain` 保留，只有明确的 `exclude` 才省略。超时、取消、网络/HTTP/协议错误或全部候选都被排除时回退全量材料并记录 `fallbackReason`。
 

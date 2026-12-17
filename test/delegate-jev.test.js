@@ -42,6 +42,11 @@ test('jev settings default to disabled and validate every field', () => {
   assert.equal(jevDefaults.apiKeyEnv, 'MAGPIE_GATEWAY_KEY')
   assert.equal(resolveJevSettings({ enabled: true, chunkBytes: 1024 }).chunkBytes, 1024)
   for (const value of [null, [], 'nope', 3]) assert.throws(() => resolveJevSettings(value), /jev must be an object/)
+  // Only plain objects are accepted; class instances would smuggle extra state.
+  for (const value of [new Date(), new Map(), new Set(), Object.create({}), new (class Options {})()]) {
+    assert.throws(() => resolveJevSettings(value), /jev must be a plain object/, Object.prototype.toString.call(value))
+  }
+  assert.equal(resolveJevSettings(Object.assign(Object.create(null), { enabled: true })).enabled, true)
   assert.throws(() => resolveJevSettings({ unknown: 1 }), /Unknown delegateRead\.jev setting: unknown/)
   assert.throws(() => resolveJevSettings({ enabled: 'yes' }), /enabled must be boolean/)
   for (const endpoint of ['http://example.com/v1/systemone', 'http://user:pass@127.0.0.1:3425/x',
@@ -152,6 +157,9 @@ test('one SystemOne request carries the task, candidates, questions and bearer k
   assert.equal(body.model, 'group/jev')
   assert.deepEqual(body.state.task, 'Which lines matter?')
   assert.deepEqual(body.state.candidates.map(candidate => candidate.id), ['m1-c1', 'm1-c2', 'm1-c3'])
+  assert.equal(body.state.alreadyKeptAnchors, 0)
+  assert.match(body.questions['m1-c1'].instructions, /already kept/i)
+  assert.match(body.questions['m1-c1'].instructions, /exclude/i)
   for (const candidate of body.state.candidates) {
     assert.equal(typeof candidate.text, 'string')
     assert.ok(Number.isSafeInteger(candidate.startLine) && Number.isSafeInteger(candidate.endLine))
@@ -178,7 +186,11 @@ test('excluded chunks are omitted, include and uncertain chunks are kept', async
   assert.deepEqual(filtered.includedRanges, [[1, 4]])
   assert.deepEqual(filtered.omittedRanges, [[5, 7]])
   const chunks = chunkMaterials([source], { chunkBytes: 512 })
-  assert.equal(filtered.includedBytes, chunks[0].bytes + chunks[1].bytes)
+  // Kept display lines are joined with \n, so the separator between adjacent
+  // kept chunks also counts.
+  const expectedIncluded = Buffer.byteLength([chunks[0].text, chunks[1].text].join('\n'), 'utf8')
+  assert.equal(filtered.includedBytes, expectedIncluded)
+  assert.equal(expectedIncluded, chunks[0].bytes + chunks[1].bytes + 1)
   assert.ok(filtered.includedBytes < source.totalBytes)
   assert.deepEqual(result.metrics.includedCount, 2)
   assert.equal(result.metrics.uncertainCount, 1)
@@ -189,8 +201,9 @@ test('excluded chunks are omitted, include and uncertain chunks are kept', async
 })
 
 test('anchored chunks are always kept even without a JEV answer', async () => {
-  const { fetchImpl } = recordingFetch(() => answersFor({ 'm1-c1': 'exclude', 'm1-c3': 'uncertain' }))
+  const { calls, fetchImpl } = recordingFetch(() => answersFor({ 'm1-c1': 'exclude', 'm1-c3': 'uncertain' }))
   const result = await filterDelegateMaterials([material(SIX_LINES)], { task: 'inspect "line-3"', settings: settings(), fetchImpl })
+  assert.equal(JSON.parse(calls[0].init.body).state.alreadyKeptAnchors, 1, 'Anchors are reported as already kept')
   assert.equal(result.mode, 'filtered')
   assert.deepEqual(result.materials[0].includedRanges, [[3, 7]])
   assert.deepEqual(result.materials[0].omittedRanges, [[1, 2]])

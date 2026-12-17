@@ -385,12 +385,13 @@ export function createDelegateReadTool({ ctx, sources, settings, fetchImpl = glo
       if (resolved?.status !== 'ok') return failed(materialError(resolved?.error, signal))
       // Screening only decides what the auxiliary model reads. Verification below
       // always uses the complete resolved material, so line numbers never drift.
-      const screening = settings.jev?.enabled === true
+      const jevEnabled = settings.jev?.enabled === true
+      const screening = jevEnabled
         ? await filterDelegateMaterials(resolved.materials, { task, settings, fetchImpl, signal })
         : { materials: resolved.materials, gaps: [], metrics: undefined }
-      const jev = settings.jev?.enabled === true ? { jev: screening.metrics } : {}
+      const jev = jevEnabled ? { jev: screening.metrics } : {}
       const inference = await runDelegateInference({ llm: ctx?.llm, settings, materials: screening.materials, task, sessionId: session.id, signal })
-      if (!inference.ok) return { ...failed(inference.error, coverageOf(screening.materials), inference), ...jev }
+      if (!inference.ok) return { ...failed(inference.error, coverageOf(screening.materials), inference), gaps: [...screening.gaps], ...jev }
       const assembled = assembleDelegateResult(resolved.materials, inference.output, screening.materials)
       return { ...assembled, gaps: [...assembled.gaps, ...screening.gaps], ...jev, ...facts(inference) }
     },

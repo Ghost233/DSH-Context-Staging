@@ -20,7 +20,8 @@ export const jevDefaults = {
 const jevKeys = new Set(Object.keys(jevDefaults))
 const jevLimits = ['timeoutMs', 'minInputBytes', 'chunkBytes', 'maxCandidates']
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1
-const loopbackHosts = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
+// URL.hostname keeps the brackets on IPv6, so '[::1]' is the reachable spelling.
+const loopbackHosts = new Set(['127.0.0.1', 'localhost', '[::1]'])
 const choices = new Set(['include', 'exclude', 'uncertain'])
 
 // A JEV endpoint is local by contract: no credentials, query or fragment, and
@@ -38,6 +39,10 @@ function validateEndpoint(endpoint) {
 export function resolveJevSettings(value) {
   if (value === undefined) return { ...jevDefaults }
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('delegateRead.jev must be an object')
+  // Reject class instances (Date, Map, ...): only a plain bag of known keys is a
+  // configuration object, and its prototype must be Object.prototype or null.
+  const prototype = Object.getPrototypeOf(value)
+  if (prototype !== Object.prototype && prototype !== null) throw new Error('delegateRead.jev must be a plain object')
   const unknown = Object.keys(value).find(key => !jevKeys.has(key))
   if (unknown) throw new Error(`Unknown delegateRead.jev setting: ${unknown}`)
   const settings = { ...jevDefaults, ...value }
@@ -131,9 +136,9 @@ export function findAnchorChunks(chunks, task) {
   return anchors
 }
 
-const instructions = 'Decide whether this material candidate is worth sending to the reading model for the task. ' +
-  'Prefer include or uncertain when the candidate may contain task-relevant facts, identifiers, numbers or context. ' +
-  'Choose exclude only when the candidate is clearly unrelated boilerplate or noise.'
+const instructions = 'The program has already kept every line with an error level (WARN, WARNING, NOTICE, ERROR, FATAL, CRITICAL), a hidden marker, an error code, or a keyword explicitly named in the task; those anchors are not among these candidates, so do not try to select them again. ' +
+  'Judge only whether each remaining candidate contains other facts, context or anomalies needed to answer this specific task. ' +
+  'Choose exclude for repeated heartbeats, routine debug output or template lines that cannot change the answer, include for concrete facts or necessary context, and uncertain when you cannot decide.'
 const criteria = {
   include: 'The candidate directly helps answer the task.',
   exclude: 'The candidate is clearly irrelevant to the task and can be omitted safely.',
@@ -148,7 +153,7 @@ function failure(reason, started, extra = {}) {
 
 // One POST to the SystemOne endpoint. Caller cancellation and the request
 // deadline share one controller; the timer and listener are always released.
-export async function requestJevScreening({ chunks, task, settings, fetchImpl = globalThis.fetch, signal, env = globalThis.process?.env ?? {} }) {
+export async function requestJevScreening({ chunks, task, settings, fetchImpl = globalThis.fetch, signal, anchorCount = 0, env = globalThis.process?.env ?? {} }) {
   const started = Date.now()
   if (typeof fetchImpl !== 'function') return failure('fetch_unavailable', started, { message: 'fetch is not available' })
   const controller = new AbortController()
@@ -162,7 +167,7 @@ export async function requestJevScreening({ chunks, task, settings, fetchImpl = 
     const key = env?.[settings.apiKeyEnv] || 'magpie'
     const body = {
       model: settings.model,
-      state: { task, candidates: chunks.map(({ id, source, version, startLine, endLine, text, bytes }) => ({ id, source, version, startLine, endLine, text, bytes })) },
+      state: { task, alreadyKeptAnchors: anchorCount, candidates: chunks.map(({ id, source, version, startLine, endLine, text, bytes }) => ({ id, source, version, startLine, endLine, text, bytes })) },
       questions: Object.fromEntries(chunks.map(chunk => [chunk.id, { type: 'choice', instructions, criteria }])),
     }
     const response = await fetchImpl(settings.endpoint, {
@@ -226,7 +231,7 @@ export async function filterDelegateMaterials(materials, { task = '', settings, 
   if (candidates.length > jev.maxCandidates) {
     return { mode: 'fallback', reason: 'too_many_candidates', fallbackReason: 'too_many_candidates', ...full(), metrics }
   }
-  const screening = await requestJevScreening({ chunks: candidates, task, settings: jev, fetchImpl, signal, env })
+  const screening = await requestJevScreening({ chunks: candidates, task, settings: jev, fetchImpl, signal, anchorCount: anchored.size, env })
   metrics.called = true
   metrics.elapsedMs = screening.elapsedMs
   if (screening.responseModel !== undefined) metrics.responseModel = screening.responseModel
@@ -247,19 +252,18 @@ export async function filterDelegateMaterials(materials, { task = '', settings, 
     metrics.fallbackReason = 'all_excluded'
     return { mode: 'fallback', reason: 'all_excluded', fallbackReason: 'all_excluded', ...full(), metrics }
   }
-  const keptBytes = chunks.filter(chunk => kept.has(chunk.id)).reduce((sum, chunk) => sum + chunk.bytes, 0)
-  metrics.inputBytesAfter = keptBytes
   const filteredMaterials = []
   const gaps = []
   let omittedAny = false
+  let inputBytesAfter = 0
   materials.forEach((material, materialIndex) => {
     const prefix = `m${materialIndex + 1}-c`
     const own = chunks.filter(chunk => chunk.id.startsWith(prefix))
     const ranges = []
-    let includedBytes = 0
+    const keptTexts = []
     for (const chunk of own) {
       if (!kept.has(chunk.id)) continue
-      includedBytes += chunk.bytes
+      keptTexts.push(chunk.text)
       const previous = ranges.at(-1)
       if (previous && chunk.startLine <= previous[1] + 1) previous[1] = Math.max(previous[1], chunk.endLine)
       else ranges.push([chunk.startLine, chunk.endLine])
@@ -271,15 +275,24 @@ export async function filterDelegateMaterials(materials, { task = '', settings, 
       next = end + 1
     }
     if (next <= material.lines) omittedRanges.push([next, material.lines])
-    if (!omittedRanges.length) { filteredMaterials.push(material); return }
+    if (!omittedRanges.length) {
+      filteredMaterials.push(material)
+      inputBytesAfter += material.totalBytes
+      return
+    }
     omittedAny = true
+    // Kept display lines are joined with \n, so a separator between adjacent
+    // kept chunks is part of the real included text too.
+    const includedBytes = utf8Bytes(keptTexts.join('\n'))
+    inputBytesAfter += includedBytes
     filteredMaterials.push({ ...material, includedRanges: ranges, omittedRanges, includedBytes })
     for (const [start, end] of omittedRanges) {
       gaps.push(`JEV screening omitted unselected lines ${start}-${end} of ${JSON.stringify(material.source)}; those lines were not read by the auxiliary model.`)
     }
   })
+  metrics.inputBytesAfter = inputBytesAfter
   // Nothing was dropped: the material is complete, so report it as skipped
   // with a reason instead of pretending a filter happened.
-  if (!omittedAny) return { mode: 'skipped', reason: 'no_omissions', ...full(), metrics: { ...metrics, inputBytesAfter: inputBytesBefore } }
+  if (!omittedAny) return { mode: 'skipped', reason: 'no_omissions', ...full(), metrics }
   return { mode: 'filtered', materials: filteredMaterials, gaps, metrics }
 }
