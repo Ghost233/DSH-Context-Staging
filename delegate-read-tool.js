@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { splitDisplayLines } from './delegate-read.js'
+import { filterDelegateMaterials } from './delegate-jev.js'
 
 // The one-shot auxiliary reading call behind context_staging_delegate_read
 // (#129). delegate-read.js resolves the material; this module sends one
@@ -35,17 +36,38 @@ function userMessage(text) {
   return { id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: messageSource }
 }
 
+// JEV-filtered material keeps its original 1-based line numbers and marks each
+// omitted range with one placeholder, so a citation still points at the source
+// line the verifier checks.
+function renderMaterialLines(lines, omittedRanges) {
+  if (!Array.isArray(omittedRanges) || !omittedRanges.length) {
+    return lines.map((line, offset) => `${offset + 1}: ${line}\n`).join('')
+  }
+  const omitted = new Map(omittedRanges.map(([start, end]) => [start, end]))
+  let body = ''
+  for (let number = 1; number <= lines.length; number += 1) {
+    const end = omitted.get(number)
+    if (end !== undefined) {
+      body += `[... omitted lines ${number}-${end}: excluded by JEV screening; not read ...]\n`
+      number = end
+    } else body += `${number}: ${lines[number - 1]}\n`
+  }
+  return body
+}
+
 // Materials are fixed text before the question so repeated reads of the same
 // sources reuse the provider prefix cache. Line numbers are 1-based display
 // lines from splitDisplayLines, the same rule the verifier uses.
 export function renderMaterials(materials) {
   return materials.map((material, index) => {
     const lines = splitDisplayLines(material.text)
-    const body = lines.map((line, offset) => `${offset + 1}: ${line}\n`).join('')
+    const filtered = Array.isArray(material.omittedRanges) && material.omittedRanges.length > 0
+    const body = renderMaterialLines(lines, material.omittedRanges)
     // A source is a path or display label the model supplied, so it is quoted
     // to keep CR/LF out of the header block.
     return [`MATERIAL ${index + 1}`, `SOURCE: ${JSON.stringify(material.source)}`, `VERSION: ${material.version}`,
-      `BYTES: ${material.totalBytes}`, `COMPLETE: ${material.complete}`, `LINES: ${lines.length}`, body].join('\n')
+      `BYTES: ${material.totalBytes}`, `COMPLETE: ${material.complete}`, `LINES: ${lines.length}`,
+      ...(filtered ? ['FILTERED: true'] : []), body].join('\n')
   }).join('\n')
 }
 
@@ -115,12 +137,18 @@ export function verifyEvidence(materials, evidence) {
   return { evidence: verified, gaps }
 }
 
+// Unfiltered material keeps the original coverage shape. Only a material with
+// real omitted ranges publishes the screened byte count and those ranges.
 export function coverageOf(materials) {
-  return materials.map(({ source, totalBytes, complete }) => ({ source, totalBytes, includedBytes: totalBytes, complete }))
+  return materials.map(({ source, totalBytes, complete, includedBytes, omittedRanges }) => {
+    const filtered = Array.isArray(omittedRanges) && omittedRanges.length > 0
+    return { source, totalBytes, includedBytes: filtered ? includedBytes : totalBytes, complete,
+      ...(filtered ? { filtered: true, omittedRanges } : {}) }
+  })
 }
 
 // Never publish an unverified excerpt under a confirmed status.
-export function assembleDelegateResult(materials, output) {
+export function assembleDelegateResult(materials, output, coverageMaterials = materials) {
   const checked = verifyEvidence(materials, output.evidence)
   const gaps = [...output.gaps, ...checked.gaps]
   let status = output.status
@@ -128,7 +156,7 @@ export function assembleDelegateResult(materials, output) {
     if (!checked.evidence.length) gaps.push('No evidence was provided for the confirmed conclusion.')
     status = 'partial'
   }
-  return { status, summary: output.summary, evidence: checked.evidence, coverage: coverageOf(materials), gaps }
+  return { status, summary: output.summary, evidence: checked.evidence, coverage: coverageOf(coverageMaterials), gaps }
 }
 
 // Token usage and the terminal finish reason ride on the tool result so later
@@ -307,7 +335,8 @@ function materialError(error, signal) {
 
 // The tool is registered only while assisted reading is enabled. sources is the
 // createDelegateSources() slot and settings is the resolved delegateRead config.
-export function createDelegateReadTool({ ctx, sources, settings }) {
+// fetchImpl is injectable so JEV screening can be tested without the network.
+export function createDelegateReadTool({ ctx, sources, settings, fetchImpl = globalThis.fetch }) {
   return {
     name: delegateReadToolName,
     description: '将指定文件或已保存的历史材料交给辅助模型，根据具体问题提取结论和原文证据。适用于大型材料的定向阅读和分析。需要逐字原文或精确定位时，可直接使用现有读取工具。',
@@ -354,9 +383,16 @@ export function createDelegateReadTool({ ctx, sources, settings }) {
         return failed(materialError(error, signal))
       }
       if (resolved?.status !== 'ok') return failed(materialError(resolved?.error, signal))
-      const inference = await runDelegateInference({ llm: ctx?.llm, settings, materials: resolved.materials, task, sessionId: session.id, signal })
-      if (!inference.ok) return failed(inference.error, coverageOf(resolved.materials), inference)
-      return { ...assembleDelegateResult(resolved.materials, inference.output), ...facts(inference) }
+      // Screening only decides what the auxiliary model reads. Verification below
+      // always uses the complete resolved material, so line numbers never drift.
+      const screening = settings.jev?.enabled === true
+        ? await filterDelegateMaterials(resolved.materials, { task, settings, fetchImpl, signal })
+        : { materials: resolved.materials, gaps: [], metrics: undefined }
+      const jev = settings.jev?.enabled === true ? { jev: screening.metrics } : {}
+      const inference = await runDelegateInference({ llm: ctx?.llm, settings, materials: screening.materials, task, sessionId: session.id, signal })
+      if (!inference.ok) return { ...failed(inference.error, coverageOf(screening.materials), inference), ...jev }
+      const assembled = assembleDelegateResult(resolved.materials, inference.output, screening.materials)
+      return { ...assembled, gaps: [...assembled.gaps, ...screening.gaps], ...jev, ...facts(inference) }
     },
   }
 }

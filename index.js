@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { applyFiles } from './session-files.js'
 import { createDelegateSources } from './delegate-read.js'
 import { createDelegateReadTool } from './delegate-read-tool.js'
+import { resolveJevSettings } from './delegate-jev.js'
 
 export const inject = ['sessions', 'tools', 'tokenMeter', 'fs', 'workingDirectory', 'llm']
 
@@ -116,7 +117,7 @@ const delegateReadDefaults = {
   reasoningEffort: 'low',
 }
 
-const delegateReadKeys = new Set(['enabled', 'provider', 'model', 'maxInputBytes', 'maxOutputTokens', 'timeoutMs', 'reasoningEffort'])
+const delegateReadKeys = new Set(['enabled', 'provider', 'model', 'maxInputBytes', 'maxOutputTokens', 'timeoutMs', 'reasoningEffort', 'jev'])
 const delegateReadLimits = ['maxInputBytes', 'maxOutputTokens', 'timeoutMs']
 
 // Assisted reading is optional and global. A partial route is never repaired
@@ -127,7 +128,9 @@ export function resolveDelegateRead(value = {}) {
   }
   const unknown = Object.keys(value).find(key => !delegateReadKeys.has(key))
   if (unknown) throw new Error(`Unknown delegateRead setting: ${unknown}`)
-  const settings = { ...delegateReadDefaults, ...value }
+  // jev is a nested optional group: it always resolves to complete defaults so
+  // every consumer reads one shape, whether or not it was configured.
+  const settings = { ...delegateReadDefaults, ...value, jev: resolveJevSettings(value.jev) }
   if (typeof settings.enabled !== 'boolean') throw new Error('delegateRead.enabled must be boolean')
   for (const key of ['provider', 'model']) {
     if (settings[key] !== undefined && (typeof settings[key] !== 'string' || !settings[key].trim())) {
