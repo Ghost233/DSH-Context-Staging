@@ -30,6 +30,7 @@ const systemPrompt = [
   'Reply with exactly one JSON object and no other text:',
   '{"status":"confirmed"|"partial"|"unconfirmed","summary":string,"evidence":[{"source":string,"version":string,"line":integer,"endLine":integer,"quote":string}],"gaps":[string]}',
   'version must be the exact VERSION shown for that source. Use confirmed only when the evidence fully supports the summary, partial when some evidence is missing, and unconfirmed when the material does not answer the task.',
+  'When the task asks for a count, the first/last match, or a boundary in repetitive lines, scan every line to the end of the available view and verify the actual first and last matching lines before answering; never extrapolate positions or counts from a regular pattern. Keep values in the summary identical to the cited quotes.',
   'The caller computes coverage, verifies every quote, and attaches usage and finish metadata when available; unverified evidence invalidates a confirmed status.',
 ].join('\n')
 
@@ -132,8 +133,17 @@ export function verifyEvidence(materials, evidence) {
     const range = splitDisplayLines(material.text).slice(line - 1, endLine).join('\n')
     const normalized = entry.quote.replace(/\r\n/g, '\n')
     const candidate = normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized
-    if (!candidate || !range.includes(candidate)) { gaps.push(`${label} does not match the material verbatim.`); return entry }
-    return { ...entry, verified: true }
+    if (candidate && range.includes(candidate)) return { ...entry, verified: true }
+    // Models sometimes copy the outer display prefix "N: " into the quote even
+    // when citing the right line (e.g. line 1 shown as "1: 301: INFO ...").
+    // Strip only that exact outer prefix when the remainder matches verbatim;
+    // any internal "M: " line number belonging to the text is preserved.
+    const prefix = `${line}: `
+    if (candidate.startsWith(prefix)) {
+      const stripped = candidate.slice(prefix.length)
+      if (stripped && range.includes(stripped)) return { ...entry, quote: stripped, verified: true }
+    }
+    gaps.push(`${label} does not match the material verbatim.`); return entry
   })
   return { evidence: verified, gaps }
 }

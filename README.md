@@ -175,14 +175,14 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 #### 内部审查（可选）
 
-`delegateRead.review` 默认关闭（`enabled: false`）。开关与模式只影响 `context_staging_delegate_read` 内部的阶段：工具名、描述、参数和 `isConcurrencySafe` 在任何配置下都与未启用审查时逐字节一致，主模型始终只传 `{ sources, task }`。初读草稿、复审意见、被否决的中间稿和模型推理过程不进入主模型上下文，只返回最终 `{ status, summary, evidence, coverage, gaps }` 和紧凑的 `review` 元数据。审查不创建 DSH 会话、不创建持久子代理、不后台轮询。
+`delegateRead.review` 默认关闭（`enabled: false`）。开关与模式只影响 `context_staging_delegate_read` 内部的阶段：工具名、描述、参数和 `isConcurrencySafe` 在任何配置下都与未启用审查时逐字节一致，主模型始终只传 `{ sources, task }`。初读草稿、复审意见（含 `issue.detail`）、被否决的中间稿、双读分歧原文和模型推理过程不进入主模型上下文，只返回最终 `{ status, summary, evidence, coverage, gaps }` 和紧凑的 `review` 元数据；未解决异议写入 `gaps` 时仅由程序生成简短说明及已核验来源/行号定位。审查不创建 DSH 会话、不创建持久子代理、不后台轮询。
 
 - `mode`：`jev`（默认）、`llm` 或 `dual`。
 - `provider`、`model`：审查模型路由，必须成对；不继承 `delegateRead.provider/model`。`llm`/`dual` 模式启用时必须显式配置，否则启动报错。
 - `maxOutputTokens`：默认 `2048`，审查请求的最大输出 Token。
 - `timeoutMs`：默认 `300000`，审查请求超时，正整数且不超过 `2147483647`。
 - `reasoningEffort`：默认 `'low'`，仅在审查模型声明支持该档位时下发。
-- `maxObjectionBytes`：默认 `32768`，异议/分歧条目及争议摘录的字节上限，也是 JEV 审查 omitted 输入的预算。复审、纠正、裁决与 JEV 筛选/审查均统一按 `maxInputBytes` 核验最终序列化请求字节：优先保留 task、有效异议与反证、争议切片，其次才是先前结果与完整材料视图；最小必要输入仍超限时拒绝发送并保守降级，在 `gaps` 说明。
+- `maxObjectionBytes`：默认 `32768`，异议/分歧条目及争议摘录的字节上限，也是 JEV 审查 omitted 输入的预算。复审、纠正、裁决与 JEV 筛选/审查均统一按 `maxInputBytes` 核验最终序列化请求字节：优先保留 task、有效异议与反证、争议切片，其次才是先前结果与完整材料视图；当存在有效异议时，预算必须至少容纳异议标题与一条可理解的有效异议（≥32 字节），否则拒绝发送无实质异议的纠正/裁决请求并保守降级，在 `gaps` 说明。
 
 三种模式共用前置阶段：解析材料 →（仅 `jev.enabled: true` 时）JEV 筛选 → 小模型初读 → 程序逐字校验。初读失败直接返回，不进入审查。
 
@@ -193,8 +193,8 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
   {"verdict":"pass"|"issues_found","issues":[{"kind":"unsupported_claim"|"wrong_citation"|"omitted_fact"|"status_overstated","detail":"…","counterEvidence":[{"source":"…","version":"…","line":1,"endLine":1,"quote":"…"}]}]}
   ```
 
-  程序对每条异议的 `counterEvidence` 逐字核验（单字符、纯标点、纯短数值或孤立短词不算证据；所引整行、键值对、字母+数字标识符或多词短语有效）；未命中真实原文的异议一律丢弃并计入 `rejectedObjectionCount`，不会触发修改。有效异议 > 0 时执行唯一一次定向纠正并复验，且复验会核对纠正结论是否与反证一致、旧错误值是否已消解，否则封顶 `partial` 并记录 `Unresolved review objection`。完整材料能放入 `maxInputBytes` 时，复审直接看完整材料而不是只有 JEV 筛选后的视图，避免前置筛选与后置审查同时漏掉同一内容。
-- `dual`：`Promise.allSettled` 并行两路相互隔离的初读（同一材料视图与 task，互不可见），两路都经程序校验；两路初读与分歧裁决均使用 `review.provider/model`。两路一致 → `pass`；存在关键事实、行号、状态或覆盖范围分歧 → 唯一一次定向裁决/纠正并复验；单路失败 → 隔离失败路，以存活路结果继续（`downgraded`）；两路都失败 → `failed`。
+  程序对每条异议的 `counterEvidence` 逐字核验（单字符、纯标点、纯短数值或孤立短词不算证据；所引整行、键值对、字母+数字标识符或多词短语有效；若复审误将外层展示行号 `N: ` 前缀抄入 `quote`，程序仅在剥离该外层前缀后与所引展示行逐字一致时予以规范化，原文内部 `M: ` 不受影响）；未命中真实原文的异议一律丢弃并计入 `rejectedObjectionCount`，不会触发修改。有效异议 > 0 时执行唯一一次定向纠正并复验，且复验会核对纠正结论是否实质采纳反证事实（裸值结论必须与反证值一致，仅替换引用而保留旧值视为未解决），否则封顶 `partial` 并记录程序生成的 `Unresolved review objection`。完整材料能放入 `maxInputBytes` 时，复审与后续纠正直接看完整材料而不是只有 JEV 筛选后的视图，避免前置筛选与后置审查同时漏掉同一内容；此时输入附带程序生成的 `VIEW NOTE`，明确列出初读实际被筛除的展示行区间，避免复审把初读因筛除而保守标注 `partial` 误判为错误。纯 `<path>`/`<type>`/`<content>`/`(End of file)` 包装或元数据行不构成有效业务反证，直接计入 `rejectedObjectionCount`。
+- `dual`：`Promise.allSettled` 并行两路相互隔离的初读（同一材料视图与 task，互不可见），两路都经程序校验；两路初读与分歧裁决均使用 `review.provider/model`。两路一致或经白名单确认兼容（相同结论、相同键值事实、互补的不同行引用或同主题无冲突改写）→ 程序合并 `pass`；纯数字/布尔等裸值分歧、不确定摘要（如 `not sure`）与确定结论分歧、关键事实/行号冲突或无法机械确认兼容的不同结论 → 唯一一次定向裁决并复验，禁止将不确定摘要提升为 `confirmed`；单路失败 → 隔离失败路，以存活路结果继续（`downgraded`）；两路都失败 → `failed`。
 
 定向纠正优先重发与初读一致的完整材料视图（放不下时才回退为已核验证据与被质疑/被省略切片，并记录 truncated gap）。JEV 审查只有明确反证（直接矛盾）才触发纠正：对「全文不存在」「全部匹配」这类全称判断，已核验证据一致时判 `supported`，仅局部摘录不足以排除其他内容时判 `uncertain`（不降级、不纠正）。
 
@@ -206,7 +206,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 审查关闭时每次委托只发起一次独立的无工具推理（`llm.prepareCall` 后单次 `stream`），请求顺序为 `system` → 材料（`user`）→ `task`（`user`），材料固定在前以便复用提供方前缀缓存。启用内部审查后，同一次调用内最多再有界地发起审查/纠正请求（见「内部审查」）。调用沿用当前会话 ID，不创建额外 DSH 会话、不复制主会话历史、不开放工具、不递归委托；失败请求不重试也不切换模型。
 
-工具返回 `status`（`confirmed`、`partial`、`unconfirmed` 或 `failed`）、`summary`、`evidence`（每项含 `source`、`version`、`line`、`endLine`、`quote`、`verified`）、`coverage`（每项含 `source`、`totalBytes`、`includedBytes`、`complete`，多部分卡片单独取一部分时 `complete` 为 `false`；JEV 实际筛选的材料另带 `filtered: true` 与 `omittedRanges`，`includedBytes` 为真实保留字节数）和 `gaps`。成功或 `invalid_output` 失败时附带终止原因字符串 `finish`（如 `stop`、`max-tokens`）；只要上游已发出 `usage`（包括之后失败的情形）都会原样附带在结果中；上游错误或中止（`error`/`aborted`）导致的失败不附带 `finish`。证据逐条核对来源、展示版本、行号范围和逐字引用（`\r\n` 归一为 `\n`，容忍引用末尾多出一个换行），材料按来源与展示版本联合定位，同名来源的不同版本互不混淆；`confirmed` 结论若没有证据或任一引用未通过核验，会降级为 `partial` 并在 `gaps` 中说明原因。
+工具返回 `status`（`confirmed`、`partial`、`unconfirmed` 或 `failed`）、`summary`、`evidence`（每项含 `source`、`version`、`line`、`endLine`、`quote`、`verified`）、`coverage`（每项含 `source`、`totalBytes`、`includedBytes`、`complete`，多部分卡片单独取一部分时 `complete` 为 `false`；JEV 实际筛选的材料另带 `filtered: true` 与 `omittedRanges`，`includedBytes` 为真实保留字节数）和 `gaps`。成功或 `invalid_output` 失败时附带终止原因字符串 `finish`（如 `stop`、`max-tokens`）；只要上游已发出 `usage`（包括之后失败的情形）都会原样附带在结果中；上游错误或中止（`error`/`aborted`）导致的失败不附带 `finish`。证据逐条核对来源、展示版本、行号范围和逐字引用（`\r\n` 归一为 `\n`，容忍引用末尾多出一个换行；若模型误将外层展示行号 `N: ` 前缀抄入 `quote`，仅当剥离该外层前缀后与所引展示行逐字一致时予以规范化，原文内部 `M: ` 不受影响），材料按来源与展示版本联合定位，同名来源的不同版本互不混淆；`confirmed` 结论若没有证据或任一引用未通过核验，会降级为 `partial` 并在 `gaps` 中说明原因。
 
 失败时 `status` 为 `failed`，`error.kind` 取值如下：
 

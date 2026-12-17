@@ -75,7 +75,11 @@ const reviewSystemPrompt = [
   'Check the result against the material: unsupported_claim (a conclusion the material does not support), wrong_citation (evidence does not match the cited lines), omitted_fact (a material fact was skipped or screened away), status_overstated (the status claims more than the evidence shows).',
   'Every issue must carry counterEvidence copied verbatim from the material with its exact SOURCE, VERSION and 1-based display line range. An issue without verbatim counterEvidence is discarded by the caller.',
   'Display line numbers are the outer 1-based "N: " prefixes added by the caller. If the original text itself contains "M: ...", M is part of the original text, NOT the display line number. Never object to a verified citation merely because the original text carries its own internal line numbers or because you prefer a different numbering convention.',
+  'In counterEvidence.quote copy only the original text AFTER the outer "N: " display prefix (keep any internal "M: " that belongs to the text itself): if display line N is shown as "N: M: text", use line N and quote "M: text".',
   'When the complete unscreened material is provided, verify the facts against that complete material yourself; do not repeat conservative coverage gaps caused only by earlier JEV screening omissions unless the complete material itself does not support the conclusion.',
+  'Never cite file wrapper or metadata lines such as <path>, <type>, <content> or (End of file) as counterEvidence; cite the actual business fact lines.',
+  'When the task asks for a count, the first/last match, or a boundary, check the conclusion, the count, the cited lines and the material line by line: if another matching line appears after the claimed last match, or a cited line carries a different value than the conclusion states, raise an issue and cite the actual matching display line.',
+  'If the caller truncated the READER RESULT summary for its own budget (marked "[truncated by caller budget]"), do not report that truncation as a reader omission; judge the conclusion from the visible claims and citations.',
   'Output at most 8 issues, keep each detail concise, and never write analysis outside the JSON object.',
   'Reply with exactly one JSON object and no other text:',
   '{"verdict":"pass"|"issues_found","issues":[{"kind":"unsupported_claim"|"wrong_citation"|"omitted_fact"|"status_overstated","detail":string,"counterEvidence":[{"source":string,"version":string,"line":integer,"endLine":integer,"quote":string}]}]}',
@@ -128,7 +132,7 @@ function materialFor(materials, { source, version }) {
 // One excerpt in the verifier's coordinate system: original 1-based display
 // lines prefixed with their number, so a correction cites the same lines the
 // program later checks against the complete material.
-export function numberedExcerpt(material, startLine, endLine) {
+function numberedExcerpt(material, startLine, endLine) {
   const lines = splitDisplayLines(material.text)
   const from = Math.max(1, Number.isSafeInteger(startLine) ? startLine : 1)
   const to = Math.min(lines.length, Number.isSafeInteger(endLine) && endLine >= from ? endLine : from)
@@ -145,7 +149,7 @@ function excerptFor(materials, range) {
 // Chunk the line ranges JEV screening omitted, keeping original line numbers, so
 // the review can catch facts the filter dropped. Uses the same line/byte rule
 // as chunkMaterials through chunkLines.
-export function omittedChunks(materials, { chunkBytes = 4_096 } = {}) {
+function omittedChunks(materials, { chunkBytes = 4_096 } = {}) {
   const limit = Number.isSafeInteger(chunkBytes) && chunkBytes > 0 ? chunkBytes : 4_096
   const chunks = []
   materials.forEach((material, materialIndex) => {
@@ -201,14 +205,20 @@ function sliceSummary(summary, maxBytes) {
   return `${points.slice(0, low).join('')}…`
 }
 
-function compactResultJson(current, { maxSummaryBytes = 512 } = {}) {
+function compactResultJson(current, { maxSummaryBytes = 4_096 } = {}) {
+  const clipped = utf8Bytes(String(current.summary ?? '')) > maxSummaryBytes
+  const summary = sliceSummary(current.summary, maxSummaryBytes)
   return JSON.stringify({
     status: current.status,
-    summary: sliceSummary(current.summary, maxSummaryBytes),
+    summary: clipped ? `${summary} [truncated by caller budget]` : summary,
     evidence: (current.evidence ?? []).filter(item => item.verified).map(({ source, version, line, endLine, quote }) =>
       ({ source, version, line, endLine, quote: sliceSummary(quote, 256) })),
   })
 }
+
+// A correction must carry at least one intelligible objection, never a bare
+// "REVIEW CONCERNS:" header or a 1-2 character stump like "- c…".
+const minUsableObjectionBytes = 32
 
 // Keep fitting concerns in priority order. The first objection is never
 // dropped silently: if it alone exceeds the remaining budget it is truncated
@@ -228,15 +238,16 @@ function fitEntries(entries, budget, fixedBytes) {
     if (index === 0 && budget > fixedBytes + 8) {
       const allowed = budget - fixedBytes - utf8Bytes('- ')
       const clipped = sliceSummary(entry, allowed - 1)
-      if (clipped) {
+      if (utf8Bytes(clipped) >= minUsableObjectionBytes) {
         kept.push(`- ${clipped}`)
         used += utf8Bytes(`- ${clipped}`) + 1
+        return { kept, truncated: true, includedCount: 1 }
       }
     }
     truncated = true
     break
   }
-  return { kept, truncated }
+  return { kept, truncated, includedCount: kept.length }
 }
 
 // Total UTF-8 bytes of one model request as serialized by the caller.
@@ -255,15 +266,22 @@ export function assembleBoundedInput({ system = '', task, sections = [], concern
   const room = Number.isSafeInteger(maxInputBytes) && maxInputBytes > 0 ? maxInputBytes - systemBytes : maxInputBytes
   const objectionCap = Number.isSafeInteger(maxObjectionBytes) && maxObjectionBytes > 0 ? maxObjectionBytes : reviewDefaults.maxObjectionBytes
   if (!Number.isFinite(room) || room <= 0) return { ok: false, text: '', truncated: true }
-  const taskBudget = Math.min(objectionCap, Math.max(24, Math.floor(room / 4)))
+  // The task keeps its own share of the input budget: a tiny objection cap must
+  // neither shred the task nor produce an objection-less correction request.
+  const taskBudget = Math.max(24, Math.floor(room / 3))
   const taskBlock = `TASK:\n${sliceSummary(task, taskBudget)}`
   let truncated = utf8Bytes(task) > utf8Bytes(taskBlock) - utf8Bytes('TASK:\n')
   const concernHeader = 'REVIEW CONCERNS:'
-  // Reserve enough room for at least the first objection (up to maxObjectionBytes),
-  // rather than a hard room/3 cap that can drop it entirely.
-  const concernBudget = Math.min(objectionCap, Math.max(utf8Bytes(concernHeader) + 48, room - utf8Bytes(taskBlock) - 2))
+  if (concerns.length) {
+    const minConcernBlockBytes = utf8Bytes(concernHeader) + utf8Bytes('- ') + minUsableObjectionBytes + 1
+    if (objectionCap < minConcernBlockBytes || utf8Bytes(taskBlock) + 2 + minConcernBlockBytes > room) {
+      return { ok: false, text: '', truncated: true }
+    }
+  }
+  const concernBudget = Math.min(objectionCap, Math.max(utf8Bytes(concernHeader) + minUsableObjectionBytes + 16, room - utf8Bytes(taskBlock) - 2))
   const fitted = fitEntries(concerns, concernBudget, utf8Bytes(concernHeader))
   if (fitted.truncated) truncated = true
+  if (concerns.length && !fitted.kept.length) return { ok: false, text: '', truncated: true }
   const concernBlock = concerns.length ? [concernHeader, ...fitted.kept].join('\n') : ''
 
   const fitExcerpts = remaining => {
@@ -284,6 +302,7 @@ export function assembleBoundedInput({ system = '', task, sections = [], concern
 
   const middle = sections.filter(Boolean)
   const candidates = []
+  let fallback
   for (let index = middle.length; index >= 0; index -= 1) {
     candidates.push({ middle: middle.slice(0, index), includeView: true, useView: true })
     candidates.push({ middle: middle.slice(0, index), includeView: false, useView: false })
@@ -294,16 +313,28 @@ export function assembleBoundedInput({ system = '', task, sections = [], concern
       ? `MATERIAL (same view as the first read):\n${materialView}` : ''
     if (view) {
       const withView = [...parts, view].join('\n\n')
-      if (utf8Bytes(withView) <= room) return { ok: true, text: withView, truncated }
+      const viewBytes = utf8Bytes(withView)
+      if (viewBytes <= room) {
+        if (!ranges.length) return { ok: true, text: withView, truncated, includedConcerns: fitted.includedCount }
+        // A filtered view alone hides the omitted lines from the reviewer:
+        // attach the omitted excerpts in the remaining room, or fall through
+        // to the excerpt-only candidate so omitted facts are actually seen.
+        const extra = fitExcerpts(room - viewBytes - 2)
+        if (extra.text && viewBytes + 2 + utf8Bytes(extra.text) <= room) {
+          return { ok: true, text: `${withView}\n\n${extra.text}`, truncated: truncated || extra.truncated, includedConcerns: fitted.includedCount }
+        }
+        if (!fallback) fallback = { ok: true, text: withView, truncated: true, includedConcerns: fitted.includedCount }
+        continue
+      }
     }
     const base = [...parts, view].filter(Boolean).join('\n\n')
     const excerpts = fitExcerpts(room - utf8Bytes(base) - 2)
     const withExcerpts = [...parts, excerpts.text, view].filter(Boolean).join('\n\n')
     if (excerpts.text && utf8Bytes(withExcerpts) <= room) {
-      return { ok: true, text: withExcerpts, truncated: truncated || typeof materialView === 'string' }
+      return { ok: true, text: withExcerpts, truncated: truncated || typeof materialView === 'string', includedConcerns: fitted.includedCount }
     }
   }
-  return { ok: false, text: '', truncated: true }
+  return fallback ?? { ok: false, text: '', truncated: true }
 }
 
 
@@ -331,6 +362,18 @@ const negationPattern = /\b(?:no|not|without|none|never)\s+(?:a\s+|an\s+|any\s+)
 const hasPattern = /\b(?:has|have|contains?|includes?|exists?|there is|there are)\s+(?:a\s+|an\s+|one\s+)?([A-Za-z_][\w-]{2,})|(?:存在|包含|有)\s*([A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff-]{0,15})/gi
 const stopTopics = new Set(['a', 'an', 'the', 'is', 'are', 'was', 'were', 'be', 'in', 'on', 'at', 'to', 'of', 'for', 'and', 'or', 'not', 'no', 'there', 'it', 'this', 'that', 'has', 'have', 'contains', 'include', 'includes', 'any', 'one', 'log', 'logs', 'line', 'lines', 'count', 'total', 'info'])
 const chineseNegations = /不存在|没有|无|缺少|未见|并非|不是/g
+const contentWordsOf = text => {
+  const words = new Set()
+  for (const match of String(text ?? '').toLowerCase().matchAll(/[a-z_][\w-]{2,}|[\u4e00-\u9fff]{2,}/g)) {
+    const token = match[0]
+    if (!stopTopics.has(token)) words.add(token)
+    // Chinese runs have no spaces: add 2-grams so 请求成功 / 请求失败 share 请求.
+    if (/^[\u4e00-\u9fff]{3,}$/.test(token)) {
+      for (let i = 0; i + 2 <= token.length; i += 1) words.add(token.slice(i, i + 2))
+    }
+  }
+  return words
+}
 
 function canonicalKey(raw) {
   let key = raw.trim().toLowerCase().replace(/^line\s+\d+\s+/, '').replace(/^[\w\s]{0,24}?\b(?:says|said|states?|shows?|reads?)\s+/, '')
@@ -389,21 +432,171 @@ function factConflicts(a, b) {
   return [...new Set(conflicts)]
 }
 
+// Explicit uncertainty ("not sure", "unknown", "无法确定", or a sentence-level
+// hedge like "Not sure whether..."), distinct from "no NOTICE line".
+const uncertainPattern = /^(?:unknown|uncertain|unsure|undetermined|n\/a|na|未知)[.!?。！？]*$|\b(?:not sure|not certain|unsure|uncertain|cannot determine|can't tell|do not know|don't know)\b|不确定|无法确定|不清楚|不知道|无法判断/i
+function isUncertainSummary(summary) {
+  const text = String(summary ?? '').trim()
+  return !text || uncertainPattern.test(text)
+}
+
+// Generic polarity opposites (success/failure, on/off, presence/absence and
+// negation) used to catch contradictions that carry no "key=value" pair.
+const polarityGroups = [
+  ['succeed', 'succeeded', 'success', 'successful', 'pass', 'passed', 'ok', '成功', '通过', '正常'],
+  ['fail', 'failed', 'failure', 'errors?', 'broken', '失败', '未通过', '异常', '故障'],
+  ['enabled', 'enable', 'on', 'active', 'up', 'open', 'opened', 'online', '开启', '启用', '打开', '在线'],
+  ['disabled', 'disable', 'off', 'inactive', 'down', 'closed', 'close', 'offline', '关闭', '禁用', '离线'],
+  ['present', 'available', 'allowed', 'approved', '存在', '可用', '允许', '批准'],
+  ['absent', 'unavailable', 'blocked', 'rejected', 'denied', 'missing', '不存在', '不可用', '拒绝', '缺失'],
+]
+
+function polarityOf(text) {
+  const source = String(text ?? '').toLowerCase()
+  const groups = new Set()
+  polarityGroups.forEach((words, index) => {
+    const opposite = index % 2 === 0 ? index + 1 : index - 1
+    for (const word of words) {
+      // Negation binds locally to the polarity word itself ("未成功",
+      // "did not succeed", "no errors") and maps only to the opposite group,
+      // never to the whole sentence.
+      if (/[\u4e00-\u9fff]/.test(word)) {
+        if (index % 2 === 0) {
+          if (new RegExp(`[未不无非没]${word}`).test(source)) groups.add(opposite)
+          else if (new RegExp(`(?<![未不无非没])${word}`).test(source)) groups.add(index)
+        } else if (source.includes(word)) {
+          groups.add(index)
+        }
+      } else {
+        const negated = new RegExp(`\\b(?:not|no|never|without|n't)\\s+(?:[a-z]+\\s+){0,2}${word}\\b`).test(source)
+        if (negated) groups.add(opposite)
+        else if (new RegExp(`\\b${word}\\b`).test(source)) groups.add(index)
+      }
+    }
+  })
+  return { groups }
+}
+
+// Two statements about the same topic conflict when they assert opposite sides
+// of a polarity pair ("请求成功" vs "请求失败"). Existence/negation conflicts
+// are handled per-topic by factConflicts, never by whole-sentence negation
+// markers (which misfire on "has INFO hidden but no NOTICE" vs an INFO quote).
+function polarityConflicts(a, b) {
+  const pa = polarityOf(a)
+  const pb = polarityOf(b)
+  const wordsA = contentWordsOf(a)
+  const wordsB = contentWordsOf(b)
+  const sharedTopic = [...wordsA].some(w => [...wordsB].some(o => w === o || w.includes(o) || o.includes(w)))
+  if (!sharedTopic) return []
+  const conflicts = []
+  for (const index of pa.groups) {
+    const opposite = index % 2 === 0 ? index + 1 : index - 1
+    if (pb.groups.has(opposite)) conflicts.push(`opposite polarity (${polarityGroups[index][0]} vs ${polarityGroups[opposite][0]})`)
+  }
+  return conflicts
+}
+
+// Materials may legitimately contain opposite-polarity records on different
+// lines (e.g. "Request succeeded" and "Request failed"). A conclusion agrees
+// with its evidence set when at least one on-topic quote shares its polarity;
+// it conflicts only when EVERY on-topic quote opposes it.
+function polarityAgreement(summary, quotes) {
+  const words = contentWordsOf(summary)
+  const related = quotes.filter(quote => {
+    const quoteWords = contentWordsOf(quote)
+    return [...words].some(w => [...quoteWords].some(o => w === o || w.includes(o) || o.includes(w)))
+  })
+  if (!related.length) return []
+  const perQuote = related.map(quote => polarityConflicts(summary, quote))
+  return perQuote.every(conflicts => conflicts.length > 0) ? perQuote[0] : []
+}
+
+// A bare scalar answer ("80", "443", "true", "false", "yes", "no") or a short
+// identifier-only answer. Its value IS the conclusion, so two different bare
+// answers can never be merged as compatible wording.
+function bareAnswerValue(summary) {
+  const text = String(summary ?? '').trim().replace(/[.。]+$/, '').trim()
+  if (!text || isUncertainSummary(text)) return null
+  if (/^-?\d+(?:\.\d+)?$/.test(text)) return text.toLowerCase()
+  if (/^(?:true|false|yes|no|是|否|有|无)$/i.test(text)) return text.toLowerCase()
+  if (/^[A-Za-z_][\w./-]{0,40}$/.test(text) && !/^(?:the|a|an|it|this|that)$/i.test(text)) return text.toLowerCase()
+  return null
+}
+
+const keysCompatible = (a, b) => a === b || a.endsWith(` ${b}`) || b.endsWith(` ${a}`)
+
+// Whitelist compatibility for two non-conflicting summaries: absence of a
+// detected regex conflict alone never proves agreement.
+function summariesCompatible(first, second) {
+  const a = normalizeSummary(first.summary)
+  const b = normalizeSummary(second.summary)
+  if (a === b) return !isUncertainSummary(a)
+  if (isUncertainSummary(a) || isUncertainSummary(b)) return false
+  if (bareAnswerValue(a) !== null || bareAnswerValue(b) !== null) return false
+  const fa = extractFacts(a)
+  const fb = extractFacts(b)
+  if (factConflicts(a, b).length) return false
+  if (polarityConflicts(a, b).length) return false
+  // Two summaries stating different numeric values are competing claims even
+  // when the key was omitted (e.g. "Value 80" vs "Value 443" on two lines);
+  // never treat them as complementary without adjudication.
+  const numbersOf = text => new Set([...text.matchAll(/(?<!\d)-?\d+(?:\.\d+)?(?!\d)/g)].map(match => match[0]))
+  const numsA = numbersOf(a)
+  const numsB = numbersOf(b)
+  if (numsA.size > 0 && numsB.size > 0 && [...numsA].some(num => !numsB.has(num))) return false
+  // Reads citing disjoint verified lines with distinct structured keys state
+  // complementary facts (e.g. "Alpha is first." + "Beta is second.").
+  const pointsOf = result => new Set(verifiedEvidence(result).map(item => JSON.stringify([item.source, item.version, item.line, item.endLine])))
+  const pointsA = pointsOf(first)
+  const pointsB = pointsOf(second)
+  const disjoint = pointsA.size > 0 && pointsB.size > 0 && ![...pointsA].some(point => pointsB.has(point))
+  if (disjoint && fa.pairs.size > 0 && fb.pairs.size > 0) return true
+  if (fa.pairs.size > 0 && fb.pairs.size > 0) {
+    const samePairs = fa.pairs.size === fb.pairs.size &&
+      [...fa.pairs].every(([key, values]) => [...values].some(value => fb.pairs.get(key)?.has(value)))
+    if (samePairs) return true
+  }
+  // Complementary or paraphrased prose (e.g. "Beta 在 alpha 之后。" vs
+  // "Beta follows alpha.", or a richer partial read) shares a concrete topic
+  // and cites evidence without contradicting any value.
+  const wordsA = contentWordsOf(a)
+  const wordsB = contentWordsOf(b)
+  return [...wordsA].some(word => [...wordsB].some(other => word === other || word.includes(other) || other.includes(word)))
+}
+
 // A read whose own verified quotes state a different value for a property the
 // summary asserts contradicts its own evidence.
-export function selfContradictions(result) {
+function selfContradictions(result) {
   const summary = result?.summary ?? ''
-  const quotes = (result?.evidence ?? []).filter(item => item.verified).map(item => item.quote ?? '').join('\n')
-  return factConflicts(summary, quotes)
+  const items = (result?.evidence ?? []).filter(item => item.verified)
+  const quotes = items.map(item => item.quote ?? '').join('\n')
+  const conflicts = factConflicts(summary, quotes)
+  for (const detail of polarityAgreement(summary, items.map(item => item.quote ?? ''))) conflicts.push(detail)
+  // A bare scalar conclusion ("443") that disagrees with every value stated in
+  // its own verified quotes ("first port=80") contradicts its evidence even
+  // though the bare summary has no "key=" prefix of its own.
+  const bare = bareAnswerValue(summary)
+  if (bare !== null && quotes) {
+    const quoteValues = new Set([...extractFacts(quotes).pairs.values()].flatMap(values => [...values]))
+    if (quoteValues.size > 0 && !quoteValues.has(bare)) {
+      conflicts.push(`answer ${bare} contradicts verified quote value(s) ${[...quoteValues].join('|')}`)
+    }
+  }
+  return conflicts
 }
 
 // A counter-evidence quote must carry information: the complete cited line
 // (including a numeric line like "443"), or at least 3 characters with a
 // non-empty key/value pair, a letter+digit identifier, or a multi-token phrase.
-export function isInformativeQuote(materials, item) {
+function isInformativeQuote(materials, item) {
   if (!item || typeof item.quote !== 'string') return false
   const quote = item.quote.trim()
   if (!quote) return false
+  // File wrapper / end-of-file marker lines carry no business fact and cannot
+  // serve as counter-evidence against a domain conclusion.
+  const unwrapped = quote.split('\n').every(line =>
+    /^\s*(?:<\/?(?:path|type|content)>|<path>.*<\/path>|<type>.*<\/type>|\(End of file\b.*\))\s*$/i.test(line))
+  if (unwrapped) return false
   const line = Number.isSafeInteger(item.line) ? item.line : 0
   const endLine = Number.isSafeInteger(item.endLine) ? item.endLine : line
   const material = materials.find(candidate => candidate.source === item.source && candidate.version === item.version)
@@ -447,12 +640,12 @@ function mergeUsage(target, value) {
 }
 
 // One comparison shared by dual-read agreement and its divergence report.
-export function verifiedEvidenceKey(result) {
+function verifiedEvidenceKey(result) {
   return JSON.stringify(result.evidence.filter(item => item.verified)
     .map(({ source, version, line, endLine, quote }) => [source, version, line, endLine, quote]).sort())
 }
 
-export function resultsAgree(first, second) {
+function resultsAgree(first, second) {
   return first.status === second.status &&
     normalizeSummary(first.summary) === normalizeSummary(second.summary) &&
     verifiedEvidenceKey(first) === verifiedEvidenceKey(second) &&
@@ -460,6 +653,84 @@ export function resultsAgree(first, second) {
 }
 
 const verifiedEvidence = result => result.evidence.filter(item => item.verified)
+
+// Reviewers see "N: text" and sometimes copy the outer display prefix "N: "
+// into counterEvidence.quote. Strip only that exact outer prefix when the
+// remainder matches the cited display lines verbatim; internal "M: " text is
+// preserved untouched.
+function normalizeReviewerQuote(materials, item) {
+  if (!item || typeof item.quote !== 'string' || !Number.isSafeInteger(item.line)) return item
+  const prefix = `${item.line}: `
+  if (!item.quote.startsWith(prefix)) return item
+  const stripped = item.quote.slice(prefix.length)
+  if (!stripped) return item
+  const material = materialFor(materials, item)
+  if (!material) return item
+  const endLine = Number.isSafeInteger(item.endLine) && item.endLine >= item.line ? item.endLine : item.line
+  if (item.line < 1 || endLine > material.lines) return item
+  const range = splitDisplayLines(material.text).slice(item.line - 1, endLine).join('\n')
+  return range.includes(stripped) ? { ...item, quote: stripped } : item
+}
+
+// Program-owned location for an unresolved objection. Never includes reviewer
+// detail, draft summaries, or dual divergence prose.
+function objectionLocation(objection) {
+  if (objection.claim) return ` ${objection.claim.source} lines ${objection.claim.line}-${objection.claim.endLine}`
+  if (objection.chunk) return ` ${objection.chunk.source} lines ${objection.chunk.startLine}-${objection.chunk.endLine}`
+  if (objection.verifiedEvidence?.length) {
+    const first = objection.verifiedEvidence[0]
+    return ` ${first.source} lines ${first.line}-${first.endLine}`
+  }
+  return ''
+}
+
+// Public, program-owned gap wording. Internal objection kinds (such as the
+// reviewer schema's counterEvidence field name) never reach the main model.
+function objectionGapText(objection) {
+  const loc = objectionLocation(objection)
+  if (objection.kind === 'program') return 'Unresolved review objection: the corrected conclusion still lacks verbatim-verified evidence.'
+  if (objection.kind === 'summary') return 'Unresolved review objection: the corrected conclusion remains unsupported by the verified evidence.'
+  if (objection.kind === 'missed_fact') return `Unresolved review objection${loc}: the omitted range was not covered by the bounded correction.`
+  if (objection.kind === 'dual') return 'Unresolved review objection: the two reads could not be reconciled by the bounded adjudication.'
+  return `Unresolved review objection${loc}: the bounded correction did not resolve the concern for this location.`
+}
+
+// Adopting a counter-quote requires the corrected conclusion to agree with its
+// facts, not merely to cite the same line while keeping the refuted value.
+function counterObjectionResolved(objection, reassembled) {
+  const verified = verifiedEvidence(reassembled)
+  const counterQuote = objection.verifiedEvidence.map(item => item.quote).join('\n')
+  if (factConflicts(reassembled.summary, counterQuote).length > 0) return false
+  if (polarityAgreement(reassembled.summary, objection.verifiedEvidence.map(item => item.quote)).length > 0) return false
+  const counterFacts = extractFacts(counterQuote)
+  const bare = bareAnswerValue(reassembled.summary)
+  if (bare !== null) {
+    const counterValues = new Set([...counterFacts.pairs.values()].flatMap(values => [...values]))
+    if (counterValues.size) return counterValues.has(bare)
+    return counterQuote.split('\n').some(line => bareAnswerValue(line.replace(/^\d+:\s*/, '')) === bare)
+  }
+  const summaryFacts = extractFacts(reassembled.summary).pairs
+  const adoptsPairs = [...counterFacts.pairs].some(([key, values]) =>
+    [...summaryFacts].some(([sKey, sValues]) => keysCompatible(sKey, key) && [...values].some(value => sValues.has(value))))
+  if (adoptsPairs) return true
+  const citesCounterLine = objection.verifiedEvidence.some(item =>
+    new RegExp(`(?<!\\d)${item.line}(?!\\d)`).test(reassembled.summary) ||
+    verified.some(ev => ev.source === item.source && ev.line <= item.endLine && ev.endLine >= item.line))
+  const valueTokens = [
+    ...[...counterQuote.matchAll(/\b\d+\b/g)].map(match => match[0]),
+    ...objection.verifiedEvidence.flatMap(item => [String(item.line), String(item.endLine)]),
+  ]
+  const mentionsValue = valueTokens.some(token => new RegExp(`(?<!\\d)${token}(?!\\d)`).test(reassembled.summary))
+  if (citesCounterLine && mentionsValue) return true
+  // Pure-prose counter-evidence without numbers or key=value pairs (e.g.
+  // "beta\ngamma"): resolved when the corrected summary adopts a concrete
+  // content word from the quote and cites the counter-evidence lines.
+  const quoteWords = contentWordsOf(counterQuote)
+  const summaryWords = contentWordsOf(reassembled.summary)
+  const negatedWord = [...quoteWords].some(word => summaryWords.has(word) &&
+    new RegExp(`(?:no|not|without|missing|absent|无|没有|不存在|未见)[^。；;.!\n]{0,16}${word}|${word}[^。；;.!\n]{0,16}(?:is missing|are missing|absent|not present)`, 'i').test(reassembled.summary))
+  return [...quoteWords].some(word => summaryWords.has(word)) && !negatedWord
+}
 
 // A substantive conflict is a real contradiction between two successful reads,
 // not wording or an extra line: one concluded unconfirmed while the other has
@@ -483,9 +754,20 @@ export function substantiveConflicts(first, second) {
       conflicts.push(`The two reads make different claims about ${key}: ${[...quotes].map(quote => JSON.stringify(quote)).join(' vs ')}.`)
     }
   }
+  const bareA = bareAnswerValue(first.summary)
+  const bareB = bareAnswerValue(second.summary)
+  if (bareA !== null && bareB !== null && bareA !== bareB) {
+    conflicts.push(`Conflicting answers: read A said ${JSON.stringify(first.summary)}, read B said ${JSON.stringify(second.summary)}.`)
+  } else if (normalizeSummary(first.summary) !== normalizeSummary(second.summary) &&
+      (isUncertainSummary(first.summary) || isUncertainSummary(second.summary) || bareA !== null || bareB !== null)) {
+    conflicts.push('The two reads do not give the same definite answer.')
+  }
   // Different values or negations in the summaries are substantive conflicts,
   // and so is a summary that contradicts its own verified quotes.
   for (const detail of factConflicts(first.summary, second.summary)) conflicts.push(`Summary conflict (${detail}): ${first.summary} vs ${second.summary}`)
+  if (!conflicts.length && !summariesCompatible(first, second)) {
+    conflicts.push('The two reads give different conclusions that cannot be proven compatible.')
+  }
   for (const detail of selfContradictions(first)) conflicts.push(`Read A contradicts its own verified quote (${detail})`)
   for (const detail of selfContradictions(second)) conflicts.push(`Read B contradicts its own verified quote (${detail})`)
   return [...new Set(conflicts)]
@@ -495,7 +777,7 @@ export function substantiveConflicts(first, second) {
 // model to reconcile wording. Confirmation is restored only when both sides
 // agree in substance and nothing failed verification; stale program evidence
 // gaps are dropped once merged evidence proves them resolved.
-export function mergeDualResults(first, second) {
+function mergeDualResults(first, second) {
   const merged = []
   const seen = new Set()
   for (const item of [...first.evidence, ...second.evidence]) {
@@ -509,6 +791,7 @@ export function mergeDualResults(first, second) {
   const unverified = [...first.evidence, ...second.evidence].some(item => !item.verified)
   const statuses = [first.status, second.status]
   const canConfirm = merged.length > 0 && !unverified && !substantiveConflicts(first, second).length &&
+    !isUncertainSummary(first.summary) && !isUncertainSummary(second.summary) &&
     (statuses.every(status => status === 'confirmed') || (statuses.includes('confirmed') && statuses.includes('partial')))
   const gaps = [...new Set([...first.gaps, ...second.gaps])]
   if (canConfirm) {
@@ -520,16 +803,6 @@ export function mergeDualResults(first, second) {
   return { ...((statusRank[first.status] ?? 0) <= (statusRank[second.status] ?? 0) ? first : second), gaps }
 }
 
-export function divergencePoints(first, second) {
-  const points = []
-  if (first.status !== second.status) points.push(`Status: read A returned ${first.status}, read B returned ${second.status}.`)
-  if (normalizeSummary(first.summary) !== normalizeSummary(second.summary)) {
-    points.push(`Summary: read A said ${JSON.stringify(first.summary)}, read B said ${JSON.stringify(second.summary)}.`)
-  }
-  if (verifiedEvidenceKey(first) !== verifiedEvidenceKey(second)) points.push('Evidence: the two reads cited different verified lines or quotes.')
-  if (JSON.stringify(first.coverage) !== JSON.stringify(second.coverage)) points.push('Coverage: the two reads reported different coverage.')
-  return points
-}
 // Run the review stage inside one delegate execute() closure. Every dependency
 // is injected by the tool (no shared mutable state, no import cycle), so each
 // concurrent delegate owns its own metrics and drafts.
@@ -551,6 +824,8 @@ export async function runDelegateReview(options) {
     facts,
   })
   const failedReview = (assembled, message, facts) => finish(assembled, { verdict: 'failed' }, [message], facts)
+  const reviewRoute = { provider: review.provider, model: review.model, maxOutputTokens: review.maxOutputTokens,
+    timeoutMs: review.timeoutMs, reasoningEffort: review.reasoningEffort }
   const runBounded = async ({ system, text, route = readRoute }) => {
     metrics.calls += 1
     // The round is spent as soon as the correction is requested, even if the
@@ -574,22 +849,17 @@ export async function runDelegateReview(options) {
     const quoteText = verifiedEvidence(reassembled).map(item => item.quote).join('\n')
     const unresolved = objections.filter(objection => {
       if (objection.kind === 'counterEvidence' && objection.verifiedEvidence?.length) {
-        const counterQuote = objection.verifiedEvidence.map(item => item.quote).join('\n')
-        const contradicts = factConflicts(reassembled.summary, counterQuote).length > 0
-        // Resolved when the corrected summary agrees with the counter-evidence
-        // and either quotes it or adopts its key/value facts.
-        const counterFacts = extractFacts(counterQuote)
-        if (counterFacts.pairs.size === 0) return contradicts
-        const summaryFacts = extractFacts(reassembled.summary).pairs
-        const adoptsFacts = [...counterFacts.pairs].some(([key, values]) => [...values].some(value => summaryFacts.get(key)?.has(value)))
-        const cited = objection.verifiedEvidence.some(item => quoteText.includes(item.quote))
-        return contradicts || (!cited && !adoptsFacts)
+        return !counterObjectionResolved(objection, reassembled)
       }
       if (objection.kind === 'program') return !verifiedEvidence(reassembled).length
       if (objection.kind === 'summary') {
         // JEV judged the summary unsupported: the corrected conclusion must now
-        // rest on verified evidence and not contradict it.
-        return !verifiedEvidence(reassembled).length || factConflicts(reassembled.summary, quoteText).length > 0
+        // change the rejected claim/evidence and agree with verified evidence.
+        if (!verifiedEvidence(reassembled).length || factConflicts(reassembled.summary, quoteText).length > 0 ||
+            polarityAgreement(reassembled.summary, verifiedEvidence(reassembled).map(item => item.quote)).length > 0) return true
+        if (normalizeSummary(reassembled.summary) === normalizeSummary(objection.rejectedSummary) &&
+            verifiedEvidenceKey(reassembled) === objection.rejectedEvidenceKey) return true
+        return selfContradictions(reassembled).length > 0
       }
       if (objection.kind === 'claim' && objection.claim) {
         return !verifiedEvidence(reassembled).length ||
@@ -607,8 +877,8 @@ export async function runDelegateReview(options) {
       return false
     })
     const conflictDetails = [
-      ...selfIssues.map(detail => `Unresolved review objection: summary contradicts verified quote (${detail})`),
-      ...unresolved.map(objection => `Unresolved review objection: ${objection.description}`),
+      ...selfIssues.map(() => 'Unresolved review objection: the corrected summary contradicts its verified evidence.'),
+      ...unresolved.map(objectionGapText),
     ]
     if (reassembled.status === 'confirmed' && reassembled.evidence.every(item => item.verified) && !conflictDetails.length) {
       return finish(reassembled, { verdict: 'corrected' }, extraGaps, facts)
@@ -698,7 +968,9 @@ export async function runDelegateReview(options) {
       concerns, ranges, fallbackRanges: [...verified, ...ranges], materials,
       maxObjectionBytes: review.maxObjectionBytes, maxInputBytes: settings.maxInputBytes, materialView })
     const objections = [
-      ...(summaryUnsupported ? [{ kind: 'summary', description: 'The summary was marked unsupported by JEV review' }] : []),
+      ...(summaryUnsupported ? [{ kind: 'summary', rejectedSummary: initial.assembled.summary,
+        rejectedEvidenceKey: verifiedEvidenceKey(initial.assembled),
+        description: 'The summary was marked unsupported by JEV review' }] : []),
       ...program.map(description => ({ kind: 'program', description })),
       ...unsupported.map(claim => ({ kind: 'claim', claim, description: `Evidence for ${claim.source} lines ${claim.line}-${claim.endLine} was marked unsupported` })),
       ...missed.map(chunk => ({ kind: 'missed_fact', chunk, description: `Missed fact in ${chunk.source} lines ${chunk.startLine}-${chunk.endLine}` })),
@@ -716,8 +988,6 @@ export async function runDelegateReview(options) {
 
   if (mode === 'llm') {
     const facts = factsOf(initial.inference)
-    const reviewRoute = { provider: review.provider, model: review.model, maxOutputTokens: review.maxOutputTokens,
-      timeoutMs: review.timeoutMs, reasoningEffort: review.reasoningEffort }
     // Prefer the complete material view for the reviewer when it fits: running
     // screening and review on the same filtered view could hide one fact twice.
     const fullMaterialText = renderMaterials(materials)
@@ -726,8 +996,17 @@ export async function runDelegateReview(options) {
     const ranges = screening.materials.flatMap(item => (item.omittedRanges ?? []).map(([start, end]) =>
       ({ source: item.source, version: item.version, line: start, endLine: end })))
     const omittedRanges = ranges
+    // When the reviewer sees the complete material while the reader saw a
+    // screened view, state that asymmetry explicitly: conservative partial
+    // status over omitted ranges is honest, not an unsupported claim.
+    const omittedBySource = screening.materials
+      .filter(item => Array.isArray(item.omittedRanges) && item.omittedRanges.length > 0)
+      .map(item => `${JSON.stringify(item.source)} (${item.version}): display lines ${item.omittedRanges.map(([start, end]) => `${start}-${end}`).join(', ')}`)
+    const viewNote = fullFits && omittedBySource.length
+      ? `VIEW NOTE: You are given the COMPLETE unscreened material so you can check ranges that JEV screening omitted from the reader. The reader ONLY saw a filtered view with these display-line ranges omitted: ${omittedBySource.join('; ')}. Do not fault the reader for conservatively capping status at partial over those omitted ranges; instead, use the complete material to confirm or refute the conclusion across those ranges and cite the actual business fact lines.`
+      : ''
     const reviewInput = assembleBoundedInput({ system: reviewSystemPrompt, task,
-      sections: ['OMITTED BY SCREENING (original line numbers):', 'READER RESULT:', compactResultJson(initial.assembled)],
+      sections: [viewNote, 'OMITTED BY SCREENING (original line numbers):', 'READER RESULT:', compactResultJson(initial.assembled)],
       concerns: [], ranges: omittedRanges, materials,
       maxObjectionBytes: review.maxObjectionBytes, maxInputBytes: settings.maxInputBytes, materialView: materialText })
     if (!fullFits && ranges.length && reviewInput.truncated) {
@@ -753,8 +1032,12 @@ export async function runDelegateReview(options) {
     const readVerified = verifiedEvidence(initial.assembled)
     const coordinateKey = item => JSON.stringify([item.source, item.version, item.line, item.endLine, item.quote])
     const verifiedCoordinates = new Set(readVerified.map(coordinateKey))
-    const checked = issues.map(issue => ({ ...issue,
-      verifiedEvidence: verify(materials, issue.counterEvidence.filter(item => isInformativeQuote(materials, item))).evidence.filter(item => item.verified) }))
+    const checked = issues.map(issue => {
+      const counterEvidence = issue.counterEvidence.map(item => normalizeReviewerQuote(materials, item))
+      const informative = counterEvidence.filter(item => isInformativeQuote(materials, item))
+      return { ...issue, counterEvidence,
+        verifiedEvidence: verify(materials, informative).evidence.filter(item => item.verified) }
+    })
     // Program verification owns (source, version, line, endLine, quote). A
     // wrong_citation objection that supplies only the exact coordinates the
     // program already verified (e.g. confusing an internal "M: " with the outer
@@ -769,7 +1052,10 @@ export async function runDelegateReview(options) {
     const concerns = [...program, ...valid.map(issue => `${issue.kind}: ${issue.detail}`)]
     const correctionRanges = valid.flatMap(issue => issue.verifiedEvidence)
     const citedExcerpts = boundedExcerpts(materials, correctionRanges, review.maxObjectionBytes)
-    const materialView = `${renderMaterials(screening.materials)}${citedExcerpts.text
+    // Keep the correction on the same complete view as the reviewer whenever
+    // it fits, so the corrector never contradicts the reviewer's full-file view.
+    const baseView = fullFits ? fullMaterialText : renderMaterials(screening.materials)
+    const materialView = `${viewNote ? `${viewNote}\n\n` : ''}${baseView}${!fullFits && citedExcerpts.text
       ? `\n\nREVIEW-CITED LINES (original line numbers):\n${citedExcerpts.text}` : ''}`
     const built = assembleBoundedInput({ system: correctionSystemPrompt, task,
       sections: [`CURRENT RESULT:\n${compactResultJson(initial.assembled)}`],
@@ -777,7 +1063,7 @@ export async function runDelegateReview(options) {
       materials, maxObjectionBytes: review.maxObjectionBytes, maxInputBytes: settings.maxInputBytes, materialView })
     const objections = [
       ...program.map(description => ({ kind: 'program', description })),
-      ...valid.map(issue => ({ kind: 'counterEvidence', verifiedEvidence: issue.verifiedEvidence,
+      ...valid.slice(0, built.includedConcerns ?? valid.length).map(issue => ({ kind: 'counterEvidence', verifiedEvidence: issue.verifiedEvidence,
         description: `${issue.kind}: ${issue.detail}` })),
     ]
     const correction = built.ok
@@ -795,8 +1081,6 @@ export async function runDelegateReview(options) {
     metrics.calls += 2
     // The review route is independent configuration, so both parallel reads and
     // the adjudication use review.provider/model instead of delegateRead's.
-    const reviewRoute = { provider: review.provider, model: review.model, maxOutputTokens: review.maxOutputTokens,
-      timeoutMs: review.timeoutMs, reasoningEffort: review.reasoningEffort }
     // Two isolated reads of the same view; allSettled waits for both to clean up
     // even when the outer signal cancels them.
     const settled = await Promise.allSettled([runRead(reviewRoute), runRead(reviewRoute)])
