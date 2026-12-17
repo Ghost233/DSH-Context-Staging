@@ -234,6 +234,15 @@ export function buildAdjudicationText({ task, first, second, divergences, ranges
   return { text: body.text, truncated: fitted.truncated || body.truncated }
 }
 
+// A first read that claims confirmed but fails the program's verbatim check is
+// a mechanically certain evidence objection: even a passing review must not
+// leave the missing evidence uncorrected.
+function programConcerns(inference, assembled) {
+  if (inference?.output?.status !== 'confirmed' || assembled?.status === 'confirmed') return []
+  const reasons = assembled.gaps.length ? assembled.gaps : ['The confirmed conclusion did not pass program verification.']
+  return reasons.map(reason => `Program verification: ${reason}`)
+}
+
 const statusRank = { failed: -1, unconfirmed: 0, partial: 1, confirmed: 2 }
 const capPartial = status => (status === 'confirmed' ? 'partial' : status)
 const normalizeSummary = summary => String(summary ?? '').trim().replace(/\s+/g, ' ')
@@ -376,11 +385,13 @@ export async function runDelegateReview(options) {
     const summaryUnsupported = answers.summary.choice === 'unsupported'
     const unsupported = claims.filter(claim => answers[claim.id].choice === 'unsupported')
     const missed = omitted.filter(chunk => answers[chunk.id].choice === 'missed_fact')
+    const program = programConcerns(initial.inference, initial.assembled)
     // uncertain never overturns a conclusion that already has verbatim evidence.
-    metrics.objectionCount = (summaryUnsupported ? 1 : 0) + unsupported.length + missed.length
+    metrics.objectionCount = (summaryUnsupported ? 1 : 0) + unsupported.length + missed.length + (program.length ? 1 : 0)
     metrics.validObjectionCount = metrics.objectionCount
     if (!metrics.objectionCount) return finish(initial.assembled, {}, [], facts)
     const concerns = [
+      ...program,
       ...(summaryUnsupported ? ['The reviewer could not confirm that the summary is supported by the cited evidence.'] : []),
       ...unsupported.map(claim => `The reviewer could not confirm this evidence for the summary: ${JSON.stringify(claim.quote)} (${claim.source} lines ${claim.line}-${claim.endLine}).`),
       ...missed.map(chunk => `Screening omitted lines ${chunk.startLine}-${chunk.endLine} of ${JSON.stringify(chunk.source)}, but the reviewer found a possible missed fact there.`),
@@ -436,7 +447,10 @@ export async function runDelegateReview(options) {
     const parsed = parseReviewOutput(attempted.text)
     if (!parsed.ok) return failedReview(initial.assembled, `The independent review returned unusable JSON (${parsed.message}); the verified first read was kept.`, facts)
     const issues = parsed.value.issues
-    metrics.objectionCount = issues.length
+    // A confirmed claim without program-verified evidence is an objection the
+    // review model cannot overrule, so it is merged with the model issues.
+    const program = programConcerns(initial.inference, initial.assembled)
+    metrics.objectionCount = issues.length + (program.length ? 1 : 0)
     // Anti-hallucination gate: only objections whose counterEvidence is verbatim
     // material can change a result.
     // A quote shorter than 8 characters can match by coincidence, so it never
@@ -445,10 +459,10 @@ export async function runDelegateReview(options) {
       verifiedEvidence: verify(materials, issue.counterEvidence.filter(item =>
         typeof item?.quote === 'string' && item.quote.trim().length >= 8)).evidence.filter(item => item.verified) }))
     const valid = checked.filter(issue => issue.verifiedEvidence.length > 0)
-    metrics.validObjectionCount = valid.length
+    metrics.validObjectionCount = valid.length + (program.length ? 1 : 0)
     metrics.rejectedObjectionCount = issues.length - valid.length
-    if (!valid.length) return finish(initial.assembled, {}, [], facts)
-    const concerns = valid.map(issue => `${issue.kind}: ${issue.detail}`)
+    if (!valid.length && !program.length) return finish(initial.assembled, {}, [], facts)
+    const concerns = [...program, ...valid.map(issue => `${issue.kind}: ${issue.detail}`)]
     const correctionRanges = valid.flatMap(issue => issue.verifiedEvidence)
     const citedExcerpts = boundedExcerpts(materials, correctionRanges, review.maxObjectionBytes)
     const materialView = `${renderMaterials(screening.materials)}${citedExcerpts.text
@@ -489,8 +503,15 @@ export async function runDelegateReview(options) {
       return finish(alive[0].assembled, { verdict: 'downgraded' }, [], facts)
     }
     const [first, second] = alive
-    if (resultsAgree(first.assembled, second.assembled)) return finish(first.assembled, {}, [], facts)
-    const divergences = divergencePoints(first.assembled, second.assembled)
+    const agreeing = resultsAgree(first.assembled, second.assembled)
+    // Two agreeing reads that both claimed confirmed but were downgraded still
+    // owe their evidence, so they are treated like a divergence.
+    const program = [...programConcerns({ output: first.output }, first.assembled),
+      ...programConcerns({ output: second.output }, second.assembled)]
+    if (agreeing && !program.length) return finish(first.assembled, {}, [], facts)
+    const divergences = agreeing
+      ? (program.length ? program : ['Program verification downgraded both reads.'])
+      : divergencePoints(first.assembled, second.assembled)
     metrics.objectionCount = divergences.length
     metrics.validObjectionCount = divergences.length
     const ranges = [...first.assembled.evidence, ...second.assembled.evidence].filter(item => item.verified)

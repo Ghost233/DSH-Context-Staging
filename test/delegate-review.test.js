@@ -812,6 +812,70 @@ test('dual review timeout ends both reads and reports a timeout failure', async 
   for (const call of llm.calls.stream) assert.equal(call.signal.aborted, true)
 })
 
+test('a confirmed read that fails program verification is corrected even when the review passes', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'review') return textChunks({ verdict: 'pass', issues: [] })
+    if (stage === 'correct') return textChunks(draft(m))
+    return textChunks({ status: 'confirmed', summary: 'Beta follows alpha.', evidence: [], gaps: [] })
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'Where is beta?' }, EXEC)
+  assert.equal(result.status, 'confirmed')
+  assert.equal(result.evidence[0]?.verified, true)
+  assert.equal(result.review.verdict, 'corrected')
+  assert.equal(result.review.correctionRounds, 1)
+  assert.ok(result.review.objectionCount >= 1, 'The program evidence objection is counted')
+  assert.ok(result.review.validObjectionCount >= 1)
+  assert.equal(llm.calls.stream.length, 3, 'read, review, one correction')
+  const prompt = llm.calls.stream[2].messages.map(message => message.content.map(block => block.text).join('')).join('\n')
+  assert.match(prompt, /No evidence was provided for the confirmed conclusion/)
+})
+
+test('jev review also forces a correction for a program-downgraded confirmed read', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  const llm = routedLlm(options => stageOf(options.system) === 'correct'
+    ? textChunks(draft(m))
+    : textChunks({ status: 'confirmed', summary: 'Beta follows alpha.', evidence: [], gaps: [] }))
+  const { fetchImpl } = systemOneFetch({ review: () => 'supported' })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'jev' }), fetchImpl })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'Where is beta?' }, EXEC)
+  assert.equal(result.status, 'confirmed')
+  assert.equal(result.review.verdict, 'corrected')
+  assert.equal(result.review.correctionRounds, 1)
+})
+
+test('an unverifiable confirmed read stays partial after the single correction', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'review') return textChunks({ verdict: 'pass', issues: [] })
+    if (stage === 'correct') return textChunks({ status: 'confirmed', summary: 'Still unsupported.', evidence: [], gaps: [] })
+    return textChunks({ status: 'confirmed', summary: 'Beta follows alpha.', evidence: [], gaps: [] })
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'Where is beta?' }, EXEC)
+  assert.equal(result.status, 'partial')
+  assert.equal(result.review.verdict, 'downgraded')
+  assert.equal(result.review.correctionRounds, 1)
+  assert.equal(llm.calls.stream.length, 3, 'Never a second correction')
+  assert.match(result.gaps.join('\n'), /capped at partial/)
+})
+
+test('a read that never claimed confirmed is not force-corrected', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  const llm = routedLlm(options => stageOf(options.system) === 'review'
+    ? textChunks({ verdict: 'pass', issues: [] })
+    : textChunks({ status: 'partial', summary: 'Only part is known.', evidence: [], gaps: ['Some lines could not be read.'] }))
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)
+  assert.equal(result.status, 'partial')
+  assert.equal(result.review.verdict, 'pass')
+  assert.equal(result.review.correctionRounds, 0)
+  assert.equal(llm.calls.stream.length, 2)
+})
+
 function systemOneFetch({ screening, review, usage = { inputTokens: 7 } } = {}) {
   const calls = []
   const fetchImpl = async (_url, init) => {
