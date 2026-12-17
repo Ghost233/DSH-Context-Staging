@@ -234,13 +234,20 @@ export function buildAdjudicationText({ task, first, second, divergences, ranges
   return { text: body.text, truncated: fitted.truncated || body.truncated }
 }
 
+// Published by assembleDelegateResult when a confirmed answer cites nothing;
+// the review classifies it as a program objection.
+export const noEvidenceGap = 'No evidence was provided for the confirmed conclusion.'
+
 // A first read that claims confirmed but fails the program's verbatim check is
 // a mechanically certain evidence objection: even a passing review must not
-// leave the missing evidence uncorrected.
+// leave the missing evidence uncorrected. Only the program's own reasons are
+// labelled - the model's own gap wording stays out of the concerns.
 function programConcerns(inference, assembled) {
   if (inference?.output?.status !== 'confirmed' || assembled?.status === 'confirmed') return []
-  const reasons = assembled.gaps.length ? assembled.gaps : ['The confirmed conclusion did not pass program verification.']
-  return reasons.map(reason => `Program verification: ${reason}`)
+  const reasons = (Array.isArray(assembled?.gaps) ? assembled.gaps : [])
+    .filter(gap => gap === noEvidenceGap || /^Evidence \d+ \(/.test(gap))
+  return (reasons.length ? reasons : ['The confirmed conclusion did not pass program verification.'])
+    .map(reason => `Program verification: ${reason}`)
 }
 
 const statusRank = { failed: -1, unconfirmed: 0, partial: 1, confirmed: 2 }
@@ -387,7 +394,7 @@ export async function runDelegateReview(options) {
     const missed = omitted.filter(chunk => answers[chunk.id].choice === 'missed_fact')
     const program = programConcerns(initial.inference, initial.assembled)
     // uncertain never overturns a conclusion that already has verbatim evidence.
-    metrics.objectionCount = (summaryUnsupported ? 1 : 0) + unsupported.length + missed.length + (program.length ? 1 : 0)
+    metrics.objectionCount = (summaryUnsupported ? 1 : 0) + unsupported.length + missed.length + program.length
     metrics.validObjectionCount = metrics.objectionCount
     if (!metrics.objectionCount) return finish(initial.assembled, {}, [], facts)
     const concerns = [
@@ -450,7 +457,7 @@ export async function runDelegateReview(options) {
     // A confirmed claim without program-verified evidence is an objection the
     // review model cannot overrule, so it is merged with the model issues.
     const program = programConcerns(initial.inference, initial.assembled)
-    metrics.objectionCount = issues.length + (program.length ? 1 : 0)
+    metrics.objectionCount = issues.length + program.length
     // Anti-hallucination gate: only objections whose counterEvidence is verbatim
     // material can change a result.
     // A quote shorter than 8 characters can match by coincidence, so it never
@@ -459,7 +466,7 @@ export async function runDelegateReview(options) {
       verifiedEvidence: verify(materials, issue.counterEvidence.filter(item =>
         typeof item?.quote === 'string' && item.quote.trim().length >= 8)).evidence.filter(item => item.verified) }))
     const valid = checked.filter(issue => issue.verifiedEvidence.length > 0)
-    metrics.validObjectionCount = valid.length + (program.length ? 1 : 0)
+    metrics.validObjectionCount = valid.length + program.length
     metrics.rejectedObjectionCount = issues.length - valid.length
     if (!valid.length && !program.length) return finish(initial.assembled, {}, [], facts)
     const concerns = [...program, ...valid.map(issue => `${issue.kind}: ${issue.detail}`)]
@@ -509,9 +516,7 @@ export async function runDelegateReview(options) {
     const program = [...programConcerns({ output: first.output }, first.assembled),
       ...programConcerns({ output: second.output }, second.assembled)]
     if (agreeing && !program.length) return finish(first.assembled, {}, [], facts)
-    const divergences = agreeing
-      ? (program.length ? program : ['Program verification downgraded both reads.'])
-      : divergencePoints(first.assembled, second.assembled)
+    const divergences = agreeing ? program : divergencePoints(first.assembled, second.assembled)
     metrics.objectionCount = divergences.length
     metrics.validObjectionCount = divergences.length
     const ranges = [...first.assembled.evidence, ...second.assembled.evidence].filter(item => item.verified)

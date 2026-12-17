@@ -826,8 +826,8 @@ test('a confirmed read that fails program verification is corrected even when th
   assert.equal(result.evidence[0]?.verified, true)
   assert.equal(result.review.verdict, 'corrected')
   assert.equal(result.review.correctionRounds, 1)
-  assert.ok(result.review.objectionCount >= 1, 'The program evidence objection is counted')
-  assert.ok(result.review.validObjectionCount >= 1)
+  assert.equal(result.review.objectionCount, 1, 'The program evidence objection is counted')
+  assert.equal(result.review.validObjectionCount, 1)
   assert.equal(llm.calls.stream.length, 3, 'read, review, one correction')
   const prompt = llm.calls.stream[2].messages.map(message => message.content.map(block => block.text).join('')).join('\n')
   assert.match(prompt, /No evidence was provided for the confirmed conclusion/)
@@ -857,6 +857,7 @@ test('an unverifiable confirmed read stays partial after the single correction',
   const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }) })
   const result = await tool.execute({ sources: ['notes.txt'], task: 'Where is beta?' }, EXEC)
   assert.equal(result.status, 'partial')
+  assert.equal(result.review.objectionCount, 1)
   assert.equal(result.review.verdict, 'downgraded')
   assert.equal(result.review.correctionRounds, 1)
   assert.equal(llm.calls.stream.length, 3, 'Never a second correction')
@@ -874,6 +875,65 @@ test('a read that never claimed confirmed is not force-corrected', async () => {
   assert.equal(result.review.verdict, 'pass')
   assert.equal(result.review.correctionRounds, 0)
   assert.equal(llm.calls.stream.length, 2)
+})
+
+test('program evidence objections are counted per reason', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'review') return textChunks({ verdict: 'pass', issues: [] })
+    if (stage === 'correct') return textChunks(draft(m))
+    return textChunks({ status: 'confirmed', summary: 'Two facts.', evidence: [
+      { source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'not-one' },
+      { source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote: 'not-two' },
+    ], gaps: [] })
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)
+  assert.equal(result.status, 'confirmed')
+  assert.equal(result.review.objectionCount, 2, 'One objection per failed verification reason')
+  assert.equal(result.review.validObjectionCount, 2)
+  assert.equal(result.review.correctionRounds, 1)
+})
+
+test('only program verification reasons are labelled as program objections', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'review') return textChunks({ verdict: 'pass', issues: [] })
+    if (stage === 'correct') return textChunks(draft(m))
+    return textChunks({ status: 'confirmed', summary: 'Beta is elsewhere.', evidence: [
+      { source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'not-alpha' },
+    ], gaps: ['The model is unsure about row 9.'] })
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)
+  assert.equal(result.review.verdict, 'corrected')
+  const prompt = llm.calls.stream[2].messages.map(message => message.content.map(block => block.text).join('')).join('\n')
+  assert.match(prompt, /Program verification: Evidence 1 \(notes\.txt lines 1-1\)/)
+  assert.doesNotMatch(prompt, /Program verification: The model is unsure/)
+})
+
+test('dual review adjudicates two agreeing reads that both failed program verification', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  let reads = 0
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'read') {
+      reads += 1
+      return textChunks({ status: 'confirmed', summary: 'Beta follows alpha.', evidence: [], gaps: [] }, [{ delayMs: 2 }])
+    }
+    if (stage === 'adjudicate') return textChunks(draft(m))
+    return textChunks('unexpected stage')
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'Where is beta?' }, EXEC)
+  assert.equal(reads, 2)
+  assert.equal(result.status, 'confirmed')
+  assert.equal(result.evidence[0]?.verified, true)
+  assert.equal(result.review.verdict, 'corrected')
+  assert.equal(result.review.correctionRounds, 1)
+  assert.equal(result.review.calls, 3, 'Two reads plus one adjudication')
 })
 
 function systemOneFetch({ screening, review, usage = { inputTokens: 7 } } = {}) {

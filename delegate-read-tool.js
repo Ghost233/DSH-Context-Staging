@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { splitDisplayLines } from './delegate-read.js'
 import { filterDelegateMaterials } from './delegate-jev.js'
-import { runDelegateReview } from './delegate-review.js'
+import { noEvidenceGap, runDelegateReview } from './delegate-review.js'
 
 // The one-shot auxiliary reading call behind context_staging_delegate_read
 // (#129). delegate-read.js resolves the material; this module sends one
@@ -154,7 +154,7 @@ export function assembleDelegateResult(materials, output, coverageMaterials = ma
   const gaps = [...output.gaps, ...checked.gaps]
   let status = output.status
   if (status === 'confirmed' && (!checked.evidence.length || checked.evidence.some(item => !item.verified))) {
-    if (!checked.evidence.length) gaps.push('No evidence was provided for the confirmed conclusion.')
+    if (!checked.evidence.length) gaps.push(noEvidenceGap)
     status = 'partial'
   }
   return { status, summary: output.summary, evidence: checked.evidence, coverage: coverageOf(coverageMaterials), gaps }
