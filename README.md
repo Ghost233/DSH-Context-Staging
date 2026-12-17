@@ -155,7 +155,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 每次委托最多发起一次 SystemOne `POST`（`redirect: 'error'`、`content-type: application/json`），请求体为 `{ model, state: { task, alreadyKeptAnchors, candidates }, questions }`，`alreadyKeptAnchors` 是已由程序保留、无需 JEV 再选的锚点块数；每个候选块对应一个 `choice` 问题，instructions 说明锚点已保留，并要求对无法影响答案的重复心跳/常规调试/模板行选 `exclude`、含具体事实或必要上下文选 `include`、拿不准选 `uncertain`。响应必须是 JSON 对象（拒绝 SSE），且每个候选块都有合法的 `answers[id].choice ∈ { include, exclude, uncertain }`。
 
-锚点块始终保留、不交给 JEV：含 `WARN/WARNING/NOTICE/ERROR/FATAL/CRITICAL`、`hidden` 或 `E123` 形式错误码的块，以及 `task` 中引号包裹的字面量或技术标识符（含 `_`、`.`、`/` 或数字的 token，常见 schema 词除外）。JEV 只判断非锚点块：`include` 与 `uncertain` 保留，只有明确的 `exclude` 才省略。超时、取消、网络/HTTP/协议错误或全部候选都被排除时回退全量材料并记录 `fallbackReason`。
+锚点块始终保留、不交给 JEV：含 `WARN/WARNING/NOTICE/ERROR/FATAL/CRITICAL`、`hidden` 或 `E123` 形式错误码的块，以及 `task` 中引号包裹的字面量或技术标识符（含 `_`、`.`、`/` 或数字的 token，常见 schema 词除外）。JEV 只判断非锚点块：`include` 与 `uncertain` 保留，只有明确的 `exclude` 才省略。超时、取消、网络/HTTP/协议错误，或最终没有任何内容（连锚点都没有）可送辅助模型时回退全量材料并记录 `fallbackReason`；已有锚点保留时，即使非锚点候选全部被排除，也按筛选后的材料发送。
 
 筛选后没有任何块被省略时按 `skipped`（`reason: 'no_omissions'`）处理，材料保持完整；`jev` 指标仍如实记录本次调用。
 

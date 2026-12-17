@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { apply, inject } from '../index.js'
-import { countLines } from '../delegate-read.js'
+import { countLines, splitDisplayLines } from '../delegate-read.js'
 import {
   assembleDelegateResult, classifyDelegateError, createDelegateReadTool, delegateReadPurpose,
   delegateReadToolName, parseDelegateOutput, renderMaterials, runDelegateInference, verifyEvidence,
@@ -445,8 +445,19 @@ test('JEV screening sends only kept ranges with original line numbers and report
   assert.doesNotMatch(rendered, /^3: /m)
   assert.doesNotMatch(rendered, /^4: /m)
   assert.match(rendered, /^5: row 5 /m, 'Kept lines keep their original 1-based numbers')
-  const keptText = chunks.filter((_, index) => index !== 1).map(chunk => chunk.text).join('\n')
-  const expectedIncluded = Buffer.byteLength(keptText, 'utf8')
+  // Included bytes are summed per contiguous kept range, never across an
+  // omitted boundary.
+  const keptRanges = chunks.filter((_, index) => index !== 1)
+    .map(chunk => [chunk.startLine, chunk.endLine])
+    .reduce((merged, range) => {
+      const previous = merged.at(-1)
+      if (previous && range[0] <= previous[1] + 1) previous[1] = range[1]
+      else merged.push(range)
+      return merged
+    }, [])
+  const display = splitDisplayLines(large.text)
+  const expectedIncluded = keptRanges.reduce((sum, [start, end]) =>
+    sum + Buffer.byteLength(display.slice(start - 1, end).join('\n'), 'utf8'), 0)
   assert.deepEqual(result.coverage, [{ source: 'large.txt', totalBytes: large.totalBytes, includedBytes: expectedIncluded,
     complete: true, filtered: true, omittedRanges: [[3, 4]] }])
   assert.equal(result.jev.called, true)

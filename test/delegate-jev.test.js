@@ -210,6 +210,27 @@ test('anchored chunks are always kept even without a JEV answer', async () => {
   assert.equal(result.metrics.anchorCount, 1)
 })
 
+test('anchors alone justify omitting every non-anchor candidate', async () => {
+  const { fetchImpl } = recordingFetch(() => answersFor({ 'm1-c2': 'exclude' }))
+  const source = material(SIX_LINES)
+  const result = await filterDelegateMaterials([source], { task: 'check "line-1" and "line-5"', settings: settings(), fetchImpl })
+  // Excluding every candidate is the ideal outcome when anchors already kept
+  // the relevant lines: only a completely empty selection falls back.
+  assert.equal(result.mode, 'filtered')
+  assert.deepEqual(result.materials[0].includedRanges, [[1, 2], [5, 7]])
+  assert.deepEqual(result.materials[0].omittedRanges, [[3, 4]])
+  const lines = splitDisplayLines(SIX_LINES)
+  const expected = Buffer.byteLength(lines.slice(0, 2).join('\n'), 'utf8') +
+    Buffer.byteLength(lines.slice(4, 7).join('\n'), 'utf8')
+  assert.equal(result.materials[0].includedBytes, expected)
+  // One separator at the omitted boundary must not be counted between ranges.
+  const chunks = chunkMaterials([source], { chunkBytes: 512 })
+  const keptChunks = [chunks[0], chunks[2]]
+  assert.equal(Buffer.byteLength(keptChunks.map(chunk => chunk.text).join('\n'), 'utf8'), expected + 1)
+  assert.equal(result.metrics.inputBytesAfter, expected)
+  assert.match(result.gaps.join('\n'), /JEV screening omitted unselected lines 3-4 of "notes\.txt"/)
+})
+
 test('timeouts, cancellation, HTTP, JSON and protocol failures fall back to the full material', async () => {
   const hanging = (_url, init) => new Promise((_resolve, reject) => {
     init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true })

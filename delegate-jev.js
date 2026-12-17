@@ -248,7 +248,9 @@ export async function filterDelegateMaterials(materials, { task = '', settings, 
     kept.add(chunk.id)
   }
   metrics.includedCount = kept.size
-  if (candidates.length && metrics.excludedCount === candidates.length) {
+  // Excluding every candidate is ideal when anchors kept the relevant lines;
+  // fall back only when nothing at all would reach the auxiliary model.
+  if (kept.size === 0) {
     metrics.fallbackReason = 'all_excluded'
     return { mode: 'fallback', reason: 'all_excluded', fallbackReason: 'all_excluded', ...full(), metrics }
   }
@@ -260,10 +262,8 @@ export async function filterDelegateMaterials(materials, { task = '', settings, 
     const prefix = `m${materialIndex + 1}-c`
     const own = chunks.filter(chunk => chunk.id.startsWith(prefix))
     const ranges = []
-    const keptTexts = []
     for (const chunk of own) {
       if (!kept.has(chunk.id)) continue
-      keptTexts.push(chunk.text)
       const previous = ranges.at(-1)
       if (previous && chunk.startLine <= previous[1] + 1) previous[1] = Math.max(previous[1], chunk.endLine)
       else ranges.push([chunk.startLine, chunk.endLine])
@@ -281,9 +281,11 @@ export async function filterDelegateMaterials(materials, { task = '', settings, 
       return
     }
     omittedAny = true
-    // Kept display lines are joined with \n, so a separator between adjacent
-    // kept chunks is part of the real included text too.
-    const includedBytes = utf8Bytes(keptTexts.join('\n'))
+    // Each contiguous kept range is one block of display lines joined with \n.
+    // Summing per range avoids inventing a separator at an omitted boundary.
+    const display = splitDisplayLines(material.text)
+    const includedBytes = ranges.reduce((sum, [start, end]) =>
+      sum + utf8Bytes(display.slice(start - 1, end).join('\n')), 0)
     inputBytesAfter += includedBytes
     filteredMaterials.push({ ...material, includedRanges: ranges, omittedRanges, includedBytes })
     for (const [start, end] of omittedRanges) {
