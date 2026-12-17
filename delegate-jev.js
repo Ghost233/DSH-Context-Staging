@@ -161,9 +161,13 @@ function failure(reason, started, extra = {}) {
 // deadline share one controller; the timer and listener are always released.
 // Material screening and the internal JEV review share this transport so the
 // timeout, abort and response checks exist once.
-export async function requestSystemOne({ endpoint, model, apiKeyEnv, timeoutMs, state, questions, fetchImpl = globalThis.fetch, signal, env = globalThis.process?.env ?? {} }) {
+export async function requestSystemOne({ endpoint, model, apiKeyEnv, timeoutMs, state, questions, maxInputBytes, fetchImpl = globalThis.fetch, signal, env = globalThis.process?.env ?? {} }) {
   const started = Date.now()
   if (typeof fetchImpl !== 'function') return failure('fetch_unavailable', started, { message: 'fetch is not available' })
+  const body = JSON.stringify({ model, state, questions })
+  if (Number.isSafeInteger(maxInputBytes) && maxInputBytes > 0 && utf8Bytes(body) > maxInputBytes) {
+    return failure('window_exceeded', started, { message: `The SystemOne payload (${utf8Bytes(body)} bytes) exceeds maxInputBytes (${maxInputBytes})` })
+  }
   const controller = new AbortController()
   let timedOut = false
   const timer = setTimeout(() => { timedOut = true; controller.abort() }, timeoutMs)
@@ -177,7 +181,7 @@ export async function requestSystemOne({ endpoint, model, apiKeyEnv, timeoutMs, 
       method: 'POST',
       redirect: 'error',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
-      body: JSON.stringify({ model, state, questions }),
+      body,
       signal: controller.signal,
     })
     if (timedOut) return failure('timeout', started, { message: 'The SystemOne request timed out' })
@@ -202,12 +206,19 @@ export async function requestSystemOne({ endpoint, model, apiKeyEnv, timeoutMs, 
   }
 }
 
-export async function requestJevScreening({ chunks, task, settings, fetchImpl = globalThis.fetch, signal, anchorCount = 0, env = globalThis.process?.env ?? {} }) {
-  const sent = await requestSystemOne({
-    endpoint: settings.endpoint, model: settings.model, apiKeyEnv: settings.apiKeyEnv, timeoutMs: settings.timeoutMs,
+export function buildScreeningPayload(chunks, task, settings, anchorCount = 0) {
+  return {
+    model: settings.model,
     state: { task, alreadyKeptAnchors: anchorCount, candidates: chunks.map(({ id, source, version, startLine, endLine, text, bytes }) => ({ id, source, version, startLine, endLine, text, bytes })) },
     questions: Object.fromEntries(chunks.map(chunk => [chunk.id, { type: 'choice', instructions, criteria }])),
-    fetchImpl, signal, env,
+  }
+}
+
+export async function requestJevScreening({ chunks, task, settings, maxInputBytes, fetchImpl = globalThis.fetch, signal, anchorCount = 0, env = globalThis.process?.env ?? {} }) {
+  const sent = await requestSystemOne({
+    endpoint: settings.endpoint, model: settings.model, apiKeyEnv: settings.apiKeyEnv, timeoutMs: settings.timeoutMs,
+    ...buildScreeningPayload(chunks, task, settings, anchorCount),
+    maxInputBytes, fetchImpl, signal, env,
   })
   if (!sent.ok) return sent
   const answers = sent.value.answers
@@ -253,21 +264,20 @@ export async function filterDelegateMaterials(materials, { task = '', settings, 
   let boundedCandidates = candidates
   if (Number.isSafeInteger(settings?.maxInputBytes) && settings.maxInputBytes > 0) {
     boundedCandidates = []
-    let bytes = utf8Bytes(JSON.stringify({ model: jev.model, state: { task, alreadyKeptAnchors: anchored.size, candidates: [] }, questions: {} }))
     for (const candidate of candidates) {
-      const entryBytes = utf8Bytes(JSON.stringify(candidate)) + 64
-      if (bytes + entryBytes > settings.maxInputBytes) break
-      bytes += entryBytes
+      // Measure the exact JSON.stringify body including this candidate's
+      // repeated instructions/criteria in questions.
+      const trial = [...boundedCandidates, candidate]
+      if (utf8Bytes(JSON.stringify(buildScreeningPayload(trial, task, jev, anchored.size))) > settings.maxInputBytes) break
       boundedCandidates.push(candidate)
     }
     if (boundedCandidates.length === 0) {
       metrics.fallbackReason = 'window_exceeded'
       return { mode: 'fallback', reason: 'window_exceeded', fallbackReason: 'window_exceeded', ...full(), metrics }
     }
-    const unscreened = candidates.slice(boundedCandidates.length)
-    for (const chunk of unscreened) kept.add(chunk.id)
+    for (const chunk of candidates.slice(boundedCandidates.length)) kept.add(chunk.id)
   }
-  const screening = await requestJevScreening({ chunks: boundedCandidates, task, settings: jev, fetchImpl, signal, anchorCount: anchored.size, env })
+  const screening = await requestJevScreening({ chunks: boundedCandidates, task, settings: jev, maxInputBytes: settings?.maxInputBytes, fetchImpl, signal, anchorCount: anchored.size, env })
   metrics.called = true
   metrics.elapsedMs = screening.elapsedMs
   if (screening.responseModel !== undefined) metrics.responseModel = screening.responseModel

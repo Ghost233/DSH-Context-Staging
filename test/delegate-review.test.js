@@ -1287,6 +1287,190 @@ test('oversized review and correction inputs are refused or fitted within maxInp
   }
 })
 
+test('JEV screening accounts for per-candidate question bytes before sending', async () => {
+  const rows = Array.from({ length: 6 }, (_, index) => `row ${index + 1} ${'x'.repeat(380)}\n`)
+  const big = material(rows.join(''), 'large.txt')
+  const jev = { ...jevDefaults, enabled: true, minInputBytes: 1, chunkBytes: 512, maxCandidates: 32 }
+  const { calls, fetchImpl } = recordingSystemOne({ screening: () => 'exclude' })
+  const { filterDelegateMaterials } = await import('../delegate-jev.js')
+  const result = await filterDelegateMaterials([big], { task: 'summarize', settings: { jev, maxInputBytes: 4096 }, fetchImpl })
+  for (const body of calls) {
+    const bytes = Buffer.byteLength(JSON.stringify(body))
+    assert.ok(bytes <= 4096, `Screening payload was ${bytes} bytes, over the 4096 budget`)
+  }
+  assert.equal(result.mode, 'filtered')
+  // Candidates that did not fit are conservatively kept, not dropped.
+  assert.ok(result.metrics.excludedCount < 6, 'At most the candidates that actually fit were screened')
+  assert.ok(result.metrics.excludedCount >= 1, 'The candidates that fit were screened')
+})
+
+test('JEV screening refuses to send even a single candidate that exceeds maxInputBytes', async () => {
+  const rows = Array.from({ length: 4 }, (_, index) => `row ${index + 1} ${'x'.repeat(900)}\n`)
+  const big = material(rows.join(''), 'large.txt')
+  const jev = { ...jevDefaults, enabled: true, minInputBytes: 1, chunkBytes: 1024, maxCandidates: 32 }
+  const { calls, fetchImpl } = recordingSystemOne({ screening: () => 'include' })
+  const { filterDelegateMaterials, requestJevScreening } = await import('../delegate-jev.js')
+  const result = await filterDelegateMaterials([big], { task: 'summarize', settings: { jev, maxInputBytes: 1000 }, fetchImpl })
+  assert.equal(calls.length, 0, 'No over-budget screening request is sent')
+  assert.equal(result.mode, 'fallback')
+  assert.equal(result.fallbackReason, 'window_exceeded')
+  // Transport-level guard also refuses an oversized direct request.
+  const direct = await requestJevScreening({ chunks: [{ id: 'c1', source: 'a', version: 'v', startLine: 1, endLine: 1, text: 'x'.repeat(2000), bytes: 2000 }],
+    task: 'q', settings: jev, maxInputBytes: 1000, fetchImpl })
+  assert.equal(direct.ok, false)
+  assert.equal(direct.reason, 'window_exceeded')
+  assert.equal(calls.length, 0)
+})
+
+test('Chinese negations in summaries do not self-conflict with their own quotes', async () => {
+  for (const text of ['日志里没有 NOTICE', '不存在 ERROR', '三份日志均无 NOTICE 行']) {
+    const m = material(`${text}\n`)
+    let reads = 0
+    const llm = routedLlm(options => {
+      if (stageOf(options.system) !== 'read') return textChunks('unexpected adjudication')
+      reads += 1
+      return textChunks({ status: 'confirmed', summary: text,
+        evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: text }], gaps: [] }, [{ delayMs: 2 }])
+    })
+    const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+    const result = await tool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)
+    assert.equal(llm.calls.stream.length, 2, `${text} must not trigger adjudication`)
+    assert.equal(result.status, 'confirmed', text)
+    assert.equal(result.review.verdict, 'pass', text)
+    assert.equal(reads, 2)
+  }
+})
+
+test('Chinese negation versus positive presence is still a substantive conflict', async () => {
+  const m = material('NOTICE\n')
+  let reads = 0
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'read') {
+      reads += 1
+      return textChunks({ status: 'confirmed', summary: reads === 1 ? '日志里没有 NOTICE' : '日志里有 NOTICE',
+        evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'NOTICE' }], gaps: [] }, [{ delayMs: 2 }])
+    }
+    if (stage === 'adjudicate') {
+      return textChunks({ status: 'confirmed', summary: '日志里有 NOTICE',
+        evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'NOTICE' }], gaps: [] })
+    }
+    return textChunks('unexpected stage')
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)
+  assert.equal(result.review.correctionRounds, 1)
+})
+
+test('key canonicalization, Chinese keys, multi-segment values and same-key multi-values work', async () => {
+  const { extractFacts, substantiveConflicts } = await import('../delegate-review.js')
+  // Canonical key order: leading clauses are stripped before articles.
+  const a = extractFacts('Line 1 shows the port is 80.')
+  const b = extractFacts('The port is 443.')
+  assert.deepEqual([...a.pairs.keys()], [...b.pairs.keys()], 'Both normalize to port')
+  // Chinese keys and 是 as a separator.
+  assert.equal(extractFacts('端口是 80').pairs.get('端口').has('80'), true)
+  assert.equal(extractFacts('当前端口: 443').pairs.get('端口').has('443'), true)
+  // Multi-segment values stay whole.
+  assert.equal(extractFacts('version: 1.2.3').pairs.get('version').has('1.2.3'), true)
+  assert.equal(extractFacts('time: 10:30').pairs.get('time').has('10:30'), true)
+  // Same key with two values keeps both.
+  const both = extractFacts('current port=80\ncurrent port=443')
+  assert.deepEqual([...both.pairs.get('port')].sort(), ['443', '80'])
+  // 80 vs 443 on differently phrased lines conflicts.
+  const conflict = substantiveConflicts({ status: 'confirmed', summary: 'Line 1 shows the port is 80.', evidence: [] },
+    { status: 'confirmed', summary: 'The port is 443.', evidence: [] })
+  assert.ok(conflict.length > 0)
+})
+
+test('a dual adjudication selecting 80 from two cited ports resolves instead of false-downgrading', async () => {
+  const m = material('current port=80\ncurrent port=443\n')
+  let reads = 0
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'read') {
+      reads += 1
+      return textChunks({ status: 'confirmed', summary: reads === 1 ? 'The port is 80.' : 'The port is 443.',
+        evidence: [{ source: 'notes.txt', version: m.version, line: reads, endLine: reads, quote: reads === 1 ? 'current port=80' : 'current port=443' }], gaps: [] }, [{ delayMs: 2 }])
+    }
+    if (stage === 'adjudicate') {
+      return textChunks({ status: 'confirmed', summary: 'The configured port is 80 (line 2 lists an alternative 443).',
+        evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'current port=80' },
+          { source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote: 'current port=443' }], gaps: [] })
+    }
+    return textChunks('unexpected stage')
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'What port is configured on line 1?' }, EXEC)
+  assert.equal(result.status, 'confirmed')
+  assert.equal(result.review.verdict, 'corrected')
+})
+
+test('assembleBoundedInput preserves a fitting CURRENT RESULT and at least the first objection', async () => {
+  const { assembleBoundedInput } = await import('../delegate-review.js')
+  const m = material('current port=443\n')
+  // room = 1024 - systemBytes; keep system small so room ~500.
+  const system = 's'.repeat(524)
+  const concern = `counterEvidence port=443: ${'detail '.repeat(24)}`
+  const built = assembleBoundedInput({
+    system, task: 'What port?',
+    sections: ['CURRENT RESULT:', JSON.stringify({ status: 'partial', summary: '80' })],
+    concerns: [concern], materials: [m], ranges: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1 }],
+    maxObjectionBytes: 512, maxInputBytes: 1024,
+  })
+  assert.equal(built.ok, true)
+  assert.match(built.text, /REVIEW CONCERNS:\n- counterEvidence port=443/, 'The first valid objection is never dropped')
+  assert.match(built.text, /CURRENT RESULT:/, 'Fitting sections are still included at room ~500')
+  assert.ok(Buffer.byteLength(built.text) <= 1024 - system.length)
+})
+
+test('assembleBoundedInput refuses when even task plus the first objection cannot fit', async () => {
+  const { assembleBoundedInput } = await import('../delegate-review.js')
+  const built = assembleBoundedInput({
+    system: 's'.repeat(900), task: 'Summarize everything in this huge log file and every anomaly',
+    concerns: [`critical objection: ${'x'.repeat(200)}`], materials: [], ranges: [],
+    maxObjectionBytes: 512, maxInputBytes: 1024,
+  })
+  assert.equal(built.ok, false)
+})
+
+test('sliceSummary, whole-line numeric counter-evidence and JEV unsupported resolution', async () => {
+  // Whole line is just a number: valid counter-evidence.
+  const numeric = material('443\n')
+  const issue = { kind: 'wrong_citation', detail: 'Line 1 is 443.',
+    counterEvidence: [{ source: 'notes.txt', version: numeric.version, line: 1, endLine: 1, quote: '443' }] }
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'review') return textChunks({ verdict: 'issues_found', issues: [issue] })
+    if (stage === 'correct') {
+      return textChunks({ status: 'confirmed', summary: 'Line 1 is 443.',
+        evidence: [{ source: 'notes.txt', version: numeric.version, line: 1, endLine: 1, quote: '443' }], gaps: [] })
+    }
+    return textChunks({ status: 'confirmed', summary: 'Line 1 is 80.',
+      evidence: [{ source: 'notes.txt', version: numeric.version, line: 1, endLine: 1, quote: '443' }], gaps: [] })
+  })
+  const tool = toolFor({ llm, materials: [numeric], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)
+  assert.equal(result.review.validObjectionCount, 1)
+  assert.equal(result.review.verdict, 'corrected')
+  assert.equal(result.status, 'confirmed')
+})
+
+function recordingSystemOne({ screening, review, usage = { inputTokens: 7 } } = {}) {
+  const calls = []
+  const fetchImpl = async (_url, init) => {
+    const body = JSON.parse(init.body)
+    calls.push(body)
+    if (body.state.candidates) {
+      return jsonResponse({ answers: Object.fromEntries(body.state.candidates.map(candidate => [candidate.id, { choice: screening?.(candidate) ?? 'include' }])) })
+    }
+    const answers = Object.fromEntries(Object.keys(body.questions).map(id => [id, { choice: review?.(id, body) ??
+      (id === 'summary' || id.startsWith('evidence-') ? 'supported' : 'covered') }]))
+    return jsonResponse({ answers, model: 'group/jev', usage })
+  }
+  return { calls, fetchImpl }
+}
+
 function systemOneFetch({ screening, review, usage = { inputTokens: 7 } } = {}) {
   const calls = []
   const fetchImpl = async (_url, init) => {

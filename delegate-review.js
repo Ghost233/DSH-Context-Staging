@@ -179,66 +179,91 @@ function boundedExcerpts(materials, ranges, budget) {
 
 // Keep the fitting prefix of concerns/divergences so an overlong header still
 // respects maxObjectionBytes instead of being sent unbounded.
+// Slice a string to at most maxBytes UTF-8 bytes (code point safe). When an
+// ellipsis is appended it is counted inside maxBytes.
+function sliceSummary(summary, maxBytes) {
+  const text = String(summary ?? '')
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) return ''
+  if (utf8Bytes(text) <= maxBytes) return text
+  const ellipsis = utf8Bytes('…')
+  if (maxBytes <= ellipsis) return ''
+  const points = [...text]
+  let low = 0
+  let high = points.length
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    if (utf8Bytes(points.slice(0, mid).join('')) + ellipsis <= maxBytes) low = mid
+    else high = mid - 1
+  }
+  return `${points.slice(0, low).join('')}…`
+}
+
+function compactResultJson(current, { maxSummaryBytes = 512 } = {}) {
+  return JSON.stringify({
+    status: current.status,
+    summary: sliceSummary(current.summary, maxSummaryBytes),
+    evidence: (current.evidence ?? []).filter(item => item.verified).map(({ source, version, line, endLine, quote }) =>
+      ({ source, version, line, endLine, quote: sliceSummary(quote, 256) })),
+  })
+}
+
+// Keep fitting concerns in priority order. The first objection is never
+// dropped silently: if it alone exceeds the remaining budget it is truncated
+// to fit (and reported via truncated).
 function fitEntries(entries, budget, fixedBytes) {
   const kept = []
   let used = fixedBytes
-  for (const entry of entries) {
+  let truncated = false
+  for (const [index, entry] of entries.entries()) {
     const line = `- ${entry}`
     const bytes = utf8Bytes(line) + 1
-    if (used + bytes > budget) return { kept, truncated: true }
-    used += bytes
-    kept.push(line)
+    if (used + bytes <= budget) {
+      used += bytes
+      kept.push(line)
+      continue
+    }
+    if (index === 0 && budget > fixedBytes + 8) {
+      const allowed = budget - fixedBytes - utf8Bytes('- ')
+      const clipped = sliceSummary(entry, allowed - 1)
+      if (clipped) {
+        kept.push(`- ${clipped}`)
+        used += utf8Bytes(`- ${clipped}`) + 1
+      }
+    }
+    truncated = true
+    break
   }
-  return { kept, truncated: false }
+  return { kept, truncated }
 }
-
 
 // Total UTF-8 bytes of one model request as serialized by the caller.
 export function requestBytes(system, userText) {
   return utf8Bytes(system ?? '') + utf8Bytes(userText ?? '')
 }
 
-function sliceSummary(summary, maxBytes) {
-  const text = String(summary ?? '')
-  if (utf8Bytes(text) <= maxBytes) return text
-  // Keep a UTF-8 prefix without splitting a code point.
-  let end = text.length
-  while (end > 0 && utf8Bytes(text.slice(0, end)) > maxBytes) end = Math.floor(end * 0.75)
-  while (end > 0 && utf8Bytes(text.slice(0, end)) > maxBytes) end -= 1
-  return `${text.slice(0, end)}…`
-}
-
-function compactResultJson(current, { includeEvidence = true, maxSummaryBytes = 512 } = {}) {
-  return JSON.stringify({
-    status: current.status,
-    summary: sliceSummary(current.summary, maxSummaryBytes),
-    ...(includeEvidence ? {
-      evidence: (current.evidence ?? []).filter(item => item.verified).map(({ source, version, line, endLine, quote }) =>
-        ({ source, version, line, endLine, quote: sliceSummary(quote, 256) }))
-    } : {}),
-  })
-}
-
 // One budget entry point for every review, correction and adjudication prompt.
-// Priority when maxInputBytes is tight: task -> valid objections/divergences ->
-// disputed source excerpts -> compact prior result -> full material view.
-// Nothing is sent if even the minimum task + objections + smallest excerpt
-// cannot fit inside maxInputBytes.
+// Tries each candidate in order: full sections + full view, full sections +
+// disputed excerpts, then progressively leaner sections + disputed excerpts.
+// Every candidate keeps task + the fitting valid objections; there is no
+// objection-less fallback.
 export function assembleBoundedInput({ system = '', task, sections = [], concerns = [], materials = [], ranges = [],
   fallbackRanges = ranges, materialView, maxObjectionBytes = reviewDefaults.maxObjectionBytes, maxInputBytes }) {
   const systemBytes = utf8Bytes(system)
   const room = Number.isSafeInteger(maxInputBytes) && maxInputBytes > 0 ? maxInputBytes - systemBytes : maxInputBytes
   const objectionCap = Number.isSafeInteger(maxObjectionBytes) && maxObjectionBytes > 0 ? maxObjectionBytes : reviewDefaults.maxObjectionBytes
   if (!Number.isFinite(room) || room <= 0) return { ok: false, text: '', truncated: true }
-  const taskBlock = `TASK:\n${sliceSummary(task, Math.min(objectionCap, Math.floor(room / 3)))}`
+  const taskBudget = Math.min(objectionCap, Math.max(24, Math.floor(room / 4)))
+  const taskBlock = `TASK:\n${sliceSummary(task, taskBudget)}`
   let truncated = utf8Bytes(task) > utf8Bytes(taskBlock) - utf8Bytes('TASK:\n')
   const concernHeader = 'REVIEW CONCERNS:'
-  const fitted = fitEntries(concerns, Math.min(objectionCap, Math.max(0, Math.floor(room / 3))), utf8Bytes(concernHeader))
+  // Reserve enough room for at least the first objection (up to maxObjectionBytes),
+  // rather than a hard room/3 cap that can drop it entirely.
+  const concernBudget = Math.min(objectionCap, Math.max(utf8Bytes(concernHeader) + 48, room - utf8Bytes(taskBlock) - 2))
+  const fitted = fitEntries(concerns, concernBudget, utf8Bytes(concernHeader))
   if (fitted.truncated) truncated = true
   const concernBlock = concerns.length ? [concernHeader, ...fitted.kept].join('\n') : ''
 
-  // Fit excerpts for the remaining room, prioritizing disputed ranges.
-  const fitFor = remaining => {
+  const fitExcerpts = remaining => {
     if (remaining <= 0) return { text: '', truncated: true }
     const title = 'EXCERPTS (original 1-based display line numbers):'
     const excerptBudget = Math.min(objectionCap, remaining - utf8Bytes(title) - 2)
@@ -254,50 +279,28 @@ export function assembleBoundedInput({ system = '', task, sections = [], concern
     return { text: text ? `${title}\n${text}` : '', truncated: more }
   }
 
-  const middle = [...sections].filter(Boolean)
-  // Build from richest to leanest so the complete view is used whenever the
-  // final request fits, while tiny windows still keep task + objections + a
-  // disputed line.
+  const middle = sections.filter(Boolean)
   const candidates = []
   for (let index = middle.length; index >= 0; index -= 1) {
-    for (const includeView of [true, false]) {
-      candidates.push({ middle: middle.slice(0, index), includeView })
-    }
+    candidates.push({ middle: middle.slice(0, index), includeView: true, useView: true })
+    candidates.push({ middle: middle.slice(0, index), includeView: false, useView: false })
   }
-  let best
-  if (fitted.truncated) truncated = true
   for (const candidate of candidates) {
-    const baseParts = [taskBlock, concernBlock, ...candidate.middle].filter(Boolean)
+    const parts = [taskBlock, concernBlock, ...candidate.middle].filter(Boolean)
     const view = candidate.includeView && typeof materialView === 'string'
       ? `MATERIAL (same view as the first read):\n${materialView}` : ''
-    const withoutExcerpts = [...baseParts, view].filter(Boolean).join('\n\n')
-    if (utf8Bytes(withoutExcerpts) <= room && (candidate.includeView || typeof materialView !== 'string')) {
-      best = { text: withoutExcerpts, truncated: truncated || (typeof materialView === 'string' && !candidate.includeView) }
-      break
+    if (view) {
+      const withView = [...parts, view].join('\n\n')
+      if (utf8Bytes(withView) <= room) return { ok: true, text: withView, truncated }
     }
-    const excerpts = fitFor(room - utf8Bytes(withoutExcerpts) - 2)
-    const full = [...baseParts, excerpts.text, view].filter(Boolean).join('\n\n')
-    if (utf8Bytes(full) <= room && excerpts.text) {
-      // The complete material view was too large for this request.
-      if (typeof materialView === 'string') truncated = true
-      best = { text: full, truncated: true }
-      break
-    }
-    const leanParts = [taskBlock, concernBlock].filter(Boolean)
-    const leanBase = leanParts.join('\n\n')
-    const leanExcerpts = fitFor(room - utf8Bytes(leanBase) - 2)
-    const lean = [...leanParts, leanExcerpts.text].filter(Boolean).join('\n\n')
-    if (leanExcerpts.text && utf8Bytes(lean) <= room) {
-      best = { text: lean, truncated: true }
-      break
-    }
-    if (utf8Bytes(leanBase) <= room) {
-      best = { text: leanBase, truncated: true }
-      break
+    const base = [...parts, view].filter(Boolean).join('\n\n')
+    const excerpts = fitExcerpts(room - utf8Bytes(base) - 2)
+    const withExcerpts = [...parts, excerpts.text, view].filter(Boolean).join('\n\n')
+    if (excerpts.text && utf8Bytes(withExcerpts) <= room) {
+      return { ok: true, text: withExcerpts, truncated: truncated || typeof materialView === 'string' }
     }
   }
-  if (!best) return { ok: false, text: '', truncated: true }
-  return { ok: true, text: best.text, truncated: truncated || best.truncated }
+  return { ok: false, text: '', truncated: true }
 }
 
 
@@ -317,20 +320,30 @@ function programConcerns(inference, assembled) {
     .map(reason => `Program verification: ${reason}`)
 }
 
-// Extract the same property ("key = value", "key is N", ports, counts, line
-// numbers) and negations ("no X" vs "has X") from prose or a log line.
-const keyValuePattern = /\b([A-Za-z_][\w .-]{0,30}?)\s*(?:=|\b(?:is|are|was|were|equals?|to)\b|：|:)\s*(?:is\s+|are\s+)?(-?\d+(?:\.\d+)?|[A-Za-z_][\w./-]*)/g
-const negationPattern = /\b(?:no|not|without|none|never)\s+(?:a\s+|an\s+|any\s+)?([A-Za-z_][\w-]{2,})|(?:不存在|没有|无|缺少)\s*([A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff-]{1,15})/gi
-const hasPattern = /\b(?:has|have|contains?|includes?|exists?|there is|there are)\s+(?:a\s+|an\s+|one\s+)?([A-Za-z_][\w-]{2,})|(?:存在|包含|有)\s*([A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff-]{1,15})/gi
-const stopTopics = new Set(['a', 'an', 'the', 'is', 'are', 'was', 'were', 'be', 'in', 'on', 'at', 'to', 'of', 'for', 'and', 'or', 'not', 'no', 'there', 'it', 'this', 'that', 'has', 'have', 'contains', 'include', 'includes', 'any', 'one', 'log', 'logs', 'line', 'lines', 'port', 'count', 'total', 'level', 'info'])
+// Extract key/value claims and presence/negation claims. Pairs map one
+// canonical key to a Set of every value stated for that key, so a line with
+// both "current port=80" and "current port=443" keeps both.
+const keyValuePattern = /([A-Za-z_\u4e00-\u9fff][\w .\u4e00-\u9fff-]{0,30}?)\s*(?:=|是|为|：|:|\b(?:is|are|was|were|equals?|to)\b)\s*(?:is\s+|are\s+)?(-?\d+(?:(?::|\.)\d+)*(?:-\d+)?|[A-Za-z_\u4e00-\u9fff][\w./-]*)/g
+const negationPattern = /\b(?:no|not|without|none|never)\s+(?:a\s+|an\s+|any\s+)?([A-Za-z_][\w-]{2,})|(不存在|没有|无|缺少|未见|并非|不是)\s*([A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff-]{0,15})/gi
+const hasPattern = /\b(?:has|have|contains?|includes?|exists?|there is|there are)\s+(?:a\s+|an\s+|one\s+)?([A-Za-z_][\w-]{2,})|(?:存在|包含|有)\s*([A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff-]{0,15})/gi
+const stopTopics = new Set(['a', 'an', 'the', 'is', 'are', 'was', 'were', 'be', 'in', 'on', 'at', 'to', 'of', 'for', 'and', 'or', 'not', 'no', 'there', 'it', 'this', 'that', 'has', 'have', 'contains', 'include', 'includes', 'any', 'one', 'log', 'logs', 'line', 'lines', 'count', 'total', 'info'])
+const chineseNegations = /不存在|没有|无|缺少|未见|并非|不是/g
 
 function canonicalKey(raw) {
-  const cleaned = raw.trim().toLowerCase()
-    .replace(/^(?:the|a|an)\s+/, '')
-    .replace(/^[\w\s]{0,24}?\b(?:says|said|states?|shows?|reads?|is|are|was|were)\s+(?:currently\s+)?/, '')
-    .replace(/^(?:current|currently)\s+/, '')
-    .replace(/^line\s+\d+\s+is\s+/, '')
-  return cleaned || raw.trim().toLowerCase()
+  let key = raw.trim().toLowerCase().replace(/^line\s+\d+\s+/, '').replace(/^[\w\s]{0,24}?\b(?:says|said|states?|shows?|reads?)\s+/, '')
+  key = key.replace(/^(?:the|a|an)\s+/, '').replace(/^(?:current|currently)\s+/, '')
+  key = key.replace(/[是为]+$/, '').trim()
+  // Chinese compound modifiers like 当前端口/三份日志归一到核心名词端口/日志.
+  key = key.replace(/^当前(?=[\u4e00-\u9fff])/, '')
+  return key || raw.trim().toLowerCase()
+}
+
+function cleanTopic(word) {
+  return String(word ?? '').toLowerCase()
+    .replace(/^(?:the|a|an|one|any)\s+/, '')
+    .replace(/^(?:里|中|内|上|下|有|的)+/, '')
+    .replace(/(?:行|条|个|次|里|中|内)+$/, '')
+    .trim()
 }
 
 export function extractFacts(text) {
@@ -341,14 +354,18 @@ export function extractFacts(text) {
   for (const match of source.matchAll(keyValuePattern)) {
     const key = canonicalKey(match[1])
     if (!key || key.length > 40) continue
-    pairs.set(key, String(match[2]).toLowerCase())
+    if (!pairs.has(key)) pairs.set(key, new Set())
+    pairs.get(key).add(String(match[2]).toLowerCase())
   }
   for (const match of source.matchAll(negationPattern)) {
-    const word = (match[1] ?? match[2] ?? '').toLowerCase()
+    const word = cleanTopic(match[1] ?? match[3] ?? '')
     if (word && !stopTopics.has(word)) negated.add(word)
   }
-  for (const match of source.matchAll(hasPattern)) {
-    const word = (match[1] ?? match[2] ?? '').toLowerCase()
+  // Mask Chinese negation compounds first so 有 in 没有 and 存在 in 不存在 are
+  // never misread as positive presence claims.
+  const masked = source.replace(chineseNegations, match => ' '.repeat(match.length))
+  for (const match of masked.matchAll(hasPattern)) {
+    const word = cleanTopic(match[1] ?? match[2] ?? '')
     if (word && !stopTopics.has(word)) present.add(word)
   }
   return { pairs, negated, present }
@@ -358,8 +375,11 @@ function factConflicts(a, b) {
   const fa = extractFacts(a)
   const fb = extractFacts(b)
   const conflicts = []
-  for (const [key, value] of fa.pairs) {
-    if (fb.pairs.has(key) && fb.pairs.get(key) !== value) conflicts.push(`${key}: ${value} vs ${fb.pairs.get(key)}`)
+  for (const [key, values] of fa.pairs) {
+    const other = fb.pairs.get(key)
+    if (other && other.size && ![...values].some(value => other.has(value))) {
+      conflicts.push(`${key}: ${[...values].join('|')} vs ${[...other].join('|')}`)
+    }
   }
   for (const word of fa.negated) if (fb.present.has(word) || fa.present.has(word)) conflicts.push(`opposite claim about ${word}`)
   for (const word of fb.negated) if (fa.present.has(word) || fb.present.has(word)) conflicts.push(`opposite claim about ${word}`)
@@ -374,22 +394,22 @@ export function selfContradictions(result) {
   return factConflicts(summary, quotes)
 }
 
-// A counter-evidence quote must carry information: at least 3 characters and
-// either the complete cited line, a non-empty key/value pair, an identifier
-// with both letters and digits, or a multi-token phrase.
+// A counter-evidence quote must carry information: the complete cited line
+// (including a numeric line like "443"), or at least 3 characters with a
+// non-empty key/value pair, a letter+digit identifier, or a multi-token phrase.
 export function isInformativeQuote(materials, item) {
   if (!item || typeof item.quote !== 'string') return false
   const quote = item.quote.trim()
-  if (quote.length < 3 || !/[A-Za-z\u4e00-\u9fff\d]/.test(quote)) return false
-  if (!/[A-Za-z\u4e00-\u9fff]/.test(quote)) return false
+  if (!quote) return false
   const line = Number.isSafeInteger(item.line) ? item.line : 0
   const endLine = Number.isSafeInteger(item.endLine) ? item.endLine : line
   const material = materials.find(candidate => candidate.source === item.source && candidate.version === item.version)
   if (material && line >= 1 && endLine >= line && endLine <= material.lines) {
     const whole = splitDisplayLines(material.text).slice(line - 1, endLine).join('\n').trim()
-    if (quote === whole) return true
+    if (quote === whole && /[A-Za-z\u4e00-\u9fff\d]/.test(quote)) return true
   }
-  if (/[\w\u4e00-\u9fff]\s*[=:：]\s*\S+/.test(quote)) return true
+  if (quote.length < 3 || !/[A-Za-z\u4e00-\u9fff\d]/.test(quote) || !/[A-Za-z\u4e00-\u9fff]/.test(quote)) return false
+  if (/[\w\u4e00-\u9fff]\s*[=:：是]\s*\S+/.test(quote)) return true
   if (/[A-Za-z_]+\d+[A-Za-z0-9_-]*|\d+[A-Za-z_][A-Za-z0-9_-]*/.test(quote)) return true
   const tokens = quote.split(/\s+/).filter(token => /[A-Za-z\u4e00-\u9fff]/.test(token))
   return tokens.length >= 2
@@ -557,12 +577,23 @@ export async function runDelegateReview(options) {
         // and either quotes it or adopts its key/value facts.
         const counterFacts = extractFacts(counterQuote)
         if (counterFacts.pairs.size === 0) return contradicts
-        if (counterFacts.pairs.size === 0) return contradicts
-        const adoptsFacts = [...counterFacts.pairs].some(([key, value]) => extractFacts(reassembled.summary).pairs.get(key) === value)
+        const summaryFacts = extractFacts(reassembled.summary).pairs
+        const adoptsFacts = [...counterFacts.pairs].some(([key, values]) => [...values].some(value => summaryFacts.get(key)?.has(value)))
         const cited = objection.verifiedEvidence.some(item => quoteText.includes(item.quote))
         return contradicts || (!cited && !adoptsFacts)
       }
       if (objection.kind === 'program') return !verifiedEvidence(reassembled).length
+      if (objection.kind === 'summary') {
+        // JEV judged the summary unsupported: the corrected conclusion must now
+        // rest on verified evidence and not contradict it.
+        return !verifiedEvidence(reassembled).length || factConflicts(reassembled.summary, quoteText).length > 0
+      }
+      if (objection.kind === 'claim' && objection.claim) {
+        return !verifiedEvidence(reassembled).length ||
+          factConflicts(objection.claim.quote, reassembled.summary).length > 0 ||
+          !verifiedEvidence(reassembled).some(item => item.source === objection.claim.source &&
+            item.line <= objection.claim.endLine && item.endLine >= objection.claim.line)
+      }
       if (objection.kind === 'missed_fact' && objection.chunk) {
         const cited = verifiedEvidence(reassembled).some(item => item.source === objection.chunk.source &&
           item.line <= objection.chunk.endLine && item.endLine >= objection.chunk.startLine)
@@ -666,6 +697,7 @@ export async function runDelegateReview(options) {
     const objections = [
       ...(summaryUnsupported ? [{ kind: 'summary', description: 'The summary was marked unsupported by JEV review' }] : []),
       ...program.map(description => ({ kind: 'program', description })),
+      ...unsupported.map(claim => ({ kind: 'claim', claim, description: `Evidence for ${claim.source} lines ${claim.line}-${claim.endLine} was marked unsupported` })),
       ...missed.map(chunk => ({ kind: 'missed_fact', chunk, description: `Missed fact in ${chunk.source} lines ${chunk.startLine}-${chunk.endLine}` })),
     ]
     const correction = built.ok
