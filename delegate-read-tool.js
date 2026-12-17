@@ -89,11 +89,12 @@ export function verifyEvidence(materials, evidence) {
     // A source alone is not unique: staged history cards from different turns
     // can all display "read #1". Match on source and version together so an
     // honest citation of the second card is not compared with the first.
-    const material = materials.find(candidate => candidate.source === entry.source && candidate.version === entry.version)
+    const sameSource = materials.filter(candidate => candidate.source === entry.source)
+    const material = sameSource.find(candidate => candidate.version === entry.version)
     if (!material) {
       // Only the published version is shown to the model; textDigest is internal
       // metadata and accepting it would verify a summary the model never saw.
-      gaps.push(materials.some(candidate => candidate.source === entry.source)
+      gaps.push(sameSource.length
         ? `${label} cites a version that does not match the provided material.`
         : `${label} cites a source that was not provided.`)
       return entry
