@@ -186,7 +186,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 宿主启用 PTC 根注册表（如 Station 的 `ptc` 模式）时，主模型直接在 `run_code` 中调用 `tools.context_staging_delegate_read`，无需插件增加任何开关或批量工具。工具声明了 `isConcurrencySafe: () => true`：多个相互独立的只读委托可通过 `Promise.all` 或 `Promise.allSettled` 并行执行，并发上限沿用宿主 PTC 配置（默认 `maxParallelSubCalls: 10`）；辅助阅读关闭时，该绑定不会出现在生成的 TypeScript SDK 中。
 
-返回值带有精确的 `output.schema`，程序可直接按字段筛选、合并和去重，只把必要结论与证据 `inspect(...)` 给主模型：
+返回值带有精确的 `output.schema`，字段为 `status`（`confirmed` / `partial` / `unconfirmed` / `failed`）、`summary`、`evidence[]`（`source`、`version`、`line`、`endLine`、`quote`、`verified`）、`coverage[]`（`source`、`totalBytes`、`includedBytes`、`complete`，筛选时含 `filtered` 与 `omittedRanges`）、`gaps[]`，以及可选的 `error`（`kind`、`message`、`retryAfterMs`）、`usage`、`finish` 和 `jev`（筛选指标，其中 `jev.usage` 为上游 SystemOne 原始用量透传）。程序可直接按字段筛选、合并和去重，只把必要结论与证据 `inspect(...)` 给主模型：
 
 ```ts
 const tasks = [

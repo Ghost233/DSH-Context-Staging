@@ -393,7 +393,9 @@ const delegateOutputSchema = {
         candidateCount: { type: 'integer' }, anchorCount: { type: 'integer' },
         includedCount: { type: 'integer' }, uncertainCount: { type: 'integer' }, excludedCount: { type: 'integer' },
         inputBytesBefore: { type: 'integer' }, inputBytesAfter: { type: 'integer' }, elapsedMs: { type: 'number' },
-        responseModel: { type: 'string' }, usage: tokenUsageSchema, fallbackReason: { type: 'string' },
+        // jev.usage is forwarded verbatim from the SystemOne response (not
+        // normalized to host TokenUsage), so keep it an open object.
+        responseModel: { type: 'string' }, usage: { type: 'object' }, fallbackReason: { type: 'string' },
       },
     },
   },
