@@ -375,25 +375,35 @@ test('runtime validation still enforces every bound removed from tool JSON schem
     assert.equal(res.status, 'failed', JSON.stringify(badSources))
     assert.match(res.error.message, /invalid_sources/)
   }
-  await assert.rejects(del.execute({ sources: ['a.txt'], task: '   ' }, exec), /non-empty task/)
+  for (const badTask of ['', '   ']) {
+    await assert.rejects(del.execute({ sources: ['a.txt'], task: badTask }, exec), /non-empty task/)
+  }
 
   const browse = tools.get('context_staging_browse')
   assert.throws(() => browse.execute({ limit: 0 }, exec), /Invalid directory page/)
   assert.throws(() => browse.execute({ limit: 21 }, exec), /Invalid directory page/)
 
   const read = tools.get('context_staging_read')
-  await assert.rejects(() => read.execute({ id: 'cs-file-00000000-0000-4000-8000-000000000000', part: 0 }, exec), /Unknown evidence part/)
+  const dummyId = 'cs-file-00000000-0000-4000-8000-000000000000'
+  await assert.rejects(() => read.execute({ id: dummyId, part: 0 }, exec), /Unknown evidence part/)
   await assert.rejects(() => read.execute({ source: 'a.txt', observation: -1 }, exec), /Invalid historical selector/)
-  await assert.rejects(() => read.execute({ id: 'cs-file-00000000-0000-4000-8000-000000000000', part: 1, pageBytes: 0 }, exec), /Invalid replay page size/)
-  await assert.rejects(() => read.execute({ id: 'cs-file-00000000-0000-4000-8000-000000000000', part: 1, selection: { block: 1 }, pageBytes: 1_000_000_000 }, exec), /Invalid replay page size/)
-  await assert.rejects(() => read.execute({ id: 'cs-file-00000000-0000-4000-8000-000000000000', part: 1, selection: { block: 0 } }, exec), /Invalid display selection/)
-  await assert.rejects(() => read.execute({ id: 'cs-file-00000000-0000-4000-8000-000000000000', part: 1, selection: { maxBytes: 0 } }, exec), /Invalid display selection/)
-  await assert.rejects(() => read.execute({ id: 'cs-file-00000000-0000-4000-8000-000000000000', part: 1, selection: { maxBytes: 1_000_000_000 } }, exec), /Invalid display selection/)
-
-  const phase = tools.get('context_staging_phase')
-  const skipped = await phase.execute({
-    action: 'record',
-    citations: [{ id: 'cs-file-00000000-0000-4000-8000-000000000000', part: 0, observation: 0, version: 'a'.repeat(64) }],
-  }, { agent: { session }, callId: 'c1' })
-  assert.equal(skipped.status, 'skipped')
+  await assert.rejects(() => read.execute({ id: dummyId, part: 1, selection: { block: 1 }, pageBytes: 0 }, exec), /Invalid replay page size/)
+  await assert.rejects(() => read.execute({ id: dummyId, part: 1, selection: { block: 1 }, pageBytes: 8193 }, exec), /Invalid replay page size/)
+  await assert.rejects(
+    () => read.execute({ id: dummyId, part: 1, selection: { block: 1 }, pageBytes: 8192 }, exec),
+    err => !/Invalid replay page size|Invalid display selection/.test(err.message),
+  )
+  const validSelection = { block: 1, startLine: 1, endLine: 1, startColumn: 1, endColumn: 2, maxBytes: 8192 }
+  for (const patch of [
+    { block: 0 }, { startLine: 0 }, { endLine: 0 }, { startColumn: 0 }, { endColumn: 0 },
+    { maxBytes: 0 }, { maxBytes: 8193 },
+  ]) {
+    await assert.rejects(
+      () => read.execute({ id: dummyId, part: 1, selection: { ...validSelection, ...patch } }, exec),
+      /Invalid display selection/,
+      JSON.stringify(patch),
+    )
+  }
+  // context_staging_phase citation bounds are verified under a live turn with
+  // an active registrationCall and published citation in test/session-files.test.js.
 })
