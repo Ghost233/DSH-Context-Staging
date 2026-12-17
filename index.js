@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { applyFiles } from './session-files.js'
-import { createDelegateSources } from './delegate-read.js'
+import { MAX_TIMER_DELAY_MS, createDelegateSources } from './delegate-read.js'
 import { createDelegateReadTool } from './delegate-read-tool.js'
 import { resolveJevSettings } from './delegate-jev.js'
 import { resolveReviewSettings } from './delegate-review.js'
@@ -106,9 +106,6 @@ const retiredSettings = new Set([
   'sqliteVecPath', 'backfillBatchSize', 'backfillConcurrency',
   'batchRatio', 'batchMinTokens', 'batchMaxTokens', 'nativePressureRatio',
 ]);
-
-// The host timer limit is Node's maximum setTimeout delay.
-const MAX_TIMER_DELAY_MS = 2 ** 31 - 1
 
 const delegateReadDefaults = {
   enabled: false,

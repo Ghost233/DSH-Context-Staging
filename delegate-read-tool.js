@@ -409,8 +409,8 @@ const delegateOutputSchema = {
       },
     },
     // Internal-review observation metadata (#144), present only when review is
-    // enabled. usage stays an open object: LLM calls are normalized to host
-    // TokenUsage while JEV forwards its raw upstream usage.
+    // enabled. usage stays an open object: every call is normalized to host
+    // TokenUsage field names (camelCase) and summed.
     review: {
       type: 'object', additionalProperties: false,
       required: ['mode', 'verdict', 'correctionRounds', 'objectionCount', 'validObjectionCount', 'rejectedObjectionCount', 'calls', 'elapsedMs'],
@@ -486,7 +486,7 @@ export function createDelegateReadTool({ ctx, sources, settings, fetchImpl = glo
         ? await filterDelegateMaterials(resolved.materials, { task, settings, fetchImpl, signal })
         : { materials: resolved.materials, gaps: [], metrics: undefined }
       const jev = jevEnabled ? { jev: screening.metrics } : {}
-      const runRead = () => runDelegateInference({ llm: ctx?.llm, settings, materials: screening.materials, task, sessionId: session.id, signal })
+      const runRead = route => runDelegateInference({ llm: ctx?.llm, settings: route ?? settings, materials: screening.materials, task, sessionId: session.id, signal })
       const review = settings.review
       if (review?.enabled !== true) {
         const inference = await runRead()
@@ -500,12 +500,18 @@ export function createDelegateReadTool({ ctx, sources, settings, fetchImpl = glo
       let initial
       if (review.mode !== 'dual') {
         const inference = await runRead()
-        if (!inference.ok) return { ...failed(inference.error, coverageOf(screening.materials), inference), gaps: [...screening.gaps], ...jev }
+        if (!inference.ok) {
+          // "Enabled means returned": a failed first read still reports the
+          // minimal review metadata, with no review call made.
+          return { ...failed(inference.error, coverageOf(screening.materials), inference), gaps: [...screening.gaps], ...jev,
+            review: { mode: review.mode, verdict: 'failed', correctionRounds: 0, objectionCount: 0, validObjectionCount: 0,
+              rejectedObjectionCount: 0, calls: 0, elapsedMs: 0 } }
+        }
         initial = { inference, assembled: assembleDelegateResult(resolved.materials, inference.output, screening.materials) }
       }
       const reviewed = await runDelegateReview({
         mode: review.mode, task, materials: resolved.materials, screening, settings, review,
-        llm: ctx?.llm, sessionId: session.id, signal, fetchImpl,
+        signal, fetchImpl,
         readRoute: settings, runRead,
         runRaw: ({ route, system, userText }) => runAuxiliaryInference({ llm: ctx?.llm, route, system,
           messages: [userMessage(userText)], sessionId: session.id, signal }),

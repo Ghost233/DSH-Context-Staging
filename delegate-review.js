@@ -1,5 +1,5 @@
-import { splitDisplayLines, utf8Bytes } from './delegate-read.js'
-import { requestSystemOne } from './delegate-jev.js'
+import { MAX_TIMER_DELAY_MS, splitDisplayLines, utf8Bytes } from './delegate-read.js'
+import { chunkLines, requestSystemOne } from './delegate-jev.js'
 
 // Internal review of one delegated read (#144). The main model still sees one
 // context_staging_delegate_read tool and passes only { sources, task }: this
@@ -19,7 +19,6 @@ export const reviewDefaults = {
 const reviewKeys = new Set([...Object.keys(reviewDefaults), 'provider', 'model'])
 const reviewLimits = ['maxOutputTokens', 'timeoutMs', 'maxObjectionBytes']
 const reviewModes = new Set(['jev', 'llm', 'dual'])
-const MAX_TIMER_DELAY_MS = 2 ** 31 - 1
 
 // Resolve the nested delegateRead.review object. The review route is its own
 // configuration: it is never inherited from delegateRead.provider/model, and
@@ -56,13 +55,13 @@ export function resolveReviewSettings(value) {
 }
 // JEV review asks one finite-choice question per claim and per screened-away
 // chunk. It judges; it never writes a business conclusion or a new summary.
-const summaryInstructions = 'Judge whether the summary conclusion is supported by the task and the verified evidence excerpts. Choose supported when the excerpts justify it, unsupported when they contradict or cannot justify it, and uncertain when they do not decide it.'
+const summaryInstructions = 'Judge whether the summary conclusion is supported by the task and the verified evidence excerpts. Choose unsupported only when the summary directly contradicts the excerpts you are given (a conflicting number, line number or quoted text) or cites a location that does not hold. Never choose unsupported merely because the excerpts are partial or cannot rule out something elsewhere in the material: choose supported when the summary is consistent with the verified evidence, and uncertain only when it truly cannot be decided.'
 const choiceCriteria = {
-  supported: 'The verified excerpts justify the summary for this task.',
-  unsupported: 'The summary states something the excerpts do not support.',
+  supported: 'The summary is consistent with the verified excerpts.',
+  unsupported: 'The summary directly contradicts the excerpts or cites a wrong location.',
   uncertain: 'The excerpts do not decide the question either way.',
 }
-const claimInstructions = 'Judge whether this cited excerpt really supports the part of the summary it was cited for. Choose supported, unsupported or uncertain.'
+const claimInstructions = 'Judge whether this cited excerpt really supports the part of the summary it was cited for. Choose unsupported only when the excerpt directly contradicts that statement or the quote does not match the cited lines; choose supported when it is consistent, and uncertain when the excerpt does not decide it.'
 const omittedInstructions = 'This range was omitted by material screening and was not read by the reader. Judge whether it contains a fact needed to answer the task: covered when it only repeats material the reader already had, missed_fact when it contains a relevant fact, uncertain when you cannot decide.'
 const omittedCriteria = {
   covered: 'The omitted range adds nothing the reader needed.',
@@ -139,8 +138,8 @@ function excerptFor(materials, range) {
 }
 
 // Chunk the line ranges JEV screening omitted, keeping original line numbers, so
-// the review can catch facts the filter dropped. The byte rule mirrors
-// chunkMaterials: contiguous display lines, never a split line.
+// the review can catch facts the filter dropped. Uses the same line/byte rule
+// as chunkMaterials through chunkLines.
 export function omittedChunks(materials, { chunkBytes = 4_096 } = {}) {
   const limit = Number.isSafeInteger(chunkBytes) && chunkBytes > 0 ? chunkBytes : 4_096
   const chunks = []
@@ -150,29 +149,10 @@ export function omittedChunks(materials, { chunkBytes = 4_096 } = {}) {
     const lines = splitDisplayLines(material.text)
     let count = 0
     for (const [start, end] of ranges) {
-      const last = Math.min(end, lines.length)
-      let chunkStart = start
-      let parts = []
-      let bytes = 0
-      const flush = endLine => {
-        if (!parts.length) return
-        const text = parts.join('\n')
+      chunkLines(lines, { limit, from: start, to: Math.min(end, lines.length), onChunk: ({ startLine, endLine, text, bytes }) => {
         chunks.push({ id: `m${materialIndex + 1}-o${++count}`, source: material.source, version: material.version,
-          startLine: chunkStart, endLine, text, bytes: utf8Bytes(text) })
-        parts = []
-        bytes = 0
-      }
-      for (let number = start; number <= last; number += 1) {
-        const line = lines[number - 1]
-        const lineBytes = utf8Bytes(line)
-        if (parts.length && bytes + 1 + lineBytes > limit) {
-          flush(number - 1)
-          chunkStart = number
-        }
-        bytes += (parts.length ? 1 : 0) + lineBytes
-        parts.push(line)
-      }
-      flush(last)
+          startLine, endLine, text, bytes })
+      } })
     }
   })
   return chunks
@@ -195,56 +175,85 @@ function boundedExcerpts(materials, ranges, budget) {
   return { text: blocks.join('\n\n'), truncated }
 }
 
-// The bounded correction input: task, current result, concerns and only the
-// questioned excerpts, all within maxObjectionBytes.
-export function buildCorrectionText({ task, current, concerns, ranges, materials, maxBytes, label = 'CURRENT RESULT' }) {
-  const head = [
-    'TASK:', task, '',
-    `${label}:`,
-    JSON.stringify({ status: current.status, summary: current.summary,
-      evidence: (current.evidence ?? []).map(({ source, version, line, endLine, quote, verified }) => ({ source, version, line, endLine, quote, verified })) }, null, 2),
-    '',
-    'REVIEW CONCERNS:',
-    ...concerns.map(concern => `- ${concern}`),
-    '',
-    'EXCERPTS (original 1-based display line numbers):',
-  ]
-  const used = utf8Bytes(head.join('\n'))
-  const budget = Number.isSafeInteger(maxBytes) && maxBytes > 0 ? maxBytes : reviewDefaults.maxObjectionBytes
-  const excerpts = boundedExcerpts(materials, ranges, budget - used)
-  return { text: [...head, excerpts.text].filter((part, index, all) => part !== '' || index === all.length - 1).join('\n'),
-    truncated: excerpts.truncated }
+// Keep the fitting prefix of concerns/divergences so an overlong header still
+// respects maxObjectionBytes instead of being sent unbounded.
+function fitEntries(entries, budget, fixedBytes) {
+  const kept = []
+  let used = fixedBytes
+  for (const entry of entries) {
+    const line = `- ${entry}`
+    const bytes = utf8Bytes(line) + 1
+    if (used + bytes > budget) return { kept, truncated: true }
+    used += bytes
+    kept.push(line)
+  }
+  return { kept, truncated: false }
 }
 
-export function buildAdjudicationText({ task, first, second, divergences, ranges, materials, maxBytes }) {
+// Shared tail of the correction and adjudication inputs. The complete material
+// view is sent whenever it fits maxInputBytes (the first read already fit it),
+// so a universal or absence judgement can really be checked. Only when it does
+// not fit are bounded excerpts used instead, and that loss is reported.
+function boundedBody({ head, materials, ranges, maxBytes, maxInputBytes, materialView }) {
+  const budget = Number.isSafeInteger(maxBytes) && maxBytes > 0 ? maxBytes : reviewDefaults.maxObjectionBytes
+  const used = utf8Bytes(head.join('\n'))
+  if (typeof materialView === 'string' && used + 1 + utf8Bytes(materialView) <= maxInputBytes) {
+    return { text: [...head, 'MATERIAL (same view as the first read):', materialView].join('\n'), truncated: false }
+  }
+  const title = 'EXCERPTS (original 1-based display line numbers):'
+  const excerpts = boundedExcerpts(materials, ranges, budget - used - 1 - utf8Bytes(title))
+  return { text: [...head, title, excerpts.text].join('\n'),
+    truncated: excerpts.truncated || typeof materialView === 'string' }
+}
+
+// The bounded correction input: task, current result, the fitting concerns and
+// either the complete material view or the questioned excerpts.
+export function buildCorrectionText({ task, current, concerns, ranges, fallbackRanges = ranges, materials, maxBytes,
+  maxInputBytes = Number.POSITIVE_INFINITY, label = 'CURRENT RESULT', materialView }) {
+  const fixed = ['TASK:', task, '', `${label}:`,
+    JSON.stringify({ status: current.status, summary: current.summary,
+      evidence: (current.evidence ?? []).map(({ source, version, line, endLine, quote, verified }) => ({ source, version, line, endLine, quote, verified })) }, null, 2),
+    '', 'REVIEW CONCERNS:']
+  const budget = Number.isSafeInteger(maxBytes) && maxBytes > 0 ? maxBytes : reviewDefaults.maxObjectionBytes
+  const fitted = fitEntries(concerns, budget, utf8Bytes(fixed.join('\n')))
+  const body = boundedBody({ head: [...fixed, ...fitted.kept, ''], materials, ranges: fallbackRanges,
+    maxBytes: budget, maxInputBytes, materialView })
+  return { text: body.text, truncated: fitted.truncated || body.truncated }
+}
+
+export function buildAdjudicationText({ task, first, second, divergences, ranges, fallbackRanges = ranges, materials, maxBytes,
+  maxInputBytes = Number.POSITIVE_INFINITY, materialView }) {
   const compact = result => ({ status: result.status, summary: result.summary,
     evidence: result.evidence.map(({ source, version, line, endLine, quote, verified }) => ({ source, version, line, endLine, quote, verified })) })
-  const head = [
-    'TASK:', task, '',
-    'READ A:', JSON.stringify(compact(first), null, 2), '',
-    'READ B:', JSON.stringify(compact(second), null, 2), '',
-    'DIVERGENCES:',
-    ...divergences.map(point => `- ${point}`),
-    '',
-    'EXCERPTS (original 1-based display line numbers):',
-  ]
-  const used = utf8Bytes(head.join('\n'))
+  const fixed = ['TASK:', task, '', 'READ A:', JSON.stringify(compact(first), null, 2), '',
+    'READ B:', JSON.stringify(compact(second), null, 2), '', 'DIVERGENCES:']
   const budget = Number.isSafeInteger(maxBytes) && maxBytes > 0 ? maxBytes : reviewDefaults.maxObjectionBytes
-  const excerpts = boundedExcerpts(materials, ranges, budget - used)
-  return { text: [...head, excerpts.text].filter((part, index, all) => part !== '' || index === all.length - 1).join('\n'),
-    truncated: excerpts.truncated }
+  const fitted = fitEntries(divergences, budget, utf8Bytes(fixed.join('\n')))
+  const body = boundedBody({ head: [...fixed, ...fitted.kept, ''], materials, ranges: fallbackRanges,
+    maxBytes: budget, maxInputBytes, materialView })
+  return { text: body.text, truncated: fitted.truncated || body.truncated }
 }
 
 const statusRank = { failed: -1, unconfirmed: 0, partial: 1, confirmed: 2 }
 const capPartial = status => (status === 'confirmed' ? 'partial' : status)
 const normalizeSummary = summary => String(summary ?? '').trim().replace(/\s+/g, ' ')
 
+// Upstream usage arrives in both host camelCase and provider snake_case. One
+// canonical spelling keeps the aggregate honest and avoids double counting;
+// when one object carries both, camelCase wins.
+const usageAliases = {
+  input_tokens: 'inputTokens', output_tokens: 'outputTokens', total_tokens: 'totalTokens',
+  cache_read_tokens: 'cacheReadTokens', cache_write_tokens: 'cacheWriteTokens', reasoning_tokens: 'reasoningTokens',
+}
+
 // Sum host TokenUsage-shaped fields across calls. totalTokens is derived only
 // when input and output were reported but no call supplied a total.
 function mergeUsage(target, value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return target
   const merged = { ...(target ?? {}) }
-  for (const [key, item] of Object.entries(value)) {
+  for (const [rawKey, item] of Object.entries(value)) {
+    const key = usageAliases[rawKey] ?? rawKey
+    if (usageAliases[rawKey] && Object.hasOwn(value, key)) continue
     if (typeof item === 'number' && Number.isFinite(item)) merged[key] = (merged[key] ?? 0) + item
   }
   if (merged.totalTokens === undefined && typeof merged.inputTokens === 'number' && typeof merged.outputTokens === 'number') {
@@ -253,12 +262,16 @@ function mergeUsage(target, value) {
   return merged
 }
 
-export function resultsAgree(first, second) {
-  const evidenceKey = result => JSON.stringify(result.evidence.filter(item => item.verified)
+// One comparison shared by dual-read agreement and its divergence report.
+export function verifiedEvidenceKey(result) {
+  return JSON.stringify(result.evidence.filter(item => item.verified)
     .map(({ source, version, line, endLine, quote }) => [source, version, line, endLine, quote]).sort())
+}
+
+export function resultsAgree(first, second) {
   return first.status === second.status &&
     normalizeSummary(first.summary) === normalizeSummary(second.summary) &&
-    evidenceKey(first) === evidenceKey(second) &&
+    verifiedEvidenceKey(first) === verifiedEvidenceKey(second) &&
     JSON.stringify(first.coverage) === JSON.stringify(second.coverage)
 }
 
@@ -268,9 +281,7 @@ export function divergencePoints(first, second) {
   if (normalizeSummary(first.summary) !== normalizeSummary(second.summary)) {
     points.push(`Summary: read A said ${JSON.stringify(first.summary)}, read B said ${JSON.stringify(second.summary)}.`)
   }
-  const evidenceKey = result => JSON.stringify(result.evidence.filter(item => item.verified)
-    .map(({ source, version, line, endLine, quote }) => [source, version, line, endLine, quote]).sort())
-  if (evidenceKey(first) !== evidenceKey(second)) points.push('Evidence: the two reads cited different verified lines or quotes.')
+  if (verifiedEvidenceKey(first) !== verifiedEvidenceKey(second)) points.push('Evidence: the two reads cited different verified lines or quotes.')
   if (JSON.stringify(first.coverage) !== JSON.stringify(second.coverage)) points.push('Coverage: the two reads reported different coverage.')
   return points
 }
@@ -295,9 +306,12 @@ export async function runDelegateReview(options) {
     facts,
   })
   const failedReview = (assembled, message, facts) => finish(assembled, { verdict: 'failed' }, [message], facts)
-  const runBounded = async ({ system, text }) => {
+  const runBounded = async ({ system, text, route = readRoute }) => {
     metrics.calls += 1
-    const attempted = await runRaw({ route: readRoute, system, userText: text })
+    // The round is spent as soon as the correction is requested, even if the
+    // request itself fails: there is never a second round.
+    metrics.correctionRounds = 1
+    const attempted = await runRaw({ route, system, userText: text })
     if (attempted?.ok) record(attempted.usage)
     if (!attempted?.ok) return { ok: false, error: attempted?.error }
     const parsed = parseOutput(attempted.text)
@@ -305,8 +319,7 @@ export async function runDelegateReview(options) {
     return { ok: true, output: parsed.value }
   }
   const settleCorrection = (reassembled, truncated, facts) => {
-    metrics.correctionRounds = 1
-    const extraGaps = truncated ? ['The correction input was limited by maxObjectionBytes; some questioned lines were not re-read.'] : []
+    const extraGaps = truncated ? ['The correction input was limited by the byte budget; some questioned or omitted lines were not re-read.'] : []
     if (reassembled.status === 'confirmed' && reassembled.evidence.every(item => item.verified)) {
       return finish(reassembled, { verdict: 'corrected' }, extraGaps, facts)
     }
@@ -320,7 +333,21 @@ export async function runDelegateReview(options) {
     const verified = initial.assembled.evidence.filter(item => item.verified)
     // Omitted ranges live on the screened material; the full text is still there
     // for excerpts.
-    const omitted = omittedChunks(screening.materials, { chunkBytes: jev.chunkBytes })
+    const omittedAll = omittedChunks(screening.materials, { chunkBytes: jev.chunkBytes })
+    // Bound what the reviewer must examine: at most maxCandidates chunks and
+    // maxObjectionBytes of text. Anything not sent is declared in gaps.
+    const omittedLimit = Number.isSafeInteger(jev.maxCandidates) && jev.maxCandidates > 0 ? jev.maxCandidates : 32
+    const omitted = []
+    let omittedBytes = 0
+    for (const chunk of omittedAll) {
+      if (omitted.length >= omittedLimit) break
+      if (omittedBytes + chunk.bytes > review.maxObjectionBytes) continue
+      omitted.push(chunk)
+      omittedBytes += chunk.bytes
+    }
+    if (omitted.length < omittedAll.length) {
+      gaps.push(`The JEV review was limited to ${omitted.length} of ${omittedAll.length} omitted chunks; the remaining omitted lines were not checked for missed facts.`)
+    }
     const claims = verified.map((item, index) => ({ id: `evidence-${index + 1}`, source: item.source, version: item.version,
       line: item.line, endLine: item.endLine, quote: item.quote, excerpt: excerptFor(materials, item) }))
     const state = { task, summary: initial.assembled.summary, claims,
@@ -363,7 +390,16 @@ export async function runDelegateReview(options) {
       ...unsupported.map(({ source, version, line, endLine }) => ({ source, version, line, endLine })),
       ...missed.map(({ source, version, startLine, endLine }) => ({ source, version, line: startLine, endLine })),
     ]
-    const built = buildCorrectionText({ task, current: initial.assembled, concerns, ranges, materials, maxBytes: review.maxObjectionBytes })
+    // The correction must be able to check a universal statement (for example
+    // "no NOTICE line exists") against everything the first read saw, so the
+    // same complete view is sent whenever it fits, plus screened-away lines the
+    // review flagged.
+    const missedExcerpts = boundedExcerpts(materials, missed.map(({ source, version, startLine, endLine }) =>
+      ({ source, version, line: startLine, endLine })), review.maxObjectionBytes)
+    const materialView = `${renderMaterials(screening.materials)}${missedExcerpts.text
+      ? `\n\nSCREENED-AWAY LINES (original line numbers):\n${missedExcerpts.text}` : ''}`
+    const built = buildCorrectionText({ task, current: initial.assembled, concerns, ranges, fallbackRanges: [...verified, ...ranges],
+      materials, maxBytes: review.maxObjectionBytes, maxInputBytes: settings.maxInputBytes, materialView })
     const correction = await runBounded({ system: correctionSystemPrompt, text: built.text })
     if (!correction.ok) return failedReview(initial.assembled, 'The review correction produced no usable answer; the verified first read was kept.', facts)
     return settleCorrection(assemble(materials, correction.output, screening.materials), built.truncated, facts)
@@ -373,13 +409,17 @@ export async function runDelegateReview(options) {
     const facts = factsOf(initial.inference)
     const reviewRoute = { provider: review.provider, model: review.model, maxOutputTokens: review.maxOutputTokens,
       timeoutMs: review.timeoutMs, reasoningEffort: review.reasoningEffort }
-    const materialText = renderMaterials(screening.materials)
+    // Prefer the complete material view for the reviewer when it fits: running
+    // screening and review on the same filtered view could hide one fact twice.
+    const fullMaterialText = renderMaterials(materials)
+    const fullFits = utf8Bytes(fullMaterialText) + utf8Bytes(task) + 4_096 <= settings.maxInputBytes
+    const materialText = fullFits ? fullMaterialText : renderMaterials(screening.materials)
     const ranges = screening.materials.flatMap(item => (item.omittedRanges ?? []).map(([start, end]) =>
       ({ source: item.source, version: item.version, line: start, endLine: end })))
     const overhead = utf8Bytes(materialText) + utf8Bytes(task) + 4_096
     const budget = Math.min(review.maxObjectionBytes, Math.max(0, settings.maxInputBytes - overhead))
-    const omittedText = boundedExcerpts(materials, ranges, budget)
-    if (ranges.length && omittedText.truncated) {
+    const omittedText = fullFits ? { text: '', truncated: false } : boundedExcerpts(materials, ranges, budget)
+    if (!fullFits && ranges.length && omittedText.truncated) {
       gaps.push('The omitted ranges sent to the independent review were limited by the input budget; the remaining lines were not checked.')
     }
     const userText = [
@@ -399,15 +439,23 @@ export async function runDelegateReview(options) {
     metrics.objectionCount = issues.length
     // Anti-hallucination gate: only objections whose counterEvidence is verbatim
     // material can change a result.
+    // A quote shorter than 8 characters can match by coincidence, so it never
+    // proves an objection on its own.
     const checked = issues.map(issue => ({ ...issue,
-      verifiedEvidence: verify(materials, issue.counterEvidence).evidence.filter(item => item.verified) }))
+      verifiedEvidence: verify(materials, issue.counterEvidence.filter(item =>
+        typeof item?.quote === 'string' && item.quote.trim().length >= 8)).evidence.filter(item => item.verified) }))
     const valid = checked.filter(issue => issue.verifiedEvidence.length > 0)
     metrics.validObjectionCount = valid.length
     metrics.rejectedObjectionCount = issues.length - valid.length
     if (!valid.length) return finish(initial.assembled, {}, [], facts)
     const concerns = valid.map(issue => `${issue.kind}: ${issue.detail}`)
     const correctionRanges = valid.flatMap(issue => issue.verifiedEvidence)
-    const built = buildCorrectionText({ task, current: initial.assembled, concerns, ranges: correctionRanges, materials, maxBytes: review.maxObjectionBytes })
+    const citedExcerpts = boundedExcerpts(materials, correctionRanges, review.maxObjectionBytes)
+    const materialView = `${renderMaterials(screening.materials)}${citedExcerpts.text
+      ? `\n\nREVIEW-CITED LINES (original line numbers):\n${citedExcerpts.text}` : ''}`
+    const built = buildCorrectionText({ task, current: initial.assembled, concerns, ranges: correctionRanges,
+      fallbackRanges: [...initial.assembled.evidence.filter(item => item.verified), ...correctionRanges, ...ranges],
+      materials, maxBytes: review.maxObjectionBytes, maxInputBytes: settings.maxInputBytes, materialView })
     const correction = await runBounded({ system: correctionSystemPrompt, text: built.text })
     if (!correction.ok) return failedReview(initial.assembled, 'The review correction produced no usable answer; the verified first read was kept.', facts)
     return settleCorrection(assemble(materials, correction.output, screening.materials), built.truncated, facts)
@@ -415,9 +463,13 @@ export async function runDelegateReview(options) {
 
   if (mode === 'dual') {
     metrics.calls += 2
+    // The review route is independent configuration, so both parallel reads and
+    // the adjudication use review.provider/model instead of delegateRead's.
+    const reviewRoute = { provider: review.provider, model: review.model, maxOutputTokens: review.maxOutputTokens,
+      timeoutMs: review.timeoutMs, reasoningEffort: review.reasoningEffort }
     // Two isolated reads of the same view; allSettled waits for both to clean up
     // even when the outer signal cancels them.
-    const settled = await Promise.allSettled([runRead(), runRead()])
+    const settled = await Promise.allSettled([runRead(reviewRoute), runRead(reviewRoute)])
     const evaluated = settled.map(outcome => {
       if (outcome.status === 'rejected') return { ok: false, error: { kind: 'upstream_failed', message: outcome.reason?.message ?? 'The parallel read was rejected' } }
       const value = outcome.value
@@ -443,8 +495,9 @@ export async function runDelegateReview(options) {
     metrics.validObjectionCount = divergences.length
     const ranges = [...first.assembled.evidence, ...second.assembled.evidence].filter(item => item.verified)
     const built = buildAdjudicationText({ task, first: first.assembled, second: second.assembled, divergences,
-      ranges, materials, maxBytes: review.maxObjectionBytes })
-    const adjudicated = await runBounded({ system: adjudicationSystemPrompt, text: built.text })
+      ranges, materials, maxBytes: review.maxObjectionBytes, maxInputBytes: settings.maxInputBytes,
+      materialView: renderMaterials(screening.materials) })
+    const adjudicated = await runBounded({ system: adjudicationSystemPrompt, text: built.text, route: reviewRoute })
     if (!adjudicated.ok) {
       const conservative = (statusRank[first.assembled.status] ?? 0) <= (statusRank[second.assembled.status] ?? 0)
         ? first.assembled : second.assembled

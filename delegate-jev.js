@@ -1,4 +1,4 @@
-import { splitDisplayLines, utf8Bytes } from './delegate-read.js'
+import { MAX_TIMER_DELAY_MS, splitDisplayLines, utf8Bytes } from './delegate-read.js'
 
 // Optional JEV material screening for delegated reading (#139). The main model
 // still sees one context_staging_delegate_read tool: this module only decides
@@ -19,7 +19,6 @@ export const jevDefaults = {
 
 const jevKeys = new Set(Object.keys(jevDefaults))
 const jevLimits = ['timeoutMs', 'minInputBytes', 'chunkBytes', 'maxCandidates']
-const MAX_TIMER_DELAY_MS = 2 ** 31 - 1
 // URL.hostname keeps the brackets on IPv6, so '[::1]' is the reachable spelling.
 const loopbackHosts = new Set(['127.0.0.1', 'localhost', '[::1]'])
 const choices = new Set(['include', 'exclude', 'uncertain'])
@@ -62,39 +61,46 @@ export function resolveJevSettings(value) {
   return settings
 }
 
-// Split each material into contiguous display-line chunks under a UTF-8 byte
-// budget. splitDisplayLines drops line terminators like a display does, so a
-// chunk rejoins its lines with "\n". A single line is never split: an
-// oversized line becomes its own chunk. Ids are m<material>-c<n> and line
-// numbers stay 1-based display lines.
+// Group numbered display lines into contiguous chunks under a UTF-8 byte
+// budget. A single line is never split: an oversized line is its own chunk.
+// Shared by material screening and the review of screened-away ranges.
+export function chunkLines(lines, { limit, from = 1, to = lines.length, onChunk }) {
+  let chunkStart = from
+  let parts = []
+  let bytes = 0
+  const flush = endLine => {
+    if (!parts.length) return
+    const text = parts.join('\n')
+    onChunk({ startLine: chunkStart, endLine, text, bytes: utf8Bytes(text) })
+    parts = []
+    bytes = 0
+  }
+  for (let number = from; number <= to; number += 1) {
+    const line = lines[number - 1]
+    const lineBytes = utf8Bytes(line)
+    if (parts.length && bytes + 1 + lineBytes > limit) {
+      flush(number - 1)
+      chunkStart = number
+    }
+    bytes += (parts.length ? 1 : 0) + lineBytes
+    parts.push(line)
+  }
+  flush(to)
+}
+
+// Split each material into contiguous display-line chunks. splitDisplayLines
+// drops line terminators like a display does, so a chunk rejoins its lines
+// with "\n". Ids are m<material>-c<n> and line numbers stay 1-based display
+// lines.
 export function chunkMaterials(materials, { chunkBytes = jevDefaults.chunkBytes } = {}) {
   const limit = Number.isSafeInteger(chunkBytes) && chunkBytes > 0 ? chunkBytes : jevDefaults.chunkBytes
   const chunks = []
   materials.forEach((material, materialIndex) => {
-    const lines = splitDisplayLines(material.text)
     let index = 0
-    let startLine = 1
-    let parts = []
-    let bytes = 0
-    const flush = endLine => {
-      if (!parts.length) return
-      const text = parts.join('\n')
+    chunkLines(splitDisplayLines(material.text), { limit, onChunk: ({ startLine, endLine, text, bytes }) => {
       chunks.push({ id: `m${materialIndex + 1}-c${++index}`, source: material.source, version: material.version,
-        startLine, endLine, text, bytes: utf8Bytes(text) })
-      parts = []
-      bytes = 0
-    }
-    lines.forEach((line, offset) => {
-      const lineBytes = utf8Bytes(line)
-      const separator = parts.length ? 1 : 0
-      if (parts.length && bytes + separator + lineBytes > limit) {
-        flush(offset)
-        startLine = offset + 1
-      }
-      bytes += (parts.length ? 1 : 0) + lineBytes
-      parts.push(line)
-    })
-    flush(lines.length)
+        startLine, endLine, text, bytes })
+    } })
   })
   return chunks
 }
