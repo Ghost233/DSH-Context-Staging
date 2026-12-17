@@ -194,6 +194,34 @@ test('fabricated excerpts and wrong line numbers are unverified and downgrade co
     .evidence[0].verified, true)
 })
 
+test('a repeated source verifies against the material with the cited version', () => {
+  // Several staged history cards can share one display source ("read #1"),
+  // each with its own version and body. Evidence must locate the material by
+  // source and version together, not by the first card with that source.
+  const first = { ...MATERIAL, source: 'read #1', version: 'a'.repeat(64), text: 'one\ntwo\nthree\n' }
+  const second = { ...MATERIAL, source: 'read #1', version: 'b'.repeat(64), text: 'delta\nepsilon\nzeta\n' }
+  const materials = [first, second]
+  // Cite both cards of the repeated source: a matcher that just keeps the
+  // last material would fail the first citation.
+  const matched = assembleDelegateResult(materials, output({
+    evidence: [
+      { source: 'read #1', version: first.version, line: 2, endLine: 2, quote: 'two' },
+      { source: 'read #1', version: second.version, line: 2, endLine: 2, quote: 'epsilon' },
+    ] }))
+  assert.equal(matched.status, 'confirmed')
+  assert.deepEqual(matched.evidence.map(item => item.verified), [true, true])
+  assert.deepEqual(matched.gaps, [])
+  const wrongVersion = assembleDelegateResult(materials, output({
+    evidence: [{ source: 'read #1', version: 'c'.repeat(64), line: 2, endLine: 2, quote: 'epsilon' }] }))
+  assert.equal(wrongVersion.status, 'partial')
+  assert.equal(wrongVersion.evidence[0].verified, false)
+  assert.match(wrongVersion.gaps[0], /cites a version that does not match the provided material/)
+  const unknownSource = assembleDelegateResult(materials, output({
+    evidence: [{ source: 'read #9', version: second.version, line: 1, endLine: 1, quote: 'delta' }] }))
+  assert.equal(unknownSource.evidence[0].verified, false)
+  assert.match(unknownSource.gaps[0], /cites a source that was not provided\./)
+})
+
 test('only the published version verifies; the internal text digest is not an alias', () => {
   const published = 'a'.repeat(64)
   const material = { ...MATERIAL, version: published }
