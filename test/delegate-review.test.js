@@ -588,12 +588,14 @@ test('a correction re-sends the complete material view, not just slices', async 
 })
 
 test('a correction falls back to bounded excerpts when the full view cannot fit', async () => {
-  const m = material('alpha\nbeta\ngamma\ndelta\n')
+  const m = material(`${'noise line\n'.repeat(45)}alpha\nbeta\ngamma\ndelta\n`)
+  const quoteDraft = overrides => ({ status: 'confirmed', summary: 'Beta follows alpha.',
+    evidence: [{ source: m.source, version: m.version, line: 47, endLine: 47, quote: 'beta' }], gaps: [], ...overrides })
   const llm = routedLlm(options => stageOf(options.system) === 'correct'
-    ? textChunks(draft(m))
-    : textChunks(draft(m, { summary: 'Delta is missing.' })))
+    ? textChunks(quoteDraft())
+    : textChunks(quoteDraft({ summary: 'Delta is missing.' })))
   const { fetchImpl } = systemOneFetch({ review: id => (id === 'summary' ? 'unsupported' : 'supported') })
-  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'jev' }, { maxInputBytes: 120 }), fetchImpl })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'jev' }, { maxInputBytes: 2000 }), fetchImpl })
   const result = await tool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)
   const correction = llm.calls.stream.find(options => stageOf(options.system) === 'correct')
   const prompt = correction.messages.map(message => message.content.map(block => block.text).join('')).join('\n')
@@ -743,15 +745,21 @@ test('dual review cancellation settles both reads without leaking streams', asyn
 
 test('maxObjectionBytes trims an overlong correction header instead of sending it whole', async () => {
   const m = material('alpha\nbeta\ngamma\n')
-  const llm = routedLlm(options => stageOf(options.system) === 'correct'
-    ? textChunks(draft(m))
-    : textChunks(draft(m, { summary: 'Gamma is missing.' })))
-  const { fetchImpl } = systemOneFetch({ review: id => (id === 'summary' ? 'unsupported' : 'supported') })
-  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'jev', maxObjectionBytes: 200 }), fetchImpl })
+  const issues = [1, 2, 3].map(n => ({ kind: 'wrong_citation',
+    detail: `Concern ${n}: line ${n} was overlooked by the reader's summary`,
+    counterEvidence: [{ source: 'notes.txt', version: m.version, line: n, endLine: n, quote: ['alpha', 'beta', 'gamma'][n - 1] }] }))
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'review') return textChunks({ verdict: 'issues_found', issues })
+    if (stage === 'correct') return textChunks(draft(m))
+    return textChunks(draft(m, { summary: 'Wrong.' }))
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big', maxObjectionBytes: 200 }), fetchImpl: undefined })
   const result = await tool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)
   const correction = llm.calls.stream.find(options => stageOf(options.system) === 'correct')
   const prompt = correction.messages.map(message => message.content.map(block => block.text).join('')).join('\n')
-  assert.doesNotMatch(prompt, /could not confirm that the summary/)
+  assert.match(prompt, /Concern 1:/)
+  assert.doesNotMatch(prompt, /Concern 3:/)
   assert.match(result.gaps.join('\n'), /byte budget/)
   assert.equal(result.review.verdict, 'corrected')
 })
@@ -1079,6 +1087,204 @@ test('dual review adjudicates an unconfirmed read against a supported one', asyn
   assert.equal(result.review.correctionRounds, 1)
   assert.equal(result.review.verdict, 'corrected')
   assert.equal(llm.calls.stream.length, 3)
+})
+
+test('dual review treats different summary values for the same line as a substantive conflict', async () => {
+  const m = material('current port=80\ncurrent port=443\n')
+  let reads = 0
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'read') {
+      reads += 1
+      const line = reads === 1 ? 1 : 2
+      return textChunks({ status: 'confirmed', summary: reads === 1 ? 'The port is 80.' : 'The port is 443.',
+        evidence: [{ source: 'notes.txt', version: m.version, line, endLine: line, quote: reads === 1 ? 'current port=80' : 'current port=443' }], gaps: [] }, [{ delayMs: 2 }])
+    }
+    if (stage === 'adjudicate') {
+      return textChunks({ status: 'confirmed', summary: 'The port is 443.',
+        evidence: [{ source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote: 'current port=443' }], gaps: [] })
+    }
+    return textChunks('unexpected stage')
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'What port?' }, EXEC)
+  assert.equal(result.review.correctionRounds, 1, '80 vs 443 must be adjudicated')
+  assert.equal(result.review.verdict, 'corrected')
+  assert.equal(result.summary, 'The port is 443.')
+})
+
+test('dual review adjudicates 80 vs 443 even when both cite the same current port=443 line', async () => {
+  const m = material('current port=443\n')
+  let reads = 0
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'read') {
+      reads += 1
+      return textChunks({ status: 'confirmed', summary: `The port is ${reads === 1 ? 80 : 443}.`,
+        evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'current port=443' }], gaps: [] }, [{ delayMs: 2 }])
+    }
+    if (stage === 'adjudicate') {
+      return textChunks({ status: 'confirmed', summary: 'The port is 443.',
+        evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'current port=443' }], gaps: [] })
+    }
+    return textChunks('unexpected stage')
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'What port?' }, EXEC)
+  assert.equal(result.review.correctionRounds, 1)
+  assert.equal(result.summary, 'The port is 443.')
+})
+
+test('dual review adjudicates opposite negative claims on the same topic', async () => {
+  const m = material('NOTICE level=info\n')
+  let reads = 0
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'read') {
+      reads += 1
+      return textChunks({ status: 'confirmed', summary: reads === 1 ? 'There is no NOTICE in the log.' : 'The log has a NOTICE line.',
+        evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'NOTICE level=info' }], gaps: [] }, [{ delayMs: 2 }])
+    }
+    if (stage === 'adjudicate') {
+      return textChunks({ status: 'confirmed', summary: 'The log has a NOTICE line.',
+        evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'NOTICE level=info' }], gaps: [] })
+    }
+    return textChunks('unexpected stage')
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'Any NOTICE?' }, EXEC)
+  assert.equal(result.review.correctionRounds, 1)
+  assert.equal(result.summary, 'The log has a NOTICE line.')
+})
+
+test('a single read whose summary contradicts its own quote cannot be confirmed by merging', async () => {
+  const m = material('current port=443\n')
+  let reads = 0
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'read') {
+      reads += 1
+      return textChunks({ status: 'confirmed', summary: reads === 1 ? 'The port is 80.' : 'The port is 443.',
+        evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'current port=443' }], gaps: [] }, [{ delayMs: 2 }])
+    }
+    if (stage === 'adjudicate') {
+      return textChunks({ status: 'confirmed', summary: 'The port is 443.',
+        evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'current port=443' }], gaps: [] })
+    }
+    return textChunks('unexpected stage')
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'What port?' }, EXEC)
+  assert.equal(result.status, 'confirmed')
+  assert.equal(result.summary, 'The port is 443.')
+  assert.equal(result.review.correctionRounds, 1)
+})
+
+test('a correction that repeats the refuted value despite citing counter-evidence is downgraded', async () => {
+  const m = material('current port=443\n')
+  const issue = { kind: 'wrong_citation', detail: 'The log says port=443, not 80.',
+    counterEvidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'current port=443' }] }
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'review') return textChunks({ verdict: 'issues_found', issues: [issue] })
+    if (stage === 'correct') {
+      return textChunks({ status: 'confirmed', summary: 'The port is 80.',
+        evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'current port=443' }], gaps: [] })
+    }
+    return textChunks({ status: 'confirmed', summary: 'The port is 80.', evidence: [], gaps: [] })
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'What port?' }, EXEC)
+  assert.equal(result.status, 'partial', 'Unchanged wrong value is not corrected')
+  assert.equal(result.review.verdict, 'downgraded')
+  assert.equal(result.review.correctionRounds, 1)
+  assert.match(result.gaps.join('\n'), /Unresolved review objection/)
+})
+
+test('a dual adjudication that still contradicts verified evidence cannot be corrected', async () => {
+  const m = material('current port=443\n')
+  let reads = 0
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'read') {
+      reads += 1
+      return textChunks({ status: 'confirmed', summary: reads === 1 ? 'The port is 80.' : 'The port is 443.',
+        evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'current port=443' }], gaps: [] }, [{ delayMs: 2 }])
+    }
+    if (stage === 'adjudicate') {
+      return textChunks({ status: 'confirmed', summary: 'The port is 80.',
+        evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'current port=443' }], gaps: [] })
+    }
+    return textChunks('unexpected stage')
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'What port?' }, EXEC)
+  assert.equal(result.status, 'partial')
+  assert.equal(result.review.verdict, 'downgraded')
+  assert.match(result.gaps.join('\n'), /Unresolved review objection/)
+})
+
+test('a 7-character whole-line counter-evidence quote like port=80 is valid', async () => {
+  const m = material('port=80\nport=443\n')
+  const issue = { kind: 'wrong_citation', detail: 'Line 2 is port=443.',
+    counterEvidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'port=80' }] }
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'review') return textChunks({ verdict: 'issues_found', issues: [issue] })
+    if (stage === 'correct') {
+      return textChunks({ status: 'confirmed', summary: 'Line 1 is port=80.',
+        evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'port=80' }], gaps: [] })
+    }
+    return textChunks({ status: 'confirmed', summary: 'Line 1 is port=80.', evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'port=80' }], gaps: [] })
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'What is line 1?' }, EXEC)
+  assert.equal(result.review.validObjectionCount, 1)
+  assert.equal(result.review.rejectedObjectionCount, 0)
+  assert.equal(result.review.verdict, 'corrected')
+  assert.equal(result.status, 'confirmed')
+})
+
+test('short meaningless or bare-value counter-evidence quotes stay rejected', async () => {
+  const m = material('The port number is currently 443\n')
+  const bad = ['x', '===', '443', 'ports']
+  for (const quote of bad) {
+    const issue = { kind: 'wrong_citation', detail: 'bad quote',
+      counterEvidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote }] }
+    const llm = routedLlm(options => stageOf(options.system) === 'review'
+      ? textChunks({ verdict: 'issues_found', issues: [issue] })
+      : textChunks({ status: 'confirmed', summary: 'The port is 443.', evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: '443' }], gaps: [] }))
+    const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'llm', provider: 'reviewer', model: 'big' }) })
+    const result = await tool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)
+    assert.equal(result.review.rejectedObjectionCount, 1, `quote=${JSON.stringify(quote)}`)
+    assert.equal(result.review.correctionRounds, 0, `quote=${JSON.stringify(quote)}`)
+  }
+})
+
+test('oversized review and correction inputs are refused or fitted within maxInputBytes', async () => {
+  const big = material(`${'noise line\n'.repeat(120)}port=80\nport=443\n`)
+  const line = 123
+  const small = { ...SETTINGS, maxInputBytes: 1024 }
+  for (const mode of ['jev', 'llm', 'dual']) {
+    const review = mode === 'jev'
+      ? { enabled: true, mode, maxObjectionBytes: 512 }
+      : { enabled: true, mode, provider: 'reviewer', model: 'big', maxObjectionBytes: 512 }
+    const llm = routedLlm(() => textChunks({ status: 'confirmed', summary: 'The port is 80.',
+      evidence: [{ source: 'notes.txt', version: big.version, line, endLine: line, quote: 'port=80' }], gaps: [] }))
+    const { calls, fetchImpl } = systemOneFetch()
+    const tool = toolFor({ llm, materials: [big], settings: { ...small, review }, fetchImpl })
+    const result = await tool.execute({ sources: ['notes.txt'], task: 'What port?' }, EXEC)
+    for (const call of llm.calls.stream.filter(option => stageOf(option.system) !== 'read')) {
+      const bytes = Buffer.byteLength(call.system ?? '') + call.messages.reduce((sum, m) => sum + m.content.reduce((a, b) => a + Buffer.byteLength(b.text), 0), 0)
+      assert.ok(bytes <= 1024, `${mode} sent ${bytes} bytes > 1024`)
+    }
+    for (const body of calls) {
+      const bytes = Buffer.byteLength(JSON.stringify(body))
+      assert.ok(bytes <= 1024, `${mode} JEV sent ${bytes} bytes > 1024`)
+    }
+    assert.notEqual(result.status, 'failed', `${mode} must degrade conservatively, not crash`)
+    assert.ok(result.review.correctionRounds <= 1, `${mode} never runs a second correction`)
+  }
 })
 
 function systemOneFetch({ screening, review, usage = { inputTokens: 7 } } = {}) {

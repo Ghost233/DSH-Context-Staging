@@ -247,7 +247,27 @@ export async function filterDelegateMaterials(materials, { task = '', settings, 
   if (candidates.length > jev.maxCandidates) {
     return { mode: 'fallback', reason: 'too_many_candidates', fallbackReason: 'too_many_candidates', ...full(), metrics }
   }
-  const screening = await requestJevScreening({ chunks: candidates, task, settings: jev, fetchImpl, signal, anchorCount: anchored.size, env })
+  const kept = new Set(anchored)
+  // Never send a screening payload larger than the caller's input budget:
+  // keep the fitting prefix of candidates and conservatively keep the rest.
+  let boundedCandidates = candidates
+  if (Number.isSafeInteger(settings?.maxInputBytes) && settings.maxInputBytes > 0) {
+    boundedCandidates = []
+    let bytes = utf8Bytes(JSON.stringify({ model: jev.model, state: { task, alreadyKeptAnchors: anchored.size, candidates: [] }, questions: {} }))
+    for (const candidate of candidates) {
+      const entryBytes = utf8Bytes(JSON.stringify(candidate)) + 64
+      if (bytes + entryBytes > settings.maxInputBytes) break
+      bytes += entryBytes
+      boundedCandidates.push(candidate)
+    }
+    if (boundedCandidates.length === 0) {
+      metrics.fallbackReason = 'window_exceeded'
+      return { mode: 'fallback', reason: 'window_exceeded', fallbackReason: 'window_exceeded', ...full(), metrics }
+    }
+    const unscreened = candidates.slice(boundedCandidates.length)
+    for (const chunk of unscreened) kept.add(chunk.id)
+  }
+  const screening = await requestJevScreening({ chunks: boundedCandidates, task, settings: jev, fetchImpl, signal, anchorCount: anchored.size, env })
   metrics.called = true
   metrics.elapsedMs = screening.elapsedMs
   if (screening.responseModel !== undefined) metrics.responseModel = screening.responseModel
@@ -256,8 +276,7 @@ export async function filterDelegateMaterials(materials, { task = '', settings, 
     metrics.fallbackReason = screening.reason
     return { mode: 'fallback', reason: screening.reason, fallbackReason: screening.reason, ...full(), metrics }
   }
-  const kept = new Set(anchored)
-  for (const chunk of candidates) {
+  for (const chunk of boundedCandidates) {
     const choice = screening.choices[chunk.id]
     if (choice === 'exclude') { metrics.excludedCount += 1; continue }
     if (choice === 'uncertain') metrics.uncertainCount += 1

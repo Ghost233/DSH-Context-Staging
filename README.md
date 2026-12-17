@@ -182,7 +182,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 - `maxOutputTokens`：默认 `2048`，审查请求的最大输出 Token。
 - `timeoutMs`：默认 `300000`，审查请求超时，正整数且不超过 `2147483647`。
 - `reasoningEffort`：默认 `'low'`，仅在审查模型声明支持该档位时下发。
-- `maxObjectionBytes`：默认 `32768`，纠正/裁决输入中固定头部（异议/分歧条目）的字节上限，也是 JEV 审查 omitted 输入和回退摘录的预算；超出时保留可容纳的前缀、截断其余条目，并在 `gaps` 说明。
+- `maxObjectionBytes`：默认 `32768`，异议/分歧条目及争议摘录的字节上限，也是 JEV 审查 omitted 输入的预算。复审、纠正、裁决与 JEV 筛选/审查均统一按 `maxInputBytes` 核验最终序列化请求字节：优先保留 task、有效异议与反证、争议切片，其次才是先前结果与完整材料视图；最小必要输入仍超限时拒绝发送并保守降级，在 `gaps` 说明。
 
 三种模式共用前置阶段：解析材料 →（仅 `jev.enabled: true` 时）JEV 筛选 → 小模型初读 → 程序逐字校验。初读失败直接返回，不进入审查。
 
@@ -193,7 +193,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
   {"verdict":"pass"|"issues_found","issues":[{"kind":"unsupported_claim"|"wrong_citation"|"omitted_fact"|"status_overstated","detail":"…","counterEvidence":[{"source":"…","version":"…","line":1,"endLine":1,"quote":"…"}]}]}
   ```
 
-  程序对每条异议的 `counterEvidence` 逐字核验（过短、少于 8 个字符的引用不算证据）；未命中真实原文的异议一律丢弃并计入 `rejectedObjectionCount`，不会触发修改。有效异议 > 0 时执行唯一一次定向纠正并复验。完整材料能放入 `maxInputBytes` 时，复审直接看完整材料而不是只有 JEV 筛选后的视图，避免前置筛选与后置审查同时漏掉同一内容。
+  程序对每条异议的 `counterEvidence` 逐字核验（单字符、纯标点、纯短数值或孤立短词不算证据；所引整行、键值对、字母+数字标识符或多词短语有效）；未命中真实原文的异议一律丢弃并计入 `rejectedObjectionCount`，不会触发修改。有效异议 > 0 时执行唯一一次定向纠正并复验，且复验会核对纠正结论是否与反证一致、旧错误值是否已消解，否则封顶 `partial` 并记录 `Unresolved review objection`。完整材料能放入 `maxInputBytes` 时，复审直接看完整材料而不是只有 JEV 筛选后的视图，避免前置筛选与后置审查同时漏掉同一内容。
 - `dual`：`Promise.allSettled` 并行两路相互隔离的初读（同一材料视图与 task，互不可见），两路都经程序校验；两路初读与分歧裁决均使用 `review.provider/model`。两路一致 → `pass`；存在关键事实、行号、状态或覆盖范围分歧 → 唯一一次定向裁决/纠正并复验；单路失败 → 隔离失败路，以存活路结果继续（`downgraded`）；两路都失败 → `failed`。
 
 定向纠正优先重发与初读一致的完整材料视图（放不下时才回退为已核验证据与被质疑/被省略切片，并记录 truncated gap）。JEV 审查只有明确反证（直接矛盾）才触发纠正：对「全文不存在」「全部匹配」这类全称判断，已核验证据一致时判 `supported`，仅局部摘录不足以排除其他内容时判 `uncertain`（不降级、不纠正）。
