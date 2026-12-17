@@ -329,6 +329,10 @@ test('llm review applies one correction for a valid objection', async () => {
   const correction = llm.calls.stream[2]
   const prompt = correction.messages.map(message => message.content.map(block => block.text).join('')).join('\n')
   assert.match(prompt, /Lines 2-3 contain beta and gamma/)
+  assert.match(correction.system, /Never cite file wrapper or metadata lines/)
+  assert.match(correction.system, /<path>/)
+  assert.match(correction.system, /\(End of file\)/)
+  assert.match(correction.system, /8 items in total/)
   assert.match(prompt, /2: beta/m)
 })
 
@@ -410,35 +414,26 @@ test('dual review passes two agreeing isolated reads', async () => {
   assert.deepEqual(validateSchema(result, tool.output.schema), [])
 })
 
-test('dual review adjudicates a disagreement exactly once', async () => {
+test('dual review merges two confirmed reads with different evidence without adjudicating', async () => {
   const m = material('alpha\nbeta\ngamma\n')
   let reads = 0
   const llm = routedLlm(options => {
-    const stage = stageOf(options.system)
-    if (stage === 'read') {
-      reads += 1
-      return reads === 1
-        ? textChunks({ status: 'confirmed', summary: 'Alpha is first.', evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'alpha' }], gaps: [] }, [{ delayMs: 2 }])
-        : textChunks({ status: 'confirmed', summary: 'Beta is second.', evidence: [{ source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote: 'beta' }], gaps: [] }, [{ delayMs: 2 }])
-    }
-    if (stage === 'adjudicate') {
-      return textChunks({ status: 'confirmed', summary: 'Alpha then beta.',
-        evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 2, quote: 'alpha\nbeta' }], gaps: [] })
-    }
-    return textChunks('unexpected stage')
+    if (stageOf(options.system) !== 'read') return textChunks('unexpected stage')
+    reads += 1
+    return reads === 1
+      ? textChunks({ status: 'confirmed', summary: 'Alpha is first.', evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'alpha' }], gaps: [] }, [{ delayMs: 2 }])
+      : textChunks({ status: 'confirmed', summary: 'Beta is second.', evidence: [{ source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote: 'beta' }], gaps: [] }, [{ delayMs: 2 }])
   })
   const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
   const result = await tool.execute({ sources: ['notes.txt'], task: 'Order the lines' }, EXEC)
   assert.equal(reads, 2)
-  assert.equal(result.review.verdict, 'corrected')
-  assert.equal(result.review.correctionRounds, 1)
-  assert.equal(result.review.calls, 3)
-  assert.equal(result.summary, 'Alpha then beta.')
+  // Different lines are complementary, not contradictory: merge them.
+  assert.equal(result.review.verdict, 'pass')
+  assert.equal(result.review.correctionRounds, 0)
+  assert.equal(result.review.calls, 2)
   assert.equal(result.status, 'confirmed')
-  const adjudication = llm.calls.stream.find(options => stageOf(options.system) === 'adjudicate')
-  const prompt = adjudication.messages.map(message => message.content.map(block => block.text).join('')).join('\n')
-  assert.match(prompt, /Alpha is first/)
-  assert.match(prompt, /Beta is second/)
+  assert.equal(result.evidence.length, 2)
+  assert.equal(result.summary, 'Alpha is first.', 'A tie keeps the first read summary')
 })
 
 test('dual review degrades on one failed read and fails when both fail', async () => {
@@ -693,20 +688,19 @@ test('a failed first read still reports review metadata when review is enabled',
 })
 
 test('dual review runs both reads and the adjudication on the review route', async () => {
-  const m = material('alpha\nbeta\ngamma\n')
+  const m = material('alpha\nbeta gamma\ndelta\n')
   let reads = 0
   const llm = routedLlm(options => {
     const stage = stageOf(options.system)
     if (stage === 'read') {
       reads += 1
-      const line = reads === 1 ? 1 : 2
-      const word = reads === 1 ? 'alpha' : 'beta'
-      return textChunks({ status: 'confirmed', summary: `${word} is first.`,
-        evidence: [{ source: 'notes.txt', version: m.version, line, endLine: line, quote: word }], gaps: [] }, [{ delayMs: 2 }])
+      const word = reads === 1 ? 'beta' : 'gamma'
+      return textChunks({ status: 'confirmed', summary: `Line two says ${word}.`,
+        evidence: [{ source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote: word }], gaps: [] }, [{ delayMs: 2 }])
     }
     if (stage === 'adjudicate') {
-      return textChunks({ status: 'confirmed', summary: 'Alpha then beta.',
-        evidence: [{ source: 'notes.txt', version: m.version, line: 1, endLine: 2, quote: 'alpha\nbeta' }], gaps: [] })
+      return textChunks({ status: 'confirmed', summary: 'Line two says beta gamma.',
+        evidence: [{ source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote: 'beta gamma' }], gaps: [] })
     }
     return textChunks('unexpected stage')
   })
@@ -929,11 +923,162 @@ test('dual review adjudicates two agreeing reads that both failed program verifi
   const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
   const result = await tool.execute({ sources: ['notes.txt'], task: 'Where is beta?' }, EXEC)
   assert.equal(reads, 2)
+  // Both claimed confirmed without evidence: merging cannot invent it, so the
+  // one adjudication tries to recover it, exactly like jev/llm review.
   assert.equal(result.status, 'confirmed')
   assert.equal(result.evidence[0]?.verified, true)
   assert.equal(result.review.verdict, 'corrected')
   assert.equal(result.review.correctionRounds, 1)
   assert.equal(result.review.calls, 3, 'Two reads plus one adjudication')
+})
+
+test('dual review adjudicates when one read has unverified evidence', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  let reads = 0
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'read') {
+      reads += 1
+      return reads === 1
+        ? textChunks({ status: 'confirmed', summary: 'Alpha beta gamma.', evidence: [
+          { source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'alpha' },
+          { source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote: 'beta' },
+          { source: 'notes.txt', version: m.version, line: 3, endLine: 3, quote: 'gamma' },
+        ], gaps: [] }, [{ delayMs: 2 }])
+        : textChunks({ status: 'confirmed', summary: 'Alpha beta gamma.', evidence: [
+          { source: 'notes.txt', version: m.version, line: 1, endLine: 1, quote: 'alpha' },
+          { source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote: 'not-there' },
+        ], gaps: [] }, [{ delayMs: 2 }])
+    }
+    if (stage === 'adjudicate') return textChunks(draft(m))
+    return textChunks('unexpected stage')
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'List the lines' }, EXEC)
+  assert.equal(reads, 2)
+  // One unverified quote blocks the merged confirmation, so the adjudicator
+  // gets the single bounded chance to fix it.
+  assert.equal(result.status, 'confirmed')
+  assert.equal(result.review.verdict, 'corrected')
+  assert.equal(result.review.correctionRounds, 1)
+  assert.equal(result.review.calls, 3)
+})
+
+test('dual review keeps partial when the adjudication cannot restore evidence', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'read') {
+      return textChunks({ status: 'confirmed', summary: 'Beta follows alpha.', evidence: [], gaps: [] }, [{ delayMs: 2 }])
+    }
+    if (stage === 'adjudicate') {
+      return textChunks({ status: 'confirmed', summary: 'Still unsupported.', evidence: [{ source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote: 'nope' }], gaps: [] })
+    }
+    return textChunks('unexpected stage')
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'Where is beta?' }, EXEC)
+  assert.equal(result.status, 'partial')
+  assert.equal(result.review.verdict, 'downgraded')
+  assert.equal(result.review.correctionRounds, 1)
+  assert.equal(llm.calls.stream.length, 3, 'Never a second adjudication')
+})
+
+test('dual review merges compatible reads without adjudicating', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  let reads = 0
+  const llm = routedLlm(options => {
+    if (stageOf(options.system) !== 'read') return textChunks('unexpected stage')
+    reads += 1
+    return textChunks({ status: 'confirmed',
+      summary: reads === 1 ? 'Beta 在 alpha 之后。' : 'Beta follows alpha.',
+      evidence: [{ source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote: 'beta' }], gaps: [] }, [{ delayMs: 2 }])
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'Where is beta?' }, EXEC)
+  assert.equal(reads, 2)
+  assert.equal(llm.calls.stream.length, 2, 'No adjudication for compatible evidence')
+  assert.equal(result.review.verdict, 'pass')
+  assert.equal(result.review.correctionRounds, 0)
+  assert.equal(result.status, 'confirmed')
+  assert.equal(result.summary, 'Beta 在 alpha 之后。', 'A tie keeps the first read summary')
+  assert.equal(result.evidence.length, 1)
+  assert.equal(result.evidence[0].verified, true)
+})
+
+test('dual review restores confirmed by merging a partial read without counter-evidence', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  let reads = 0
+  const llm = routedLlm(options => {
+    if (stageOf(options.system) !== 'read') return textChunks('unexpected stage')
+    reads += 1
+    return reads === 1
+      ? textChunks({ status: 'confirmed', summary: 'Beta follows alpha.',
+        evidence: [{ source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote: 'beta' }], gaps: [] }, [{ delayMs: 2 }])
+      : textChunks({ status: 'partial', summary: 'Beta follows alpha and gamma follows.',
+        evidence: [{ source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote: 'beta' },
+          { source: 'notes.txt', version: m.version, line: 3, endLine: 3, quote: 'gamma' }],
+        gaps: ['The last line might be missing.'] }, [{ delayMs: 2 }])
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'Where is beta?' }, EXEC)
+  assert.equal(llm.calls.stream.length, 2, 'Compatible evidence merges without adjudication')
+  assert.equal(result.review.verdict, 'pass')
+  assert.equal(result.status, 'confirmed', 'Merged verified evidence restores the confirmation')
+  assert.equal(result.evidence.length, 2)
+  assert.equal(result.summary, 'Beta follows alpha and gamma follows.', 'The richer read supplies the summary')
+  assert.equal(result.gaps.includes('The last line might be missing.'), true)
+})
+
+test('dual review adjudicates a same-line quote contradiction', async () => {
+  const m = material('alpha\nbeta gamma\ndelta\n')
+  let reads = 0
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'read') {
+      reads += 1
+      const quote = reads === 1 ? 'beta' : 'gamma'
+      return textChunks({ status: 'confirmed', summary: `Line two says ${quote}.`,
+        evidence: [{ source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote }], gaps: [] }, [{ delayMs: 2 }])
+    }
+    if (stage === 'adjudicate') {
+      return textChunks({ status: 'confirmed', summary: 'Line two says beta gamma.',
+        evidence: [{ source: 'notes.txt', version: m.version, line: 2, endLine: 2, quote: 'beta gamma' }], gaps: [] })
+    }
+    return textChunks('unexpected stage')
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'What does line two say?' }, EXEC)
+  assert.equal(reads, 2)
+  assert.equal(result.review.correctionRounds, 1)
+  assert.equal(result.review.verdict, 'corrected')
+  assert.equal(llm.calls.stream.length, 3)
+  const adjudication = llm.calls.stream[2]
+  assert.match(adjudication.system, /Never cite file wrapper or metadata lines/)
+  assert.match(adjudication.system, /<path>/)
+  assert.match(adjudication.system, /\(End of file\)/)
+  assert.match(adjudication.system, /8 items in total/)
+})
+
+test('dual review adjudicates an unconfirmed read against a supported one', async () => {
+  const m = material('alpha\nbeta\ngamma\n')
+  let reads = 0
+  const llm = routedLlm(options => {
+    const stage = stageOf(options.system)
+    if (stage === 'read') {
+      reads += 1
+      return reads === 1
+        ? textChunks({ status: 'unconfirmed', summary: 'No conclusion.', evidence: [], gaps: [] }, [{ delayMs: 2 }])
+        : textChunks(draft(m), [{ delayMs: 2 }])
+    }
+    if (stage === 'adjudicate') return textChunks(draft(m))
+    return textChunks('unexpected stage')
+  })
+  const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'dual', provider: 'reviewer', model: 'big' }) })
+  const result = await tool.execute({ sources: ['notes.txt'], task: 'Where is beta?' }, EXEC)
+  assert.equal(result.review.correctionRounds, 1)
+  assert.equal(result.review.verdict, 'corrected')
+  assert.equal(llm.calls.stream.length, 3)
 })
 
 function systemOneFetch({ screening, review, usage = { inputTokens: 7 } } = {}) {
