@@ -445,7 +445,10 @@ export function createDelegateReadTool({ ctx, sources, settings, fetchImpl = glo
     // screens local copies, and runs one stateless inference; nothing mutates
     // parent-owned state, so native batches and PTC Promise.all may overlap.
     isConcurrencySafe: () => true,
-    description: '将指定文件或已保存的历史材料交给辅助模型，根据具体问题提取结论和原文证据。适用于大型材料的定向阅读和分析。需要逐字原文或精确定位时，可直接使用现有读取工具。',
+    description: '将 1–8 份工作区文件或已保存的 cs-file-... 历史卡片交给辅助模型定向阅读，返回结论与经程序逐字核验的原文引用和行号，避免将大段原文加载到主上下文。适合大文件、日志或多份历史备份的事实提取；小文件或需要查看完整原文时，可直接使用现有读取工具或 context_staging_read。',
+    // Parameters stay within DSH's enforced JSON Schema subset so PTC emits
+    // concrete TypeScript types instead of `unknown` (#148). All numeric and
+    // length bounds are enforced at runtime in delegate-read.js / execute().
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -453,26 +456,24 @@ export function createDelegateReadTool({ ctx, sources, settings, fetchImpl = glo
       properties: {
         sources: {
           type: 'array',
-          minItems: 1,
-          maxItems: 8,
-          description: 'Workspace files, saved output cards, or history locators to read together.',
+          description: 'Workspace files, saved output cards, or history locators to read together (1 to 8 items).',
           items: {
             oneOf: [
               { type: 'string', description: 'A workspace-relative file path or a saved output ID.' },
               { type: 'object', additionalProperties: false, required: ['id', 'part'], properties: {
                 id: { type: 'string', description: 'Saved output ID, cs-file-...' },
-                part: { type: 'integer', minimum: 1 },
+                part: { type: 'integer', description: '1-based part number (positive integer).' },
               } },
               { type: 'object', additionalProperties: false, required: ['source', 'version', 'observation'], properties: {
                 source: { type: 'string' },
                 version: { type: 'string', description: 'SHA-256 display version.' },
-                observation: { type: 'integer', minimum: 0 },
-                part: { type: 'integer', minimum: 1 },
+                observation: { type: 'integer', description: 'Non-negative observation sequence number.' },
+                part: { type: 'integer', description: 'Optional 1-based part number (positive integer).' },
               } },
             ],
           },
         },
-        task: { type: 'string', minLength: 1, description: 'The concrete question or extraction goal for the auxiliary model.' },
+        task: { type: 'string', description: 'Non-empty concrete question or extraction goal for the auxiliary model.' },
       },
     },
     output: { schema: delegateOutputSchema, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },

@@ -206,7 +206,9 @@ test('delegateRead off vs enabled-uncalled adds only one tool definition and no 
   assert.equal(added.length, 1)
   assert.deepEqual(onSurface.request.tools.filter(tool => tool.name !== delegateReadToolName), offSurface.request.tools)
   assert.equal(onSurface.request.tools.length, offSurface.request.tools.length + 1)
-  assert.equal(added[0].parameters.properties.sources.maxItems, 8)
+  assert.equal(added[0].parameters.properties.sources.type, 'array')
+  assert.equal(added[0].parameters.properties.sources.maxItems, undefined)
+  assert.match(added[0].parameters.properties.sources.description, /1 to 8/)
   // JEV on/off produces byte-identical main-model surfaces.
   assert.deepEqual(jevOnSurface.preStep, onSurface.preStep)
   assert.deepEqual(jevOnSurface.request, onSurface.request)

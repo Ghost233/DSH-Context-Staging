@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import test from 'node:test'
+import { pathToFileURL } from 'node:url'
 import { apply } from '../index.js'
 import { countLines } from '../delegate-read.js'
 import { createDelegateReadTool, delegateReadToolName } from '../delegate-read-tool.js'
@@ -249,17 +253,17 @@ test('concurrent delegates time out independently as timeout (not aborted) and r
 test('native tool schema stays byte-identical and registration follows delegateRead.enabled', () => {
   const tool = createDelegateReadTool({ ctx: { llm: concurrentLlm(() => []) }, sources: { resolve: async () => ({}) }, settings: SETTINGS })
   assert.equal(tool.name, 'context_staging_delegate_read')
-  assert.equal(tool.description, '将指定文件或已保存的历史材料交给辅助模型，根据具体问题提取结论和原文证据。适用于大型材料的定向阅读和分析。需要逐字原文或精确定位时，可直接使用现有读取工具。')
+  assert.equal(tool.description, '将 1–8 份工作区文件或已保存的 cs-file-... 历史卡片交给辅助模型定向阅读，返回结论与经程序逐字核验的原文引用和行号，避免将大段原文加载到主上下文。适合大文件、日志或多份历史备份的事实提取；小文件或需要查看完整原文时，可直接使用现有读取工具或 context_staging_read。')
   assert.equal(JSON.stringify(tool.parameters), JSON.stringify({
     type: 'object', additionalProperties: false, required: ['sources', 'task'],
     properties: {
-      sources: { type: 'array', minItems: 1, maxItems: 8, description: 'Workspace files, saved output cards, or history locators to read together.',
+      sources: { type: 'array', description: 'Workspace files, saved output cards, or history locators to read together (1 to 8 items).',
         items: { oneOf: [
           { type: 'string', description: 'A workspace-relative file path or a saved output ID.' },
-          { type: 'object', additionalProperties: false, required: ['id', 'part'], properties: { id: { type: 'string', description: 'Saved output ID, cs-file-...' }, part: { type: 'integer', minimum: 1 } } },
-          { type: 'object', additionalProperties: false, required: ['source', 'version', 'observation'], properties: { source: { type: 'string' }, version: { type: 'string', description: 'SHA-256 display version.' }, observation: { type: 'integer', minimum: 0 }, part: { type: 'integer', minimum: 1 } } },
+          { type: 'object', additionalProperties: false, required: ['id', 'part'], properties: { id: { type: 'string', description: 'Saved output ID, cs-file-...' }, part: { type: 'integer', description: '1-based part number (positive integer).' } } },
+          { type: 'object', additionalProperties: false, required: ['source', 'version', 'observation'], properties: { source: { type: 'string' }, version: { type: 'string', description: 'SHA-256 display version.' }, observation: { type: 'integer', description: 'Non-negative observation sequence number.' }, part: { type: 'integer', description: 'Optional 1-based part number (positive integer).' } } },
         ] } },
-      task: { type: 'string', minLength: 1, description: 'The concrete question or extraction goal for the auxiliary model.' },
+      task: { type: 'string', description: 'Non-empty concrete question or extraction goal for the auxiliary model.' },
     },
   }))
   for (const enabled of [false, true]) {
@@ -273,4 +277,123 @@ test('native tool schema stays byte-identical and registration follows delegateR
     apply(ctx, { enabled: false, delegateRead: enabled ? { enabled: true, provider: 'fixture', model: 'small' } : { enabled: false } })
     assert.equal(registered.has(delegateReadToolName), enabled)
   }
+})
+
+// DSH's unified JSON Schema subset (dsh-tools/json-schema). Keywords outside
+// this set cause dsh-tool-registry-ptc's jsonSchemaToTs() to silently degrade
+// the tool's parameter type to `unknown` in the PTC SDK prompt (#148).
+const SUPPORTED_SCHEMA_KEYWORDS = new Set([
+  'type', 'oneOf', 'properties', 'required', 'additionalProperties', 'items', 'enum', 'const',
+  'description', 'title', 'default', 'examples',
+])
+
+function findUnsupportedKeywords(schema, path = '$', found = []) {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return found
+  for (const key of Object.keys(schema)) {
+    if (!SUPPORTED_SCHEMA_KEYWORDS.has(key)) found.push(`${path}.${key}`)
+  }
+  if (schema.properties && typeof schema.properties === 'object') {
+    for (const [name, child] of Object.entries(schema.properties)) {
+      findUnsupportedKeywords(child, `${path}.properties.${name}`, found)
+    }
+  }
+  if (schema.items && typeof schema.items === 'object') {
+    findUnsupportedKeywords(schema.items, `${path}.items`, found)
+  }
+  if (Array.isArray(schema.oneOf)) {
+    schema.oneOf.forEach((child, index) => findUnsupportedKeywords(child, `${path}.oneOf[${index}]`, found))
+  }
+  return found
+}
+
+function mountAllTools(evidenceDir, llm = concurrentLlm(() => [])) {
+  const registered = new Map()
+  const ctx = {
+    fiber: { entry: 'context-staging' },
+    logger: { debug() {}, info() {}, warn() {}, error() {} },
+    tools: { register(t) { registered.set(t.name, t); return () => registered.delete(t.name) } },
+    sessions: { get: () => undefined, flush: async () => true },
+    tokenMeter: { estimateMessage: () => 1 },
+    llm, fs: {}, workingDirectory: {},
+    get: () => undefined, inject() {}, on: () => () => {}, effect: fn => fn(),
+  }
+  apply(ctx, { enabled: true, evidenceDir, delegateRead: { enabled: true, provider: 'fixture', model: 'small' } })
+  return registered
+}
+
+test('all registered tool parameter and output schemas stay within DSH supported JSON Schema subset (#148)', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cs-ptc-schema-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const tools = mountAllTools(dir)
+  assert.equal(tools.size, 6)
+  for (const tool of tools.values()) {
+    assert.deepEqual(findUnsupportedKeywords(tool.parameters), [], `${tool.name}.parameters has unsupported keywords`)
+    assert.deepEqual(findUnsupportedKeywords(tool.output?.schema), [], `${tool.name}.output.schema has unsupported keywords`)
+  }
+})
+
+test('installed DSH PTC codegen emits concrete TypeScript types (never unknown) for all 6 tools (#148)', {
+  skip: !process.env.DSH_INSTALL_DIR && 'Set DSH_INSTALL_DIR to verify against installed DSH schema codegen',
+}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cs-ptc-host-schema-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const scopeDir = resolve(process.env.DSH_INSTALL_DIR, '..')
+  const { assertSupportedJsonSchema } = await import(pathToFileURL(join(scopeDir, 'dsh-tools', 'lib', 'index.js')).href)
+  const { jsonSchemaToTs } = await import(pathToFileURL(join(scopeDir, 'dsh-tool-registry-ptc', 'lib', 'index.js')).href)
+  const tools = mountAllTools(dir)
+  assert.equal(tools.size, 6)
+  for (const tool of tools.values()) {
+    assertSupportedJsonSchema(tool.parameters)
+    const paramTs = jsonSchemaToTs(tool.parameters)
+    assert.notEqual(paramTs, 'unknown', `${tool.name}.parameters degraded to unknown`)
+    if (tool.output?.schema) {
+      assertSupportedJsonSchema(tool.output.schema)
+      assert.notEqual(jsonSchemaToTs(tool.output.schema), 'unknown', `${tool.name}.output.schema degraded to unknown`)
+    }
+  }
+  const delTs = jsonSchemaToTs(tools.get(delegateReadToolName).parameters)
+  assert.match(delTs, /\bsources:/)
+  assert.match(delTs, /\btask:\s*string/)
+})
+
+test('runtime validation still enforces every bound removed from tool JSON schemas (#148)', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cs-ptc-bounds-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const tools = mountAllTools(dir)
+  const session = { id: 'ptc-bounds-session' }
+  const exec = { agent: { session } }
+
+  const del = tools.get(delegateReadToolName)
+  for (const badSources of [
+    [],
+    Array.from({ length: 9 }, (_, i) => `f${i}.txt`),
+    [{ id: 'cs-file-00000000-0000-4000-8000-000000000000', part: 0 }],
+    [{ source: 'a.txt', version: 'a'.repeat(64), observation: -1 }],
+    [{ source: 'a.txt', version: 'a'.repeat(64), observation: 0, part: 0 }],
+  ]) {
+    const res = await del.execute({ sources: badSources, task: 'check' }, exec)
+    assert.equal(res.status, 'failed', JSON.stringify(badSources))
+    assert.match(res.error.message, /invalid_sources/)
+  }
+  await assert.rejects(del.execute({ sources: ['a.txt'], task: '   ' }, exec), /non-empty task/)
+
+  const browse = tools.get('context_staging_browse')
+  assert.throws(() => browse.execute({ limit: 0 }, exec), /Invalid directory page/)
+  assert.throws(() => browse.execute({ limit: 21 }, exec), /Invalid directory page/)
+
+  const read = tools.get('context_staging_read')
+  await assert.rejects(() => read.execute({ id: 'cs-file-00000000-0000-4000-8000-000000000000', part: 0 }, exec), /Unknown evidence part/)
+  await assert.rejects(() => read.execute({ source: 'a.txt', observation: -1 }, exec), /Invalid historical selector/)
+  await assert.rejects(() => read.execute({ id: 'cs-file-00000000-0000-4000-8000-000000000000', part: 1, pageBytes: 0 }, exec), /Invalid replay page size/)
+  await assert.rejects(() => read.execute({ id: 'cs-file-00000000-0000-4000-8000-000000000000', part: 1, selection: { block: 1 }, pageBytes: 1_000_000_000 }, exec), /Invalid replay page size/)
+  await assert.rejects(() => read.execute({ id: 'cs-file-00000000-0000-4000-8000-000000000000', part: 1, selection: { block: 0 } }, exec), /Invalid display selection/)
+  await assert.rejects(() => read.execute({ id: 'cs-file-00000000-0000-4000-8000-000000000000', part: 1, selection: { maxBytes: 0 } }, exec), /Invalid display selection/)
+  await assert.rejects(() => read.execute({ id: 'cs-file-00000000-0000-4000-8000-000000000000', part: 1, selection: { maxBytes: 1_000_000_000 } }, exec), /Invalid display selection/)
+
+  const phase = tools.get('context_staging_phase')
+  const skipped = await phase.execute({
+    action: 'record',
+    citations: [{ id: 'cs-file-00000000-0000-4000-8000-000000000000', part: 0, observation: 0, version: 'a'.repeat(64) }],
+  }, { agent: { session }, callId: 'c1' })
+  assert.equal(skipped.status, 'skipped')
 })
