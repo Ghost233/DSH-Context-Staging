@@ -194,6 +194,25 @@ test('fabricated excerpts and wrong line numbers are unverified and downgrade co
     .evidence[0].verified, true)
 })
 
+test('a repeated source verifies against the material with the cited version', () => {
+  // Several staged history cards can share one display source ("read #1"),
+  // each with its own version and body. Evidence must locate the material by
+  // source and version together, not by the first card with that source.
+  const first = { ...MATERIAL, source: 'read #1', version: 'a'.repeat(64), text: 'one\ntwo\nthree\n' }
+  const second = { ...MATERIAL, source: 'read #1', version: 'b'.repeat(64), text: 'delta\nepsilon\nzeta\n' }
+  const materials = [first, second]
+  const matched = assembleDelegateResult(materials, output({
+    evidence: [{ source: 'read #1', version: second.version, line: 2, endLine: 2, quote: 'epsilon' }] }))
+  assert.equal(matched.status, 'confirmed')
+  assert.equal(matched.evidence[0].verified, true)
+  assert.deepEqual(matched.gaps, [])
+  const wrongVersion = assembleDelegateResult(materials, output({
+    evidence: [{ source: 'read #1', version: 'c'.repeat(64), line: 2, endLine: 2, quote: 'epsilon' }] }))
+  assert.equal(wrongVersion.status, 'partial')
+  assert.equal(wrongVersion.evidence[0].verified, false)
+  assert.match(wrongVersion.gaps[0], /cites a version that does not match the provided material/)
+})
+
 test('only the published version verifies; the internal text digest is not an alias', () => {
   const published = 'a'.repeat(64)
   const material = { ...MATERIAL, version: published }

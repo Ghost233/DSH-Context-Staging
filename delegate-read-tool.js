@@ -86,12 +86,17 @@ export function verifyEvidence(materials, evidence) {
       verified: false,
     }
     const label = `Evidence ${index + 1} (${entry.source || 'missing source'} lines ${line}-${endLine})`
-    const material = materials.find(candidate => candidate.source === entry.source)
-    if (!material) { gaps.push(`${label} cites a source that was not provided.`); return entry }
-    // Only the published version is shown to the model; textDigest is internal
-    // metadata and accepting it would verify a summary the model never saw.
-    if (entry.version !== material.version) {
-      gaps.push(`${label} cites a version that does not match the provided material.`); return entry
+    // A source alone is not unique: staged history cards from different turns
+    // can all display "read #1". Match on source and version together so an
+    // honest citation of the second card is not compared with the first.
+    const material = materials.find(candidate => candidate.source === entry.source && candidate.version === entry.version)
+    if (!material) {
+      // Only the published version is shown to the model; textDigest is internal
+      // metadata and accepting it would verify a summary the model never saw.
+      gaps.push(materials.some(candidate => candidate.source === entry.source)
+        ? `${label} cites a version that does not match the provided material.`
+        : `${label} cites a source that was not provided.`)
+      return entry
     }
     if (line < 1 || endLine < line || endLine > material.lines) {
       gaps.push(`${label} is outside the available lines 1-${material.lines}.`); return entry
