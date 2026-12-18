@@ -291,3 +291,43 @@ test('requestJevScreening reports a structured failure instead of throwing', asy
   assert.equal(success.ok, true)
   assert.deepEqual(success.choices, { 'm1-c1': 'include', 'm1-c2': 'exclude', 'm1-c3': 'uncertain' })
 })
+
+test('filterDelegateMaterials joins multiple omitted ranges per material and normalizes jev usage (#151)', async () => {
+  const { fetchImpl } = recordingFetch(() => answersFor(
+    { 'm1-c1': 'exclude', 'm1-c2': 'include', 'm1-c3': 'exclude', 'm2-c1': 'include', 'm2-c2': 'exclude', 'm2-c3': 'include' },
+    {
+      model: 'group/jev-2026',
+      usage: {
+        input_tokens: 558, output_tokens: 41, cache_read_tokens: 100,
+        cost: 0.0000117, is_byok: false, cost_details: { upstream_inference_cost: 0.0000234 },
+      },
+    },
+  ))
+  const first = material(SIX_LINES, 'a.log')
+  const second = material(SIX_LINES, 'b.log')
+  const result = await filterDelegateMaterials([first, second], { task: 'summarize', settings: settings(), fetchImpl })
+  assert.equal(result.mode, 'filtered')
+  assert.deepEqual(result.materials[0].omittedRanges, [[1, 2], [5, 7]])
+  assert.deepEqual(result.materials[1].omittedRanges, [[3, 4]])
+  assert.deepEqual(result.gaps, [
+    'JEV screening omitted unselected lines 1-2, 5-7 of "a.log"; those lines were not read by the auxiliary model.',
+    'JEV screening omitted unselected lines 3-4 of "b.log"; those lines were not read by the auxiliary model.',
+  ])
+  assert.deepEqual(result.metrics.usage, { inputTokens: 558, outputTokens: 41, cacheReadTokens: 100, totalTokens: 599 })
+  assert.equal(Object.keys(result.metrics.usage).some(k => k.includes('_')), false)
+
+  // Both spellings present: camelCase wins without double counting; non-token-only usage is omitted.
+  const both = await filterDelegateMaterials([first], {
+    task: 'q', settings: settings(),
+    fetchImpl: () => answersFor({ 'm1-c1': 'include', 'm1-c2': 'include', 'm1-c3': 'include' },
+      { usage: { input_tokens: 5, inputTokens: 5, total_tokens: 5, cost: 0.01 } }),
+  })
+  assert.deepEqual(both.metrics.usage, { inputTokens: 5, totalTokens: 5 })
+
+  const empty = await filterDelegateMaterials([first], {
+    task: 'q', settings: settings(),
+    fetchImpl: () => answersFor({ 'm1-c1': 'include', 'm1-c2': 'include', 'm1-c3': 'include' },
+      { usage: { cost: 0.01, is_byok: false, cost_details: { x: 1 }, input_tokens: 'bad' } }),
+  })
+  assert.equal(Object.hasOwn(empty.metrics, 'usage'), false)
+})

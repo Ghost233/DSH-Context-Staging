@@ -633,7 +633,7 @@ test('review usage is normalized to camelCase TokenUsage', async () => {
     : textChunks(draft(m, { summary: 'Gamma is missing.' })))
   // One upstream object carries both spellings: camelCase wins, no double count.
   const { fetchImpl } = systemOneFetch({ review: id => (id === 'summary' ? 'unsupported' : 'supported'),
-    usage: { input_tokens: 5, inputTokens: 5, total_tokens: 5 } })
+    usage: { input_tokens: 5, inputTokens: 5, total_tokens: 5, cost: 0.001, is_byok: false, cost_details: { x: 1 } } })
   const tool = toolFor({ llm, materials: [m], settings: settingsWith({ enabled: true, mode: 'jev' }), fetchImpl })
   const result = await tool.execute({ sources: ['notes.txt'], task: 'q' }, EXEC)
   assert.deepEqual(result.review.usage, { inputTokens: 12, outputTokens: 3, totalTokens: 15 })

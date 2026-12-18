@@ -413,8 +413,9 @@ const delegateOutputSchema = {
         candidateCount: { type: 'integer' }, anchorCount: { type: 'integer' },
         includedCount: { type: 'integer' }, uncertainCount: { type: 'integer' }, excludedCount: { type: 'integer' },
         inputBytesBefore: { type: 'integer' }, inputBytesAfter: { type: 'integer' }, elapsedMs: { type: 'number' },
-        // jev.usage is forwarded verbatim from the SystemOne response (not
-        // normalized to host TokenUsage), so keep it an open object.
+        // jev.usage is normalized via mergeUsage to the six finite host
+        // TokenUsage camelCase fields (outputTokens remains optional, so keep
+        // an open object schema and drop billing metadata such as cost).
         responseModel: { type: 'string' }, usage: { type: 'object' }, fallbackReason: { type: 'string' },
       },
     },
