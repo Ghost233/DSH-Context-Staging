@@ -2217,7 +2217,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       await submit(session, outputs, routes, 0, generation, valid)
     } catch (error) { ctx.logger?.warn('Context staging retained the original result or saved evidence', error) }
   }
-  if (advancedTools) {
+  if (advancedTools === true) {
     ctx.tools.register({
       name: phaseToolName,
       description: 'Call alone after investigating to record delivered citations (+ correction for earlier conclusion). Re-call if investigating further or interrupted.',

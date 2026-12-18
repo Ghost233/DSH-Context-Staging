@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os'
 import { createServer } from 'node:http'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
-import { apply, resolveEvidenceDir } from '../index.js'
+import { apply, resolveEvidenceDir, resolveSettings } from '../index.js'
 import { jevDefaults } from '../delegate-jev.js'
 import { reviewDefaults } from '../delegate-review.js'
 import { hostCli, isolatedEnv, model, runCommand } from './ui-harness.js'
@@ -21,9 +21,10 @@ function mount(config, t, { editor = true, workspaces } = {}) {
   const routes = new Map()
   const listeners = new Map()
   let writes = 0
+  let lastSaved
   apply({
     fiber: { entry: 'context-staging' },
-    get: name => name === 'configEditor' && editor ? { edit() { writes++ } }
+    get: name => name === 'configEditor' && editor ? { edit(_entry, update) { writes++; if (update) lastSaved = update(structuredClone(config)) } }
       : name === 'workspaceRegistry' && workspaces ? { list: () => workspaces } : undefined,
     tools: { register(tool) { tools.set(tool.name, tool) } },
     sessions: { flush: async () => true },
@@ -47,7 +48,7 @@ function mount(config, t, { editor = true, workspaces } = {}) {
     } }, { writeHead(status) { result.status = status }, end(value) { result.body = JSON.parse(value) } })
     return result
   }
-  return { tools, listeners, settings, routes: () => [...routes.keys()].sort(), registered: [...tools.keys()].sort(), writes: () => writes }
+  return { tools, listeners, settings, routes: () => [...routes.keys()].sort(), registered: [...tools.keys()].sort(), writes: () => writes, lastSaved: () => lastSaved }
 }
 
 test('file mode defaults to browse and read regardless of obsolete toolSet and exposes advanced tools when enabled (#158)', () => {
@@ -191,6 +192,8 @@ test('mounting rejects invalid settings without writing configuration', async t 
   assert.throws(() => mount({ evidenceDir, advancedTools: 'yes' }, t), /advancedTools must be boolean/)
   assert.throws(() => mount({ evidenceDir, advancedTools: null }, t), /advancedTools must be boolean/)
   assert.throws(() => mount({ evidenceDir, workspaceOverrides: { '/fixture': { advancedTools: true } } }, t), /advancedTools applies globally/)
+  assert.throws(() => mount({ evidenceDir, workspaceOverrides: { '/fixture': { advancedTools: false } } }, t), /advancedTools applies globally/)
+  assert.deepEqual(Object.keys(resolveSettings({ advancedTools: true })()).sort(), ['autoStage', 'delegateRead', 'enabled'])
   assert.throws(() => mount({ evidenceDir, workspaceOverrides: { relative: { enabled: false } } }, t), /workspace override/)
   const app = mount({ evidenceDir, toolSet: 'minimal' }, t)
   assert.ok(app.routes().includes('/api/context-staging/session-storage'))
@@ -228,6 +231,7 @@ test('the settings API validates keys and scopes through the config editor', asy
   assert.equal((await call('PUT', { values: { toolSet: 'full' } })).status, 400)
   assert.equal((await call('PUT', { values: { advancedTools: true } })).status, 400)
   assert.equal((await call('PUT', { workspace: '/fixture', values: { advancedTools: true } })).status, 400)
+  assert.equal((await call('PUT', { workspace: '/fixture', values: { advancedTools: null } })).status, 400)
   assert.equal((await call('PUT', { values: { enabled: 'yes' } })).status, 400)
   assert.equal((await call('PUT', { values: { enabled: false }, workspace: 'relative' })).status, 400)
   assert.equal(app.writes(), 0, 'Rejected requests never reach the editor')
@@ -240,6 +244,14 @@ test('the settings API validates keys and scopes through the config editor', asy
   assert.equal(app.writes(), 1)
   assert.equal((await call('PUT', { workspace: '/fixture', values: { autoStage: null } })).status, 200)
   assert.equal(app.writes(), 2)
+  // GET omits advancedTools and PUT of core switches preserves existing advancedTools: true.
+  const adv = mount({ evidenceDir, advancedTools: true }, t)
+  const advGet = await adv.settings('GET')
+  assert.equal(advGet.status, 200)
+  assert.equal(Object.hasOwn(advGet.body.global, 'advancedTools'), false)
+  assert.equal((await adv.settings('PUT', { values: { enabled: false } })).status, 200)
+  assert.equal(adv.lastSaved().advancedTools, true)
+  assert.equal(adv.lastSaved().enabled, false)
 })
 
 test('the settings API reads and saves assisted reading configuration', async t => {
@@ -274,7 +286,7 @@ test('the settings API reads and saves assisted reading configuration', async t 
   assert.equal(app.writes(), 1)
 })
 
-test('installed DSH advertises the fixed file-mode tool surface in an isolated profile', {
+test('installed DSH advertises the default file-mode tool surface in an isolated profile', {
   skip: !process.env.DSH_INSTALL_DIR && 'Set DSH_INSTALL_DIR to run isolated host acceptance',
 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'cs-tool-set-'))

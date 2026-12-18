@@ -170,7 +170,7 @@ async function session(label, dir, plan, sessionId, config = {}, spill = false, 
     ...(compaction ? [{ id: 'compaction-basic', disabled: false, config: { auto: true, thresholdRatio: compaction === 'pressure' ? 0.45 : 0.95, retainTokens: 200, headroomTokens: 4096, maxTokens: 1024, summarizationProvider: 'gmd', summarizationModel: 'fixture' } },
       { id: 'tool-result-pruner', config: { thresholdChars: 3200, headChars: 800, tailChars: 800 } }] : []),
     { id: 'context-staging', config: { ...(dir ? { evidenceDir: dir, snapshotPath: legacy } : {}),
-      enabled: true, autoStage: true, finalAnswerTools, finalAnswerRetain, ...(advancedTools ? { advancedTools: true } : {}), ...pluginConfig } },
+      enabled: true, autoStage: true, finalAnswerTools, finalAnswerRetain, ...(advancedTools === null ? {} : { advancedTools }), ...pluginConfig } },
   ]))
   run = { label, plan, toolProse, measureDirectory, directoryGrowth: [], requests: [], requestBytes: [], step: 0, summaries: 0, overflow: compaction === 'overflow' }
   let stdout
@@ -236,7 +236,8 @@ const conclusion = 'The humidity records are documented.'
 
 async function checkFixedTools() {
   const dir = join(home, 'fixed-tools-evidence')
-  const oldSettings = { toolSet: 'minimal', embeddingBaseUrl: `http://127.0.0.1:${server.address().port}/v1`, embeddingModel: 'obsolete-fixture' }
+  // Explicitly enable advancedTools so this scenario checks the full 5-tool set.
+  const oldSettings = { advancedTools: true, toolSet: 'minimal', embeddingBaseUrl: `http://127.0.0.1:${server.address().port}/v1`, embeddingModel: 'obsolete-fixture' }
   const initial = await session('fixed-new', dir, [read, conclusion], undefined, oldSettings)
   const files = (await readdir(dir)).filter(name => /^[a-f0-9]{64}-cs-file-.*[.]json$/.test(name))
   assert.equal(files.length, 1)
@@ -1602,7 +1603,7 @@ async function checkDefaultInstall() {
   const absentEvidence = join(home, 'storages', 'context-staging', 'evidence')
   assert.equal(existsSync(absentEvidence), false, 'The default evidence directory must not exist before first use')
   const oldSettings = { toolSet: 'minimal', embeddingBaseUrl: 'http://127.0.0.1:9/v1', embeddingModel: 'obsolete' }
-  const first = await session('default-install', undefined, [read, conclusion], undefined, { advancedTools: false })
+  const first = await session('default-install', undefined, [read, conclusion], undefined, { advancedTools: null })
   const key = createHash('sha256').update(first.id).digest('hex')
   const files = (await readdir(absentEvidence)).sort()
   const cards = files.filter(name => name.startsWith(key + '-cs-file-'))
@@ -1613,7 +1614,7 @@ async function checkDefaultInstall() {
   assert.deepEqual(await readFile(legacy), legacyStat, 'A legacy database in the same home stays untouched')
   assert.deepEqual(nonChatRequests, [], 'Retired embedding settings must not cause requests')
   const historical = { name: 'context_staging_read', args: { id: card.id, part: 1 } }
-  const reopened = await session('default-reopen', undefined, [historical, 'History recovered.'], first.id, { ...oldSettings, enabled: false, snapshotPath: legacy })
+  const reopened = await session('default-reopen', undefined, [historical, 'History recovered.'], first.id, { ...oldSettings, advancedTools: null, enabled: false, snapshotPath: legacy })
   const original = toolOutput(first.requests[1], 'default-install-0')
   const replaced = toolOutput(reopened.requests[0], 'default-install-0')
   assert.match(replaced, /context_staging_read cs-file-/)
@@ -1622,7 +1623,7 @@ async function checkDefaultInstall() {
   assert(reopened.requests[0].messages.some(message => message.role === 'assistant' && message.content === 'I will inspect the evidence.' && message.tool_calls?.some(call => call.id === 'default-install-0')))
   assert.equal(toolOutput(reopened.requests[1], 'default-reopen-0'), original)
   const browsed = await session('default-browse', undefined, [{ name: 'context_staging_browse', args: {} }, conclusion], first.id,
-    { ...oldSettings, enabled: false })
+    { ...oldSettings, advancedTools: null, enabled: false })
   assert.match(toolOutput(browsed.requests[1], 'default-browse-0'), /"kind":"branch"|"entries"/)
   // Compression: an explicitly selected, already delivered historical range is
   // registered for the final answer without any plugin database.

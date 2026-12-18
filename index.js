@@ -85,9 +85,9 @@ function matchesSurface(session, entries) {
 function previewHead(first, keep, source, toolName) {
   // When a read result starts with dsh-tool-fs's exact XML envelope naming the
   // same source already appended as [Source "..."], skip the 3-line wrapper
-  // (unless block 1 line 1 is explicitly retained) and keep one bounded line.
-  const retainsStart = keep.some((block, index) => index % 2 === 0 && block.text.includes('displayed block 1, lines 1–'))
-  if (!retainsStart && toolName === 'read' && typeof source === 'string' && source && !source.includes('\n')) {
+  // (unless block 1 lines 1–3 overlap an explicit retain) and keep one bounded line.
+  const retainsWrapper = keep.some((block, index) => index % 2 === 0 && /displayed block 1, lines [123]–/.test(block.text))
+  if (!retainsWrapper && toolName === 'read' && typeof source === 'string' && source && !/[\r\n]/.test(source)) {
     const prefix = `<path>${source}</path>\n<type>file</type>\n<content>\n`
     if (first.startsWith(prefix)) {
       const body = first.slice(prefix.length)
