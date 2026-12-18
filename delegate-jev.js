@@ -23,6 +23,41 @@ const jevLimits = ['timeoutMs', 'minInputBytes', 'chunkBytes', 'maxCandidates']
 const loopbackHosts = new Set(['127.0.0.1', 'localhost', '[::1]'])
 const choices = new Set(['include', 'exclude', 'uncertain'])
 
+// Upstream usage arrives in both host camelCase and provider snake_case. Keep
+// only the six finite host TokenUsage fields so billing metadata (cost,
+// is_byok, cost_details) stays out of the main model context (#144, #151);
+// when one object carries both spellings, camelCase wins.
+const usageAliases = {
+  input_tokens: 'inputTokens', output_tokens: 'outputTokens', total_tokens: 'totalTokens',
+  cache_read_tokens: 'cacheReadTokens', cache_write_tokens: 'cacheWriteTokens', reasoning_tokens: 'reasoningTokens',
+}
+const usageKeys = new Set(Object.values(usageAliases))
+const isFiniteNumber = value => typeof value === 'number' && Number.isFinite(value)
+const nonEmptyTarget = target => (target && typeof target === 'object' && Object.keys(target).length ? target : undefined)
+
+// Sum host TokenUsage fields across calls; pass target=undefined to normalize one object.
+// totalTokens is derived only when both inputTokens and outputTokens were reported and no
+// call supplied a total.
+export function mergeUsage(target, value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return nonEmptyTarget(target)
+  const merged = { ...(target ?? {}) }
+  let added = false
+  for (const [rawKey, item] of Object.entries(value)) {
+    const key = usageAliases[rawKey] ?? rawKey
+    if (!usageKeys.has(key)) continue
+    if (usageAliases[rawKey] && isFiniteNumber(value[key])) continue
+    if (isFiniteNumber(item)) {
+      merged[key] = (merged[key] ?? 0) + item
+      added = true
+    }
+  }
+  if (!added) return nonEmptyTarget(target)
+  if (merged.totalTokens === undefined && isFiniteNumber(merged.inputTokens) && isFiniteNumber(merged.outputTokens)) {
+    merged.totalTokens = merged.inputTokens + merged.outputTokens
+  }
+  return merged
+}
+
 // A JEV endpoint is local by contract: no credentials, query or fragment, and
 // only a loopback host, so material never leaves the machine by accident.
 function validateEndpoint(endpoint) {
@@ -231,9 +266,10 @@ export async function requestJevScreening({ chunks, task, settings, maxInputByte
     if (!choices.has(choice)) return { ok: false, reason: 'protocol', message: `JEV returned no valid answer for ${chunk.id}`, elapsedMs: sent.elapsedMs }
     resolved[chunk.id] = choice
   }
+  const usage = mergeUsage(undefined, sent.value.usage)
   return { ok: true, choices: resolved, elapsedMs: sent.elapsedMs,
     ...(typeof sent.value.model === 'string' ? { responseModel: sent.value.model } : {}),
-    ...(sent.value.usage === undefined ? {} : { usage: sent.value.usage }) }
+    ...(usage === undefined ? {} : { usage }) }
 }
 
 // Merge anchored and JEV-kept chunks back into per-material line ranges. Only an
@@ -333,9 +369,8 @@ export async function filterDelegateMaterials(materials, { task = '', settings, 
       sum + utf8Bytes(display.slice(start - 1, end).join('\n')), 0)
     inputBytesAfter += includedBytes
     filteredMaterials.push({ ...material, includedRanges: ranges, omittedRanges, includedBytes })
-    for (const [start, end] of omittedRanges) {
-      gaps.push(`JEV screening omitted unselected lines ${start}-${end} of ${JSON.stringify(material.source)}; those lines were not read by the auxiliary model.`)
-    }
+    const rangesText = omittedRanges.map(([start, end]) => `${start}-${end}`).join(', ')
+    gaps.push(`JEV screening omitted unselected lines ${rangesText} of ${JSON.stringify(material.source)}; those lines were not read by the auxiliary model.`)
   })
   metrics.inputBytesAfter = inputBytesAfter
   // Nothing was dropped: the material is complete, so report it as skipped

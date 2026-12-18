@@ -1,5 +1,5 @@
 import { MAX_TIMER_DELAY_MS, splitDisplayLines, utf8Bytes } from './delegate-read.js'
-import { chunkLines, requestSystemOne } from './delegate-jev.js'
+import { chunkLines, mergeUsage, requestSystemOne } from './delegate-jev.js'
 
 // Internal review of one delegated read (#144). The main model still sees one
 // context_staging_delegate_read tool and passes only { sources, task }: this
@@ -624,30 +624,6 @@ function isInformativeQuote(materials, item) {
 const statusRank = { failed: -1, unconfirmed: 0, partial: 1, confirmed: 2 }
 const capPartial = status => (status === 'confirmed' ? 'partial' : status)
 const normalizeSummary = summary => String(summary ?? '').trim().replace(/\s+/g, ' ')
-
-// Upstream usage arrives in both host camelCase and provider snake_case. One
-// canonical spelling keeps the aggregate honest and avoids double counting;
-// when one object carries both, camelCase wins.
-const usageAliases = {
-  input_tokens: 'inputTokens', output_tokens: 'outputTokens', total_tokens: 'totalTokens',
-  cache_read_tokens: 'cacheReadTokens', cache_write_tokens: 'cacheWriteTokens', reasoning_tokens: 'reasoningTokens',
-}
-
-// Sum host TokenUsage-shaped fields across calls. totalTokens is derived only
-// when input and output were reported but no call supplied a total.
-function mergeUsage(target, value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return target
-  const merged = { ...(target ?? {}) }
-  for (const [rawKey, item] of Object.entries(value)) {
-    const key = usageAliases[rawKey] ?? rawKey
-    if (usageAliases[rawKey] && Object.hasOwn(value, key)) continue
-    if (typeof item === 'number' && Number.isFinite(item)) merged[key] = (merged[key] ?? 0) + item
-  }
-  if (merged.totalTokens === undefined && typeof merged.inputTokens === 'number' && typeof merged.outputTokens === 'number') {
-    merged.totalTokens = merged.inputTokens + merged.outputTokens
-  }
-  return merged
-}
 
 // One comparison shared by dual-read agreement and its divergence report.
 function verifiedEvidenceKey(result) {

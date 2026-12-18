@@ -114,8 +114,7 @@ test('output.schema validates every canonical success, failure and JEV return sh
     { status: 'unconfirmed', summary: 'no', evidence: [], coverage: [], gaps: [] },
     { status: 'failed', summary: '', evidence: [], coverage: [], gaps: [], error: { kind: 'window_exceeded', message: 'too big' } },
     { status: 'failed', summary: '', evidence: [], coverage: [], gaps: ['jev timeout'], error: { kind: 'rate_limit', message: '429', retryAfterMs: 1000 }, jev: { ...jevMetrics, fallbackReason: 'http_429' } },
-    // jev.usage is an unmodified pass-through of the upstream SystemOne usage
-    // payload (see delegate-jev.js and delegate-jev.test.js), not host TokenUsage.
+    // jev.usage stays an open object schema because all normalized TokenUsage fields are optional (#151).
     { status: 'confirmed', summary: 'jev partial usage', evidence: [], coverage: [], gaps: [], jev: { ...jevMetrics, usage: { inputTokens: 3 } } },
     { status: 'confirmed', summary: 'jev snake_case usage', evidence: [], coverage: [], gaps: [], jev: { ...jevMetrics, usage: { input_tokens: 120, output_tokens: 0, total_tokens: 120 } } },
   ]

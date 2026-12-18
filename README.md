@@ -169,9 +169,9 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 筛选后没有任何块被省略时按 `skipped`（`reason: 'no_omissions'`）处理，材料保持完整；`jev` 指标仍如实记录本次调用。
 
-实际省略行时，材料头标注 `FILTERED: true`，被省略区间以 `[... omitted lines X-Y: excluded by JEV screening; not read ...]` 占位，保留行仍使用原始 1 基行号；`coverage` 中对应材料输出真实 `includedBytes`、`filtered: true` 与 `omittedRanges`。未筛选（关闭、跳过或回退）时 `coverage` 保持原来的 `{ source, totalBytes, includedBytes: totalBytes, complete }` 形状。证据核验始终对照完整原始材料，因此行号不会因筛选漂移。
+实际省略行时，材料头标注 `FILTERED: true`，被省略区间以 `[... omitted lines X-Y: excluded by JEV screening; not read ...]` 占位，保留行仍使用原始 1 基行号；`coverage` 中对应材料输出真实 `includedBytes`、`filtered: true` 与 `omittedRanges`；`gaps` 为每份存在省略的材料合并输出一条区间提示（多区间以 `, ` 连接）。未筛选（关闭、跳过或回退）时 `coverage` 保持原来的 `{ source, totalBytes, includedBytes: totalBytes, complete }` 形状。证据核验始终对照完整原始材料，因此行号不会因筛选漂移。
 
-工具结果在 `jev.enabled: true` 时附带 `jev` 指标：是否调用、请求/响应模型、候选/锚点/保留/不确定/排除计数、筛选前后字节数、上游 `usage`、耗时与回退原因。主模型、辅助模型与 JEV 三路开销分别记账：`usage` 是辅助模型用量，`jev.usage` 是 JEV 用量，主模型请求只多这一个工具定义和上述结果字段。
+工具结果在 `jev.enabled: true` 时附带 `jev` 指标：是否调用、请求/响应模型、候选/锚点/保留/不确定/排除计数、筛选前后字节数、归一化后的 `usage`（仅保留 6 个宿主 `TokenUsage` 有限数值字段，丢弃 `cost`/`is_byok`/`cost_details` 等计费明细）、耗时与回退原因。主模型、辅助模型与 JEV 三路开销分别记账：`usage` 是辅助模型用量，`jev.usage` 是 JEV 用量，主模型请求只多这一个工具定义和上述结果字段。
 
 #### 内部审查（可选）
 
@@ -200,7 +200,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 有界收敛：每次调用 `correctionRounds` 只能是 `0` 或 `1`；纠正/裁决复验后仍无法确认的事实写入 `gaps`，状态封顶 `partial`，不会进入第二轮。复审/裁决本身不重试；超时、取消、限流或非法 JSON 时 `review.verdict` 为 `failed`，返回初读经程序校验后的结果。
 
-`review.enabled: true` 时结果附带 `review`：`mode`、`verdict`（`pass`/`corrected`/`downgraded`/`failed`）、`correctionRounds`、`objectionCount`、`validObjectionCount`、`rejectedObjectionCount`、`calls`（本次审查阶段发起的模型/SystemOne 请求数）与 `elapsedMs`，可选 `usage`（各次调用按宿主 TokenUsage 字段归一化为 camelCase 后求和；上游 snake_case 字段映射到同名 camelCase，同一对象两种拼写并存时以 camelCase 为准、不重复计数）。审查开销只发生在辅助模型/JEV 侧，主模型请求不变。
+`review.enabled: true` 时结果附带 `review`：`mode`、`verdict`（`pass`/`corrected`/`downgraded`/`failed`）、`correctionRounds`、`objectionCount`、`validObjectionCount`、`rejectedObjectionCount`、`calls`（本次审查阶段发起的模型/SystemOne 请求数）与 `elapsedMs`，可选 `usage`（各次调用按 6 个宿主 `TokenUsage` 有限数值字段归一化为 camelCase 后求和，丢弃 `cost`/`is_byok`/`cost_details` 等非 token 字段；上游 snake_case 字段映射到同名 camelCase，同一对象两种拼写并存时以 camelCase 为准、不重复计数）。审查开销只发生在辅助模型/JEV 侧，主模型请求不变。
 
 #### 执行、返回与错误分类
 
@@ -225,7 +225,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 宿主启用 PTC 根注册表（如 Station 的 `ptc` 模式）时，主模型直接在 `run_code` 中调用 `tools.context_staging_delegate_read`，无需插件增加任何开关或批量工具。工具声明了 `isConcurrencySafe: () => true`：多个相互独立的只读委托可通过 `Promise.all` 或 `Promise.allSettled` 并行执行，并发上限沿用宿主 PTC 配置（默认 `maxParallelSubCalls: 10`）；辅助阅读关闭时，该绑定不会出现在生成的 TypeScript SDK 中。
 
-返回值带有精确的 `output.schema`，字段为 `status`（`confirmed` / `partial` / `unconfirmed` / `failed`）、`summary`、`evidence[]`（`source`、`version`、`line`、`endLine`、`quote`、`verified`）、`coverage[]`（`source`、`totalBytes`、`includedBytes`、`complete`，筛选时含 `filtered` 与 `omittedRanges`）、`gaps[]`，以及可选的 `error`（`kind`、`message`、`retryAfterMs`）、`usage`、`finish`、`jev`（筛选指标，其中 `jev.usage` 为上游 SystemOne 原始用量透传）和 `review`（内部审查元数据，仅 `review.enabled: true` 时返回）。程序可直接按字段筛选、合并和去重，只把必要结论与证据 `inspect(...)` 给主模型：
+返回值带有精确的 `output.schema`，字段为 `status`（`confirmed` / `partial` / `unconfirmed` / `failed`）、`summary`、`evidence[]`（`source`、`version`、`line`、`endLine`、`quote`、`verified`）、`coverage[]`（`source`、`totalBytes`、`includedBytes`、`complete`，筛选时含 `filtered` 与 `omittedRanges`）、`gaps[]`，以及可选的 `error`（`kind`、`message`、`retryAfterMs`）、`usage`、`finish`、`jev`（筛选指标，其中 `jev.usage` 按宿主 `TokenUsage` 有限数值字段归一化并丢弃非 token 计费明细）和 `review`（内部审查元数据，仅 `review.enabled: true` 时返回）。程序可直接按字段筛选、合并和去重，只把必要结论与证据 `inspect(...)` 给主模型：
 
 ```ts
 const tasks = [
