@@ -1305,6 +1305,7 @@ window.__ModuleLoader__.load({
             ...report.workspaces.map(({ path, title }) => h('option', { key: path, value: path }, title === path ? title : `${title} · ${path}`)))),
           ...Object.entries(settingsGroups).map(([group, keys]) =>
             h('fieldset', { key: group }, h('legend', null, t(group)), h('div', { className: 'settings-form-grid settings-grid' }, ...keys.map(setting)))),
+          /* Temporarily hidden while focusing on core compression (B); backend remains default-off and compatible (#156).
           h('fieldset', { key: 'delegateRead' },
             h('legend', null, t('delegateReadSettings')),
             h('p', { className: 'settings-note' }, t('delegateReadScopeHint')),
@@ -1318,6 +1319,7 @@ window.__ModuleLoader__.load({
               h('legend', null, t('reviewSettings')),
               h('p', { className: 'settings-note' }, t('reviewHint')),
               h('div', { className: 'settings-form-grid settings-grid' }, ...reviewFields.map(reviewSetting)))),
+          */
           report.canSave ? h('button', { type: 'submit', disabled: saving || !Object.keys(changed).length }, t('saveRuntimeSettings')) :
             h('p', { role: 'status' }, t('runtimeReadOnly'))))
     }

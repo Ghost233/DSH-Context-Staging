@@ -267,6 +267,120 @@ async function openSettings(client) {
 
 const labeled = (tree, label) => findElements(tree, item => item.type === 'label' && item.children[0] === label)[0]
 
+test('assisted reading, JEV, and review settings UI stay hidden while preserving dictionaries and core compression saves (#156)', async () => {
+  const jev = { enabled: false, endpoint: 'http://127.0.0.1:3425/v1/systemone', model: 'group/jev',
+    apiKeyEnv: 'MAGPIE_GATEWAY_KEY', timeoutMs: 30000, minInputBytes: 16384, chunkBytes: 4096, maxCandidates: 32 }
+  const review = { enabled: false, mode: 'jev', maxOutputTokens: 2048, timeoutMs: 300000, reasoningEffort: 'low', maxObjectionBytes: 32768 }
+  const delegateFields = ['enabled', 'provider', 'model', 'maxInputBytes', 'maxOutputTokens', 'timeoutMs', 'reasoningEffort']
+  const jevFields = ['enabled', 'endpoint', 'model', 'apiKeyEnv', 'timeoutMs', 'minInputBytes', 'chunkBytes', 'maxCandidates']
+  const reviewFields = ['enabled', 'mode', 'provider', 'model', 'maxOutputTokens', 'timeoutMs', 'reasoningEffort', 'maxObjectionBytes']
+  const assertHidden = (tree, t, phase) => {
+    const fieldsets = findElements(tree, item => item.type === 'fieldset').map(item => item.props.key)
+    assert.deepEqual(fieldsets, ['compressionSettings'], `${phase}: only compressionSettings fieldset renders`)
+    const text = textOf(tree)
+    for (const key of ['delegateReadSettings', 'delegateReadScopeHint', 'delegateReadValidationHint',
+      'jevSettings', 'jevHint', 'reviewSettings', 'reviewHint']) {
+      assert.ok(!text.includes(t(key)), `${phase}: hidden copy ${key} must not render`)
+    }
+    for (const field of delegateFields) assert.equal(labeled(tree, t(`delegateRead.${field}`)), undefined, `${phase}: delegateRead.${field}`)
+    for (const field of jevFields) assert.equal(labeled(tree, t(`delegateRead.jev.${field}`)), undefined, `${phase}: delegateRead.jev.${field}`)
+    for (const field of reviewFields) assert.equal(labeled(tree, t(`delegateRead.review.${field}`)), undefined, `${phase}: delegateRead.review.${field}`)
+  }
+
+  for (const delegateRead of [
+    { enabled: false, maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low', jev, review },
+    { enabled: true, provider: 'fixture', model: 'small', maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low',
+      jev: { ...jev, enabled: true }, review: { ...review, enabled: true, mode: 'llm', provider: 'fixture', model: 'small' } },
+  ]) {
+    const puts = []
+    const global = { enabled: true, autoStage: true, delegateRead }
+    const workspaces = [{ path: '/fixture', title: 'Fixture', overrides: {} }]
+    const client = createClient([], { fetch: async (_url, init) => {
+      if (init?.method === 'PUT') {
+        const body = JSON.parse(init.body)
+        puts.push(body)
+        if (body.workspace) Object.assign(workspaces[0].overrides, body.values)
+        else Object.assign(global, body.values)
+        return { ok: true, json: async () => ({ saved: true }) }
+      }
+      return { ok: true, json: async () => ({ canSave: true, global: structuredClone(global), workspaces: structuredClone(workspaces) }) }
+    } })
+    if (!delegateRead.enabled) {
+      const { en, zh } = client.storageDictionary
+      for (const field of delegateFields) {
+        assert.equal(typeof en[`delegateRead.${field}`], 'string', field)
+        assert.equal(typeof zh[`delegateRead.${field}`], 'string', field)
+      }
+      for (const field of jevFields) {
+        assert.equal(typeof en[`delegateRead.jev.${field}`], 'string', field)
+        assert.equal(typeof zh[`delegateRead.jev.${field}`], 'string', field)
+      }
+      for (const field of reviewFields) {
+        assert.equal(typeof en[`delegateRead.review.${field}`], 'string', field)
+        assert.equal(typeof zh[`delegateRead.review.${field}`], 'string', field)
+      }
+      assert.match(zh.jevSettings, /智能材料筛选/)
+      assert.match(en.jevSettings, /JEV/)
+      assert.match(zh.reviewSettings, /内部审查/)
+      assert.match(en.reviewSettings, /review/i)
+    }
+
+    const tag = `delegateRead.enabled=${delegateRead.enabled}`
+    const { renderBody, t } = await openSettings(client)
+    let tree = renderBody()
+    assertHidden(tree, t, `${tag} global`)
+    assert.equal(labeled(tree, t('enabledLabel')).children[1].props.value, 'true')
+    assert.equal(labeled(tree, t('autoStage')).children[1].props.value, 'true')
+
+    // Saving core compression switches never emits delegateRead in the PUT payload.
+    labeled(tree, t('autoStage')).children[1].props.onChange({ target: { value: 'false' } })
+    tree = renderBody()
+    await findElements(tree, item => item.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+    await settle()
+    assert.equal(puts.length, 1, tag)
+    assert.deepEqual(puts[0], { values: { autoStage: false } }, tag)
+    assert.equal(Object.hasOwn(puts[0].values, 'delegateRead'), false, tag)
+    assertHidden(renderBody(), t, `${tag} global after save`)
+
+    // Workspace scope still allows overriding core switches and hides non-B groups.
+    const scope = findElements(renderBody(), item => item.type === 'label' && item.props.className === 'settings-scope')[0].children[1]
+    scope.props.onChange({ target: { value: '/fixture' } })
+    tree = renderBody()
+    assertHidden(tree, t, `${tag} workspace`)
+    assert.equal(labeled(tree, t('enabledLabel')).children[1].props.disabled, true)
+    const overrideBox = findElements(tree, item => item.type === 'input' && item.props.type === 'checkbox' &&
+      item.props['aria-label'] === `${t('useWorkspaceValue')} · ${t('enabledLabel')}`)[0]
+    overrideBox.props.onChange({ target: { checked: true } })
+    labeled(renderBody(), t('enabledLabel')).children[1].props.onChange({ target: { value: 'false' } })
+    tree = renderBody()
+    await findElements(tree, item => item.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+    await settle()
+    assert.equal(puts.length, 2, tag)
+    assert.deepEqual(puts[1], { workspace: '/fixture', values: { enabled: false } }, tag)
+    assert.equal(Object.hasOwn(puts[1].values, 'delegateRead'), false, tag)
+    assertHidden(renderBody(), t, `${tag} workspace after save`)
+  }
+})
+
+test('core compression settings are read-only without a config editor while assisted reading stays hidden (#156)', async () => {
+  const client = createClient([], { fetch: async () => ({ ok: true, json: async () => ({
+    canSave: false,
+    global: { enabled: true, autoStage: true, delegateRead: {
+      enabled: true, provider: 'fixture', model: 'small', maxInputBytes: 131072, maxOutputTokens: 2048, timeoutMs: 900000, reasoningEffort: 'low',
+    } },
+    workspaces: [],
+  }) }) })
+  const { renderBody, t } = await openSettings(client)
+  const tree = renderBody()
+  assert.deepEqual(findElements(tree, item => item.type === 'fieldset').map(item => item.props.key), ['compressionSettings'])
+  assert.equal(labeled(tree, t('enabledLabel')).children[1].props.disabled, true)
+  assert.equal(labeled(tree, t('autoStage')).children[1].props.disabled, true)
+  assert.equal(labeled(tree, t('delegateRead.enabled')), undefined)
+  assert.match(textOf(tree), /此配置仅支持读取设置/)
+})
+
+/* Temporarily commented out while delegateRead/jev/review settings UI is hidden (#156).
+ * Restore together with the delegateRead fieldset in client.js when revisiting assisted reading.
 test('assisted reading settings render bilingually, save globally, and stay out of workspace overrides', async () => {
   const puts = []
   const global = { enabled: true, autoStage: true, delegateRead: {
@@ -393,6 +507,7 @@ test('assisted reading settings are read-only without a config editor', async ()
   assert.equal(labeled(tree, t('delegateRead.provider')).children[1].props.disabled, true)
   assert.match(textOf(tree), /此配置仅支持读取设置/)
 })
+*/
 
 test('only valid file replacement locators are claimed', () => {
   const id = 'cs-file-11111111-1111-4111-8111-111111111111'

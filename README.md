@@ -94,7 +94,9 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 ### 辅助阅读（可选）
 
-可选工具 `context_staging_delegate_read` 把指定文件或已保存的历史材料交给辅助模型，按具体问题提取结论和逐字原文证据，适用于大型材料的定向阅读。该能力默认关闭（`delegateRead.enabled: false`），仅全局生效：在 `workspaceOverrides` 中配置 `delegateRead` 会直接报错。可在 Web 的「通用设置 → 数据管理 → 压缩设置 → 辅助模型阅读」或 profile 中配置，保存并重载配置后对新请求生效；宿主未提供 `configEditor` 时设置只读。
+> 当前阶段专注核心卡片暂存，Web 设置页中的「辅助模型阅读」（含 JEV 筛选与内部审查）配置入口已暂时注释隐藏，待后续再讨论（#156）。后端保持默认关闭且继续兼容已有 profile 配置；在 Web 保存核心压缩开关（`enabled` / `autoStage`）不会覆盖既有 `delegateRead` 配置。
+
+可选工具 `context_staging_delegate_read` 把指定文件或已保存的历史材料交给辅助模型，按具体问题提取结论和逐字原文证据，适用于大型材料的定向阅读。该能力默认关闭（`delegateRead.enabled: false`），仅全局生效：在 `workspaceOverrides` 中配置 `delegateRead` 会直接报错。当前仅可通过 profile 配置，保存并重载配置后对新请求生效。
 
 ```yaml
 - id: context-staging
