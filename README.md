@@ -58,7 +58,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 查到多项时，工具返回候选的 `id`、`part`、`source`、`version` 和 `observation`。同一来源同一展示的重复观察各有一项。换版后可以继续按原卡号及结果序号或观察序号回读。旧文件卡片继续支持原有的卡号和 `part: 1`。
 
-查询特定块或展示行时可用 `context_staging_read({ id, part: 1, selection: { block: 1, startLine: 3, endLine: 5 } })`。仅当选中的历史结果实际只有一个文本块时，行范围可省略 `block`。块号、行号和列号均从 1 开始。行范围含首尾行，默认保留末行的原换行符。`startColumn` 和 `endColumn` 指定行内 Unicode 码点位置，`endColumn` 排除指定位置。`selection: {}` 从结果首块开始分页。`maxBytes` 限制每页正文的 UTF-8 字节，单页还受宿主余量限制。
+查询特定块或展示行时可用 `context_staging_read({ id, part: 1, selection: { block: 1, startLine: 3, endLine: 5 } })`。仅当选中的历史结果实际只有一个文本块时，行范围可省略 `block`。块号、行号和列号均从 1 开始。行范围含首尾行，默认保留末行的原换行符。`startColumn` 和 `endColumn` 指定行内 Unicode 码点位置，`endColumn` 排除指定位置。`selection: {}` 从结果首块开始分页。`maxBytes` 限制每页正文的 UTF-8 字节，单页还受宿主余量限制。`pageBytes` 仅用于复现已退休的 `reopen` 分页，须同时提供 `id`、`part` 与 `selection`，且不超过 `selection.maxBytes`（默认上限 `8192`）；普通读取请改用 `selection.maxBytes`。
 
 逐字恢复时按块拼接 `pieces[].text`，并原样传回 `unread.next`，直至其值为 `null`。同一会话的同一轮中，若模型请求已逐字收到该 `unread.next`，可仅传其中的 `cursor`，也可在 `cursor` 中传其原样 JSON 序列化。给出的 `id`、`part` 或 `retain` 必须一致。跨轮或重开后继续传完整参数。`pieces` 的结束坐标是排他位置，均指当时的展示。`sourceCoverage: 'unknown'` 表示原始工具对象或文件的覆盖范围未知，不能用当时未展示的内容填补。`delivery: 'prepared'` 表示插件已准备本页，实际进入模型请求的正文以宿主结果为准。余量或页尺寸不足时工具会明确提示。小结果在省略 `selection` 且宿主余量足够时仍按原格式返回。
 

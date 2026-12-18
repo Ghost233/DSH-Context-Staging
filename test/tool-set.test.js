@@ -69,12 +69,39 @@ test('history tools explain direct references, alternative selectors and paginat
   assert.match(read.description, /id without source, version or observation/)
   assert.match(read.description, /exact source, display digest \(version\) or observation number/)
   assert.match(read.parameters.properties.cursor.description, /unread\.next as the full arguments/)
+  assert.match(read.parameters.properties.pageBytes.description, /Reopen only \(1-8192\); requires id, part, selection\./)
   assert.match(read.description, /Pass unread\.next unchanged/)
   assert.match(read.description, /Read in parallel to compare/)
   assert.match(browse.description, /when no short reference is available/)
   assert.match(browse.description, /With an ID and part, call context_staging_read directly/)
   assert.match(browse.description, /Native file search covers visible files only/)
   assert.match(browse.parameters.properties.cursor.description, /returned next unchanged as full arguments/)
+})
+
+test('context_staging_read explains pageBytes prerequisites and bounds without altering replay semantics (#160)', async t => {
+  const { tools } = mount({ evidenceDir }, t)
+  const read = tools.get('context_staging_read')
+  const exec = { agent: { session: { id: 's-1' } } }
+  const id = 'cs-file-00000000-0000-4000-8000-000000000000'
+  const requiresMsg = { message: 'Invalid replay page size: pageBytes requires id, part, and selection; use selection.maxBytes for normal reads' }
+  for (const args of [
+    { id, part: 1, pageBytes: 8192 },
+    { id, pageBytes: 8192 },
+    { part: 1, selection: { block: 1 }, pageBytes: 8192 },
+    { id, part: 0, selection: { block: 1 }, pageBytes: 8192 },
+    { id, part: 1, pageBytes: 0 },
+  ]) {
+    await assert.rejects(() => read.execute(args, exec), requiresMsg, JSON.stringify(args))
+  }
+  await assert.rejects(() => read.execute({ id, part: 1, selection: { block: 1 }, pageBytes: 0 }, exec), { message: 'Invalid replay page size: expected integer 1-8192' })
+  await assert.rejects(() => read.execute({ id, part: 1, selection: { block: 1 }, pageBytes: 8193 }, exec), { message: 'Invalid replay page size: expected integer 1-8192' })
+  await assert.rejects(() => read.execute({ id, part: 1, selection: {}, pageBytes: 1.5 }, exec), { message: 'Invalid replay page size: expected integer 1-8192' })
+  await assert.rejects(() => read.execute({ id, part: 1, selection: { block: 1, maxBytes: 4096 }, pageBytes: 4097 }, exec), { message: 'Invalid replay page size: expected integer 1-4096' })
+  await assert.rejects(() => read.execute({ id, part: 1, selection: { startLine: 1, endLine: 5 }, pageBytes: 1024 }, exec), { message: 'Display range requires a block and ordered start and end lines' })
+  await assert.rejects(
+    () => read.execute({ id, part: 1, selection: { block: 1, maxBytes: 4096 }, pageBytes: 4096 }, exec),
+    err => !/Invalid replay page size|Invalid display selection/.test(err.message),
+  )
 })
 
 test('core history tool definitions stay compact without altering parameter schemas (#150, #158)', () => {
