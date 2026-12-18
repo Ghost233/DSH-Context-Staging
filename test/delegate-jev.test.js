@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { splitDisplayLines } from '../delegate-read.js'
 import {
-  chunkMaterials, filterDelegateMaterials, findAnchorChunks, jevDefaults, requestJevScreening, resolveJevSettings,
+  chunkMaterials, filterDelegateMaterials, findAnchorChunks, jevDefaults, mergeUsage, requestJevScreening, resolveJevSettings,
 } from '../delegate-jev.js'
 
 const material = (text, source = 'notes.txt', overrides = {}) => ({
@@ -316,11 +316,20 @@ test('filterDelegateMaterials joins multiple omitted ranges per material and nor
   assert.deepEqual(result.metrics.usage, { inputTokens: 558, outputTokens: 41, cacheReadTokens: 100, totalTokens: 599 })
   assert.equal(Object.keys(result.metrics.usage).some(k => k.includes('_')), false)
 
-  // Both spellings present: camelCase wins without double counting; non-token-only usage is omitted.
+  // Single material with multiple omitted ranges emits exactly one joined gap.
+  const single = await filterDelegateMaterials([first], {
+    task: 'summarize', settings: settings(),
+    fetchImpl: () => answersFor({ 'm1-c1': 'exclude', 'm1-c2': 'include', 'm1-c3': 'exclude' }),
+  })
+  assert.deepEqual(single.gaps, [
+    'JEV screening omitted unselected lines 1-2, 5-7 of "a.log"; those lines were not read by the auxiliary model.',
+  ])
+
+  // Distinct values for both spellings: camelCase wins without double counting.
   const both = await filterDelegateMaterials([first], {
     task: 'q', settings: settings(),
     fetchImpl: () => answersFor({ 'm1-c1': 'include', 'm1-c2': 'include', 'm1-c3': 'include' },
-      { usage: { input_tokens: 5, inputTokens: 5, total_tokens: 5, cost: 0.01 } }),
+      { usage: { input_tokens: 9, inputTokens: 5, total_tokens: 5, cost: 0.01 } }),
   })
   assert.deepEqual(both.metrics.usage, { inputTokens: 5, totalTokens: 5 })
 
@@ -330,4 +339,14 @@ test('filterDelegateMaterials joins multiple omitted ranges per material and nor
       { usage: { cost: 0.01, is_byok: false, cost_details: { x: 1 }, input_tokens: 'bad' } }),
   })
   assert.equal(Object.hasOwn(empty.metrics, 'usage'), false)
+
+  // Direct mergeUsage edge cases: fallback on null/undefined/NaN camelCase, non-empty target preservation, empty target -> undefined.
+  assert.deepEqual(mergeUsage(undefined, { inputTokens: null, input_tokens: 5 }), { inputTokens: 5 })
+  assert.deepEqual(mergeUsage(undefined, { inputTokens: undefined, input_tokens: 5 }), { inputTokens: 5 })
+  assert.deepEqual(mergeUsage(undefined, { inputTokens: NaN, input_tokens: 5, outputTokens: Infinity }), { inputTokens: 5 })
+  assert.equal(mergeUsage(undefined, { inputTokens: NaN, outputTokens: Infinity }), undefined)
+  assert.equal(mergeUsage({}, { cost: 0.1 }), undefined)
+  assert.equal(mergeUsage(null, null), undefined)
+  assert.deepEqual(mergeUsage({ inputTokens: 5 }, { cost: 0.1, is_byok: false }), { inputTokens: 5 })
+  assert.deepEqual(mergeUsage(undefined, { inputTokens: 5, outputTokens: 0 }), { inputTokens: 5, outputTokens: 0, totalTokens: 5 })
 })

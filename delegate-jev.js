@@ -32,22 +32,27 @@ const usageAliases = {
   cache_read_tokens: 'cacheReadTokens', cache_write_tokens: 'cacheWriteTokens', reasoning_tokens: 'reasoningTokens',
 }
 const usageKeys = new Set(Object.values(usageAliases))
+const isFiniteNumber = value => typeof value === 'number' && Number.isFinite(value)
+const nonEmptyTarget = target => (target && typeof target === 'object' && Object.keys(target).length ? target : undefined)
 
+// Sum host TokenUsage fields across calls; pass target=undefined to normalize one object.
+// totalTokens is derived only when both inputTokens and outputTokens were reported and no
+// call supplied a total.
 export function mergeUsage(target, value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return target
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return nonEmptyTarget(target)
   const merged = { ...(target ?? {}) }
   let added = false
   for (const [rawKey, item] of Object.entries(value)) {
     const key = usageAliases[rawKey] ?? rawKey
     if (!usageKeys.has(key)) continue
-    if (usageAliases[rawKey] && Object.hasOwn(value, key)) continue
-    if (typeof item === 'number' && Number.isFinite(item)) {
+    if (usageAliases[rawKey] && isFiniteNumber(value[key])) continue
+    if (isFiniteNumber(item)) {
       merged[key] = (merged[key] ?? 0) + item
       added = true
     }
   }
-  if (!added) return target
-  if (merged.totalTokens === undefined && typeof merged.inputTokens === 'number' && typeof merged.outputTokens === 'number') {
+  if (!added) return nonEmptyTarget(target)
+  if (merged.totalTokens === undefined && isFiniteNumber(merged.inputTokens) && isFiniteNumber(merged.outputTokens)) {
     merged.totalTokens = merged.inputTokens + merged.outputTokens
   }
   return merged
