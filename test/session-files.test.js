@@ -767,6 +767,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
   }
   function mount(previous, overrides = {}, { id = 'fixture-session', offset = 0, storedId, registry, dailyPersistence, estimateMessage } = {}) {
     const listeners = new Map()
+    const listenerOptions = new Map()
     const tools = new Map()
     const warnings = []
     const mountedEvents = events.map(event => ({ ...event, seq: event.seq + offset }))
@@ -837,7 +838,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
         })
       },
       logger: { warn(...args) { warnings.push(args) } },
-      on(name, listener) { listeners.set(name, listener) },
+      on(name, listener, opts) { listeners.set(name, listener); listenerOptions.set(name, opts) },
       tools: { register(tool) { tools.set(tool.name, tool) } },
       sessions: { get: queryId => !dailyPersistence || queryId === session.id ? session : undefined, flush: async () => session.flush ? session.flush() : flushed },
       tokenMeter: { measure: () => ({ totalTokens: 2048 }), estimateMessage: estimateMessage ?? (message => JSON.stringify(message.content).length) },
@@ -850,7 +851,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
     const controller = new AbortController()
     const { signal } = controller
     return {
-      session, tools, warnings, unmount, storageRoute: routes.get('/api/context-staging/session-storage'),
+      session, tools, listeners, listenerOptions, warnings, unmount, storageRoute: routes.get('/api/context-staging/session-storage'),
       settingsRoute: routes.get('/api/context-staging/settings'), stop: () => controller.abort(),
       stats() {
         const route = routes.get('/api/context-staging/stats')
@@ -1543,6 +1544,8 @@ test('retires a delivered read despite an ordinary tool failure', async t => {
     ['after', 'ToolArgsError', 'INVALID_ARGS'],
     ['before', 'SearchError', 'SEARCH_INVALID_PATTERN', 'grep'],
     ['after', 'SearchError', 'SEARCH_INVALID_PATTERN', 'grep'],
+    ['before', 'McpToolError', 'MCP_TOOL_ERROR', 'mcp__termius__ssh_send'],
+    ['after', 'McpToolError', 'MCP_TOOL_ERROR', 'mcp__termius__ssh_send'],
   ]) await t.test(`${sibling}: ${code}`, async t => {
     const { mount } = await fixture(t)
     const first = mount()
@@ -1561,6 +1564,10 @@ test('unverified failures and phase failures retain delivered reads', async t =>
     ['unknown error', { data: { error: { name: 'UnknownError', code: 'UNKNOWN' } } }],
     ['aborted grep', { name: 'grep', data: { error: { name: 'SearchError', code: 'SEARCH_ABORTED' } } }],
     ['search error returned by non-search tool', { name: 'read', data: { error: { name: 'SearchError', code: 'SEARCH_INVALID_PATTERN' } } }],
+    ['MCP tool error returned by non-MCP tool', { name: 'read', data: { error: { name: 'McpToolError', code: 'MCP_TOOL_ERROR' } } }],
+    ['MCP tool error with malformed prefix', { name: 'mcp__onlyserver', data: { error: { name: 'McpToolError', code: 'MCP_TOOL_ERROR' } } }],
+    ['MCP tool error with empty tool', { name: 'mcp__termius__', data: { error: { name: 'McpToolError', code: 'MCP_TOOL_ERROR' } } }],
+    ['MCP timeout error', { name: 'mcp__termius__ssh_send', data: { error: { name: 'McpToolError', code: 'MCP_TIMEOUT' } } }],
     ['independent error', { data: { error: 'host failure' }, message: { isError: false } }],
     ['wrong call', { message: { source: { callId: 'other' } } }],
     ['wrong step', { data: { step: 99 } }],
@@ -3308,4 +3315,224 @@ test('read placeholder strips duplicate host <path> wrapper when matching source
     })
     assert.ok(res.replaced.startsWith(`<path>${badPath}</path>\n`))
   }
+})
+
+test('paged read caps rendered output at 8192 Unicode code points while preserving full payload and replay', async t => {
+  const chunk = '{"line":"quote \\"here\\" \\\\ slash","msg":"中文日志🌱"}\n'
+  const payload = chunk.repeat(400)
+  const { mount } = await fixture(t, { text: payload })
+  const owner = mount(undefined, {}, { estimateMessage: m => Math.ceil(JSON.stringify(m.content).length / 4) })
+  const id = await owner.publish()
+  assert(id)
+  for (const initial of [{ id, part: 1 }, { id, part: 1, selection: { maxBytes: 8192 } }]) {
+    let args = initial, assembled = '', pages = 0, firstBytes = 0
+    while (args) {
+      const output = await owner.read(args)
+      const raw = output[0].text
+      assert(Array.from(raw).length <= 8192, `rendered page ${pages + 1} exceeded 8192 code points: ${Array.from(raw).length}`)
+      const parsed = JSON.parse(raw)
+      const piece = parsed.pieces[0].text
+      assert(Buffer.byteLength(piece) <= 8192)
+      if (pages === 0) firstBytes = Buffer.byteLength(piece)
+      assembled += piece
+      args = parsed.unread.next
+      pages++
+      assert(pages < 20, 'pagination must terminate')
+    }
+    assert.equal(assembled, payload)
+    assert(firstBytes > 4096, `binary search should keep >4096 UTF-8 bytes per page, got ${firstBytes}`)
+  }
+  const replay = await owner.read({ id, part: 1, selection: {}, pageBytes: 8192 })
+  const replayText = JSON.parse(replay[0].text).pieces[0].text
+  assert(Buffer.byteLength(replayText) > 8100 && Buffer.byteLength(replayText) <= 8192)
+  assert(payload.startsWith(replayText))
+  const emoji = await fixture(t, { text: '🌱'.repeat(1000) })
+  const emojiOwner = emoji.mount()
+  const emojiId = await emojiOwner.publish()
+  const tiny = JSON.parse((await emojiOwner.read({ id: emojiId, part: 1, selection: { maxBytes: 2 } }))[0].text)
+  assert.equal(tiny.status, 'insufficient_capacity')
+})
+
+test('agent/pre-step prepends readback retirement before downstream compaction hooks and skips archived sessions', async t => {
+  const { mount } = await fixture(t)
+  const first = mount()
+  const id = await first.publish()
+  await first.readTurn({ id, part: 1, selection: { maxBytes: 400 } })
+  const reopened = mount(first.session)
+  assert.equal(reopened.listenerOptions.get('agent/pre-step')?.prepend, true)
+  const agent = { session: reopened.session, inbox: { nextStep: [], nextTurn: [] } }
+  let seenInsideNext = -1
+  await reopened.listeners.get('agent/pre-step')({ agent, signal: new AbortController().signal, turn: 3, step: 1 }, async () => {
+    seenInsideNext = reopened.session.replacements.length
+    return { kind: 'enter', messages: [] }
+  })
+  assert.equal(seenInsideNext, 1, 'previous-turn readback must retire before next() runs compaction-basic')
+
+  const archived = await fixture(t)
+  const a1 = archived.mount()
+  const aId = await a1.publish()
+  await a1.readTurn({ id: aId, part: 1, selection: { maxBytes: 400 } })
+  const a2 = archived.mount(a1.session, {}, { registry: { archivedSessionIds: [a1.session.id] } })
+  await a2.enter([], 'enter', { turn: 3, step: 1 })
+  assert.equal(a2.session.replacements.length, 0, 'pre-archived session in registry must not retire readbacks')
+
+  const child = archived.mount(a1.session, {}, { registry: { archivedSessionIds: ['parent-session'] } })
+  child.session.header = { id: child.session.id, origin: 'subagent', parentSession: 'parent-session' }
+  await child.enter([], 'enter', { turn: 3, step: 1 })
+  assert.equal(child.session.replacements.length, 0, 'subagent of archived parent must not retire readbacks')
+
+  const midAwait = archived.mount(a1.session)
+  midAwait.session.flush = async () => {
+    midAwait.listeners.get('workspace/session-archived')({ sessionId: midAwait.session.id })
+    return true
+  }
+  await midAwait.enter([], 'enter', { turn: 3, step: 1 })
+  assert.equal(midAwait.session.replacements.length, 0, 'session archived during flush must not retire readbacks')
+})
+
+test('mid-turn compaction/start retires surviving and post-compaction readbacks while skipping shadowed ones', async t => {
+  const { mount } = await fixture(t, { multiple: 3 })
+  const first = mount(undefined, { finalAnswerBatch: true })
+  const id = await first.publish()
+  assert(id)
+  const { session, listeners, tools } = first
+  const live = session.navigationEvents ??= new Map()
+  const signal = new AbortController().signal
+  const agent = { session, inbox: { nextStep: [], nextTurn: [] } }
+  let step = 1
+  const emit = (type, data = {}, surfaceOp) => {
+    const event = { seq: session.seq++, type, data: { turn: 2, step, ...data }, surfaceOp }
+    live.set(event.seq, event)
+    if (surfaceOp === 'append') {
+      session.surface.nodes.push(event.seq)
+      session.surface.contentGeneration++
+      session.messages.push(data.message)
+    }
+    listeners.get('session/event')(session, event)
+    return event
+  }
+  const doRead = async (callId, part) => {
+    const args = { id, part, selection: { maxBytes: 400 } }
+    emit('assistant/message', { message: { role: 'assistant', content: [{ type: 'tool-call', id: callId, name: 'context_staging_read', arguments: JSON.stringify(args) }] } }, 'append')
+    const content = await tools.get('context_staging_read').execute(args, { agent, signal, callId })
+    const res = emit('tool/result', { message: { id: callId, role: 'tool', source: { callId }, content, isError: false } }, 'append')
+    emit('step/end')
+    step++
+    emit('step/start')
+    await listeners.get('agent/pre-step')({ agent, signal, turn: 2, step }, async () => ({ kind: 'enter', messages: [] }))
+    listeners.get('llm/stream')({ sessionId: session.id, signal, messages: session.messages }, () => ({}))
+    return res
+  }
+  emit('turn/start')
+  emit('step/start')
+  await listeners.get('agent/pre-step')({ agent, signal, turn: 2, step: 1 }, async () => ({ kind: 'enter', messages: [] }))
+  const readA = await doRead('read-a', 1)
+  const readB = await doRead('read-b', 2)
+  emit('compaction/start', { compactionId: 'mid-turn' })
+  session.surface.nodes = session.surface.nodes.filter(seq => seq !== readA.seq)
+  session.messages = session.messages.filter(m => m.id !== 'read-a')
+  session.surface.contentGeneration++
+  session.surface.replaceGeneration++
+  emit('compaction/end', { compactionId: 'mid-turn' })
+  const readC = await doRead('read-c', 3)
+  emit('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] }, stream: [{ chunk: { type: 'finish', reason: { kind: 'stop' } } }] }, 'append')
+  emit('step/end')
+  await listeners.get('agent/turn-stopping')({ agent, signal, turn: 2 })
+  emit('turn/end', { reason: { kind: 'completed' } })
+
+  const reopened = mount(session, { finalAnswerBatch: true })
+  await reopened.enter([], 'enter', { turn: 3, step: 1 })
+  assert.deepEqual(reopened.session.replacements.map(m => m.source.callId), ['read-b', 'read-c'])
+  assert.equal(reopened.warnings.length, 0)
+  assert(!reopened.session.surface.nodes.includes(readB.seq))
+  assert(!reopened.session.surface.nodes.includes(readC.seq))
+
+  // An unclosed compaction/start keeps state.compacting true and must not retire readbacks.
+  const open = await fixture(t)
+  const o1 = open.mount()
+  const oId = await o1.publish()
+  const oLive = o1.session.navigationEvents ??= new Map()
+  const oSig = new AbortController().signal
+  const oAgent = { session: o1.session, inbox: { nextStep: [], nextTurn: [] } }
+  const oEmit = (type, data = {}, surfaceOp) => {
+    const event = { seq: o1.session.seq++, type, data: { turn: 2, ...data }, surfaceOp }
+    oLive.set(event.seq, event)
+    if (surfaceOp === 'append') { o1.session.surface.nodes.push(event.seq); o1.session.surface.contentGeneration++; o1.session.messages.push(data.message) }
+    o1.listeners.get('session/event')(o1.session, event)
+  }
+  oEmit('turn/start')
+  oEmit('step/start', { step: 1 })
+  await o1.listeners.get('agent/pre-step')({ agent: oAgent, signal: oSig, turn: 2, step: 1 }, async () => ({ kind: 'enter', messages: [] }))
+  const oArgs = { id: oId, part: 1, selection: { maxBytes: 400 } }
+  oEmit('assistant/message', { step: 1, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'oc', name: 'context_staging_read', arguments: JSON.stringify(oArgs) }] } }, 'append')
+  const oContent = await o1.tools.get('context_staging_read').execute(oArgs, { agent: oAgent, signal: oSig, callId: 'oc' })
+  oEmit('tool/result', { step: 1, message: { id: 'oc', role: 'tool', source: { callId: 'oc' }, content: oContent, isError: false } }, 'append')
+  oEmit('step/end', { step: 1 })
+  oEmit('step/start', { step: 2 })
+  await o1.listeners.get('agent/pre-step')({ agent: oAgent, signal: oSig, turn: 2, step: 2 }, async () => ({ kind: 'enter', messages: [] }))
+  o1.listeners.get('llm/stream')({ sessionId: o1.session.id, signal: oSig, messages: o1.session.messages }, () => ({}))
+  oEmit('compaction/start', { step: 2, compactionId: 'unclosed' })
+  oEmit('assistant/message', { step: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] }, stream: [{ chunk: { type: 'finish', reason: { kind: 'stop' } } }] }, 'append')
+  oEmit('step/end', { step: 2 })
+  await o1.listeners.get('agent/turn-stopping')({ agent: oAgent, signal: oSig, turn: 2 })
+  oEmit('turn/end', { step: 2, reason: { kind: 'completed' } })
+  const o2 = open.mount(o1.session)
+  await o2.enter([], 'enter', { turn: 3, step: 1 })
+  assert.equal(o2.session.replacements.length, 0)
+})
+
+test('actionable error messages for browse, mixed read selectors, and continuation mismatch keep foreign cursors opaque', async t => {
+  const { mount } = await fixture(t, { text: 'SECRET_TOKEN_LINE\n' + 'x'.repeat(2000) })
+  const owner = mount()
+  const id = await owner.publish()
+  const { session, listeners, tools } = owner
+  const signal = new AbortController().signal
+  const agent = { session, inbox: { nextStep: [], nextTurn: [] } }
+  assert.throws(
+    () => tools.get('context_staging_browse').execute({ parent: 'recent' }, { agent, signal }),
+    { message: 'Open the directory root first: call context_staging_browse({}) and pass its returned snapshot with parent or cursor' },
+  )
+  await assert.rejects(
+    () => owner.read({ id, observation: 3 }),
+    { message: 'Use a card ID or a historical selector: pass id (with optional part) alone, without source, version, or observation' },
+  )
+  // Deliver one paged read so paging.delivered holds its cursor in turn 2.
+  const emit = (type, data = {}, surfaceOp) => {
+    const event = { seq: session.seq++, type, data: { turn: 2, ...data }, surfaceOp }
+    if (surfaceOp === 'append') { session.surface.nodes.push(event.seq); session.messages.push(data.message) }
+    listeners.get('session/event')(session, event)
+  }
+  const initial = { id, part: 1, selection: { maxBytes: 400 } }
+  emit('turn/start')
+  emit('step/start', { step: 1 })
+  await listeners.get('agent/pre-step')({ agent, signal, turn: 2, step: 1 }, async () => ({ kind: 'enter', messages: [] }))
+  emit('assistant/message', { step: 1, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'p1', name: 'context_staging_read', arguments: JSON.stringify(initial) }] } }, 'append')
+  const firstPage = await tools.get('context_staging_read').execute(initial, { agent, signal, callId: 'p1' })
+  const next = JSON.parse(firstPage[0].text).unread.next
+  emit('tool/result', { step: 1, message: { id: 'p1', role: 'tool', source: { callId: 'p1' }, content: firstPage, isError: false } }, 'append')
+  emit('step/end', { step: 1 })
+  emit('step/start', { step: 2 })
+  listeners.get('llm/stream')({ sessionId: session.id, signal, messages: session.messages }, () => ({}))
+  const badArgs = { id, observation: 3, cursor: next.cursor }
+  emit('assistant/message', { step: 2, message: { role: 'assistant', content: [
+    { type: 'tool-call', id: 'p2', name: 'context_staging_read', arguments: JSON.stringify(badArgs) },
+    { type: 'tool-call', id: 'p3', name: 'context_staging_read', arguments: JSON.stringify({ id, selection: {}, cursor: next.cursor }) },
+    { type: 'tool-call', id: 'p4', name: 'context_staging_read', arguments: JSON.stringify({ id, part: 2, cursor: next.cursor }) },
+  ] } }, 'append')
+  await assert.rejects(
+    () => tools.get('context_staging_read').execute(badArgs, { agent, signal, callId: 'p2' }),
+    err => err.message === 'Invalid display continuation: pass unread.next unchanged without source, version, or observation' &&
+      !err.message.includes('SECRET_TOKEN_LINE') && !err.message.includes(id),
+  )
+  await assert.rejects(
+    () => tools.get('context_staging_read').execute({ id, selection: {}, cursor: next.cursor }, { agent, signal, callId: 'p3' }),
+    { message: 'Invalid display continuation: pass unread.next unchanged with id, part, and selection' },
+  )
+  await assert.rejects(
+    () => tools.get('context_staging_read').execute({ id, part: 2, cursor: next.cursor }, { agent, signal, callId: 'p4' }),
+    { message: 'Invalid display continuation: id, part, and retain must match unread.next' },
+  )
+  const foreign = mount(undefined, {}, { id: 'other-session' })
+  await assert.rejects(() => foreign.read({ cursor: next.cursor }), { message: 'Invalid display continuation' })
+  await assert.rejects(() => foreign.read({ cursor: JSON.stringify(next) }), { message: 'Invalid display continuation' })
 })
