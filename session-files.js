@@ -2211,16 +2211,16 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   }
   ctx.tools.register({
     name: phaseToolName,
-    description: 'Call alone after investigating to record delivered historical citations for the final conclusion (add correction for an earlier conclusion). Re-call if you investigate further.',
+    description: 'Call alone after investigating to record delivered citations (+ correction for earlier conclusion). Re-call if investigating further or interrupted.',
     parameters: { type: 'object', additionalProperties: false, required: ['action', 'citations'], properties: {
       action: { type: 'string', enum: ['record'] },
       citations: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id', 'part', 'observation', 'version'], properties: {
-        id: { type: 'string' }, part: { type: 'integer', description: '1-based part.' }, observation: { type: 'integer', description: '0-based observation seq.' }, version: { type: 'string' },
-        selection: { type: 'object', additionalProperties: false, properties: { block: { type: 'integer', description: '1-based block.' }, startLine: { type: 'integer', description: '1-based first line.' }, endLine: { type: 'integer', description: '1-based inclusive last line.' }, startColumn: { type: 'integer', description: '1-based start column.' }, endColumn: { type: 'integer', description: 'Exclusive end column.' } } },
+        id: { type: 'string' }, part: { type: 'integer', description: '1-based part.' }, observation: { type: 'integer', description: 'Non-negative observation.' }, version: { type: 'string' },
+        selection: { type: 'object', additionalProperties: false, properties: { block: { type: 'integer', description: '1-based block.' }, startLine: { type: 'integer', description: '1-based first line.' }, endLine: { type: 'integer', description: '1-based inclusive end.' }, startColumn: { type: 'integer', description: '1-based start in startLine.' }, endColumn: { type: 'integer', description: '1-based exclusive end in endLine.' } } },
       } } }, openItems: { type: 'array', items: { type: 'string' } },
       correction: { type: 'object', additionalProperties: false, required: ['corrects', 'change'], properties: {
         corrects: { type: 'string', description: 'Published conclusion ID (browse conclusions/<id>).' },
-        change: { type: 'string', description: 'What changed and why; state the new conclusion in reply.' },
+        change: { type: 'string', description: 'What changed & why from selected citations; state new conclusion in reply.' },
       } },
     } },
     output: { schema: { type: 'object' }, render: (_args, result) => asText(JSON.stringify(result)) },
@@ -2280,10 +2280,10 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   })
   ctx.tools.register({
     name: 'context_staging_merge',
-    description: 'Group published conclusions or earlier groups without changing them; pass IDs from browse conclusions (inspect via merges/<id>).',
+    description: 'Group published conclusions/groups unchanged; use browse conclusions IDs (merges/<id> for children).',
     parameters: { type: 'object', additionalProperties: false, required: ['action', 'childIds', 'conclusion'], properties: {
       action: { type: 'string', enum: ['submit'] }, childIds: { type: 'array', items: { type: 'string' } },
-      conclusion: { type: 'string', description: `Parent summary (max ${maxMergeConclusionBytes} UTF-8 JSON bytes).` },
+      conclusion: { type: 'string', description: `Brief summary, <=${maxMergeConclusionBytes} UTF-8 JSON bytes.` },
     } },
     output: { schema: { type: 'object' }, render: (_args, result) => asText(JSON.stringify(result)) },
     async execute({ action, childIds, conclusion }, { agent, signal }) {
@@ -2308,7 +2308,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   })
   ctx.tools.register({
     name: 'context_staging_retry',
-    description: 'On explicit retry request only, retry a saved card by ID; skips committed replacements.',
+    description: 'Explicit retry only: retry saved card by ID (live verifiable source; skips submitted).',
     parameters: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: { type: 'string' } } },
     output: {
       schema: { type: 'object', required: ['id', 'status'], properties: { id: { type: 'string' }, status: { type: 'string', enum: ['committed', 'unknown'] } } },
@@ -2361,11 +2361,11 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     name: browseToolName,
     description: 'Browse by task, version or recency when no short reference is available. With an ID and part, call context_staging_read directly. Reuse reopen for retired pages. Native file search covers visible files only.',
     parameters: { type: 'object', additionalProperties: false, properties: {
-      snapshot: { type: 'string', description: 'Root snapshot for children; omit for root.' },
-      parent: { type: 'string', description: 'Branch path (default root).' },
+      snapshot: { type: 'string', description: 'Root snapshot; omit at root.' },
+      parent: { type: 'string', description: 'Branch path; default root.' },
       cursor: { type: 'string', description: 'Pass the returned next unchanged as full arguments.' },
       limit: { type: 'integer', description: 'Entries/page (1-20, default 10).' },
-      retirePrevious: { type: 'boolean', description: 'Retire previous page on same-turn, same-snapshot child/next.' },
+      retirePrevious: { type: 'boolean', description: 'True only when previous page unneeded (same-turn/snapshot child or next).' },
     } },
     output: { schema: { type: 'object', required: ['snapshot', 'parent', 'entries'], properties: {
       snapshot: { type: 'string' }, parent: { type: 'string' }, entries: { type: 'array', items: { type: 'object' } },
@@ -2379,21 +2379,21 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   })
   ctx.tools.register({
     name: readToolName,
-    description: 'Read the saved tool display, even if the file changed. For "context_staging_read ID P/N", pass id=ID and part=P directly. Use shown parts, which can have gaps. Use id without source, version or observation. Alternatives: exact source, display digest (version) or observation number. Pass unread.next unchanged. Text: pieces[].text. Read in parallel to compare.',
+    description: 'Read saved tool display, even if the file changed. For "context_staging_read ID P/N", pass id=ID and part=P directly. Use shown parts, which can have gaps. Use id without source, version or observation; or exact source, display digest (version) or observation number. Pass unread.next unchanged. Text: pieces[].text. Read in parallel to compare.',
     parameters: { type: 'object', additionalProperties: false, properties: {
       id: { type: 'string' }, part: { type: 'integer', description: '1-based part.' }, source: { type: 'string' },
-      version: { type: 'string' }, observation: { type: 'integer', description: '0-based observation seq.' },
+      version: { type: 'string' }, observation: { type: 'integer', description: 'Non-negative observation.' },
       selection: { type: 'object', additionalProperties: false, properties: {
-        block: { type: 'integer', description: '1-based block; omit for all.' },
-        startLine: { type: 'integer', description: '1-based first line (with endLine, block).' },
-        endLine: { type: 'integer', description: '1-based inclusive last line (with newline).' },
-        startColumn: { type: 'integer', description: '1-based start code point.' },
-        endColumn: { type: 'integer', description: 'Exclusive end code point.' },
+        block: { type: 'integer', description: '1-based block; omit for whole.' },
+        startLine: { type: 'integer', description: '1-based first (with endLine, block).' },
+        endLine: { type: 'integer', description: '1-based inclusive end (newline kept by default).' },
+        startColumn: { type: 'integer', description: '1-based code point in startLine.' },
+        endColumn: { type: 'integer', description: '1-based exclusive code point in endLine.' },
         maxBytes: { type: 'integer', description: `Max UTF-8 bytes/page (1-${maxPageBytes}).` },
       } },
       cursor: { type: 'string', description: 'Use unread.next as the full arguments.' },
-      pageBytes: { type: 'integer', description: `Exact retired reopen page size (1-${maxPageBytes}).` },
-      retain: { type: 'boolean', description: 'Keep display in later requests when requested.' },
+      pageBytes: { type: 'integer', description: `Reopen page size (1-${maxPageBytes}).` },
+      retain: { type: 'boolean', description: 'Keep only when user explicitly requires original text.' },
     } },
     output: { schema: { type: 'array', items: { type: 'object', required: ['type', 'text'], properties: { type: { type: 'string', const: 'text' }, text: { type: 'string' } } } }, render: (_args, content) => content },
     async execute({ id, part, source, version, observation, selection, cursor, pageBytes, retain }, exec) {
@@ -2482,7 +2482,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
           const trace = { kind: 'read', origin: selected, pieces }
           return prepare(output, trace, replayable && !retain ? { reopen, originDigest: hash(JSON.stringify(selected)) } : undefined, next)
         }
-        if (selection === undefined && content.reduce((total, block) => total + Buffer.byteLength(block.text), 0) <= maxPageBytes && fits(content, allowance)) {
+        if (selection === undefined && contentTextBytes(content) <= maxPageBytes && fits(content, allowance)) {
           const pieces = content.map(({ text }, index) => ({ block: index + 1, start: { line: 1, column: 1 },
             end: displayPosition(text, displayLines(text), text.length) }))
           return prepared(content, pieces)

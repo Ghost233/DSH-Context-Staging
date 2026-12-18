@@ -718,7 +718,7 @@ const displayed = [
   { type: 'text', text: '第二块   \n' },
 ]
 
-async function fixture(t, { projected = false, multiple = false, flushed = true, shortFirst = false, text, named = false, chinese = false, emptyBlock = false } = {}) {
+async function fixture(t, { projected = false, multiple = false, flushed = true, shortFirst = false, text, blocks, named = false, chinese = false, emptyBlock = false } = {}) {
   const root = await mkdtemp(join(import.meta.dirname, '.acceptance-session-files-fixture-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   let databaseResolutions = 0
@@ -734,7 +734,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
   const options = { ...config, evidenceDir: join(root, 'cards'), snapshotPath: join(root, 'old.sqlite') }
   const ranges = []
   const content = emptyBlock ? [...displayed, { type: 'text', text: '' }] : displayed
-  const result = { role: 'tool', source: { callId: 'fixture-call' }, content: text !== undefined ? [{ type: 'text', text }] : shortFirst ? [{ type: 'text', text: 'short' }] : content, isError: false }
+  const result = { role: 'tool', source: { callId: 'fixture-call' }, content: blocks ?? (text !== undefined ? [{ type: 'text', text }] : shortFirst ? [{ type: 'text', text: 'short' }] : content), isError: false }
   const events = [
     { seq: 1, type: 'turn/start', data: { turn: 1 } },
     { seq: 2, type: 'assistant/message', surfaceOp: 'append', data: { turn: 1, step: 1, message: {
@@ -2772,12 +2772,38 @@ test('stageFreshResults skips micro-savings below 512 UTF-8 bytes and stages at 
     assert.deepEqual(await owner.read({ id, part: 1 }), [{ type: 'text', text }], label)
   }
 
-  // Still requires `after < before` even when UTF-8 bytes drop by >= 512.
-  const large = head + 'x'.repeat(markerBytes - Buffer.byteLength(head) + 600)
-  const { mount: mountFlat, root: flatRoot } = await fixture(t, { text: large })
-  const flat = mountFlat(undefined, {}, { estimateMessage: () => 100 })
-  assert.equal(await flat.publish(), undefined, 'equal token estimate must keep original')
-  await assert.rejects(stat(join(flatRoot, 'cards')), { code: 'ENOENT' })
+  // Multi-block UTF-8 boundary: savings sum across all displayed text blocks.
+  const padBase = markerBytes - Buffer.byteLength(head)
+  for (const [label, secondLen, expectedStaged] of [
+    ['multi-block 511 saved UTF-8 bytes', 111, false],
+    ['multi-block 512 saved UTF-8 bytes', 112, true],
+  ]) {
+    const blocks = [{ type: 'text', text: head + 'x'.repeat(padBase + 400) }, { type: 'text', text: 'y'.repeat(secondLen) }]
+    const { mount, root } = await fixture(t, { blocks })
+    const owner = mount()
+    const id = await owner.publish()
+    if (expectedStaged) {
+      assert(id, label)
+      assert.equal(owner.session.replacements.length, 1, label)
+      assert.deepEqual(await owner.read({ id, part: 1 }), blocks, label)
+    } else {
+      assert.equal(id, undefined, label)
+      assert.deepEqual(owner.session.replacements, [], label)
+      await assert.rejects(stat(join(root, 'cards')), { code: 'ENOENT' }, label)
+    }
+  }
+
+  // Still requires `after < before` (both equal and greater) even when UTF-8 bytes drop by >= 512.
+  const large = head + 'x'.repeat(padBase + 600)
+  for (const [label, estimator] of [
+    ['equal token estimate', () => 100],
+    ['larger replacement token estimate', m => JSON.stringify(m.content).length < 400 ? 999 : 100],
+  ]) {
+    const { mount: mountFlat, root: flatRoot } = await fixture(t, { text: large })
+    const flat = mountFlat(undefined, {}, { estimateMessage: estimator })
+    assert.equal(await flat.publish(), undefined, label)
+    await assert.rejects(stat(join(flatRoot, 'cards')), { code: 'ENOENT' }, label)
+  }
 
   // Explicit retry preserves `after < before` for already-saved sub-512B legacy cards.
   const { mount: mountLegacy, root: legacyRoot } = await fixture(t, { text: grepText })
@@ -2803,5 +2829,6 @@ test('stageFreshResults skips micro-savings below 512 UTF-8 bytes and stages at 
   }))
   const reopened = mountLegacy(legacy.session)
   assert.equal((await reopened.retry(legacyId)).status, 'committed')
+  assert.equal(reopened.session.replacements.length, 1)
   assert.deepEqual(await reopened.read({ id: legacyId, part: 1 }), origMsg)
 })
