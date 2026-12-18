@@ -2832,3 +2832,264 @@ test('stageFreshResults skips micro-savings below 512 UTF-8 bytes and stages at 
   assert.equal(reopened.session.replacements.length, 1)
   assert.deepEqual(await reopened.read({ id: legacyId, part: 1 }), origMsg)
 })
+
+test('native read sourceName prefers canonical host meta.path and falls back safely (#154)', async t => {
+  const { apply } = await import('../index.js')
+  const digest = value => createHash('sha256').update(value).digest('hex')
+  const largeBody = label => `${label}\n${'payload line for staging coverage '.repeat(40)}\n`
+
+  async function mountHarness(overrides = {}) {
+    const root = await mkdtemp(join(import.meta.dirname, '.acceptance-session-files-meta-'))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const listeners = new Map()
+    const tools = new Map()
+    const stored = new Map()
+    const receipts = new Map()
+    const session = {
+      id: 'meta-source-session',
+      seq: 1,
+      surface: { contentGeneration: 0, replaceGeneration: 0, nodes: [] },
+      messages: [],
+      replacements: [],
+      requestContext() { return { provider: 'fixture', model: 'fixture', contextWindow: 32_768 } },
+      requestHeader() { return { config: { provider: 'fixture', model: 'fixture', maxTokens: 1024 } } },
+      deriveMessages() { return this.messages },
+      deriveEventMessage: event => event.data.message,
+      async readEvents(start, end) {
+        assert.equal(end, start + 1)
+        if (receipts.has(start)) return [receipts.get(start)]
+        return stored.has(start) ? [stored.get(start)] : []
+      },
+      append(batch) {
+        const published = batch.map(([type, data, options], index) => ({ type, data, ...options, seq: this.seq + index }))
+        for (const { type, data, surfaceOp, sourceEventSeqs, seq } of published) {
+          if (type !== 'tool/result') continue
+          receipts.set(seq, { seq, type, data, surfaceOp, sourceEventSeqs })
+          const [source] = sourceEventSeqs
+          const pos = this.surface.nodes.indexOf(source)
+          assert(pos >= 0)
+          this.surface.nodes[pos] = seq
+          this.replacements.push(data.message)
+        }
+        this.seq += batch.length
+        this.surface.contentGeneration++
+        this.surface.replaceGeneration++
+        return published
+      },
+    }
+    const ctx = {
+      effect(fn) { fn() },
+      get() { return undefined },
+      inject() {},
+      logger: { warn() {}, debug() {} },
+      on(name, fn) { listeners.set(name, fn) },
+      tools: { register(tool) { tools.set(tool.name, tool) } },
+      sessions: { get: id => id === session.id ? session : undefined, flush: async () => true },
+      tokenMeter: { measure: () => ({ totalTokens: 2048 }), estimateMessage: message => JSON.stringify(message.content).length },
+    }
+    apply(ctx, {
+      enabled: true, autoStage: true, evidenceDir: join(root, 'cards'),
+      finalAnswerTools: ['read', 'grep', 'fixture'],
+      finalAnswerRetain: { read: [], grep: [], fixture: [] },
+      ...overrides,
+    })
+    listeners.get('session/created')?.(session)
+    const agent = { session, inbox: { nextStep: [], nextTurn: [] } }
+    const signal = new AbortController().signal
+    const emit = (type, data, surfaceOp) => {
+      const event = { seq: session.seq++, type, data, ...(surfaceOp ? { surfaceOp } : {}) }
+      if (surfaceOp) { session.surface.nodes.push(event.seq); session.surface.contentGeneration++ }
+      if (type === 'tool/result') stored.set(event.seq, event)
+      listeners.get('session/event')(session, event)
+      return event
+    }
+    const preStep = (turn, step) => listeners.get('agent/pre-step')({ agent, signal, turn, step }, async () => ({ kind: 'enter', messages: [] }))
+    const read = args => tools.get('context_staging_read').execute(args, { agent, signal })
+    const browseRecent = async () => {
+      const top = await tools.get('context_staging_browse').execute({}, { agent, signal })
+      return (await tools.get('context_staging_browse').execute({ snapshot: top.snapshot, parent: 'recent' }, { agent, signal })).entries
+    }
+    let turn = 0
+    async function runToolTurn({ name, args, text, meta, ptcDispatch }) {
+      turn += 1
+      const beforeRepl = session.replacements.length
+      const callId = `call-${turn}`
+      const content = [{ type: 'text', text }]
+      const resultMsg = { role: 'tool', source: { callId }, content, isError: false }
+      emit('turn/start', { turn })
+      const block = { type: 'tool-call', id: callId, name, ...(args !== undefined ? { arguments: args } : {}) }
+      emit('assistant/message', { turn, step: 1, message: { role: 'assistant', content: [block] } }, 'append')
+      if (ptcDispatch) {
+        const subCallId = `sub-${turn}`
+        const parentToken = Symbol('ptc')
+        emit('tool/ptc-dispatch', { rootCallId: callId, parentCallId: callId, subCallId, name: ptcDispatch, isError: false })
+        await listeners.get('tools/post-execute')({ agent, rootCallId: callId, callId: subCallId, name: ptcDispatch, parent: { token: parentToken } }, { content, isError: false }, async () => {})
+        await listeners.get('tools/post-execute')({ agent, rootCallId: callId, callId, name, token: parentToken }, { content, isError: false }, async () => {})
+        listeners.get('tools/result')({ agent, callId, name }, { content, isError: false })
+      }
+      const data = { turn, step: 1, message: resultMsg, ...(meta !== undefined ? { meta } : {}) }
+      const resultEvent = emit('tool/result', data, 'append')
+      await preStep(turn, 2)
+      await listeners.get('llm/stream')({ sessionId: session.id, signal, messages: [resultMsg] }, () => ({}))
+      emit('assistant/message', {
+        turn, step: 2,
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] },
+        stream: [{ chunk: { type: 'finish', reason: { kind: 'stop' } } }],
+      }, 'append')
+      await listeners.get('agent/turn-stopping')({ agent, signal, turn })
+      assert.equal(session.replacements.length, beforeRepl + 1, `turn ${turn} should stage`)
+      const replacementText = session.replacements.at(-1).content[0].text
+      const id = replacementText.match(/context_staging_read (cs-file-[a-f0-9-]+) 1\/1/)?.[1]
+      assert(id, `missing card id in ${replacementText}`)
+      const card = JSON.parse(await readFile(join(root, 'cards', `${digest(session.id)}-${id}.json`), 'utf8'))
+      const route = JSON.parse(await readFile(join(root, 'cards', `${digest(session.id)}-observations`, `${resultEvent.seq}.json`), 'utf8'))
+      return { id, observation: resultEvent.seq, replacementText, card, route, content }
+    }
+    return { runToolTurn, read, browseRecent, root }
+  }
+
+  // 1. Native read with relative path + valid meta.path (ASCII and Chinese).
+  for (const rel of ['part2.log', '中文日志.log']) {
+    const h = await mountHarness()
+    const abs = join(h.root, rel)
+    const staged = await h.runToolTurn({
+      name: 'read', args: JSON.stringify({ file_path: `./${rel}` }),
+      text: largeBody(rel), meta: { path: abs, offset: 1, lines: [], totalLines: 2 },
+    })
+    assert.equal(staged.card.results[0].source, abs)
+    assert.equal(staged.card.results[0].sourceKind, 'path')
+    assert.equal(staged.route.source, abs)
+    assert.equal(staged.route.sourceKind, 'path')
+    assert(staged.replacementText.includes(`[Source ${JSON.stringify(abs)}, observation ${staged.observation}]`))
+    assert.deepEqual(await h.read({ source: abs }), staged.content)
+  }
+
+  // 2. Native read with both valid meta.path and absolute file_path prefers canonical meta.path.
+  {
+    const h = await mountHarness()
+    const canonical = join(h.root, 'canonical.log')
+    const rawArg = join(h.root, 'sub', '..', 'canonical.log')
+    const staged = await h.runToolTurn({
+      name: 'read', args: JSON.stringify({ file_path: rawArg }),
+      text: largeBody('canonical'), meta: { path: canonical },
+    })
+    assert.equal(staged.card.results[0].source, canonical)
+    assert.equal(staged.card.results[0].sourceKind, 'path')
+  }
+
+  // 3. Invalid meta / meta.path falls back to absolute file_path, else "read #1".
+  const arrMeta = []
+  arrMeta.path = '/abs/array-spoof.log'
+  const badMetas = [
+    ['relative meta.path', { path: 'relative/path.log' }],
+    ['dot-relative meta.path', { path: './rel.log' }],
+    ['NUL in meta.path', { path: '/abs/bad\0.log' }],
+    ['empty meta.path', { path: '' }],
+    ['numeric meta.path', { path: 123 }],
+    ['null meta.path', { path: null }],
+    ['missing meta.path', {}],
+    ['null meta', null],
+    ['primitive meta', '/abs/primitive.log'],
+    ['array meta with path property', arrMeta],
+  ]
+  for (const [label, meta] of badMetas) {
+    const h = await mountHarness()
+    const fallbackAbs = join(h.root, 'fallback.log')
+    const withAbsArg = await h.runToolTurn({
+      name: 'read', args: JSON.stringify({ file_path: fallbackAbs }),
+      text: largeBody(`abs-${label}`), meta,
+    })
+    assert.equal(withAbsArg.card.results[0].source, fallbackAbs, `${label} -> abs arg`)
+    assert.equal(withAbsArg.card.results[0].sourceKind, 'path', `${label} -> path`)
+
+    const withRelArg = await h.runToolTurn({
+      name: 'read', args: JSON.stringify({ file_path: './rel.log' }),
+      text: largeBody(`rel-${label}`), meta,
+    })
+    assert.equal(withRelArg.card.results[0].source, 'read #1', `${label} -> read #1`)
+    assert.equal(withRelArg.card.results[0].sourceKind, 'tool', `${label} -> tool`)
+  }
+
+  // 4. Native read with absolute file_path and no meta keeps existing behavior; NUL/malformed args without valid meta -> read #1.
+  {
+    const h = await mountHarness()
+    const onlyAbs = join(h.root, 'only-arg.log')
+    const staged = await h.runToolTurn({
+      name: 'read', args: JSON.stringify({ file_path: onlyAbs }),
+      text: largeBody('only-abs'),
+    })
+    assert.equal(staged.card.results[0].source, onlyAbs)
+    assert.equal(staged.card.results[0].sourceKind, 'path')
+
+    const nulArg = await h.runToolTurn({
+      name: 'read', args: JSON.stringify({ file_path: '/abs/bad\0arg.log' }),
+      text: largeBody('nul-arg'),
+    })
+    assert.equal(nulArg.card.results[0].source, 'read #1')
+    assert.equal(nulArg.card.results[0].sourceKind, 'tool')
+
+    const badJsonNoMeta = await h.runToolTurn({
+      name: 'read', args: '{bad',
+      text: largeBody('bad-json'),
+    })
+    assert.equal(badJsonNoMeta.card.results[0].source, 'read #1')
+    assert.equal(badJsonNoMeta.card.results[0].sourceKind, 'tool')
+
+    const badJsonWithMeta = await h.runToolTurn({
+      name: 'read', args: '{bad',
+      text: largeBody('bad-json-meta'), meta: { path: onlyAbs },
+    })
+    assert.equal(badJsonWithMeta.card.results[0].source, onlyAbs)
+    assert.equal(badJsonWithMeta.card.results[0].sourceKind, 'path')
+  }
+
+  // 5. Non-read tools ignore meta.path and file_path.
+  for (const tool of ['grep', 'fixture']) {
+    const h = await mountHarness()
+    const staged = await h.runToolTurn({
+      name: tool, args: JSON.stringify({ file_path: '/abs/spoof-arg.log' }),
+      text: largeBody(tool), meta: { path: '/abs/spoof-meta.log' },
+    })
+    assert.equal(staged.card.results[0].source, `${tool} #1`)
+    assert.equal(staged.card.results[0].sourceKind, 'tool')
+  }
+
+  // 6. PTC-wrapped read (readArguments === undefined) ignores outer meta.path.
+  {
+    const h = await mountHarness({ finalAnswerBatch: true })
+    const staged = await h.runToolTurn({
+      name: 'run_code', args: JSON.stringify({ code: 'await tools.read({ file_path: "./x.log" })' }),
+      text: largeBody('ptc-read'), meta: { path: '/abs/ptc-outer.log' }, ptcDispatch: 'read',
+    })
+    assert.equal(staged.card.results[0].tool, 'read')
+    assert.equal(staged.card.results[0].source, 'read #1')
+    assert.equal(staged.card.results[0].sourceKind, 'tool')
+  }
+
+  // 7. Two observations of the same canonical meta.path with different contents stay distinct and version-bound.
+  {
+    const h = await mountHarness()
+    const shared = join(h.root, 'shared.log')
+    const v1 = await h.runToolTurn({
+      name: 'read', args: JSON.stringify({ file_path: './shared.log' }),
+      text: largeBody('shared-v1'), meta: { path: shared },
+    })
+    const v2 = await h.runToolTurn({
+      name: 'read', args: JSON.stringify({ file_path: './shared.log' }),
+      text: largeBody('shared-v2'), meta: { path: shared },
+    })
+    assert.equal(v1.route.source, shared)
+    assert.equal(v2.route.source, shared)
+    assert.notEqual(v1.route.version, v2.route.version)
+    assert.notEqual(v1.observation, v2.observation)
+    const lookup = JSON.parse((await h.read({ source: shared }))[0].text)
+    assert.equal(lookup.candidates.length, 2)
+    assert.deepEqual(new Set(lookup.candidates.map(c => c.version)), new Set([v1.route.version, v2.route.version]))
+    assert.deepEqual(await h.read({ id: v1.id, part: 1 }), v1.content)
+    assert.deepEqual(await h.read({ id: v2.id, part: 1 }), v2.content)
+    assert.deepEqual(await h.read({ source: shared, observation: v1.observation }), v1.content)
+    assert.deepEqual(await h.read({ source: shared, observation: v2.observation }), v2.content)
+    const recent = await h.browseRecent()
+    assert.equal(recent.filter(e => e.source === shared && e.sourceKind === 'path').length, 2)
+  }
+})

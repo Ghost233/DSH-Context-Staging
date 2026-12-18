@@ -1164,10 +1164,15 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     }
   }
   function sourceName(call, part) {
-    if (typeof call.readArguments === 'string') {
+    if (call.name === 'read' && typeof call.readArguments === 'string') {
+      const isSafePath = value => typeof value === 'string' && isAbsolute(value) && !value.includes('\0')
+      const meta = call.event?.data?.meta
+      if (meta && typeof meta === 'object' && !Array.isArray(meta) && Object.hasOwn(meta, 'path') && isSafePath(meta.path)) {
+        return { source: meta.path, sourceKind: 'path' }
+      }
       try {
         const { file_path: path } = JSON.parse(call.readArguments)
-        if (typeof path === 'string' && isAbsolute(path) && !path.includes('\0')) return { source: path, sourceKind: 'path' }
+        if (isSafePath(path)) return { source: path, sourceKind: 'path' }
       } catch {}
     }
     return { source: `${call.name} #${part}`, sourceKind: 'tool' }
