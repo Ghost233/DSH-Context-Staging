@@ -73,6 +73,59 @@ test('history tools explain direct references, alternative selectors and paginat
   assert.match(browse.parameters.properties.cursor.description, /returned next unchanged as full arguments/)
 })
 
+test('core history tool definitions stay compact without altering parameter schemas (#150)', () => {
+  const { tools } = mount({ evidenceDir })
+  const wire = full.map(name => {
+    const { description, parameters } = tools.get(name)
+    return { type: 'function', function: { name, description, parameters } }
+  })
+  const bytes = Buffer.byteLength(JSON.stringify(wire))
+  assert(bytes <= 4700, `Expected core 5 tool definitions <= 4700 UTF-8 bytes, got ${bytes}`)
+  const stripDescriptions = value => {
+    if (Array.isArray(value)) return value.map(stripDescriptions)
+    if (!value || typeof value !== 'object') return value
+    return Object.fromEntries(Object.entries(value).filter(([k]) => k !== 'description').map(([k, v]) => [k, stripDescriptions(v)]))
+  }
+  const shape = Object.fromEntries(wire.map(t => [t.function.name, stripDescriptions(t.function.parameters)]))
+  assert.deepEqual(shape, {
+    context_staging_browse: {
+      type: 'object', additionalProperties: false,
+      properties: { snapshot: { type: 'string' }, parent: { type: 'string' }, cursor: { type: 'string' }, limit: { type: 'integer' }, retirePrevious: { type: 'boolean' } },
+    },
+    context_staging_merge: {
+      type: 'object', additionalProperties: false, required: ['action', 'childIds', 'conclusion'],
+      properties: { action: { type: 'string', enum: ['submit'] }, childIds: { type: 'array', items: { type: 'string' } }, conclusion: { type: 'string' } },
+    },
+    context_staging_phase: {
+      type: 'object', additionalProperties: false, required: ['action', 'citations'],
+      properties: {
+        action: { type: 'string', enum: ['record'] },
+        citations: { type: 'array', items: {
+          type: 'object', additionalProperties: false, required: ['id', 'part', 'observation', 'version'],
+          properties: {
+            id: { type: 'string' }, part: { type: 'integer' }, observation: { type: 'integer' }, version: { type: 'string' },
+            selection: { type: 'object', additionalProperties: false, properties: { block: { type: 'integer' }, startLine: { type: 'integer' }, endLine: { type: 'integer' }, startColumn: { type: 'integer' }, endColumn: { type: 'integer' } } },
+          },
+        } },
+        openItems: { type: 'array', items: { type: 'string' } },
+        correction: { type: 'object', additionalProperties: false, required: ['corrects', 'change'], properties: { corrects: { type: 'string' }, change: { type: 'string' } } },
+      },
+    },
+    context_staging_read: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        id: { type: 'string' }, part: { type: 'integer' }, source: { type: 'string' }, version: { type: 'string' }, observation: { type: 'integer' },
+        selection: { type: 'object', additionalProperties: false, properties: { block: { type: 'integer' }, startLine: { type: 'integer' }, endLine: { type: 'integer' }, startColumn: { type: 'integer' }, endColumn: { type: 'integer' }, maxBytes: { type: 'integer' } } },
+        cursor: { type: 'string' }, pageBytes: { type: 'integer' }, retain: { type: 'boolean' },
+      },
+    },
+    context_staging_retry: {
+      type: 'object', additionalProperties: false, required: ['id'],
+      properties: { id: { type: 'string' } },
+    },
+  })
+})
+
 test('the default mount exposes file tools and no legacy storage route', t => {
   const app = mount({ evidenceDir }, t)
   assert.deepEqual(app.registered, full)

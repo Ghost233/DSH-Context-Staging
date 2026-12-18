@@ -718,7 +718,7 @@ const displayed = [
   { type: 'text', text: '第二块   \n' },
 ]
 
-async function fixture(t, { projected = false, multiple = false, flushed = true, shortFirst = false, named = false, chinese = false, emptyBlock = false } = {}) {
+async function fixture(t, { projected = false, multiple = false, flushed = true, shortFirst = false, text, named = false, chinese = false, emptyBlock = false } = {}) {
   const root = await mkdtemp(join(import.meta.dirname, '.acceptance-session-files-fixture-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   let databaseResolutions = 0
@@ -734,7 +734,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
   const options = { ...config, evidenceDir: join(root, 'cards'), snapshotPath: join(root, 'old.sqlite') }
   const ranges = []
   const content = emptyBlock ? [...displayed, { type: 'text', text: '' }] : displayed
-  const result = { role: 'tool', source: { callId: 'fixture-call' }, content: shortFirst ? [{ type: 'text', text: 'short' }] : content, isError: false }
+  const result = { role: 'tool', source: { callId: 'fixture-call' }, content: text !== undefined ? [{ type: 'text', text }] : shortFirst ? [{ type: 'text', text: 'short' }] : content, isError: false }
   const events = [
     { seq: 1, type: 'turn/start', data: { turn: 1 } },
     { seq: 2, type: 'assistant/message', surfaceOp: 'append', data: { turn: 1, step: 1, message: {
@@ -765,7 +765,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
       call.arguments = JSON.stringify({ file_path: join(root, chinese ? '中文资料.txt' : 'observed.txt') })
     }
   }
-  function mount(previous, overrides = {}, { id = 'fixture-session', offset = 0, storedId, registry, dailyPersistence } = {}) {
+  function mount(previous, overrides = {}, { id = 'fixture-session', offset = 0, storedId, registry, dailyPersistence, estimateMessage } = {}) {
     const listeners = new Map()
     const tools = new Map()
     const warnings = []
@@ -840,7 +840,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
       on(name, listener) { listeners.set(name, listener) },
       tools: { register(tool) { tools.set(tool.name, tool) } },
       sessions: { get: queryId => !dailyPersistence || queryId === session.id ? session : undefined, flush: async () => session.flush ? session.flush() : flushed },
-      tokenMeter: { measure: () => ({ totalTokens: 2048 }), estimateMessage: message => JSON.stringify(message.content).length },
+      tokenMeter: { measure: () => ({ totalTokens: 2048 }), estimateMessage: estimateMessage ?? (message => JSON.stringify(message.content).length) },
     }
     apply(ctx, { ...options, ...(named ? { finalAnswerTools: ['read'], finalAnswerRetain: { read: [] } } : {}), ...overrides })
     const unmount = () => { for (const dispose of disposers.splice(0)) dispose() }
@@ -2742,4 +2742,66 @@ test('context_staging_phase rejects out-of-bound citation and selection integers
   }
   const [ok] = await investigation.toolStep([record(valid)])
   assert.deepEqual(ok, { status: 'registered' })
+})
+
+test('stageFreshResults skips micro-savings below 512 UTF-8 bytes and stages at the boundary (#150)', async t => {
+  const head = 'L1\nL2\nL3\nL4\n'
+  const markerBytes = Buffer.byteLength(`${head}\n[... omitted; context_staging_read cs-file-00000000-0000-4000-8000-000000000000 1/1]\n[Source "fixture #1", observation 3]`)
+  const grepText = 'Found 5 matches\n\npart2.log\nLine 181: WARN ledger drift turn=2 n=0\nLine 188: WARN ledger drift turn=2 n=1\nLine 195: WARN ledger drift turn=2 n=2\nLine 202: WARN ledger drift turn=2 n=3\nLine 209: WARN ledger drift turn=2 n=4'
+
+  for (const [label, text] of [
+    ['grep-like micro output', grepText],
+    ['511 saved UTF-8 bytes', head + 'x'.repeat(markerBytes - Buffer.byteLength(head) + 511)],
+  ]) {
+    const { mount, root } = await fixture(t, { text })
+    const owner = mount()
+    assert.equal(await owner.publish(), undefined, label)
+    assert.deepEqual(owner.session.replacements, [], label)
+    await assert.rejects(stat(join(root, 'cards')), { code: 'ENOENT' }, label)
+  }
+
+  for (const [label, text] of [
+    ['512 saved UTF-8 bytes', head + 'x'.repeat(markerBytes - Buffer.byteLength(head) + 512)],
+    ['multibyte UTF-8 >= 512 bytes (< 512 UTF-16 code units)', head + 'x'.repeat(markerBytes - Buffer.byteLength(head)) + '🌱'.repeat(128)],
+  ]) {
+    const { mount } = await fixture(t, { text })
+    const owner = mount()
+    const id = await owner.publish()
+    assert(id, label)
+    assert.equal(owner.session.replacements.length, 1, label)
+    assert.deepEqual(await owner.read({ id, part: 1 }), [{ type: 'text', text }], label)
+  }
+
+  // Still requires `after < before` even when UTF-8 bytes drop by >= 512.
+  const large = head + 'x'.repeat(markerBytes - Buffer.byteLength(head) + 600)
+  const { mount: mountFlat, root: flatRoot } = await fixture(t, { text: large })
+  const flat = mountFlat(undefined, {}, { estimateMessage: () => 100 })
+  assert.equal(await flat.publish(), undefined, 'equal token estimate must keep original')
+  await assert.rejects(stat(join(flatRoot, 'cards')), { code: 'ENOENT' })
+
+  // Explicit retry preserves `after < before` for already-saved sub-512B legacy cards.
+  const { mount: mountLegacy, root: legacyRoot } = await fixture(t, { text: grepText })
+  const legacy = mountLegacy()
+  assert.equal(await legacy.publish(), undefined)
+  const legacyId = 'cs-file-22222222-2222-4222-8222-222222222222'
+  const origMsg = [{ type: 'text', text: grepText }]
+  const origMsgObj = { role: 'tool', source: { callId: 'fixture-call' }, content: origMsg, isError: false }
+  const grepHead = grepText.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g).slice(0, 4).join('')
+  const replText = `${grepHead}\n[... omitted; context_staging_read ${legacyId} 1/1]\n[Source "fixture #1", observation 3]`
+  const replMsg = { ...origMsgObj, content: [{ type: 'text', text: replText }] }
+  const sha = value => createHash('sha256').update(value).digest('hex')
+  const key = sha('fixture-session')
+  const version = sha(JSON.stringify(origMsg))
+  const replacementDigest = sha(JSON.stringify(replMsg))
+  await mkdir(join(legacyRoot, 'cards', `${key}-observations`), { recursive: true })
+  await writeFile(join(legacyRoot, 'cards', `${key}-${legacyId}.json`), JSON.stringify({
+    version: 2, id: legacyId, sessionId: 'fixture-session',
+    results: [{ part: 1, total: 1, tool: 'fixture', source: 'fixture #1', seq: 3, digest: version, messageDigest: sha(JSON.stringify(origMsgObj)), displayBlocks: 1, sourceKind: 'tool', replacementDigest }],
+  }))
+  await writeFile(join(legacyRoot, 'cards', `${key}-observations`, '3.json'), JSON.stringify({
+    sessionId: 'fixture-session', id: legacyId, part: 1, observation: 3, source: 'fixture #1', version, receiptOffset: 0, replacementDigest,
+  }))
+  const reopened = mountLegacy(legacy.session)
+  assert.equal((await reopened.retry(legacyId)).status, 'committed')
+  assert.deepEqual(await reopened.read({ id: legacyId, part: 1 }), origMsg)
 })
