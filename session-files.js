@@ -8,6 +8,7 @@ const hash = value => createHash('sha256').update(value).digest('hex')
 const digestPattern = /^[a-f0-9]{64}$/
 const isObservation = value => Number.isSafeInteger(value) && value >= 0
 const isPart = value => Number.isSafeInteger(value) && value > 0
+const isSafeAbsolutePath = value => typeof value === 'string' && isAbsolute(value) && !value.includes('\0')
 const isAccessDenied = error => error?.code === 'EACCES' || error?.code === 'EPERM'
 const idPattern = /^cs-file-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const activeSubmissions = new Set()
@@ -1164,10 +1165,17 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     }
   }
   function sourceName(call, part) {
-    if (typeof call.readArguments === 'string') {
+    // index.js sets readArguments strictly for native read (undefined for PTC run_code).
+    // dsh-tool-fs records its canonical absolute path inside opaque data.meta.path; validate strictly and fall back.
+    if (call.name === 'read' && typeof call.readArguments === 'string') {
+      const meta = call.event?.data?.meta
+      if (meta && typeof meta === 'object' && !Array.isArray(meta) && Object.hasOwn(meta, 'path')) {
+        const path = meta.path
+        if (isSafeAbsolutePath(path)) return { source: path, sourceKind: 'path' }
+      }
       try {
         const { file_path: path } = JSON.parse(call.readArguments)
-        if (typeof path === 'string' && isAbsolute(path) && !path.includes('\0')) return { source: path, sourceKind: 'path' }
+        if (isSafeAbsolutePath(path)) return { source: path, sourceKind: 'path' }
       } catch {}
     }
     return { source: `${call.name} #${part}`, sourceKind: 'tool' }

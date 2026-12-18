@@ -54,7 +54,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 正常结束的轮次可收起已进入模型请求、仍可在原位置核验的获准文本工具结果；仅当替换同时降低估算 token 且展示正文净节省至少 512 UTF-8 字节时才自动收起，净节省不足 512 字节的结果（包括本身较短或因 `finalAnswerRetain` 保留片段较多）直接保留原文（显式 `context_staging_retry`、历史回读退休与目录页 `retirePrevious` 仍仅要求替换后估算 token 严格变小）。启用 `finalAnswerBatch` 后，同一轮的多个结果共用一张卡片，结果位置保留各自的 `cs-file-…` 卡号、结果序号、来源和观察序号。PTC 的 `run_code` 仅在能够核实外层展示来自一次获准子调用时参与收起，保留范围按该子工具配置。回读取用当时送达的外层正文和宿主提示。通过 `context_staging_read({ id, part })` 恢复当时的展示。重开或关闭压缩后，同一会话仍可使用原引用。可核验的宿主已存展示使用定点引用，需要时保存展示副本。卡片保存失败时继续保留原结果。
 
-`context_staging_read({ source })` 按确切来源定位已提交的观察。获准的原生 `read` 使用历史调用提供的绝对路径。缺少可靠路径时，来源显示为工具名和结果序号，如 `read #1`。`observation` 是原工具结果的事件序号，可单独使用。`version` 是已展示文本块数组的 JSON 序列化 SHA-256，表示当时的展示，局部读取只覆盖送达的内容。提供多个观察条件时同时匹配。
+`context_staging_read({ source })` 按确切来源定位已提交的观察。获准的原生 `read` 优先使用宿主工具结果元数据 `meta.path` 记录的绝对路径，缺失或无效时回退到历史调用参数中的绝对 `file_path`；非原生 `read`（含 PTC 转发的 `read`）或缺少可靠路径时，来源显示为工具名和结果序号，如 `read #1`。`observation` 是原工具结果的事件序号，可单独使用。`version` 是已展示文本块数组的 JSON 序列化 SHA-256，表示当时的展示，局部读取只覆盖送达的内容。提供多个观察条件时同时匹配。
 
 查到多项时，工具返回候选的 `id`、`part`、`source`、`version` 和 `observation`。同一来源同一展示的重复观察各有一项。换版后可以继续按原卡号及结果序号或观察序号回读。旧文件卡片继续支持原有的卡号和 `part: 1`。
 
