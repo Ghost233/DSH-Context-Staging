@@ -102,6 +102,37 @@ for (const [label, failedTool, error, interrupted, mismatch] of [
   })
 }
 
+const mcpToolError = { name: 'McpToolError', code: 'MCP_TOOL_ERROR' }
+for (const [failedTool, order] of [
+  ['mcp__termius__ssh_send', ['failed', 'read', 'glob']],
+  ['mcp__termius__ssh_send', ['read', 'failed', 'glob']],
+  ['mcp__srv-1__run_query', ['read', 'glob', 'failed']],
+]) {
+  test(`ordinary MCP tool error (${failedTool}) preserves successful siblings: ${order.join(', ')}`, async t => {
+    const { replacements, results } = await run(t, order, false, undefined, { failedTool, error: mcpToolError })
+    assert.deepEqual(replacements.map(item => item.source), results.filter(event => !event.data.message.isError).map(event => event.seq))
+    assert.equal(results.find(event => event.data.message.isError).data.message.content[0].text, 'Exact failure body')
+  })
+}
+
+for (const [label, failedTool, error, interrupted] of [
+  ['non-MCP tool with McpToolError', 'read', mcpToolError],
+  ['malformed MCP prefix (bare)', 'mcp__', mcpToolError],
+  ['malformed MCP prefix (missing tool)', 'mcp__termius', mcpToolError],
+  ['malformed MCP prefix (empty tool)', 'mcp__termius__', mcpToolError],
+  ['malformed MCP prefix (whitespace)', 'mcp__termius__ssh send', mcpToolError],
+  ['MCP timeout', 'mcp__termius__ssh_send', { name: 'McpToolError', code: 'MCP_TIMEOUT' }],
+  ['MCP connection closed', 'mcp__termius__ssh_send', { name: 'McpToolError', code: 'MCP_CONNECTION_CLOSED' }],
+  ['MCP server unavailable', 'mcp__termius__ssh_send', { name: 'McpToolError', code: 'MCP_SERVER_UNAVAILABLE' }],
+  ['MCP local error name', 'mcp__termius__ssh_send', { name: 'McpLocalError', code: 'MCP_TOOL_ERROR' }],
+  ['interrupted MCP tool error', 'mcp__termius__ssh_send', mcpToolError, true],
+]) {
+  test(`${label} prevents replacement`, async t => {
+    const { replacements } = await run(t, ['failed', 'read'], Boolean(interrupted), undefined, { failedTool, error })
+    assert.deepEqual(replacements, [])
+  })
+}
+
 for (const mismatch of ['call', 'step', 'turn', 'error-only', 'assistant-error', 'AbortError']) {
   test(`unowned failure (${mismatch}) prevents replacement`, async t => {
     const { replacements } = await run(t, ['read', 'failed'], false, mismatch)

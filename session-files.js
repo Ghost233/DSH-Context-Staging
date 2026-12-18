@@ -17,9 +17,13 @@ const isHistoryEntry = message => message?.role === 'user' && message.source?.ki
   message.source.entry === 'history' && message.content?.some(block => block.type === 'text' && block.text === historyEntryText)
 const isRequirement = message => message?.role === 'user' && (message.source === undefined || message.source?.kind === 'user')
 const maxPageBytes = 8192
+const maxRenderedPageChars = 8192
+// Matches @deepseek-ai/dsh-mcp-client publicToolName (`mcp__<serverName>__<rawName>`).
+const mcpToolPattern = /^mcp__[A-Za-z0-9_-]{1,32}__[A-Za-z0-9_-]+$/
 const maxMergeConclusionBytes = 512
 const minStageSavedBytes = 512
 const contentTextBytes = content => content.reduce((sum, block) => sum + (typeof block?.text === 'string' ? Buffer.byteLength(block.text) : 0), 0)
+const renderedChars = content => content.reduce((sum, block) => sum + (block?.type === 'text' && typeof block.text === 'string' ? Array.from(block.text).length : 0), 0)
 const validMergeConclusion = value => typeof value === 'string' && Boolean(value.trim()) &&
   Buffer.byteLength(JSON.stringify(value)) <= maxMergeConclusionBytes
 const ptcTruncation = 'Program completed. Output was truncated; read current state for missing information without repeating completed actions.'
@@ -245,18 +249,29 @@ function displayPage(sessionKey, selected, content, selection, cursor, fits, { p
   }
   const begin = offset ?? start
   const fromPosition = displayPosition(text, lines, begin)
-  let bytes = pageBytes ?? selection.maxBytes ?? maxPageBytes
-  while (bytes > 0) {
+  const cap = pageBytes ?? selection.maxBytes ?? maxPageBytes
+  if (cap <= 0) return
+  const build = bytes => {
     const stop = pageEnd(text, begin, end, bytes)
-    if (stop === begin && begin < end) break
+    if (stop === begin && begin < end) return
     const next = stop < end ? checkpoint(block, stop) : block < last ? checkpoint(block + 1, 0) : null
-    const reply = displayOutput(selected, selection, {
+    return displayOutput(selected, selection, {
       block, start: fromPosition, end: displayPosition(text, lines, stop), text: text.slice(begin, stop),
     }, next && { id: selected.id, part: selected.part, selection, cursor: next, ...(retain ? { retain: true } : {}) })
-    if (fits(reply)) return reply
-    if (pageBytes !== undefined) return
-    bytes = Math.floor(bytes / 2)
   }
+  const full = build(cap)
+  if (!full) return
+  if (fits(full)) return full
+  if (pageBytes !== undefined || begin === end) return
+  let low = 1, high = cap - 1, best
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2)
+    const reply = build(mid)
+    if (reply && fits(reply)) { best = reply; low = mid + 1 }
+    else if (!reply) low = mid + 1
+    else high = mid - 1
+  }
+  return best
 }
 
 export function applyFiles(ctx, config, helpers, deletionEvidence) {
@@ -1363,7 +1378,9 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     if (typeof parent !== 'string' || !isPart(limit) || limit > 20) throw new Error('Invalid directory page')
     let directory
     if (snapshot === undefined) {
-      if (parent !== 'root' || cursor !== undefined) throw new Error('Open the directory root first')
+      if (parent !== 'root' || cursor !== undefined) {
+        throw new Error('Open the directory root first: call context_staging_browse({}) and pass its returned snapshot with parent or cursor')
+      }
       directory = captureDirectory(session)
       snapshot = hash(JSON.stringify(directory))
       save(snapshotPath(session, snapshot), directory, { exclusive: true, reuse: true })
@@ -1799,12 +1816,28 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     if (!state) { state = {}; states.set(session, state) }
     return state
   }
+  function isArchivedSession(session) {
+    if (archivedStats.has(session) || ctx.sessions.get?.(session.id) !== session) return true
+    if (ctx.get?.('workspaceRegistry') === undefined) return false
+    const archived = archiveSet()
+    if (!archived) return true
+    let id = session.id, header = session.header
+    const visited = new Set()
+    while (id && !visited.has(id)) {
+      if (archived.has(id)) return true
+      visited.add(id)
+      if (header?.origin !== 'subagent' || typeof header.parentSession !== 'string') return false
+      id = header.parentSession
+      header = ctx.sessions.get?.(id)?.header
+    }
+    return false
+  }
   async function retireReadbacks({ agent, turn, step, signal }) {
     const { session } = agent
     if (step !== 1 || !settingsFor(session).enabled || !settingsFor(session).autoStage) return
     const state = stateFor(session)
     const seq = session.seq, generation = session.surface.contentGeneration
-    const current = () => active && states.get(session) === state && !state.compacting && !signal?.aborted &&
+    const current = () => active && states.get(session) === state && !isArchivedSession(session) && !state.compacting && !signal?.aborted &&
       !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length && settingsFor(session).enabled &&
       settingsFor(session).autoStage && session.seq === seq && Number.isSafeInteger(generation) &&
       session.surface.contentGeneration === generation
@@ -1890,8 +1923,13 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       for (const prompt of result.additionalContexts) batch.deferredTokens += promptTokens(ctx.tokenMeter, prompt)
     } catch { batch.deferredTokens = NaN }
   })
+  // Run readback retirement before next() with prepend so completed prior-turn
+  // readbacks shrink the surface before compaction-basic measures step pressure.
+  // retireReadbacks still verifies durable turn/end completion, live session
+  // identity, and archive status (including subagent ancestors) across awaits.
   ctx.on('agent/pre-step', async (payload, next) => {
     const { agent, signal } = payload
+    await retireReadbacks(payload)
     const decision = await next()
     if (decision.kind !== 'enter') return decision
     const state = states.get(agent.session)
@@ -1899,10 +1937,9 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     if (turn && turn.id === payload.turn) turn.signal = signal
     const paging = state?.paging
     if (paging && paging.id === payload.turn) paging.signal = signal
-    await retireReadbacks(payload)
     await retireNavigation(payload, decision.messages)
     return decision
-  })
+  }, { prepend: true })
   // Any request error makes the turn ineligible for readback retirement; the
   // native retry proceeds without a synthetic history entry.
   ctx.on('agent/request-error', async ({ agent, signal }, next) => {
@@ -1979,13 +2016,16 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
              (data.error.name === 'SandboxUnavailableError' && data.error.code === 'SANDBOX_UNAVAILABLE') ||
              (data.error.name === 'ToolArgsError' && data.error.code === 'INVALID_ARGS') ||
              ((call.name === 'grep' || call.name === 'glob') && data.error.name === 'SearchError' &&
-              data.error.code === 'SEARCH_INVALID_PATTERN')))) &&
+              data.error.code === 'SEARCH_INVALID_PATTERN') ||
+             (mcpToolPattern.test(call.name) && data.error.name === 'McpToolError' &&
+              data.error.code === 'MCP_TOOL_ERROR')))) &&
           Array.isArray(data.message.content) && data.message.content.length > 0 &&
           data.message.content.every(block => block?.type === 'text' && typeof block.text === 'string')
         if (!owned || data.message?.role !== 'tool') turn.keepReads = true
         if (call !== undefined) turn.retirementCalls.set(id, null)
       }
-      if (type === 'compaction/start' || type === 'assistant/attempt' ||
+      if (type === 'compaction/start') pauseBinding(turn, false)
+      else if (type === 'assistant/attempt' ||
           (type === 'agent/inbox/spliced' && data.inserted?.some(isRequirement)) ||
           (admitsRequirement && (turn.trace?.length || turn.registrationCall)) ||
           ((type === 'tool/result' || type === 'assistant/message') && surfaceOp === 'append' &&
@@ -2142,7 +2182,8 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         !state.compacting && !signal?.aborted && !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length &&
         pending.readReply !== undefined && pending.readReply === pending.closedStep && pending.reads?.length) {
       // The stop hook can still be followed by steering or cancellation. The
-      // next admitted turn checks the exact completed event before replacing.
+      // next turn's prepended pre-step checks the exact completed event before
+      // replacing (ahead of compaction-basic pressure measurement).
       try { save(retirementPath(session), { sessionId: session.id, turn, endSeq: session.seq, reads: pending.reads }) } catch (error) {
         ctx.logger?.warn('Context staging retained the historical readbacks', error)
       }
@@ -2416,10 +2457,13 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
           const batch = state?.readBatch
           const next = paging && batch?.turn === paging.id && batch.pending.get(exec.callId)?.read
             ? paging.delivered?.get(cursor) : undefined
-          if (!next || exec.parent || source !== undefined || version !== undefined || observation !== undefined ||
-              (id !== undefined && id !== next.id) || (part !== undefined && part !== next.part) ||
+          if (!next || exec.parent) throw new Error('Invalid display continuation')
+          if (source !== undefined || version !== undefined || observation !== undefined) {
+            throw new Error('Invalid display continuation: pass unread.next unchanged without source, version, or observation')
+          }
+          if ((id !== undefined && id !== next.id) || (part !== undefined && part !== next.part) ||
               (retain !== undefined && retain !== (next.retain ?? false))) {
-            throw new Error('Invalid display continuation')
+            throw new Error('Invalid display continuation: id, part, and retain must match unread.next')
           }
           ({ id, part, selection, cursor, retain } = next)
         }
@@ -2434,8 +2478,12 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
             throw new Error(`Invalid replay page size: expected integer 1-${limit}`)
           }
         }
-        if (cursor !== undefined && (typeof cursor !== 'string' || !/^\d+\.\d+\.[a-f0-9]{64}$/.test(cursor) ||
-            id === undefined || part === undefined || selection === undefined)) throw new Error('Invalid display continuation')
+        if (cursor !== undefined) {
+          if (typeof cursor !== 'string' || !/^\d+\.\d+\.[a-f0-9]{64}$/.test(cursor)) throw new Error('Invalid display continuation')
+          if (id === undefined || part === undefined || selection === undefined) {
+            throw new Error('Invalid display continuation: pass unread.next unchanged with id, part, and selection')
+          }
+        }
         if (part !== undefined && !isPart(part)) throw new Error('Unknown evidence part')
         if ((version !== undefined && (typeof version !== 'string' || !digestPattern.test(version))) ||
           (source !== undefined && (typeof source !== 'string' || !source)) ||
@@ -2460,7 +2508,9 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         }
         let candidates, results
         if (id !== undefined) {
-          if (source !== undefined || version !== undefined || observation !== undefined) throw new Error('Use a card ID or a historical selector')
+          if (source !== undefined || version !== undefined || observation !== undefined) {
+            throw new Error('Use a card ID or a historical selector: pass id (with optional part) alone, without source, version, or observation')
+          }
           try { results = load(session, id) } catch (error) {
             if (isAccessDenied(error)) throw error
             throw new Error('Saved output ID not found in this session')
@@ -2499,12 +2549,14 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
           const trace = { kind: 'read', origin: selected, pieces }
           return prepare(output, trace, replayable && !retain ? { reopen, originDigest: hash(JSON.stringify(selected)) } : undefined, next)
         }
+        // Every UTF-8 code point is at least 1 byte, so <= maxPageBytes also fits maxRenderedPageChars.
         if (selection === undefined && contentTextBytes(content) <= maxPageBytes && fits(content, allowance)) {
           const pieces = content.map(({ text }, index) => ({ block: index + 1, start: { line: 1, column: 1 },
             end: displayPosition(text, displayLines(text), text.length) }))
           return prepared(content, pieces)
         }
-        const page = displayPage(keyFor(session), selected, content, range, cursor, output => fits(output, allowance), { pageBytes, retain })
+        const fitsPage = output => (pageBytes !== undefined || renderedChars(output) <= maxRenderedPageChars) && fits(output, allowance)
+        const page = displayPage(keyFor(session), selected, content, range, cursor, fitsPage, { pageBytes, retain })
         if (!page) return capacityNotice()
         const path = copyPath(session, result.digest)
         if (!cachedReadback(path, result.digest)) {
