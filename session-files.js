@@ -2402,7 +2402,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         maxBytes: { type: 'integer', description: `Max UTF-8 bytes/page (1-${maxPageBytes}).` },
       } },
       cursor: { type: 'string', description: 'Use unread.next as the full arguments.' },
-      pageBytes: { type: 'integer', description: `Reopen page size (1-${maxPageBytes}).` },
+      pageBytes: { type: 'integer', description: `Reopen only (1-${maxPageBytes}); requires id, part, selection.` },
       retain: { type: 'boolean', description: 'Keep only when user explicitly requires original text.' },
     } },
     output: { schema: { type: 'array', items: { type: 'object', required: ['type', 'text'], properties: { type: { type: 'string', const: 'text' }, text: { type: 'string' } } } }, render: (_args, content) => content },
@@ -2425,8 +2425,15 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         }
         const inferredBlock = cursor === undefined && pageBytes === undefined && implicitLineBlock(selection)
         const range = validateSelection(inferredBlock ? { ...selection, block: 1 } : selection)
-        if (pageBytes !== undefined && (!isPart(pageBytes) || pageBytes > (range.maxBytes ?? maxPageBytes) ||
-            selection === undefined || id === undefined || !isPart(part))) throw new Error('Invalid replay page size')
+        if (pageBytes !== undefined) {
+          if (selection === undefined || id === undefined || !isPart(part)) {
+            throw new Error('Invalid replay page size: pageBytes requires id, part, and selection; use selection.maxBytes for normal reads')
+          }
+          const limit = range.maxBytes ?? maxPageBytes
+          if (!isPart(pageBytes) || pageBytes > limit) {
+            throw new Error(`Invalid replay page size: expected integer 1-${limit}`)
+          }
+        }
         if (cursor !== undefined && (typeof cursor !== 'string' || !/^\d+\.\d+\.[a-f0-9]{64}$/.test(cursor) ||
             id === undefined || part === undefined || selection === undefined)) throw new Error('Invalid display continuation')
         if (part !== undefined && !isPart(part)) throw new Error('Unknown evidence part')
