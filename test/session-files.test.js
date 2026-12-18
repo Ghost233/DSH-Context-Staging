@@ -718,7 +718,7 @@ const displayed = [
   { type: 'text', text: '第二块   \n' },
 ]
 
-async function fixture(t, { projected = false, multiple = false, flushed = true, shortFirst = false, text, blocks, named = false, chinese = false, emptyBlock = false } = {}) {
+async function fixture(t, { projected = false, multiple = false, flushed = true, shortFirst = false, text, blocks, named = false, chinese = false, emptyBlock = false, advancedTools } = {}) {
   const root = await mkdtemp(join(import.meta.dirname, '.acceptance-session-files-fixture-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   let databaseResolutions = 0
@@ -731,7 +731,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
   } })
   t.after(() => { hooks.deregister(); assert.equal(databaseResolutions, 0) })
   const { apply } = await import('../index.js')
-  const options = { ...config, evidenceDir: join(root, 'cards'), snapshotPath: join(root, 'old.sqlite') }
+  const options = { ...config, evidenceDir: join(root, 'cards'), snapshotPath: join(root, 'old.sqlite'), ...(advancedTools !== undefined ? { advancedTools } : {}) }
   const ranges = []
   const content = emptyBlock ? [...displayed, { type: 'text', text: '' }] : displayed
   const result = { role: 'tool', source: { callId: 'fixture-call' }, content: blocks ?? (text !== undefined ? [{ type: 'text', text }] : shortFirst ? [{ type: 'text', text: 'short' }] : content), isError: false }
@@ -1096,7 +1096,7 @@ async function fixture(t, { projected = false, multiple = false, flushed = true,
 }
 
 test('publishes only selected delivered leaf ranges after completion and keeps one final answer', async t => {
-  const { mount, ranges, root: workspace } = await fixture(t, { multiple: true, named: true })
+  const { mount, ranges, root: workspace } = await fixture(t, { multiple: true, named: true, advancedTools: true })
   const owner = mount(undefined, { finalAnswerBatch: true })
   const id = await owner.publish()
   assert(id)
@@ -1148,7 +1148,7 @@ test('publishes only selected delivered leaf ranges after completion and keeps o
 })
 
 test('file corrections require a prior same-session conclusion, delivered evidence and normal completion', async t => {
-  const { mount, ranges } = await fixture(t)
+  const { mount, ranges } = await fixture(t, { advancedTools: true })
   const owner = mount()
   const id = await owner.publish()
   const [leaf] = owner.browse({ snapshot: owner.browse().snapshot, parent: 'recent' }).entries
@@ -1212,7 +1212,7 @@ test('file corrections require a prior same-session conclusion, delivered eviden
 })
 
 test('file merges preserve nested conclusions and their exact evidence', async t => {
-  const { mount, root: workspace } = await fixture(t)
+  const { mount, root: workspace } = await fixture(t, { advancedTools: true })
   const owner = mount()
   const id = await owner.publish()
   const root = owner.browse()
@@ -1350,7 +1350,7 @@ test('file merges preserve nested conclusions and their exact evidence', async t
 })
 
 test('file conclusion rejects undelivered, out-of-range and mismatched evidence', async t => {
-  const { mount } = await fixture(t)
+  const { mount } = await fixture(t, { advancedTools: true })
   const owner = mount()
   const id = await owner.publish()
   assert(id)
@@ -1396,7 +1396,7 @@ test('file conclusion rejects undelivered, out-of-range and mismatched evidence'
 })
 
 test('file conclusion accepts a retained full display and retires only the other delivered read', async t => {
-  const { mount } = await fixture(t, { multiple: true, emptyBlock: true })
+  const { mount } = await fixture(t, { multiple: true, emptyBlock: true, advancedTools: true })
   const owner = mount(undefined, { finalAnswerBatch: true })
   const id = await owner.publish()
   assert(id)
@@ -1422,7 +1422,7 @@ test('file conclusion stays unpublished for browsing, no explicit selection, dis
     ['steered', { steering: true }], ['flush failed'], ['source denied'], ['investigation continued'],
   ]
   for (const [scenario, finish] of scenarios) await t.test(scenario, async t => {
-    const { mount } = await fixture(t)
+    const { mount } = await fixture(t, { advancedTools: true })
     const original = mount()
     const id = await original.publish()
     assert(id)
@@ -1449,7 +1449,7 @@ test('file conclusion stays unpublished for browsing, no explicit selection, dis
 
 test('continued tool work pauses the old registration and preserves its reads until reselection', async t => {
   for (const mode of ['later step', 'same batch', 'reselected']) await t.test(mode, async t => {
-    const { mount } = await fixture(t)
+    const { mount } = await fixture(t, { advancedTools: true })
     const owner = mount()
     const id = await owner.publish()
     const investigation = owner.investigation()
@@ -1484,7 +1484,7 @@ test('continued tool work pauses the old registration and preserves its reads un
 
 test('output limits, request errors and steering invalidate registered citations before completion', async t => {
   for (const mode of ['length', 'error', 'steering']) await t.test(mode, async t => {
-    const { mount, ranges } = await fixture(t)
+    const { mount, ranges } = await fixture(t, { advancedTools: true })
     const owner = mount()
     const id = await owner.publish()
     const investigation = owner.investigation()
@@ -1980,7 +1980,7 @@ test('browse marks legacy observation display range as unknown', async t => {
 test('file mode opens without plugin SQLite and resolves only the addressed session event', async t => {
   const { mount, ranges } = await fixture(t)
   const first = mount()
-  assert.deepEqual([...first.tools.keys()].sort(), ['context_staging_browse', 'context_staging_merge', 'context_staging_phase', 'context_staging_read', 'context_staging_retry'])
+  assert.deepEqual([...first.tools.keys()].sort(), ['context_staging_browse', 'context_staging_read'])
   const id = await first.publish()
   assert(id)
   assert.deepEqual(first.warnings, [], 'Successful replacement should verify against the host append receipt')
@@ -2439,7 +2439,7 @@ test('concurrent mounts of the same observation publish only one replacement', a
 })
 
 test('an interrupted submission preserves its evidence and requires explicit retry after reopen', async t => {
-  const { mount, root } = await fixture(t)
+  const { mount, root } = await fixture(t, { advancedTools: true })
   const first = mount()
   const link = fs.linkSync
   fs.linkSync = (from, to) => {
@@ -2469,7 +2469,7 @@ test('an interrupted submission preserves its evidence and requires explicit ret
 })
 
 test('a live submission cannot be retried from a stale host view', async t => {
-  const { mount } = await fixture(t)
+  const { mount } = await fixture(t, { advancedTools: true })
   const writer = mount()
   const stale = mount()
   const reachedFlush = Promise.withResolvers()
@@ -2488,7 +2488,7 @@ test('a live submission cannot be retried from a stale host view', async t => {
 })
 
 test('late cancellation after arming leaves the original until an explicit retry', async t => {
-  const { mount, root } = await fixture(t)
+  const { mount, root } = await fixture(t, { advancedTools: true })
   const first = mount()
   const link = fs.linkSync
   fs.linkSync = (from, to) => {
@@ -2513,7 +2513,7 @@ test('late cancellation after arming leaves the original until an explicit retry
 })
 
 test('explicit retry verifies the live projection against its authorized fallback copy', async t => {
-  const { mount, root } = await fixture(t)
+  const { mount, root } = await fixture(t, { advancedTools: true })
   const useRawVariant = mounted => {
     const readEvents = mounted.session.readEvents.bind(mounted.session)
     mounted.session.readEvents = async (...args) => {
@@ -2557,7 +2557,7 @@ test('explicit retry verifies the live projection against its authorized fallbac
 })
 
 test('explicit retry can finish preparation after a card was saved but an observation route was not', async t => {
-  const { mount, root } = await fixture(t, { multiple: true })
+  const { mount, root } = await fixture(t, { multiple: true, advancedTools: true })
   const first = mount(undefined, { finalAnswerBatch: true })
   const link = fs.linkSync
   fs.linkSync = (from, to) => {
@@ -2600,7 +2600,7 @@ test('a durable replacement remains discoverable when final route confirmation c
 })
 
 test('an identical replacement body with a conflicting host receipt does not authorize replay', async t => {
-  const { mount } = await fixture(t, { flushed: false })
+  const { mount } = await fixture(t, { flushed: false, advancedTools: true })
   const first = mount()
   const id = await first.publish()
   const [[seq, receipt]] = first.session.receipts
@@ -2719,7 +2719,7 @@ test('modest delivered results can share one card with exact retained ranges', a
 })
 
 test('context_staging_phase rejects out-of-bound citation and selection integers in an active turn (#148)', async t => {
-  const { mount } = await fixture(t)
+  const { mount } = await fixture(t, { advancedTools: true })
   const owner = mount()
   const id = await owner.publish()
   assert(id)
@@ -2827,7 +2827,7 @@ test('stageFreshResults skips micro-savings below 512 UTF-8 bytes and stages at 
   await writeFile(join(legacyRoot, 'cards', `${key}-observations`, '3.json'), JSON.stringify({
     sessionId: 'fixture-session', id: legacyId, part: 1, observation: 3, source: 'fixture #1', version, receiptOffset: 0, replacementDigest,
   }))
-  const reopened = mountLegacy(legacy.session)
+  const reopened = mountLegacy(legacy.session, { advancedTools: true })
   assert.equal((await reopened.retry(legacyId)).status, 'committed')
   assert.equal(reopened.session.replacements.length, 1)
   assert.deepEqual(await reopened.read({ id: legacyId, part: 1 }), origMsg)
@@ -3132,5 +3132,180 @@ test('native read sourceName prefers canonical host meta.path and falls back saf
     assert.deepEqual(await h.read({ source: shared, observation: v2.observation }), v2.content)
     const recent = await h.browseRecent()
     assert.equal(recent.filter(e => e.source === shared && e.sourceKind === 'path').length, 2)
+  }
+})
+
+test('read placeholder strips duplicate host <path> wrapper when matching source and preserves safety boundaries (#158)', async t => {
+  const { apply } = await import('../index.js')
+  const { default: vm } = await import('node:vm')
+  // Verify produced replacement text is still recognized by client.js parseReplacement.
+  let cardDefinition
+  const sandbox = {
+    window: { __ModuleLoader__: { load(def) {
+      def.factory(() => ({ Fragment: Symbol('F'), createElement: () => null, useCallback: f => f, useEffect() {}, useId: () => '1', useRef: () => ({}), useState: () => [null, () => {}] }))
+        .apply({ effect: f => f(), locale: { register: () => () => {} }, slots: { inject() {}, register() {} },
+          inject(deps, fn) { if (deps.includes('uiConversation')) fn({ effect: f => f(), uiConversation: { events: { register(d) { cardDefinition = d; return () => {} } } } }) } })
+    } } },
+  }
+  vm.runInNewContext(await readFile(new URL('../client.js', import.meta.url), 'utf8'), sandbox)
+  assert(cardDefinition, 'loaded client.js cardDefinition')
+
+  async function stage({ name = 'read', args, text, extraBlocks = [], meta, retain = [] }) {
+    const root = await mkdtemp(join(import.meta.dirname, '.acceptance-session-files-head-'))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const listeners = new Map(), tools = new Map(), stored = new Map(), receipts = new Map()
+    const warnings = []
+    let replacementEvent
+    const session = {
+      id: 'head-dedup-session', seq: 1,
+      surface: { contentGeneration: 0, replaceGeneration: 0, nodes: [] },
+      requestContext() { return { provider: 'fixture', model: 'fixture', contextWindow: 32_768 } },
+      requestHeader() { return { config: { provider: 'fixture', model: 'fixture', maxTokens: 1024 } } },
+      deriveEventMessage: event => event.data.message,
+      async readEvents(start, end) {
+        assert.equal(end, start + 1)
+        if (receipts.has(start)) return [receipts.get(start)]
+        return stored.has(start) ? [stored.get(start)] : []
+      },
+      append(batch) {
+        const out = batch.map(([type, data, opts], i) => ({ type, data, ...opts, seq: this.seq + i }))
+        for (const ev of out) {
+          if (ev.type !== 'tool/result') continue
+          receipts.set(ev.seq, ev)
+          const [sourceSeq] = ev.sourceEventSeqs
+          assert.deepEqual(ev.surfaceOp, { op: 'replace', startSeq: sourceSeq, endSeq: sourceSeq })
+          const original = stored.get(sourceSeq)
+          assert(original, `missing original event ${sourceSeq}`)
+          // Mirror DSH assertToolResultRewrite: only message.content may change on replacement.
+          assert.deepEqual(
+            { ...ev.data, message: { ...ev.data.message, content: null } },
+            { ...original.data, message: { ...original.data.message, content: null } },
+          )
+          const pos = this.surface.nodes.indexOf(sourceSeq)
+          assert(pos >= 0)
+          this.surface.nodes[pos] = ev.seq
+          replacementEvent = ev
+        }
+        this.seq += batch.length; this.surface.contentGeneration++; this.surface.replaceGeneration++
+        return out
+      },
+    }
+    apply({
+      effect: fn => fn(), get: () => undefined, inject() {},
+      logger: { warn: (...items) => warnings.push(items), debug() {} },
+      on: (k, fn) => listeners.set(k, fn), tools: { register: tool => tools.set(tool.name, tool) },
+      sessions: { get: id => id === session.id ? session : undefined, flush: async () => true },
+      tokenMeter: { measure: () => ({ totalTokens: 2048 }), estimateMessage: m => JSON.stringify(m.content).length },
+    }, {
+      enabled: true, autoStage: true, evidenceDir: join(root, 'cards'),
+      finalAnswerTools: ['read', 'grep'], finalAnswerRetain: { read: retain, grep: retain },
+    })
+    listeners.get('session/created')?.(session)
+    const agent = { session, inbox: { nextStep: [], nextTurn: [] } }, signal = new AbortController().signal
+    const emit = (type, data, surfaceOp) => {
+      const ev = { seq: session.seq++, type, data, ...(surfaceOp ? { surfaceOp } : {}) }
+      if (surfaceOp) { session.surface.nodes.push(ev.seq); session.surface.contentGeneration++ }
+      if (type === 'tool/result') stored.set(ev.seq, ev)
+      listeners.get('session/event')(session, ev)
+      return ev
+    }
+    const content = [{ type: 'text', text }, ...extraBlocks.map(block => ({ type: 'text', text: block }))]
+    const resultMsg = { role: 'tool', source: { callId: 'c1' }, content, isError: false }
+    emit('turn/start', { turn: 1 })
+    emit('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name, arguments: args }] } }, 'append')
+    const resultEv = emit('tool/result', { turn: 1, step: 1, message: resultMsg, ...(meta ? { meta } : {}) }, 'append')
+    await listeners.get('agent/pre-step')({ agent, signal, turn: 1, step: 2 }, async () => ({ kind: 'enter', messages: [] }))
+    await listeners.get('llm/stream')({ sessionId: session.id, signal, messages: [resultMsg] }, () => ({}))
+    emit('assistant/message', { turn: 1, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] },
+      stream: [{ chunk: { type: 'finish', reason: { kind: 'stop' } } }] }, 'append')
+    await listeners.get('agent/turn-stopping')({ agent, signal, turn: 1 })
+    assert.deepEqual(warnings, [], 'staging replacement should verify cleanly without warnings')
+    assert(replacementEvent, 'expected staged replacement')
+    assert.ok(cardDefinition.match(replacementEvent), 'client.js must still claim replacement')
+    const id = replacementEvent.data.message.content[0].text.match(/context_staging_read (cs-file-[a-f0-9-]+) 1\/1/)[1]
+    const recalled = await tools.get('context_staging_read').execute({ id, part: 1 }, { agent, signal })
+    return { replaced: replacementEvent.data.message.content[0].text, recalled, observation: resultEv.seq }
+  }
+
+  const deepPath = '/fixture/中文目录/nested/workspace/project/part2.log'
+  const filler = Array.from({ length: 40 }, (_, i) => `${i + 2}: INFO heartbeat seq=${i} payload padding text`).join('\n')
+  const envelope = (p, line1 = '1: INFO first business line') =>
+    `<path>${p}</path>\n<type>file</type>\n<content>\n${line1}\n${filler}\n</content>`
+  const readArgs = JSON.stringify({ file_path: deepPath })
+
+  // 1. Matching read envelope strips the 3-line wrapper, keeps 1 preview line, keeps [Source ...], recalls full envelope.
+  const matched = await stage({
+    args: JSON.stringify({ file_path: './part2.log' }), meta: { path: deepPath }, text: envelope(deepPath),
+  })
+  assert.ok(!matched.replaced.includes('<path>'), matched.replaced)
+  assert.ok(!matched.replaced.includes('<type>file</type>'), matched.replaced)
+  assert.ok(!matched.replaced.includes('<content>'), matched.replaced)
+  assert.ok(matched.replaced.startsWith('1: INFO first business line\n\n[... omitted; context_staging_read '), matched.replaced)
+  assert.ok(matched.replaced.endsWith(`[Source ${JSON.stringify(deepPath)}, observation ${matched.observation}]`))
+  assert.equal(matched.recalled[0].text, envelope(deepPath), 'full original display including wrapper recalls losslessly')
+
+  // 2. Surrogate-pair boundaries at 120 UTF-16 code units: 119+emoji drops lone high surrogate; 118+emoji keeps it.
+  const splitEmoji = '1: ' + 'a'.repeat(116) + '😀' + 'tail'
+  const capped = await stage({ args: readArgs, meta: { path: deepPath }, text: envelope(deepPath, splitEmoji) })
+  const headPart = capped.replaced.split('\n[... omitted;')[0]
+  assert.equal(headPart, '1: ' + 'a'.repeat(116))
+  assert.equal(/[\uD800-\uDBFF]$/.test(headPart), false)
+
+  const exactEmoji = '1: ' + 'a'.repeat(115) + '😀' + 'tail'
+  const exactCapped = await stage({ args: readArgs, meta: { path: deepPath }, text: envelope(deepPath, exactEmoji) })
+  assert.equal(exactCapped.replaced.split('\n[... omitted;')[0], '1: ' + 'a'.repeat(115) + '😀')
+
+  // 3. Real spill-policy notice appended after truncated envelope (no closing </content>) is preserved verbatim.
+  const spilledText = `<path>${deepPath}</path>\n<type>file</type>\n<content>\n1: head\n${filler}\n\n(Omitted 999 bytes. Full formatted result stored at: /fixture/spill/part2.txt)`
+  const spilled = await stage({ args: readArgs, meta: { path: deepPath }, text: spilledText })
+  assert.ok(!spilled.replaced.includes('<path>'))
+  assert.ok(spilled.replaced.includes('Full formatted result stored at: /fixture/spill/part2.txt'))
+
+  // 4. Empty body and newline-leading body after matching prefix stay safe and valid.
+  const emptyBody = await stage({
+    args: readArgs, meta: { path: deepPath },
+    text: `<path>${deepPath}</path>\n<type>file</type>\n<content>\n`,
+    extraBlocks: ['padding '.repeat(200)],
+  })
+  assert.ok(!emptyBody.replaced.includes('<path>'))
+  assert.ok(emptyBody.replaced.startsWith('\n[... omitted; context_staging_read '))
+
+  const blankFirst = await stage({
+    args: readArgs, meta: { path: deepPath },
+    text: `<path>${deepPath}</path>\n<type>file</type>\n<content>\n\n2: after blank\n${filler}`,
+  })
+  assert.ok(!blankFirst.replaced.includes('<path>'))
+  assert.ok(blankFirst.replaced.startsWith('\n\n[... omitted; context_staging_read '))
+
+  // 5. Mismatched <path> vs source (relative read without meta.path -> "read #1") keeps original wrapper.
+  const mismatch = await stage({ args: JSON.stringify({ file_path: './part2.log' }), text: envelope(deepPath) })
+  assert.ok(mismatch.replaced.startsWith(`<path>${deepPath}</path>\n`))
+
+  // 6. Non-read tool (grep) starting with matching wrapper is never stripped.
+  const grepRes = await stage({ name: 'grep', args: JSON.stringify({ pattern: 'x' }), text: envelope('grep #1') })
+  assert.ok(grepRes.replaced.startsWith('<path>grep #1</path>\n'))
+
+  // 7. Explicit finalAnswerRetain overlapping block 1 lines 1–3 preserves original wrapper; lines 4+ still strip cleanly.
+  const retain1 = await stage({ args: readArgs, meta: { path: deepPath }, text: envelope(deepPath), retain: [{ block: 1, startLine: 1, endLine: 1 }] })
+  assert.ok(retain1.replaced.startsWith(`<path>${deepPath}</path>\n`))
+  const retain2 = await stage({ args: readArgs, meta: { path: deepPath }, text: envelope(deepPath), retain: [{ block: 1, startLine: 2, endLine: 5 }] })
+  assert.ok(retain2.replaced.startsWith(`<path>${deepPath}</path>\n`), 'retaining line 2 must not move line 4 ahead of line 2')
+  const retain4Short = await stage({ args: readArgs, meta: { path: deepPath }, text: envelope(deepPath), retain: [{ block: 1, startLine: 4, endLine: 4 }] })
+  assert.ok(!retain4Short.replaced.includes('<path>'))
+  assert.equal(retain4Short.replaced.split('1: INFO first business line').length - 1, 1, 'retained short line 4 is not duplicated')
+  const longLine4 = '1: ' + 'z'.repeat(160)
+  const retain4Long = await stage({ args: readArgs, meta: { path: deepPath }, text: envelope(deepPath, longLine4), retain: [{ block: 1, startLine: 4, endLine: 4 }] })
+  assert.ok(!retain4Long.replaced.includes('<path>'))
+  assert.ok(retain4Long.replaced.includes(longLine4))
+  const retain10 = await stage({ args: readArgs, meta: { path: deepPath }, text: envelope(deepPath), retain: [{ block: 1, startLine: 10, endLine: 12 }] })
+  assert.ok(!retain10.replaced.includes('<path>'), 'lines 10–12 must not false-match 1–')
+
+  // 8. Source containing LF or CR never matches the single-line <path>...</path> envelope check.
+  for (const badPath of ['/fixture/dir\npart2.log', '/fixture/dir\rpart2.log']) {
+    const res = await stage({
+      args: JSON.stringify({ file_path: badPath }), meta: { path: badPath },
+      text: `<path>${badPath}</path>\n<type>file</type>\n<content>\n1: INFO line\n${filler}\n</content>`,
+    })
+    assert.ok(res.replaced.startsWith(`<path>${badPath}</path>\n`))
   }
 })

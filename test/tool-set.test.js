@@ -5,13 +5,14 @@ import { homedir, tmpdir } from 'node:os'
 import { createServer } from 'node:http'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
-import { apply, resolveEvidenceDir } from '../index.js'
+import { apply, resolveEvidenceDir, resolveSettings } from '../index.js'
 import { jevDefaults } from '../delegate-jev.js'
 import { reviewDefaults } from '../delegate-review.js'
 import { hostCli, isolatedEnv, model, runCommand } from './ui-harness.js'
 
 const names = suffixes => suffixes.map(name => 'context_staging_' + name)
 // Registration order is the published surface; sorting keeps the assertion stable.
+const minimal = names(['browse', 'read']).sort()
 const full = names(['phase', 'merge', 'retry', 'browse', 'read']).sort()
 const evidenceDir = resolve(import.meta.dirname, 'fixture-evidence')
 
@@ -20,9 +21,10 @@ function mount(config, t, { editor = true, workspaces } = {}) {
   const routes = new Map()
   const listeners = new Map()
   let writes = 0
+  let lastSaved
   apply({
     fiber: { entry: 'context-staging' },
-    get: name => name === 'configEditor' && editor ? { edit() { writes++ } }
+    get: name => name === 'configEditor' && editor ? { edit(_entry, update) { writes++; if (update) lastSaved = update(structuredClone(config)) } }
       : name === 'workspaceRegistry' && workspaces ? { list: () => workspaces } : undefined,
     tools: { register(tool) { tools.set(tool.name, tool) } },
     sessions: { flush: async () => true },
@@ -46,12 +48,14 @@ function mount(config, t, { editor = true, workspaces } = {}) {
     } }, { writeHead(status) { result.status = status }, end(value) { result.body = JSON.parse(value) } })
     return result
   }
-  return { tools, listeners, settings, routes: () => [...routes.keys()].sort(), registered: [...tools.keys()].sort(), writes: () => writes }
+  return { tools, listeners, settings, routes: () => [...routes.keys()].sort(), registered: [...tools.keys()].sort(), writes: () => writes, lastSaved: () => lastSaved }
 }
 
-test('file mode exposes one fixed history tool set regardless of obsolete toolSet', () => {
+test('file mode defaults to browse and read regardless of obsolete toolSet and exposes advanced tools when enabled (#158)', () => {
   for (const toolSet of [undefined, 'full', 'minimal']) {
-    assert.deepEqual(mount({ storageMode: 'files', evidenceDir, toolSet }).registered, full)
+    assert.deepEqual(mount({ storageMode: 'files', evidenceDir, toolSet }).registered, minimal)
+    assert.deepEqual(mount({ storageMode: 'files', evidenceDir, toolSet, advancedTools: false }).registered, minimal)
+    assert.deepEqual(mount({ storageMode: 'files', evidenceDir, toolSet, advancedTools: true }).registered, full)
   }
 })
 
@@ -73,14 +77,21 @@ test('history tools explain direct references, alternative selectors and paginat
   assert.match(browse.parameters.properties.cursor.description, /returned next unchanged as full arguments/)
 })
 
-test('core history tool definitions stay compact without altering parameter schemas (#150)', () => {
-  const { tools } = mount({ evidenceDir })
+test('core history tool definitions stay compact without altering parameter schemas (#150, #158)', () => {
+  const { tools: defaultTools } = mount({ evidenceDir })
+  const defaultWire = minimal.map(name => {
+    const { description, parameters } = defaultTools.get(name)
+    return { type: 'function', function: { name, description, parameters } }
+  })
+  const defaultBytes = Buffer.byteLength(JSON.stringify(defaultWire))
+  assert(defaultBytes <= 2400, `Expected default 2 tool definitions <= 2400 UTF-8 bytes, got ${defaultBytes}`)
+  const { tools } = mount({ evidenceDir, advancedTools: true })
   const wire = full.map(name => {
     const { description, parameters } = tools.get(name)
     return { type: 'function', function: { name, description, parameters } }
   })
   const bytes = Buffer.byteLength(JSON.stringify(wire))
-  assert(bytes <= 4700, `Expected core 5 tool definitions <= 4700 UTF-8 bytes, got ${bytes}`)
+  assert(bytes <= 4700, `Expected full 5 tool definitions <= 4700 UTF-8 bytes, got ${bytes}`)
   const stripDescriptions = value => {
     if (Array.isArray(value)) return value.map(stripDescriptions)
     if (!value || typeof value !== 'object') return value
@@ -126,9 +137,9 @@ test('core history tool definitions stay compact without altering parameter sche
   })
 })
 
-test('the default mount exposes file tools and no legacy storage route', t => {
+test('the default mount exposes read and browse file tools and no legacy storage route', t => {
   const app = mount({ evidenceDir }, t)
-  assert.deepEqual(app.registered, full)
+  assert.deepEqual(app.registered, minimal)
   assert.ok(app.routes().includes('/api/context-staging/session-storage'))
   assert.ok(app.routes().includes('/api/context-staging/settings'))
   assert.ok(app.routes().includes('/api/context-staging/stats'))
@@ -139,9 +150,10 @@ test('the default mount exposes file tools and no legacy storage route', t => {
 })
 
 test('workspace overrides never change the mounted tool list', t => {
-  assert.deepEqual(mount({ evidenceDir, toolSet: 'full', enabled: false }, t).registered, full)
-  assert.deepEqual(mount({ evidenceDir, workspaceOverrides: { '/fixture': { enabled: false } } }, t).registered, full)
-  assert.deepEqual(mount({ evidenceDir, workspaceOverrides: { '/fixture': { toolSet: 'minimal' } } }, t).registered, full)
+  assert.deepEqual(mount({ evidenceDir, toolSet: 'full', enabled: false }, t).registered, minimal)
+  assert.deepEqual(mount({ evidenceDir, workspaceOverrides: { '/fixture': { enabled: false } } }, t).registered, minimal)
+  assert.deepEqual(mount({ evidenceDir, workspaceOverrides: { '/fixture': { toolSet: 'minimal' } } }, t).registered, minimal)
+  assert.deepEqual(mount({ evidenceDir, advancedTools: true, workspaceOverrides: { '/fixture': { enabled: false } } }, t).registered, full)
 })
 
 test('the evidence directory defaults under the harness home and honors an explicit path', async t => {
@@ -169,7 +181,7 @@ test('a legacy snapshotPath stays inert and is never created', async t => {
   t.after(() => rm(root, { recursive: true, force: true }))
   const snapshotPath = join(root, 'storages', 'context-staging', 'snapshots.sqlite')
   const app = mount({ evidenceDir: join(root, 'evidence'), snapshotPath }, t)
-  assert.deepEqual(app.registered, full)
+  assert.deepEqual(app.registered, minimal)
   await assert.rejects(stat(snapshotPath), error => error.code === 'ENOENT')
 })
 
@@ -177,6 +189,11 @@ test('mounting rejects invalid settings without writing configuration', async t 
   assert.throws(() => mount({ evidenceDir, enabled: 'yes' }, t), /boolean/)
   assert.doesNotThrow(() => mount({ evidenceDir, batchMinTokens: 0 }, t))
   assert.throws(() => mount({ evidenceDir, finalAnswerKeepLatest: true }, t), /does not defer current results/)
+  assert.throws(() => mount({ evidenceDir, advancedTools: 'yes' }, t), /advancedTools must be boolean/)
+  assert.throws(() => mount({ evidenceDir, advancedTools: null }, t), /advancedTools must be boolean/)
+  assert.throws(() => mount({ evidenceDir, workspaceOverrides: { '/fixture': { advancedTools: true } } }, t), /advancedTools applies globally/)
+  assert.throws(() => mount({ evidenceDir, workspaceOverrides: { '/fixture': { advancedTools: false } } }, t), /advancedTools applies globally/)
+  assert.deepEqual(Object.keys(resolveSettings({ advancedTools: true })()).sort(), ['autoStage', 'delegateRead', 'enabled'])
   assert.throws(() => mount({ evidenceDir, workspaceOverrides: { relative: { enabled: false } } }, t), /workspace override/)
   const app = mount({ evidenceDir, toolSet: 'minimal' }, t)
   assert.ok(app.routes().includes('/api/context-staging/session-storage'))
@@ -212,6 +229,9 @@ test('the settings API validates keys and scopes through the config editor', asy
   } })
   assert.deepEqual(initial.body.workspaces, [{ path: '/fixture', title: 'Fixture', overrides: { autoStage: false } }])
   assert.equal((await call('PUT', { values: { toolSet: 'full' } })).status, 400)
+  assert.equal((await call('PUT', { values: { advancedTools: true } })).status, 400)
+  assert.equal((await call('PUT', { workspace: '/fixture', values: { advancedTools: true } })).status, 400)
+  assert.equal((await call('PUT', { workspace: '/fixture', values: { advancedTools: null } })).status, 400)
   assert.equal((await call('PUT', { values: { enabled: 'yes' } })).status, 400)
   assert.equal((await call('PUT', { values: { enabled: false }, workspace: 'relative' })).status, 400)
   assert.equal(app.writes(), 0, 'Rejected requests never reach the editor')
@@ -224,6 +244,14 @@ test('the settings API validates keys and scopes through the config editor', asy
   assert.equal(app.writes(), 1)
   assert.equal((await call('PUT', { workspace: '/fixture', values: { autoStage: null } })).status, 200)
   assert.equal(app.writes(), 2)
+  // GET omits advancedTools and PUT of core switches preserves existing advancedTools: true.
+  const adv = mount({ evidenceDir, advancedTools: true }, t)
+  const advGet = await adv.settings('GET')
+  assert.equal(advGet.status, 200)
+  assert.equal(Object.hasOwn(advGet.body.global, 'advancedTools'), false)
+  assert.equal((await adv.settings('PUT', { values: { enabled: false } })).status, 200)
+  assert.equal(adv.lastSaved().advancedTools, true)
+  assert.equal(adv.lastSaved().enabled, false)
 })
 
 test('the settings API reads and saves assisted reading configuration', async t => {
@@ -258,7 +286,7 @@ test('the settings API reads and saves assisted reading configuration', async t 
   assert.equal(app.writes(), 1)
 })
 
-test('installed DSH advertises the fixed file-mode tool surface in an isolated profile', {
+test('installed DSH advertises the default file-mode tool surface in an isolated profile', {
   skip: !process.env.DSH_INSTALL_DIR && 'Set DSH_INSTALL_DIR to run isolated host acceptance',
 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'cs-tool-set-'))
@@ -325,12 +353,12 @@ test('installed DSH advertises the fixed file-mode tool surface in an isolated p
   }
 
   try {
-    await run(undefined, [() => ['context_staging_browse', {}]], full)
-    await run('minimal', [() => ['context_staging_browse', {}]], full)
+    await run(undefined, [() => ['context_staging_browse', {}]], minimal)
+    await run('minimal', [() => ['context_staging_browse', {}]], minimal)
     const ptcRequest = await run('minimal', [], ['run_code'], true)
     const prompt = JSON.stringify(ptcRequest.messages.filter(message => ['system', 'developer'].includes(message.role)))
-    for (const name of full) assert(prompt.includes(name), name)
-    for (const name of names(['search', 'backfill', 'stage'])) assert(!prompt.includes(name), name)
+    for (const name of minimal) assert(prompt.includes(name), name)
+    for (const name of names(['phase', 'merge', 'retry', 'search', 'backfill', 'stage'])) assert(!prompt.includes(name), name)
   } finally {
     await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
   }

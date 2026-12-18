@@ -8,10 +8,7 @@ import { delegateReadToolName } from '../delegate-read-tool.js'
 
 const baseToolNames = [
   'context_staging_browse',
-  'context_staging_merge',
-  'context_staging_phase',
   'context_staging_read',
-  'context_staging_retry',
 ]
 
 // Records any timer scheduled by the plugin while fn runs, including async

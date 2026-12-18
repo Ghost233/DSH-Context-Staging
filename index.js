@@ -82,11 +82,25 @@ function matchesSurface(session, entries) {
     surface[start + index] === event.seq && messageDigest(session.deriveEventMessage(event)) === displayDigest)
 }
 
+function previewHead(first, keep, source, toolName) {
+  // When a read result starts with dsh-tool-fs's exact XML envelope naming the
+  // same source already appended as [Source "..."], skip the 3-line wrapper
+  // (unless block 1 lines 1–3 overlap an explicit retain) and keep one bounded line.
+  const retainsWrapper = keep.some((block, index) => index % 2 === 0 && /displayed block 1, lines [123]–/.test(block.text))
+  if (!retainsWrapper && toolName === 'read' && typeof source === 'string' && source && !/[\r\n]/.test(source)) {
+    const prefix = `<path>${source}</path>\n<type>file</type>\n<content>\n`
+    if (first.startsWith(prefix)) {
+      const body = first.slice(prefix.length)
+      return displayedLines(body.slice(0, 120)).slice(0, 1).join('').replace(/[\uD800-\uDBFF]$/, '')
+    }
+  }
+  return displayedLines(first.slice(0, 240)).slice(0, 4).join('').replace(/[\uD800-\uDBFF]$/, '')
+}
+
 // Keep each tool's own display next to its call. The full card and exact coordinates
 // stay in storage for explicit reads and later merges.
-function shortenedOutput(content, keep, id, part, total) {
-  const first = content[0].text
-  const head = displayedLines(first.slice(0, 240)).slice(0, 4).join('').replace(/[\uD800-\uDBFF]$/, '')
+function shortenedOutput(content, keep, id, part, total, source, toolName) {
+  const head = previewHead(content[0].text, keep, source, toolName)
   const pieces = [head]
   for (let i = 0; i < keep.length; i += 2) {
     const text = keep[i + 1].text
@@ -187,6 +201,9 @@ export function resolveSettings(config = {}) {
     if (Object.hasOwn(override, 'delegateRead')) {
       throw new Error('delegateRead applies globally and cannot be overridden per workspace')
     }
+    if (Object.hasOwn(override, 'advancedTools')) {
+      throw new Error('advancedTools applies globally and cannot be overridden per workspace')
+    }
     if (!isAbsolute(path) || Object.keys(override).some(key => !Object.hasOwn(defaults, key) && !retiredSettings.has(key))) {
       throw new Error('Invalid context staging workspace override')
     }
@@ -272,7 +289,7 @@ function answerSettings(config) {
   const retention = config.finalAnswerRetain ?? {}
   if (typeof retention !== 'object' || Array.isArray(retention)) throw new Error('finalAnswerRetain must map tools to ranges')
   const retainByTool = new Map(Object.entries(retention))
-  for (const key of ['finalAnswerBatch', 'finalAnswerKeepFirst', 'finalAnswerKeepLatest']) {
+  for (const key of ['finalAnswerBatch', 'finalAnswerKeepFirst', 'finalAnswerKeepLatest', 'advancedTools']) {
     if (config[key] !== undefined && typeof config[key] !== 'boolean') throw new Error(`${key} must be boolean`)
   }
   for (const [name, selections] of retainByTool) {
@@ -283,7 +300,7 @@ function answerSettings(config) {
       throw new Error('finalAnswerRetain requires approved tool names and valid displayed ranges')
     }
   }
-  return { finalAnswerTools, retainByTool }
+  return { finalAnswerTools, retainByTool, advancedTools: config.advancedTools === true }
 }
 
 // The file evidence directory is the only storage location. A legacy

@@ -59,7 +59,7 @@ test('file mode mounts from its own evidence directory and never creates a plugi
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const evidenceDir = join(root, 'evidence')
   const { tools } = mount({ storageMode: 'files', evidenceDir, snapshotPath: root }, t)
-  assert.deepEqual(tools.sort(), ['context_staging_browse', 'context_staging_merge', 'context_staging_phase', 'context_staging_read', 'context_staging_retry'])
+  assert.deepEqual(tools.sort(), ['context_staging_browse', 'context_staging_read'])
   assert.equal(existsSync(join(root, 'snapshots.sqlite')), false, 'A stale snapshotPath is inert in file mode')
 })
 
