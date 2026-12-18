@@ -10,7 +10,7 @@
 dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 ```
 
-1. 正常使用工具。结果进入模型请求并形成结论后，插件在该轮正常结束时把它原位替换为带卡号的短提示，或由 `context_staging_phase({ action: "record", citations })` 显式选择要引用的历史证据。
+1. 正常使用工具。结果进入模型请求并形成结论后，插件在该轮正常结束时把它原位替换为带卡号的短提示；默认仅注册 `context_staging_read` 与 `context_staging_browse`（若在 profile 中设置全局 `advancedTools: true`，则额外注册 `context_staging_phase`、`context_staging_merge` 与 `context_staging_retry`，用于显式登记引用、合并父卡和手动重试）。
 2. 用返回的 `id` 调用 `context_staging_read`。PTC 中直接 `inspect(await tools.context_staging_read({ id }))` 可沿用宿主原有输出渲染和截断规则。
 
 默认开启。卡片、来源和必要副本以标准文件保存在 `DSH_HOME/storages/context-staging/evidence`。把 `enabled` 设为 `false` 可停止新替换，保留按 ID 回读。插件从本次启用开始观察新结果，回读按当前会话隔离。已保存内容来自最终工具结果的纯文本块，保留块边界和空白。旧版 SQLite 数据库不读取、不迁移、不覆盖、不清理，也不计入用量；需要旧数据时用原版本插件打开。
@@ -52,7 +52,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 `finalAnswerTools` 的默认名单为空。只配置明确获准在答复完成后归档的工具。自动压缩要求按工具声明 `finalAnswerRetain`。未声明时保留该工具的原结果。`[]` 表示无需额外保留原文范围，宿主的截断和外置提示仍保留。指定块或展示行号时，对应片段逐字留在上下文。
 
-正常结束的轮次可收起已进入模型请求、仍可在原位置核验的获准文本工具结果；仅当替换同时降低估算 token 且展示正文净节省至少 512 UTF-8 字节时才自动收起，净节省不足 512 字节的结果（包括本身较短或因 `finalAnswerRetain` 保留片段较多）直接保留原文（显式 `context_staging_retry`、历史回读退休与目录页 `retirePrevious` 仍仅要求替换后估算 token 严格变小）。启用 `finalAnswerBatch` 后，同一轮的多个结果共用一张卡片，结果位置保留各自的 `cs-file-…` 卡号、结果序号、来源和观察序号。PTC 的 `run_code` 仅在能够核实外层展示来自一次获准子调用时参与收起，保留范围按该子工具配置。回读取用当时送达的外层正文和宿主提示。通过 `context_staging_read({ id, part })` 恢复当时的展示。重开或关闭压缩后，同一会话仍可使用原引用。可核验的宿主已存展示使用定点引用，需要时保存展示副本。卡片保存失败时继续保留原结果。
+正常结束的轮次可收起已进入模型请求、仍可在原位置核验的获准文本工具结果；仅当替换同时降低估算 token 且展示正文净节省至少 512 UTF-8 字节时才自动收起，净节省不足 512 字节的结果（包括本身较短或因 `finalAnswerRetain` 保留片段较多）直接保留原文（显式 `context_staging_retry`、历史回读退休与目录页 `retirePrevious` 仍仅要求替换后估算 token 严格变小）。对 `read` 结果，若原文以宿主 `<path>…</path>` / `<type>file</type>` / `<content>` 3 行包装开头、路径与尾部 `[Source "…", observation N]` 一致且未通过 `finalAnswerRetain` 显式保留第 1 块第 1 行起的内容，占位符预览会剥离该重复包装并保留首行有界预览（最多 120 UTF-16 码元，不截断代理对），同时保留完整原件供回读及尾部宿主省略/外置提示。启用 `finalAnswerBatch` 后，同一轮的多个结果共用一张卡片，结果位置保留各自的 `cs-file-…` 卡号、结果序号、来源和观察序号。PTC 的 `run_code` 仅在能够核实外层展示来自一次获准子调用时参与收起，保留范围按该子工具配置。回读取用当时送达的外层正文和宿主提示。通过 `context_staging_read({ id, part })` 恢复当时的展示。重开或关闭压缩后，同一会话仍可使用原引用。可核验的宿主已存展示使用定点引用，需要时保存展示副本。卡片保存失败时继续保留原结果。
 
 `context_staging_read({ source })` 按确切来源定位已提交的观察。获准的原生 `read` 优先使用宿主工具结果元数据 `meta.path` 记录的绝对路径，缺失或无效时回退到历史调用参数中的绝对 `file_path`；非原生 `read`（含 PTC 转发的 `read`）或缺少可靠路径时，来源显示为工具名和结果序号，如 `read #1`。`observation` 是原工具结果的事件序号，可单独使用。`version` 是已展示文本块数组的 JSON 序列化 SHA-256，表示当时的展示，局部读取只覆盖送达的内容。提供多个观察条件时同时匹配。
 
@@ -67,6 +67,10 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 不知道卡号时，从 `context_staging_browse({})` 打开本会话的历史目录。把返回的 `snapshot` 和分支 `path`（作为 `parent`）传给下一次调用，逐层查看任务、展示版本或最近观察。每页只列直接子项，默认 10 条，最多 20 条。继续翻页时传回整个 `next` 对象。重开后可继续浏览同一份清单，新资料在重新打开目录时可见。任务按捕获时的请求事件分组，记录缺少任务信息时按卡片归组。
 
 观察条目带来源、展示摘要、观察序号和可用的展示块数。`pending` 表示需要按需从宿主取回，或条目列出的副本有缺口。`readable` 表示同会话的展示副本可打开，回读时仍要验证原观察和内容。`unconfirmed` 表示目录尚无已确认的提交记录。旧记录没有展示块数时明确标记未知。按卡号和结果序号回读已选观察，分支名称仅供导航。目录浏览只检查插件元数据和文件可用状态。
+
+### 高级手工工具（`advancedTools`，默认关闭）
+
+> 以下 `context_staging_phase`、`context_staging_merge` 与 `context_staging_retry` 三个工具默认不注册（`advancedTools: false`），不暴露在 Web 设置页中，且不可在 `workspaceOverrides` 中按工作区覆盖。如需使用，请在 profile 的 `context-staging` 全局配置中设置 `advancedTools: true` 并重载（`toolSet` 仍为已退役字段，会被忽略）。
 
 历史调查从本轮首次查阅开始记录。准备答复时调用 `context_staging_phase({ action: "record", citations, openItems })`，其中每个引用提供目录或回读返回的 `id`、`part`、`observation`、`version`，以及拟引用的 `selection`。引用范围必须已经进入本轮的模型请求。只有完整展示已送达时才可省略 `selection`。`openItems` 是仍待核对的事项，可省略。普通浏览不需要提交。
 

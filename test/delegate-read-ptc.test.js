@@ -316,7 +316,7 @@ function mountAllTools(evidenceDir, llm = concurrentLlm(() => [])) {
     llm, fs: {}, workingDirectory: {},
     get: () => undefined, inject() {}, on: () => () => {}, effect: fn => fn(),
   }
-  apply(ctx, { enabled: true, evidenceDir, delegateRead: { enabled: true, provider: 'fixture', model: 'small' } })
+  apply(ctx, { enabled: true, advancedTools: true, evidenceDir, delegateRead: { enabled: true, provider: 'fixture', model: 'small' } })
   return registered
 }
 

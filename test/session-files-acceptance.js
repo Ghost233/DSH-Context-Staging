@@ -143,7 +143,7 @@ async function command(label, args, { fault, expectedSignal, expectedOutcome, fu
 
 async function session(label, dir, plan, sessionId, config = {}, spill = false, fault, compaction) {
   const { bounded = false, stopHost = false, fullDisk = false, expectedOutcome, modelWindow = 65536, userPrompt = `User instruction ${label}.`, ptc = false, finalAnswerTools = ['read'],
-    spillTokens, captureEvents = false, testFixture, toolProse = true, measureDirectory,
+    spillTokens, captureEvents = false, testFixture, toolProse = true, measureDirectory, advancedTools = true,
     finalAnswerRetain = Object.fromEntries(finalAnswerTools.map(name => [name, []])), ...pluginConfig } = config
   const patch = join(root, `${label}.json`)
   const disabled = ['settings', 'llm-deepseek', 'llm-deepseek-account', 'session-title-llm', 'deepseek-auth',
@@ -170,7 +170,7 @@ async function session(label, dir, plan, sessionId, config = {}, spill = false, 
     ...(compaction ? [{ id: 'compaction-basic', disabled: false, config: { auto: true, thresholdRatio: compaction === 'pressure' ? 0.45 : 0.95, retainTokens: 200, headroomTokens: 4096, maxTokens: 1024, summarizationProvider: 'gmd', summarizationModel: 'fixture' } },
       { id: 'tool-result-pruner', config: { thresholdChars: 3200, headChars: 800, tailChars: 800 } }] : []),
     { id: 'context-staging', config: { ...(dir ? { evidenceDir: dir, snapshotPath: legacy } : {}),
-      enabled: true, autoStage: true, finalAnswerTools, finalAnswerRetain, ...pluginConfig } },
+      enabled: true, autoStage: true, finalAnswerTools, finalAnswerRetain, ...(advancedTools ? { advancedTools: true } : {}), ...pluginConfig } },
   ]))
   run = { label, plan, toolProse, measureDirectory, directoryGrowth: [], requests: [], requestBytes: [], step: 0, summaries: 0, overflow: compaction === 'overflow' }
   let stdout
@@ -1602,7 +1602,7 @@ async function checkDefaultInstall() {
   const absentEvidence = join(home, 'storages', 'context-staging', 'evidence')
   assert.equal(existsSync(absentEvidence), false, 'The default evidence directory must not exist before first use')
   const oldSettings = { toolSet: 'minimal', embeddingBaseUrl: 'http://127.0.0.1:9/v1', embeddingModel: 'obsolete' }
-  const first = await session('default-install', undefined, [read, conclusion])
+  const first = await session('default-install', undefined, [read, conclusion], undefined, { advancedTools: false })
   const key = createHash('sha256').update(first.id).digest('hex')
   const files = (await readdir(absentEvidence)).sort()
   const cards = files.filter(name => name.startsWith(key + '-cs-file-'))
@@ -1646,7 +1646,7 @@ async function checkDefaultInstall() {
   assert.equal(refusedOutput.status, 'skipped', 'An unknown earlier conclusion must not publish a correction')
   const tools = first.requests[0].tools.filter(tool => tool.function.name.startsWith('context_staging_'))
     .map(tool => tool.function.name).sort()
-  assert.deepEqual(tools, ['context_staging_browse', 'context_staging_merge', 'context_staging_phase', 'context_staging_read', 'context_staging_retry'])
+  assert.deepEqual(tools, ['context_staging_browse', 'context_staging_read'])
   console.log(JSON.stringify({ scenario: 'default-install', root, sessionId: first.id, evidenceDir: absentEvidence,
     cardId: card.id, cardSha256: sha256(await readFile(join(absentEvidence, cards[0]))), tools,
     legacySha256: sha256(legacyStat), files: files.length }))

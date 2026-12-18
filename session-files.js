@@ -263,7 +263,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   const { resolveSettings, answerSettings, observeAnswer, matchesSurface, replaceAt, shortenedOutput, extractDisplay, messageDigest } = helpers
   if (!isAbsolute(config.evidenceDir ?? '')) throw new Error('An absolute evidenceDir is required for files mode')
   const evidenceDir = resolve(config.evidenceDir)
-  const { finalAnswerTools: approved, retainByTool } = answerSettings(config)
+  const { finalAnswerTools: approved, retainByTool, advancedTools = false } = answerSettings(config)
   if (config.finalAnswerKeepLatest) throw new Error('File mode does not defer current results to later turns')
   const settingsFor = resolveSettings(config)
   const states = new WeakMap()
@@ -1641,7 +1641,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     if (!ranges) return
     const keep = extractDisplay(event.seq, message.content, ranges)
     if (!keep) return
-    const text = shortenedOutput(message.content, keep, id, part, total) + `\n[Source ${JSON.stringify(source)}, observation ${event.seq}]`
+    const text = shortenedOutput(message.content, keep, id, part, total, source, name) + `\n[Source ${JSON.stringify(source)}, observation ${event.seq}]`
     return { ...message, content: [{ type: 'text', text }] }
   }
   async function submit(session, outputs, routes, attempt, generation, valid) {
@@ -2217,154 +2217,156 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       await submit(session, outputs, routes, 0, generation, valid)
     } catch (error) { ctx.logger?.warn('Context staging retained the original result or saved evidence', error) }
   }
-  ctx.tools.register({
-    name: phaseToolName,
-    description: 'Call alone after investigating to record delivered citations (+ correction for earlier conclusion). Re-call if investigating further or interrupted.',
-    parameters: { type: 'object', additionalProperties: false, required: ['action', 'citations'], properties: {
-      action: { type: 'string', enum: ['record'] },
-      citations: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id', 'part', 'observation', 'version'], properties: {
-        id: { type: 'string' }, part: { type: 'integer', description: '1-based part.' }, observation: { type: 'integer', description: 'Non-negative observation.' }, version: { type: 'string' },
-        selection: { type: 'object', additionalProperties: false, properties: { block: { type: 'integer', description: '1-based block.' }, startLine: { type: 'integer', description: '1-based first line.' }, endLine: { type: 'integer', description: '1-based inclusive end.' }, startColumn: { type: 'integer', description: '1-based start in startLine.' }, endColumn: { type: 'integer', description: '1-based exclusive end in endLine.' } } },
-      } } }, openItems: { type: 'array', items: { type: 'string' } },
-      correction: { type: 'object', additionalProperties: false, required: ['corrects', 'change'], properties: {
-        corrects: { type: 'string', description: 'Published conclusion ID (browse conclusions/<id>).' },
-        change: { type: 'string', description: 'What changed & why from selected citations; state new conclusion in reply.' },
+  if (advancedTools) {
+    ctx.tools.register({
+      name: phaseToolName,
+      description: 'Call alone after investigating to record delivered citations (+ correction for earlier conclusion). Re-call if investigating further or interrupted.',
+      parameters: { type: 'object', additionalProperties: false, required: ['action', 'citations'], properties: {
+        action: { type: 'string', enum: ['record'] },
+        citations: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id', 'part', 'observation', 'version'], properties: {
+          id: { type: 'string' }, part: { type: 'integer', description: '1-based part.' }, observation: { type: 'integer', description: 'Non-negative observation.' }, version: { type: 'string' },
+          selection: { type: 'object', additionalProperties: false, properties: { block: { type: 'integer', description: '1-based block.' }, startLine: { type: 'integer', description: '1-based first line.' }, endLine: { type: 'integer', description: '1-based inclusive end.' }, startColumn: { type: 'integer', description: '1-based start in startLine.' }, endColumn: { type: 'integer', description: '1-based exclusive end in endLine.' } } },
+        } } }, openItems: { type: 'array', items: { type: 'string' } },
+        correction: { type: 'object', additionalProperties: false, required: ['corrects', 'change'], properties: {
+          corrects: { type: 'string', description: 'Published conclusion ID (browse conclusions/<id>).' },
+          change: { type: 'string', description: 'What changed & why from selected citations; state new conclusion in reply.' },
+        } },
       } },
-    } },
-    output: { schema: { type: 'object' }, render: (_args, result) => asText(JSON.stringify(result)) },
-    async execute({ action, citations, openItems = [], correction }, { agent, signal, callId }) {
-      const session = agent?.session, state = session && states.get(session), turn = state?.turn
-      const requirement = state?.userSeq
-      const skip = reason => ({ status: 'skipped', reason })
-      if (action !== 'record' || !turn || turn.ended || signal?.aborted || !isObservation(requirement) ||
-          !callId || turn.registrationCall !== callId ||
-          !Array.isArray(citations) || !citations.length || !Array.isArray(openItems) || openItems.some(item => typeof item !== 'string')) return skip('invalid or interrupted investigation')
-      const registration = {}
-      turn.registrationCall = undefined
-      turn.selection = registration
-      try {
-        let previousAnswer
-        if (correction !== undefined) {
-          if (typeof correction?.change !== 'string' || !correction.change.trim()) return skip('explain what changed and why')
-          try { previousAnswer = loadConclusion(session, correction.corrects).answer }
-          catch { return skip('original conclusion unavailable in this session') }
-          if (previousAnswer.seq >= requirement || !digestPattern.test(previousAnswer.digest)) return skip('original conclusion must precede this request')
-        }
-        for (const citation of citations) {
-          if (!citation || !idPattern.test(citation.id) || !isPart(citation.part) || !isObservation(citation.observation) || !digestPattern.test(citation.version)) return skip('invalid citation')
-          const result = load(session, citation.id).find(item => item.part === citation.part && item.seq === citation.observation && item.digest === citation.version)
-          if (!result) return skip('unknown citation')
-          const content = await restoreDisplay(session, result)
-          const selection = validateSelection(citation.selection)
-          const pages = (turn.trace ?? []).filter(({ seq, delivery, origin }) => seq > requirement && delivery === 'served' && origin?.id === citation.id &&
-            origin.part === citation.part && origin.observation === citation.observation && origin.version === citation.version)
-          const first = selection.block ?? 1, last = selection.block ?? content.length
-          for (let block = first; block <= last; block++) {
-            const text = content[block - 1]?.text
-            if (typeof text !== 'string') return skip('invalid range')
-            const lines = displayLines(text), from = lines[(selection.startLine ?? 1) - 1], to = lines[(selection.endLine ?? lines.length) - 1]
-            if (!from || !to) return skip('invalid range')
-            const start = columnOffset(text, from, selection.startColumn ?? 1), end = selection.endColumn === undefined ? to.next : columnOffset(text, to, selection.endColumn)
-            let covered = start
-            const intervals = pages.flatMap(page => page.pieces.filter(piece => piece.block === block).map(piece => {
-              const a = lines[piece.start.line - 1], b = lines[piece.end.line - 1]
-              return [columnOffset(text, a, piece.start.column), columnOffset(text, b, piece.end.column)]
-            })).sort((a, b) => a[0] - b[0])
-            for (const [a, b] of intervals) if (a <= covered && b > covered) covered = b
-            if (end < start || covered < end || (end === start && !intervals.some(([a, b]) => a <= start && start <= b))) return skip('citation range was not delivered')
+      output: { schema: { type: 'object' }, render: (_args, result) => asText(JSON.stringify(result)) },
+      async execute({ action, citations, openItems = [], correction }, { agent, signal, callId }) {
+        const session = agent?.session, state = session && states.get(session), turn = state?.turn
+        const requirement = state?.userSeq
+        const skip = reason => ({ status: 'skipped', reason })
+        if (action !== 'record' || !turn || turn.ended || signal?.aborted || !isObservation(requirement) ||
+            !callId || turn.registrationCall !== callId ||
+            !Array.isArray(citations) || !citations.length || !Array.isArray(openItems) || openItems.some(item => typeof item !== 'string')) return skip('invalid or interrupted investigation')
+        const registration = {}
+        turn.registrationCall = undefined
+        turn.selection = registration
+        try {
+          let previousAnswer
+          if (correction !== undefined) {
+            if (typeof correction?.change !== 'string' || !correction.change.trim()) return skip('explain what changed and why')
+            try { previousAnswer = loadConclusion(session, correction.corrects).answer }
+            catch { return skip('original conclusion unavailable in this session') }
+            if (previousAnswer.seq >= requirement || !digestPattern.test(previousAnswer.digest)) return skip('original conclusion must precede this request')
           }
+          for (const citation of citations) {
+            if (!citation || !idPattern.test(citation.id) || !isPart(citation.part) || !isObservation(citation.observation) || !digestPattern.test(citation.version)) return skip('invalid citation')
+            const result = load(session, citation.id).find(item => item.part === citation.part && item.seq === citation.observation && item.digest === citation.version)
+            if (!result) return skip('unknown citation')
+            const content = await restoreDisplay(session, result)
+            const selection = validateSelection(citation.selection)
+            const pages = (turn.trace ?? []).filter(({ seq, delivery, origin }) => seq > requirement && delivery === 'served' && origin?.id === citation.id &&
+              origin.part === citation.part && origin.observation === citation.observation && origin.version === citation.version)
+            const first = selection.block ?? 1, last = selection.block ?? content.length
+            for (let block = first; block <= last; block++) {
+              const text = content[block - 1]?.text
+              if (typeof text !== 'string') return skip('invalid range')
+              const lines = displayLines(text), from = lines[(selection.startLine ?? 1) - 1], to = lines[(selection.endLine ?? lines.length) - 1]
+              if (!from || !to) return skip('invalid range')
+              const start = columnOffset(text, from, selection.startColumn ?? 1), end = selection.endColumn === undefined ? to.next : columnOffset(text, to, selection.endColumn)
+              let covered = start
+              const intervals = pages.flatMap(page => page.pieces.filter(piece => piece.block === block).map(piece => {
+                const a = lines[piece.start.line - 1], b = lines[piece.end.line - 1]
+                return [columnOffset(text, a, piece.start.column), columnOffset(text, b, piece.end.column)]
+              })).sort((a, b) => a[0] - b[0])
+              for (const [a, b] of intervals) if (a <= covered && b > covered) covered = b
+              if (end < start || covered < end || (end === start && !intervals.some(([a, b]) => a <= start && start <= b))) return skip('citation range was not delivered')
+            }
+          }
+          if (state.turn !== turn || turn.ended || turn.selection !== registration || state.userSeq !== requirement || signal?.aborted) return skip('investigation changed')
+          turn.selection = { requirement, citations: structuredClone(citations), openItems: [...openItems] }
+          if (previousAnswer) {
+            turn.selection.correction = { corrects: correction.corrects, change: correction.change }
+            turn.selection.previousAnswer = previousAnswer
+          }
+          return { status: 'registered' }
+        } catch { return skip('citation unavailable') } finally {
+          if (turn.selection === registration) turn.selection = undefined
         }
-        if (state.turn !== turn || turn.ended || turn.selection !== registration || state.userSeq !== requirement || signal?.aborted) return skip('investigation changed')
-        turn.selection = { requirement, citations: structuredClone(citations), openItems: [...openItems] }
-        if (previousAnswer) {
-          turn.selection.correction = { corrects: correction.corrects, change: correction.change }
-          turn.selection.previousAnswer = previousAnswer
+      },
+    })
+    ctx.tools.register({
+      name: 'context_staging_merge',
+      description: 'Group published conclusions/groups unchanged; use browse conclusions IDs (merges/<id> for children).',
+      parameters: { type: 'object', additionalProperties: false, required: ['action', 'childIds', 'conclusion'], properties: {
+        action: { type: 'string', enum: ['submit'] }, childIds: { type: 'array', items: { type: 'string' } },
+        conclusion: { type: 'string', description: `Brief summary, <=${maxMergeConclusionBytes} UTF-8 JSON bytes.` },
+      } },
+      output: { schema: { type: 'object' }, render: (_args, result) => asText(JSON.stringify(result)) },
+      async execute({ action, childIds, conclusion }, { agent, signal }) {
+        const session = agent?.session, state = session && states.get(session)
+        const seq = session?.seq, generation = session?.surface?.contentGeneration
+        const stable = () => active && session && states.get(session) === state && !state?.compacting && !signal?.aborted &&
+          !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length && settingsFor(session).enabled &&
+          session.seq === seq && Number.isSafeInteger(generation) && session.surface.contentGeneration === generation
+        if (!stable()) throw new Error('No enabled stable staging session')
+        if (action !== 'submit' || !Array.isArray(childIds) || childIds.length < 2 || new Set(childIds).size !== childIds.length) throw new Error('Select at least two distinct children')
+        if (!validMergeConclusion(conclusion)) throw new Error(`Provide a non-empty merge conclusion of at most ${maxMergeConclusionBytes} UTF-8 bytes when JSON encoded`)
+        verifyMergeLinks(childIds, id => {
+          if (mergeIdPattern.test(id)) return loadMerge(session, id)
+          return loadConclusion(session, id)
+        })
+        if (!stable()) throw new Error('Session changed before merge')
+        const id = `merge-${randomUUID()}`
+        const card = { kind: 'merge', id, conclusion, children: [...childIds] }
+        save(mergePath(session, id), { sessionId: session.id, card }, { exclusive: true })
+        return { id, childCount: card.children.length }
+      },
+    })
+    ctx.tools.register({
+      name: 'context_staging_retry',
+      description: 'Explicit retry only: retry saved card by ID (live verifiable source; skips submitted).',
+      parameters: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: { type: 'string' } } },
+      output: {
+        schema: { type: 'object', required: ['id', 'status'], properties: { id: { type: 'string' }, status: { type: 'string', enum: ['committed', 'unknown'] } } },
+        render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }],
+      },
+      async execute({ id }, { agent, signal }) {
+        const session = agent?.session
+        if (!session || !idPattern.test(id)) throw new Error('A session and saved card ID are required')
+        const state = states.get(session)
+        const seq = session.seq, generation = session.surface.contentGeneration
+        const stable = () => active && states.get(session) === state && !state?.compacting && !signal?.aborted &&
+          !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length && settingsFor(session).enabled &&
+          session.seq === seq && Number.isSafeInteger(generation) && session.surface.contentGeneration === generation
+        const unknown = { id, status: 'unknown' }
+        try {
+          if (!stable()) return unknown
+          const results = load(session, id)
+          const claimed = results.map(result => readRoute(session, result.seq))
+          if (claimed.some((route, index) => route && (route.id !== id || route.part !== results[index].part ||
+            route.source !== results[index].source || route.version !== results[index].digest))) return unknown
+          const latest = submission(session, id)
+          if (latest.attempt && claimed.some(route => !route)) return unknown
+          const outcomes = await Promise.all(claimed.map(route => route ? outcome(session, route, latest) : 'unsubmitted'))
+          if (outcomes.every(status => status === 'committed')) return { id, status: 'committed' }
+          if (!outcomes.every(status => status === 'unsubmitted') || !stable()) return unknown
+          const routes = results.map((result, index) => claimed[index] ?? routeFor(session, id, result, index))
+          const outputs = []
+          for (const [index, result] of results.entries()) {
+            if (routes[index].receiptOffset !== index * 2 || !approved.has(result.tool) ||
+                !isPart(result.total) || result.part > result.total) return unknown
+            const point = await readPoint(session, result.seq)
+            if (!stable() || !matchesLivePoint(session, result, point)) return unknown
+            const { event, projected: message } = point
+            const replacement = replacementFor(message, event, result.tool, id, result.part, result.total, result.source)
+            if (!replacement || messageDigest(replacement) !== routes[index].replacementDigest) return unknown
+            const before = ctx.tokenMeter.estimateMessage(message)
+            if (ctx.tokenMeter.estimateMessage(replacement) >= before) return unknown
+            outputs.push({ event, replacement, before })
+          }
+          if (!stable() || JSON.stringify(load(session, id)) !== JSON.stringify(results)) return unknown
+          for (const [index, route] of routes.entries()) if (!claimed[index]) claimObservation(session, route)
+          return { id, status: await submit(session, outputs, routes, latest.attempt, generation, stable) }
+        } catch (error) {
+          ctx.logger?.warn('Context staging retained the original result or saved evidence', error)
+          return unknown
         }
-        return { status: 'registered' }
-      } catch { return skip('citation unavailable') } finally {
-        if (turn.selection === registration) turn.selection = undefined
-      }
-    },
-  })
-  ctx.tools.register({
-    name: 'context_staging_merge',
-    description: 'Group published conclusions/groups unchanged; use browse conclusions IDs (merges/<id> for children).',
-    parameters: { type: 'object', additionalProperties: false, required: ['action', 'childIds', 'conclusion'], properties: {
-      action: { type: 'string', enum: ['submit'] }, childIds: { type: 'array', items: { type: 'string' } },
-      conclusion: { type: 'string', description: `Brief summary, <=${maxMergeConclusionBytes} UTF-8 JSON bytes.` },
-    } },
-    output: { schema: { type: 'object' }, render: (_args, result) => asText(JSON.stringify(result)) },
-    async execute({ action, childIds, conclusion }, { agent, signal }) {
-      const session = agent?.session, state = session && states.get(session)
-      const seq = session?.seq, generation = session?.surface?.contentGeneration
-      const stable = () => active && session && states.get(session) === state && !state?.compacting && !signal?.aborted &&
-        !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length && settingsFor(session).enabled &&
-        session.seq === seq && Number.isSafeInteger(generation) && session.surface.contentGeneration === generation
-      if (!stable()) throw new Error('No enabled stable staging session')
-      if (action !== 'submit' || !Array.isArray(childIds) || childIds.length < 2 || new Set(childIds).size !== childIds.length) throw new Error('Select at least two distinct children')
-      if (!validMergeConclusion(conclusion)) throw new Error(`Provide a non-empty merge conclusion of at most ${maxMergeConclusionBytes} UTF-8 bytes when JSON encoded`)
-      verifyMergeLinks(childIds, id => {
-        if (mergeIdPattern.test(id)) return loadMerge(session, id)
-        return loadConclusion(session, id)
-      })
-      if (!stable()) throw new Error('Session changed before merge')
-      const id = `merge-${randomUUID()}`
-      const card = { kind: 'merge', id, conclusion, children: [...childIds] }
-      save(mergePath(session, id), { sessionId: session.id, card }, { exclusive: true })
-      return { id, childCount: card.children.length }
-    },
-  })
-  ctx.tools.register({
-    name: 'context_staging_retry',
-    description: 'Explicit retry only: retry saved card by ID (live verifiable source; skips submitted).',
-    parameters: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: { type: 'string' } } },
-    output: {
-      schema: { type: 'object', required: ['id', 'status'], properties: { id: { type: 'string' }, status: { type: 'string', enum: ['committed', 'unknown'] } } },
-      render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }],
-    },
-    async execute({ id }, { agent, signal }) {
-      const session = agent?.session
-      if (!session || !idPattern.test(id)) throw new Error('A session and saved card ID are required')
-      const state = states.get(session)
-      const seq = session.seq, generation = session.surface.contentGeneration
-      const stable = () => active && states.get(session) === state && !state?.compacting && !signal?.aborted &&
-        !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length && settingsFor(session).enabled &&
-        session.seq === seq && Number.isSafeInteger(generation) && session.surface.contentGeneration === generation
-      const unknown = { id, status: 'unknown' }
-      try {
-        if (!stable()) return unknown
-        const results = load(session, id)
-        const claimed = results.map(result => readRoute(session, result.seq))
-        if (claimed.some((route, index) => route && (route.id !== id || route.part !== results[index].part ||
-          route.source !== results[index].source || route.version !== results[index].digest))) return unknown
-        const latest = submission(session, id)
-        if (latest.attempt && claimed.some(route => !route)) return unknown
-        const outcomes = await Promise.all(claimed.map(route => route ? outcome(session, route, latest) : 'unsubmitted'))
-        if (outcomes.every(status => status === 'committed')) return { id, status: 'committed' }
-        if (!outcomes.every(status => status === 'unsubmitted') || !stable()) return unknown
-        const routes = results.map((result, index) => claimed[index] ?? routeFor(session, id, result, index))
-        const outputs = []
-        for (const [index, result] of results.entries()) {
-          if (routes[index].receiptOffset !== index * 2 || !approved.has(result.tool) ||
-              !isPart(result.total) || result.part > result.total) return unknown
-          const point = await readPoint(session, result.seq)
-          if (!stable() || !matchesLivePoint(session, result, point)) return unknown
-          const { event, projected: message } = point
-          const replacement = replacementFor(message, event, result.tool, id, result.part, result.total, result.source)
-          if (!replacement || messageDigest(replacement) !== routes[index].replacementDigest) return unknown
-          const before = ctx.tokenMeter.estimateMessage(message)
-          if (ctx.tokenMeter.estimateMessage(replacement) >= before) return unknown
-          outputs.push({ event, replacement, before })
-        }
-        if (!stable() || JSON.stringify(load(session, id)) !== JSON.stringify(results)) return unknown
-        for (const [index, route] of routes.entries()) if (!claimed[index]) claimObservation(session, route)
-        return { id, status: await submit(session, outputs, routes, latest.attempt, generation, stable) }
-      } catch (error) {
-        ctx.logger?.warn('Context staging retained the original result or saved evidence', error)
-        return unknown
-      }
-    },
-  })
+      },
+    })
+  }
   ctx.tools.register({
     name: browseToolName,
     description: 'Browse by task, version or recency when no short reference is available. With an ID and part, call context_staging_read directly. Reuse reopen for retired pages. Native file search covers visible files only.',
