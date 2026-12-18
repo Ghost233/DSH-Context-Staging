@@ -2866,6 +2866,14 @@ test('native read sourceName prefers canonical host meta.path and falls back saf
           if (type !== 'tool/result') continue
           receipts.set(seq, { seq, type, data, surfaceOp, sourceEventSeqs })
           const [source] = sourceEventSeqs
+          assert.deepEqual(surfaceOp, { op: 'replace', startSeq: source, endSeq: source })
+          // Mirror DSH assertToolResultRewrite: only message.content may change on replacement.
+          const original = stored.get(source)
+          assert(original, `missing original event ${source}`)
+          assert.deepEqual(
+            { ...data, message: { ...data.message, content: null } },
+            { ...original.data, message: { ...original.data.message, content: null } },
+          )
           const pos = this.surface.nodes.indexOf(source)
           assert(pos >= 0)
           this.surface.nodes[pos] = seq
@@ -2975,6 +2983,15 @@ test('native read sourceName prefers canonical host meta.path and falls back saf
     })
     assert.equal(staged.card.results[0].source, canonical)
     assert.equal(staged.card.results[0].sourceKind, 'path')
+
+    // Null-prototype meta object with own valid path is accepted.
+    const nullProtoMeta = Object.assign(Object.create(null), { path: canonical })
+    const nullProtoStaged = await h.runToolTurn({
+      name: 'read', args: JSON.stringify({ file_path: './canonical.log' }),
+      text: largeBody('null-proto'), meta: nullProtoMeta,
+    })
+    assert.equal(nullProtoStaged.card.results[0].source, canonical)
+    assert.equal(nullProtoStaged.card.results[0].sourceKind, 'path')
   }
 
   // 3. Invalid meta / meta.path falls back to absolute file_path, else "read #1".
@@ -2988,6 +3005,7 @@ test('native read sourceName prefers canonical host meta.path and falls back saf
     ['numeric meta.path', { path: 123 }],
     ['null meta.path', { path: null }],
     ['missing meta.path', {}],
+    ['inherited meta.path', Object.create({ path: '/abs/inherited.log' })],
     ['null meta', null],
     ['primitive meta', '/abs/primitive.log'],
     ['array meta with path property', arrMeta],
@@ -3041,6 +3059,20 @@ test('native read sourceName prefers canonical host meta.path and falls back saf
     })
     assert.equal(badJsonWithMeta.card.results[0].source, onlyAbs)
     assert.equal(badJsonWithMeta.card.results[0].sourceKind, 'path')
+
+    const nullJsonNoMeta = await h.runToolTurn({
+      name: 'read', args: 'null',
+      text: largeBody('null-json'),
+    })
+    assert.equal(nullJsonNoMeta.card.results[0].source, 'read #1')
+    assert.equal(nullJsonNoMeta.card.results[0].sourceKind, 'tool')
+
+    const missingArgsWithMeta = await h.runToolTurn({
+      name: 'read', args: undefined,
+      text: largeBody('missing-args-meta'), meta: { path: onlyAbs },
+    })
+    assert.equal(missingArgsWithMeta.card.results[0].source, 'read #1')
+    assert.equal(missingArgsWithMeta.card.results[0].sourceKind, 'tool')
   }
 
   // 5. Non-read tools ignore meta.path and file_path.
@@ -3084,9 +3116,18 @@ test('native read sourceName prefers canonical host meta.path and falls back saf
     assert.notEqual(v1.observation, v2.observation)
     const lookup = JSON.parse((await h.read({ source: shared }))[0].text)
     assert.equal(lookup.candidates.length, 2)
-    assert.deepEqual(new Set(lookup.candidates.map(c => c.version)), new Set([v1.route.version, v2.route.version]))
+    assert.deepEqual(
+      lookup.candidates.map(({ id, part, source, observation, version }) => ({ id, part, source, observation, version }))
+        .sort((a, b) => a.observation - b.observation),
+      [
+        { id: v1.id, part: 1, source: shared, observation: v1.observation, version: v1.route.version },
+        { id: v2.id, part: 1, source: shared, observation: v2.observation, version: v2.route.version },
+      ],
+    )
     assert.deepEqual(await h.read({ id: v1.id, part: 1 }), v1.content)
     assert.deepEqual(await h.read({ id: v2.id, part: 1 }), v2.content)
+    assert.deepEqual(await h.read({ observation: v1.observation }), v1.content)
+    assert.deepEqual(await h.read({ observation: v2.observation }), v2.content)
     assert.deepEqual(await h.read({ source: shared, observation: v1.observation }), v1.content)
     assert.deepEqual(await h.read({ source: shared, observation: v2.observation }), v2.content)
     const recent = await h.browseRecent()
