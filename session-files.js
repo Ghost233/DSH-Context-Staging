@@ -3,6 +3,13 @@ import { constants, closeSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSy
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { setImmediate as yieldToHost } from 'node:timers/promises'
 import { localCheckDay, scheduleDailyCheck } from './session-daily-check.js'
+import {
+  alignPageEnd, bashNoticePattern, buildC2Digest, buildCompactionCardIndex, buildTurnFoldManifest,
+  diffTimelineDone, diffTodoCompleted, estimateThresholdTokens,
+  extractEditedPaths, extractSshCommand, isBashVerificationSuccess, isSubstantialSummary,
+  isWrapperTool, isWriteTool, parseReadTarget, rangesSupersede, resolveEpisodeSettings, resolveHostCompactionPolicy,
+  selectEntriesToSeal, selectTurnFoldSpan, sliceSafe,
+} from './episode-staging.js'
 
 const hash = value => createHash('sha256').update(value).digest('hex')
 const digestPattern = /^[a-f0-9]{64}$/
@@ -143,13 +150,26 @@ function readBatch({ turn, step, message }) {
   const pending = new Map()
   for (const call of message.content) {
     if (call.type !== 'tool-call') continue
-    const sibling = { read: call.name === readToolName, weight: 1 }
+    const sibling = { read: call.name === readToolName, browse: call.name === browseToolName, weight: 1 }
     if (sibling.read) {
       try {
         const args = JSON.parse(call.arguments)
         sibling.weight = requestedRange(args) ? 2 : 1
         sibling.interval = boundedInterval(args)
       } catch { /* Invalid arguments cannot supply a reliable interval. */ }
+    } else if (sibling.browse) {
+      sibling.browseBounded = false
+      try {
+        const args = JSON.parse(call.arguments)
+        const parent = args?.parent
+        const boundedParent = parent === undefined || parent === 'root' || parent === 'tasks' ||
+          parent === 'versions' || parent === 'recent' ||
+          (typeof parent === 'string' && (parent.startsWith('tasks/') || parent.startsWith('versions/')))
+        if (args && typeof args === 'object' && !Array.isArray(args) && boundedParent) {
+          sibling.browseBounded = true
+          sibling.browseLimit = args.limit === undefined ? 10 : isPart(args.limit) && args.limit <= 20 ? args.limit : 20
+        }
+      } catch { /* Unparseable browse args cannot be safely bounded. */ }
     }
     pending.set(call.id, sibling)
   }
@@ -165,6 +185,26 @@ function promptTokens(tokenMeter, prompt) {
   if (!prompt.content.every(block => block.type === 'text')) return NaN
   const tokens = tokenMeter.estimateMessage(prompt)
   return isObservation(tokens) ? tokens : NaN
+}
+
+function worstCaseBrowsePage(limit) {
+  const count = Math.min(20, Math.max(1, limit))
+  const entries = Array.from({ length: count }, (_, i) => {
+    const hex = i.toString(16).padStart(2, '0')
+    const id = `cs-file-a1b2c3d4-e5f6-4789-9abc-def0123456${hex}`
+    const version = `${hex}9f3c7e1a5b8d2f4e6a0c9b7d5f3e1a8c6b4d2f0e9a7c5b3d1f8e6a4c2b0d${hex}`
+    const source = `/workspace/deep/nested/service-${hex}/module-${i}/logs/runtime-instance-${hex}/application-events-${hex}-archive.log`.padEnd(280, `_${hex}a9`)
+    return {
+      kind: 'observation', id, part: 1, observation: 10000 + i, source,
+      sourceKind: 'tool-result-meta', version, versionKind: 'display-digest',
+      range: { displayBlocks: 1 }, status: 'readable', gaps: ['source_extent_unknown'],
+    }
+  })
+  return JSON.stringify({
+    snapshot: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    parent: 'recent', entries, missingRecords: 0,
+    next: { snapshot: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', parent: 'recent', cursor: '20.fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210' },
+  })
 }
 
 function readAllowance(exec, batch, tokenMeter, explicit, knownLocator) {
@@ -189,7 +229,13 @@ function readAllowance(exec, batch, tokenMeter, explicit, knownLocator) {
       if (id === callId) continue
       // The host commits native serial results before starting the next call.
       // Until a foreign result settles, its model-visible size has no safe bound here.
-      if (!sibling.read) return
+      if (!sibling.read) {
+        if (!sibling.browse || !sibling.browseBounded) return
+        const bound = tokenMeter.estimateMessage(toolMessage(id, asText(worstCaseBrowsePage(sibling.browseLimit ?? 20))))
+        if (!isObservation(bound)) return
+        reservedForPeers += bound
+        continue
+      }
       const notice = tokenMeter.estimateMessage(toolMessage(id, capacityNotice()))
       if (!isObservation(notice)) return
       reservedForPeers += notice
@@ -251,25 +297,31 @@ function displayPage(sessionKey, selected, content, selection, cursor, fits, { p
   const fromPosition = displayPosition(text, lines, begin)
   const cap = pageBytes ?? selection.maxBytes ?? maxPageBytes
   if (cap <= 0) return
-  const build = bytes => {
-    const stop = pageEnd(text, begin, end, bytes)
+  const build = (bytes, align) => {
+    const rawStop = pageEnd(text, begin, end, bytes)
+    const stop = align && pageBytes === undefined && Buffer.byteLength(text.slice(begin, rawStop)) > 512
+      ? alignPageEnd(text, begin, rawStop, end) : rawStop
     if (stop === begin && begin < end) return
     const next = stop < end ? checkpoint(block, stop) : block < last ? checkpoint(block + 1, 0) : null
     return displayOutput(selected, selection, {
       block, start: fromPosition, end: displayPosition(text, lines, stop), text: text.slice(begin, stop),
     }, next && { id: selected.id, part: selected.part, selection, cursor: next, ...(retain ? { retain: true } : {}) })
   }
-  const full = build(cap)
+  const full = build(cap, true)
   if (!full) return
   if (fits(full)) return full
   if (pageBytes !== undefined || begin === end) return
-  let low = 1, high = cap - 1, best
+  let low = 1, high = cap - 1, best, bestMid
   while (low <= high) {
     const mid = Math.floor((low + high) / 2)
-    const reply = build(mid)
-    if (reply && fits(reply)) { best = reply; low = mid + 1 }
+    const reply = build(mid, false)
+    if (reply && fits(reply)) { best = reply; bestMid = mid; low = mid + 1 }
     else if (!reply) low = mid + 1
     else high = mid - 1
+  }
+  if (bestMid !== undefined) {
+    const aligned = build(bestMid, true)
+    if (aligned && fits(aligned)) return aligned
   }
   return best
 }
@@ -278,7 +330,9 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   const { resolveSettings, answerSettings, observeAnswer, matchesSurface, replaceAt, shortenedOutput, extractDisplay, messageDigest } = helpers
   if (!isAbsolute(config.evidenceDir ?? '')) throw new Error('An absolute evidenceDir is required for files mode')
   const evidenceDir = resolve(config.evidenceDir)
-  const { finalAnswerTools: approved, retainByTool, advancedTools = false } = answerSettings(config)
+  const { finalAnswerTools: approved, retainByTool, advancedTools = false, stageTiming = 'episode', episode: configuredEpisode } = answerSettings(config)
+  const episode = configuredEpisode ?? resolveEpisodeSettings()
+  const episodeMode = stageTiming === 'episode'
   if (config.finalAnswerKeepLatest) throw new Error('File mode does not defer current results to later turns')
   const settingsFor = resolveSettings(config)
   const states = new WeakMap()
@@ -298,6 +352,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   const snapshotPath = (session, id) => join(routesPath(session), `directory-${id}.json`)
   const copyPath = (session, digest) => join(evidenceDir, `${keyFor(session)}-copy-${digest}.json`)
   const retirementPath = session => join(routesPath(session), 'completed-readbacks.json')
+  const turnFoldPath = session => join(routesPath(session), 'completed-turn-fold.json')
   const conclusionPath = (session, seq) => join(routesPath(session), `conclusion-${seq}.json`)
   const conclusionId = (session, seq) => `conclusion-${seq}-${keyFor(session)}`
   const mergeIdPattern = /^merge-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
@@ -341,6 +396,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       if (index !== undefined) return
       if (sequenceFile.test(name) || /^conclusion-(0|[1-9]\d*)\.json$/.test(name) ||
           /^directory-[a-f0-9]{64}\.json$/.test(name) || name === 'completed-readbacks.json' ||
+          name === 'completed-turn-fold.json' ||
           (name.endsWith('.json') && mergeIdPattern.test(name.slice(0, -5)))) return 'file'
       const submission = /^(cs-file-[a-f0-9-]+)-submit-(0|[1-9]\d*)\.json$/.exec(name)
       if (submission && idPattern.test(submission[1])) return 'file'
@@ -628,10 +684,12 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     }
     const cards = []
     for (const [id, routes] of groups) {
-      let results
-      try { results = load(session, id) } catch { continue }
+      let results, episodeMeta
+      try { ({ results, episode: episodeMeta } = loadCard(session, id)) } catch { continue }
       const entries = results.map(result => ({ seq: result.seq, type: 'tool/result' })).sort((a, b) => a.seq - b.seq)
-      cards.push({ id, kind: entries.length > 1 ? 'phase' : 'output', title: null, task: null, conclusion: null,
+      cards.push({ id, kind: entries.length > 1 ? 'phase' : 'output',
+        title: typeof episodeMeta?.label === 'string' ? episodeMeta.label : null, task: null,
+        conclusion: typeof episodeMeta?.reason === 'string' ? episodeMeta.reason : null,
         carry: [], children: [], entries, ranges: entries.map(({ seq }) => ({ startSeq: seq, endSeq: seq })),
         benefit: null, childCount: 0, status: results.every(result => routes.some(route => route.confirmed && route.observation === result.seq && route.part === result.part && route.version === result.digest)) ? 'committed' : 'unknown' })
     }
@@ -1065,19 +1123,29 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         !validMergeConclusion(card.conclusion) || !Array.isArray(card.children)) throw new Error('Merge missing or unavailable')
     return card
   }
-  function load(session, id) {
+  function loadCard(session, id) {
     const record = readRecord(cardPath(session, id))
     if (record.sessionId !== session.id || record.id !== id) throw new Error('Invalid evidence')
     const results = record.version === 1 ? [{ ...record, part: 1 }] : record.version === 2 && record.results
+    if (record.episode !== undefined) {
+      const ep = record.episode
+      if (!ep || typeof ep !== 'object' || Array.isArray(ep) ||
+          (Object.getPrototypeOf(ep) !== Object.prototype && Object.getPrototypeOf(ep) !== null) ||
+          typeof ep.reason !== 'string' || typeof ep.label !== 'string' || !isObservation(ep.step)) {
+        throw new Error('Invalid evidence')
+      }
+    }
     if (!Array.isArray(results) || !results.length || results.some((result, index) =>
       !isObservation(result?.seq) || !digestPattern.test(result.digest) || !isPart(result.part) || (index > 0 && result.part <= results[index - 1].part) ||
       (record.version === 2 && typeof result.source !== 'string') ||
       (result.messageDigest !== undefined && !digestPattern.test(result.messageDigest)) ||
+      (result.summary !== undefined && (typeof result.summary !== 'string' || !result.summary)) ||
       (result.copy !== undefined && (result.copy !== true || result.content !== undefined)) ||
       (result.content !== undefined && (!Array.isArray(result.content) || result.content.some(block =>
         block?.type !== 'text' || typeof block.text !== 'string'))))) throw new Error('Invalid evidence')
-    return results
+    return { results, episode: record.episode }
   }
+  function load(session, id) { return loadCard(session, id).results }
   async function readPoint(session, seq) {
     try {
       const [event] = await session.readEvents(seq, seq + 1)
@@ -1653,12 +1721,30 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     throw historyFailure('invalid', 'Unsupported history source')
   }
   if (typeof helpers.registerDelegateHistoryResolver === 'function') helpers.registerDelegateHistoryResolver(resolveHistorySource)
-  function replacementFor(message, event, name, id, part, total, source) {
+  function replacementFor(message, event, name, id, part, total, source, summary) {
     const ranges = retainByTool.get(name)
     if (!ranges) return
-    const keep = extractDisplay(event.seq, message.content, ranges)
+    const keep = extractDisplay(event.seq, message.content, ranges, name)
     if (!keep) return
-    const text = shortenedOutput(message.content, keep, id, part, total, source, name) + `\n[Source ${JSON.stringify(source)}, observation ${event.seq}]`
+    let base
+    if (typeof summary === 'string' && summary) {
+      const splitSummary = summary.split('\n')
+      const summaryLines = new Set(splitSummary.map(line => line.trim()).filter(Boolean))
+      const statusLine = splitSummary.find(line => line.startsWith('Status: '))
+      const extra = []
+      for (let i = 0; i < keep.length; i += 2) {
+        const excerpt = keep[i + 1].text.trim()
+        if (!excerpt) continue
+        if (summaryLines.has(excerpt)) continue
+        if (name === 'bash' && statusLine &&
+            excerpt.split('\n').every(l => { const t = l.trim(); return !t || (bashNoticePattern.test(t) && statusLine.includes(t)) })) continue
+        extra.push(keep[i + 1].text)
+      }
+      base = `${[summary, ...extra].join('\n[...]\n')}\n[... omitted; context_staging_read ${id} ${part}/${total}]`
+    } else {
+      base = shortenedOutput(message.content, keep, id, part, total, source, name)
+    }
+    const text = base + `\n[Source ${JSON.stringify(source)}, observation ${event.seq}]`
     return { ...message, content: [{ type: 'text', text }] }
   }
   async function submit(session, outputs, routes, attempt, generation, valid) {
@@ -1728,17 +1814,17 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     return record
   }
   function clearStats(sessionId) { sessionStats.delete(sessionId) }
-  function modelInputUsage(data) {
-    let usage = data.usage
-    if (!usage && Array.isArray(data.stream)) {
+  function readStreamUsage(data) {
+    if (data.usage) return data.usage
+    if (Array.isArray(data.stream)) {
       for (let i = data.stream.length - 1; i >= 0; i--) {
         const record = data.stream[i]
-        if (record?.type === 'chunk' && record.chunk?.type === 'usage') {
-          usage = record.chunk.usage
-          break
-        }
+        if (record?.type === 'chunk' && record.chunk?.type === 'usage') return record.chunk.usage
       }
     }
+  }
+  function modelInputUsage(data) {
+    const usage = readStreamUsage(data)
     const uncached = tokenCount(usage?.inputTokens)
     const cacheRead = tokenCount(usage?.cacheReadTokens)
     const cacheWrite = tokenCount(usage?.cacheWriteTokens)
@@ -1832,6 +1918,186 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     }
     return false
   }
+  async function readEventForSurface(session, seq) {
+    const sync = session.eventAt?.(seq)
+    if (sync) return sync
+    const [ev] = await session.readEvents(seq, seq + 1)
+    return ev
+  }
+  const projectSurfaceNode = (session, nodeSeq, ev) => {
+    const message = ev.type === 'assistant/message' || ev.type === 'tool/result' || ev.type === 'user/message' ||
+      ev.type === 'developer/message' || ev.type === 'system/message' ? session.deriveEventMessage(ev) : undefined
+    const tokens = message ? ctx.tokenMeter.estimateMessage(message) : 0
+    return { seq: nodeSeq, type: ev.type, data: ev.data, surfaceOp: ev.surfaceOp, message, tokens }
+  }
+  async function foldCompletedTurn({ agent, turn, step, signal }) {
+    if (!episodeMode || !episode.turnFold || step !== 1 || !approved.size) return
+    const { session } = agent
+    if (!settingsFor(session).enabled || !settingsFor(session).autoStage) return
+    const state = stateFor(session)
+    const seq = session.seq, generation = session.surface.contentGeneration
+    const current = () => active && states.get(session) === state && !isArchivedSession(session) && !state.compacting && !signal?.aborted &&
+      !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length && settingsFor(session).enabled &&
+      settingsFor(session).autoStage && session.seq === seq && Number.isSafeInteger(generation) &&
+      session.surface.contentGeneration === generation
+    if (!current()) return
+    try {
+      const record = readOptional(turnFoldPath(session))
+      if (record?.sessionId !== session.id || !isObservation(record.turn) || record.turn >= turn ||
+          !isObservation(record.userSeq) || !isObservation(record.answerSeq) || !isObservation(record.endSeq) ||
+          record.userSeq >= record.answerSeq || record.answerSeq >= record.endSeq ||
+          !digestPattern.test(record.answerDigest)) return
+      if (state.lastFoldCheckedEndSeq === record.endSeq) return
+      const nodes = session.surface?.nodes
+      if (!Array.isArray(nodes)) return
+      const answerIdx = nodes.indexOf(record.answerSeq)
+      if (answerIdx < 2) {
+        state.lastFoldCheckedEndSeq = record.endSeq
+        return
+      }
+      const prevNode = await readEventForSurface(session, nodes[answerIdx - 1])
+      if (!current()) return
+      if (prevNode?.type === 'user/message' && prevNode.data?.source?.kind === 'context-staging' &&
+          prevNode.data?.source?.entry === 'turn-fold') {
+        state.lastFoldCheckedEndSeq = record.endSeq
+        return
+      }
+      if (!await ctx.sessions.flush(session) || !current()) return
+      const [endEv] = await session.readEvents(record.endSeq, record.endSeq + 1)
+      if (!current() || endEv?.seq !== record.endSeq || endEv.type !== 'turn/end' ||
+          endEv.data?.turn !== record.turn || endEv.data?.reason?.kind !== 'completed') return
+      const rawAnswer = await readEventForSurface(session, nodes[answerIdx])
+      if (!current() || !rawAnswer) return
+      const answerEv = projectSurfaceNode(session, nodes[answerIdx], rawAnswer)
+      if (answerEv.type !== 'assistant/message' || messageDigest(answerEv.message) !== record.answerDigest) return
+      const backward = []
+      for (let i = answerIdx - 1; i >= 0; i--) {
+        const nodeSeq = nodes[i]
+        const ev = i === answerIdx - 1 && prevNode ? prevNode : await readEventForSurface(session, nodeSeq)
+        if (!current()) return
+        if (!ev) return
+        const projected = projectSurfaceNode(session, nodeSeq, ev)
+        backward.push(projected)
+        const isBoundary = (i === 0 && ev.type === 'system/message') ||
+          ev.seq <= record.userSeq ||
+          ev.type === 'user/message' || ev.type === 'developer/message' || ev.type === 'system/message' ||
+          (ev.data?.turn !== undefined && ev.data.turn !== record.turn) ||
+          (ev.type !== 'assistant/message' && ev.type !== 'tool/result')
+        if (isBoundary) break
+      }
+      backward.reverse()
+      const windowEvents = [...backward, answerEv]
+      const callNames = new Map()
+      for (const ev of windowEvents) {
+        if (ev.type !== 'assistant/message') continue
+        for (const block of ev.message?.content ?? []) {
+          if (block?.type === 'tool-call' && typeof block.id === 'string' && typeof block.name === 'string') {
+            callNames.set(block.id, block.name)
+          }
+        }
+      }
+      const protectedSeqs = new Set((Array.isArray(record.retainedSeqs) ? record.retainedSeqs : []).filter(isObservation))
+      for (const ev of windowEvents) {
+        if (ev.type !== 'tool/result') continue
+        const toolName = callNames.get(ev.message?.source?.callId ?? ev.data?.message?.source?.callId)
+        let hasDeclaredRetain = Boolean(toolName && (retainByTool.get(toolName)?.length ?? 0) > 0)
+        if (!hasDeclaredRetain && toolName === 'run_code' && ev.surfaceOp?.op === 'replace' && isObservation(ev.surfaceOp.startSeq)) {
+          try {
+            const route = readRoute(session, ev.surfaceOp.startSeq)
+            const stagedTool = route && load(session, route.id).find(item => item.part === route.part)?.tool
+            if (stagedTool && (retainByTool.get(stagedTool)?.length ?? 0) > 0) hasDeclaredRetain = true
+          } catch { /* unreadable route/card leaves normal safety checks in force */ }
+        }
+        if (hasDeclaredRetain) {
+          protectedSeqs.add(ev.seq)
+          continue
+        }
+        if (ev.surfaceOp === 'append' && toolName !== readToolName && toolName !== browseToolName &&
+            contentTextBytes(ev.message?.content ?? []) > minStageSavedBytes) {
+          protectedSeqs.add(ev.seq)
+        }
+      }
+      const span = selectTurnFoldSpan({ surfaceEvents: windowEvents, turn: record.turn, userSeq: record.userSeq, answerSeq: record.answerSeq, retainedSeqs: protectedSeqs })
+      if (!span) {
+        state.lastFoldCheckedEndSeq = record.endSeq
+        return
+      }
+      const pendingReadSeqs = new Set()
+      try {
+        const pendingReads = readOptional(retirementPath(session))
+        if (pendingReads?.sessionId === session.id && Array.isArray(pendingReads.reads)) {
+          for (const r of pendingReads.reads) if (isObservation(r?.seq)) pendingReadSeqs.add(r.seq)
+        }
+      } catch { /* ignore unreadable pending readbacks during pricing */ }
+      for (const item of state.pendingBrowse ?? []) {
+        if (!item.retired && isObservation(item.seq)) pendingReadSeqs.add(item.seq)
+      }
+      const postRetirementSpanTokens = span.events.reduce((sum, ev) =>
+        sum + (pendingReadSeqs.has(ev.seq) ? Math.min(ev.tokens, 60) : ev.tokens), 0)
+      let cardRecords = []
+      try { cardRecords = captureDirectory(session).records } catch { /* manifest still preserves inline UUIDs */ }
+      const manifestText = buildTurnFoldManifest({ turn: record.turn, events: span.events, cardRecords, maxBytes: episode.maxTurnFoldBytes })
+      const userCard = {
+        id: `cs-turn-fold-${randomUUID()}`,
+        role: 'user',
+        content: asText(manifestText),
+        source: { kind: 'context-staging', entry: 'turn-fold', turn: record.turn },
+      }
+      const cardTokens = ctx.tokenMeter.estimateMessage(userCard)
+      if (!isObservation(cardTokens) || span.shadowedTokenCount <= cardTokens ||
+          postRetirementSpanTokens - cardTokens < episode.minTurnFoldSavedTokens) {
+        state.lastFoldCheckedEndSeq = record.endSeq
+        return
+      }
+      if (record.turn < turn - 1) {
+        let laterTurnsTokens = 0
+        for (let i = answerIdx + 1; i < nodes.length; i++) {
+          const ev = await readEventForSurface(session, nodes[i])
+          if (!current()) return
+          if (!ev) return
+          if (ev.data?.turn !== undefined && ev.data.turn >= turn) continue
+          if (ev.seq === state.userSeq && i === nodes.length - 1) continue
+          const projected = projectSurfaceNode(session, nodes[i], ev)
+          if (isObservation(projected.tokens)) laterTurnsTokens += projected.tokens
+        }
+        if (postRetirementSpanTokens - cardTokens < Math.ceil(2.5 * laterTurnsTokens)) {
+          state.lastFoldCheckedEndSeq = record.endSeq
+          return
+        }
+      }
+      if (!current()) return
+      const minSeq = Math.min(...span.shadowedSeqs)
+      const maxSeq = Math.max(...span.shadowedSeqs)
+      const firstSeq = session.seq + 1
+      const appended = session.append([
+        ['compaction/prune', { shadowedRange: { start: minSeq, end: maxSeq }, shadowedSeqs: [...span.shadowedSeqs], shadowedTokenCount: span.shadowedTokenCount }],
+        ['user/message', userCard, { surfaceOp: { op: 'replace', startSeq: span.startSeq, endSeq: span.endSeq }, sourceEventSeqs: [...span.shadowedSeqs] }],
+      ])
+      const result = Array.isArray(appended) ? appended[1] : undefined
+      const { nodes: afterNodes, contentGeneration } = session.surface
+      const confirmed = result?.seq === firstSeq &&
+        result.type === 'user/message' &&
+        result.surfaceOp?.op === 'replace' &&
+        result.surfaceOp.startSeq === span.startSeq &&
+        result.surfaceOp.endSeq === span.endSeq &&
+        messageDigest(session.deriveEventMessage(result)) === messageDigest(userCard) &&
+        afterNodes.includes(result.seq) &&
+        !span.shadowedSeqs.some(s => afterNodes.includes(s)) &&
+        contentGeneration !== generation
+      if (confirmed) {
+        state.lastFoldCheckedEndSeq = record.endSeq
+        const folded = new Set(span.shadowedSeqs)
+        if (state.pendingBrowse?.length) {
+          for (const item of state.pendingBrowse) if (folded.has(item.seq)) item.retired = true
+          state.pendingBrowse = state.pendingBrowse.filter(item => !item.retired)
+        }
+        const stats = statsFor(session, true)
+        if (stats) recordStatsEffect(stats.management, span.shadowedTokenCount - cardTokens)
+      } else {
+        ctx.logger?.warn('Context staging could not confirm turn-fold replacement; evidence retained')
+      }
+    } catch (error) { ctx.logger?.warn('Context staging retained the completed turn process', error) }
+  }
   async function retireReadbacks({ agent, turn, step, signal }) {
     const { session } = agent
     if (step !== 1 || !settingsFor(session).enabled || !settingsFor(session).autoStage) return
@@ -1844,7 +2110,11 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     if (!current()) return
     try {
       const pending = readOptional(retirementPath(session))
-      if (pending?.sessionId !== session.id || pending.turn + 1 !== turn || !isObservation(pending.endSeq) || !pending.reads?.length) return
+      if (pending?.sessionId !== session.id || !isObservation(pending.turn) || pending.turn >= turn || !isObservation(pending.endSeq) || !pending.reads?.length) return
+      if (Array.isArray(session.surface?.nodes)) {
+        const live = new Set(session.surface.nodes)
+        if (!pending.reads.some(r => isObservation(r?.seq) && live.has(r.seq))) return
+      }
       if (!await ctx.sessions.flush(session) || !current()) return
       const [end] = await session.readEvents(pending.endSeq, pending.endSeq + 1)
       if (!current() || end?.seq !== pending.endSeq || end.type !== 'turn/end' ||
@@ -1929,7 +2199,9 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   // identity, and archive status (including subagent ancestors) across awaits.
   ctx.on('agent/pre-step', async (payload, next) => {
     const { agent, signal } = payload
+    await foldCompletedTurn(payload)
     await retireReadbacks(payload)
+    if (episodeMode) await runEpisodePreStep(payload)
     const decision = await next()
     if (decision.kind !== 'enter') return decision
     const state = states.get(agent.session)
@@ -1944,7 +2216,10 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   // native retry proceeds without a synthetic history entry.
   ctx.on('agent/request-error', async ({ agent, signal }, next) => {
     const turn = states.get(agent.session)?.turn
-    if (turn && turn.signal === signal) { turn.ineligible = true; pauseBinding(turn) }
+    if (turn && turn.signal === signal) {
+      if (!episodeMode) turn.ineligible = true
+      pauseBinding(turn, !episodeMode)
+    }
     return next()
   }, { prepend: true })
   ctx.on('session/event', async (session, event) => {
@@ -1954,7 +2229,9 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     observeNavigation(state, event)
     if (event.type === 'turn/start') state.paging = isObservation(event.data.turn) ? { id: event.data.turn } : undefined
     if (event.type === 'turn/end' && state.paging && state.paging.id === event.data.turn) state.paging = undefined
-    if (event.type === 'assistant/message' && event.surfaceOp === 'append') state.readBatch = readBatch(event.data)
+    if (event.type === 'assistant/message' && event.surfaceOp === 'append') {
+      state.readBatch = readBatch(event.data)
+    }
     const batch = state.readBatch
     if (batch && batch.turn === event.data.turn && batch.step === event.data.step) {
       if (event.type === 'tool/result' && event.surfaceOp === 'append') {
@@ -1971,12 +2248,19 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
             paging.unserved.set(message.id, { digest, next: prepared.next })
           }
           if (turn) {
+            if (prepared.retain) {
+              turn.retainedSeqs ??= new Set()
+              turn.retainedSeqs.add(event.seq)
+            }
             turn.unserved ??= new Map()
             const { trace: details, reopen, originDigest } = prepared
             const trace = { ...details, seq: event.seq, delivery: 'unserved' }
             turn.trace ??= []
             turn.trace.push(trace)
-            turn.unserved.set(message.id, { seq: event.seq, digest, trace, reopen, originDigest })
+            turn.unserved.set(message.id, { seq: event.seq, digest, trace, reopen, originDigest,
+              ...(episodeMode ? { step: batch.step,
+                cardKey: reopen?.id ? `card:${reopen.id}#${reopen.part}` : undefined,
+                estimatedTokens: ctx.tokenMeter.estimateMessage(message) } : {}) })
           }
         }
         batch.pending.delete(callId)
@@ -1998,7 +2282,11 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       state.noHistory = false
     }
     const settings = settingsFor(session)
-    if (event.type === 'turn/start') state.turn = settings.enabled && settings.autoStage ? { id: event.data.turn } : undefined
+    if (event.type === 'turn/start') state.turn = settings.enabled && settings.autoStage ? { id: event.data.turn, turnStartUserSeq: state.userSeq } : undefined
+    if (admitsRequirement && state.turn &&
+        !state.turn.sources?.length && !state.turn.answer && state.turn.step === undefined) {
+      state.turn.turnStartUserSeq = event.seq
+    }
     const turn = state.turn
     let ordinaryFailure = false
     if (turn) {
@@ -2021,15 +2309,23 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
               data.error.code === 'MCP_TOOL_ERROR')))) &&
           Array.isArray(data.message.content) && data.message.content.length > 0 &&
           data.message.content.every(block => block?.type === 'text' && typeof block.text === 'string')
-        if (!owned || data.message?.role !== 'tool') turn.keepReads = true
+        if (!owned || data.message?.role !== 'tool') {
+          if (!episodeMode || call?.name === readToolName || data.message?.role !== 'tool') turn.keepReads = true
+        }
         if (call !== undefined) turn.retirementCalls.set(id, null)
       }
-      if (type === 'compaction/start') pauseBinding(turn, false)
-      else if (type === 'assistant/attempt' ||
+      if (type === 'compaction/start') {
+        pauseBinding(turn, false)
+        if (episodeMode) { turn.epCalls?.clear(); turn.browseArgs?.clear() }
+      } else if (type === 'assistant/attempt' ||
           (type === 'agent/inbox/spliced' && data.inserted?.some(isRequirement)) ||
           (admitsRequirement && (turn.trace?.length || turn.registrationCall)) ||
           ((type === 'tool/result' || type === 'assistant/message') && surfaceOp === 'append' &&
-            (data.interrupted || data.error || data.message?.isError))) pauseBinding(turn, !ordinaryFailure)
+            (data.interrupted || data.error || data.message?.isError))) {
+        const keepOnEpisode = episodeMode && (type === 'assistant/attempt' ||
+          (type === 'tool/result' && surfaceOp === 'append'))
+        pauseBinding(turn, !ordinaryFailure && !keepOnEpisode)
+      }
       if (type === 'step/start') {
         turn.step = data.step
         turn.registrationCall = undefined
@@ -2037,6 +2333,11 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       }
       if (type === 'assistant/message' && surfaceOp === 'append') {
         const calls = data.message.content.filter(block => block.type === 'tool-call')
+        if (data.turn === turn.id && calls.length > 0) turn.hadToolCalls = true
+        const finishChunk = data.stream?.at(-1)?.chunk
+        const okMsg = data.turn === turn.id && data.message.role === 'assistant' &&
+          !data.interrupted && !data.error && !data.message.isError &&
+          finishChunk?.type === 'finish' && (finishChunk.reason?.kind === 'stop' || finishChunk.reason?.kind === 'tool-calls')
         turn.retirementCalls ??= new Map()
         for (const call of calls) {
           if (data.message.role !== 'assistant' || data.interrupted || data.error || data.message.isError ||
@@ -2050,27 +2351,106 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         if (calls.length && (turn.selection || (!registration && calls.some(call => call.name === phaseToolName)))) pauseBinding(turn)
         if (registration && !data.interrupted && !data.error && !data.message.isError) turn.registrationCall = calls[0].id
         turn.browseCalls ??= new Set()
-        for (const call of calls) if (call.name === browseToolName) turn.browseCalls.add(call.id)
+        for (const call of calls) {
+          const validCall = typeof call.id === 'string' && call.id && typeof call.name === 'string' && call.name
+          if (call.name === browseToolName) {
+            turn.browseCalls.add(call.id)
+            if (episodeMode && validCall && okMsg) { turn.browseArgs ??= new Map(); turn.browseArgs.set(call.id, call.arguments) }
+          } else if (episodeMode && validCall && okMsg) {
+            state.leftBrowseStep = { turn: turn.id, step: data.step }
+          }
+          if (episodeMode && validCall && !data.interrupted && !data.error && !data.message.isError && data.turn === turn.id) {
+            turn.epCalls ??= new Map()
+            turn.epCalls.set(call.id, { name: call.name, arguments: call.arguments, step: data.step })
+          }
+        }
+      }
+      if (episodeMode && type === 'tool/result' && surfaceOp === 'append') {
+        const resCallId = data.message?.source?.callId
+        if (typeof resCallId === 'string' && data.turn === turn.id && (data.error || data.interrupted || data.message?.isError)) {
+          turn.epCalls?.delete(resCallId)
+          turn.browseArgs?.delete(resCallId)
+        }
       }
       if (type === 'tool/result' && surfaceOp === 'append' && !data.error && !data.interrupted && !data.message?.isError && turn.browseCalls?.delete(data.message.source?.callId)) {
         turn.trace ??= []
         const trace = { kind: 'browse', seq: event.seq, delivery: 'unserved' }
         turn.trace.push(trace)
+        const browseDigest = messageDigest(data.message)
         turn.browseUnserved ??= new Map()
-        turn.browseUnserved.set(data.message.id ?? data.message.source.callId, { trace, digest: messageDigest(data.message) })
+        turn.browseUnserved.set(data.message.id ?? data.message.source.callId, { trace, digest: browseDigest })
+        const browseCallId = data.message.source?.callId
+        if (episodeMode && turn.browseArgs?.has(browseCallId)) {
+          const rawArgs = turn.browseArgs.get(browseCallId)
+          turn.browseArgs.delete(browseCallId)
+          try {
+            const parsedArgs = rawArgs ? JSON.parse(rawArgs) : {}
+            const page = directoryDisplay(event)
+            const cleanEntries = Array.isArray(page?.entries) && page.entries.every(entry =>
+              ['branch', 'merge'].includes(entry.kind) ||
+              (entry.kind === 'observation' && entry.status !== 'unconfirmed' &&
+                Array.isArray(entry.gaps) && entry.gaps.every(gap => gap === 'source_extent_unknown')))
+            if (page?.snapshot && page.missingRecords === 0 && cleanEntries) {
+              state.pendingBrowse ??= []
+              state.pendingBrowse.push({
+                seq: event.seq, digest: browseDigest, turn: turn.id, step: data.step,
+                delivered: false, consumed: false, retired: false,
+                reopen: { snapshot: parsedArgs.snapshot ?? page.snapshot, parent: parsedArgs.parent ?? 'root',
+                  ...(parsedArgs.cursor === undefined ? {} : { cursor: parsedArgs.cursor }),
+                  ...(parsedArgs.limit === undefined ? {} : { limit: parsedArgs.limit }) },
+              })
+              if (state.pendingBrowse.length > 100) state.pendingBrowse.splice(0, state.pendingBrowse.length - 100)
+            }
+          } catch {}
+        }
       }
       if (type === 'assistant/message' && surfaceOp === 'append') {
         const blocks = data.message.content.filter(block => block.type !== 'reasoning')
         const finish = data.stream?.at(-1)?.chunk
+        const okFinish = data.turn === turn.id && data.message.role === 'assistant' &&
+          !data.interrupted && !data.error && !data.message.isError &&
+          finish?.type === 'finish' && (finish.reason?.kind === 'stop' || finish.reason?.kind === 'tool-calls')
         if (finish?.type === 'finish' && finish.reason?.kind === 'max-tokens') pauseBinding(turn)
         turn.readReply = blocks.length > 0 && blocks.every(block => block.type === 'text') &&
           blocks.some(block => block.text.trim()) && finish?.type === 'finish' && finish.reason?.kind === 'stop' ? data.step : undefined
         if (turn.readReply !== undefined) turn.answer = event
+        if (episodeMode && okFinish) {
+          for (const source of turn.sources ?? []) if (source.delivered && !source.consumed) source.consumed = true
+          for (const browse of state.pendingBrowse ?? []) if (browse.delivered && !browse.consumed) browse.consumed = true
+          const hasCalls = blocks.some(block => block.type === 'tool-call')
+          if (hasCalls) {
+            const visibleText = blocks.filter(block => block.type === 'text').map(block => block.text).join('\n')
+            if (isSubstantialSummary(visibleText, episode.minSummaryTextChars)) {
+              turn.epTriggers ??= {}
+              turn.epTriggers.substantialText = true
+              turn.epTriggers.b3Step = data.step
+            }
+          }
+          const usage = modelInputUsage(data)
+          if (usage.input !== null && turn.prevInputTokens !== undefined &&
+              (turn.stepAddedHeuristic ?? 0) >= 500 && (turn.stepRemovedHeuristic ?? 0) === 0) {
+            const delta = usage.input - turn.prevInputTokens - (turn.prevOutputTokens ?? 0)
+            if (delta > 0) {
+              const observed = Math.min(3, Math.max(1, delta / turn.stepAddedHeuristic))
+              turn.densityRatio = turn.densityRatio === undefined ? observed : 0.5 * turn.densityRatio + 0.5 * observed
+            }
+          }
+          if (usage.input !== null) {
+            turn.prevInputTokens = usage.input
+            turn.prevOutputTokens = tokenCount(readStreamUsage(data)?.outputTokens) ?? 0
+            turn.stepAddedHeuristic = 0
+            turn.stepRemovedHeuristic = 0
+          }
+        }
       }
-      if (type === 'step/end') turn.closedStep = data.step
+      if (type === 'step/end') {
+        turn.closedStep = data.step
+        if (episodeMode) { turn.epCalls?.clear(); turn.browseArgs?.clear() }
+      }
     }
-    if (settings.enabled && settings.autoStage) observeAnswer(state.turn, event, config, approved, ctx, ordinaryFailure)
+    if (settings.enabled && settings.autoStage) observeAnswer(state.turn, event, config, approved, ctx, ordinaryFailure, episodeMode)
     else state.turn = undefined
+    if (episodeMode && settings.enabled && settings.autoStage) observeEpisodeEvent(session, state, state.turn, event)
     if (event.type === 'turn/end' && state.turn?.id === event.data.turn) {
       const pending = state.turn
       pending.ended = true
@@ -2102,8 +2482,72 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       }
     }
   })
+  const cardUuidScanPattern = /\bcs-file-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/g
+  async function* wrapCompactionStream(iter, session, requestTextChars) {
+    let maxIndex = -1
+    let hasNonWhitespace = false
+    let injected = false
+    const seenIds = new Set()
+    const seenDeltaBlocks = new Set()
+    const tails = new Map()
+    const scanText = (text, idx, isDelta) => {
+      if (typeof text !== 'string' || !text) return
+      if (!hasNonWhitespace && /\S/.test(text)) hasNonWhitespace = true
+      if (isDelta) {
+        const prev = tails.get(idx) ?? ''
+        const window = prev + text
+        if (window.includes('cs-file-')) {
+          for (const match of window.matchAll(cardUuidScanPattern)) seenIds.add(match[0])
+        }
+        tails.set(idx, window.length > 64 ? window.slice(-64) : window)
+      } else if (text.includes('cs-file-')) {
+        for (const match of text.matchAll(cardUuidScanPattern)) seenIds.add(match[0])
+      }
+    }
+    for await (const chunk of iter) {
+      if (typeof chunk?.index === 'number' && chunk.index > maxIndex) maxIndex = chunk.index
+      if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
+        seenDeltaBlocks.add(chunk.index)
+        scanText(chunk.text, chunk.index, true)
+      } else if (chunk?.type === 'block-end') {
+        tails.delete(chunk.index)
+        if (chunk.block?.type === 'text' && typeof chunk.block.text === 'string' && !seenDeltaBlocks.has(chunk.index)) {
+          scanText(chunk.block.text, chunk.index, false)
+        }
+      } else if (chunk?.type === 'finish' && !injected && chunk.reason?.kind !== 'error' && chunk.reason?.kind !== 'aborted' && hasNonWhitespace) {
+        try {
+          const suffix = buildCompactionCardIndex({ records: captureDirectory(session).records, seenIds })
+          if (suffix && requestTextChars > 4 * Buffer.byteLength(suffix)) {
+            const nextIdx = maxIndex + 1
+            yield { type: 'block-start', index: nextIdx, blockType: 'text' }
+            yield { type: 'text-delta', index: nextIdx, text: suffix }
+            yield { type: 'block-end', index: nextIdx, block: { type: 'text', text: suffix } }
+            injected = true
+          }
+        } catch { /* never break host compaction on UUID guard errors */ }
+      }
+      yield chunk
+    }
+  }
   ctx.on('llm/stream', (request, next) => {
     const session = request.sessionId && ctx.sessions.get(request.sessionId)
+    if (request?.purpose === 'compaction') {
+      const upstream = next()
+      if (!session || !settingsFor(session).enabled) return upstream
+      const requestTextChars = (request.messages ?? []).reduce((sum, msg) =>
+        sum + (Array.isArray(msg?.content) ? msg.content.reduce((s, b) => s + (typeof b?.text === 'string' ? b.text.length : 0), 0)
+          : typeof msg?.content === 'string' ? msg.content.length : 0), 0)
+      if (typeof upstream?.[Symbol.asyncIterator] === 'function') {
+        return wrapCompactionStream(upstream, session, requestTextChars)
+      }
+      if (typeof upstream?.then === 'function') {
+        return upstream.then(resolved =>
+          typeof resolved?.[Symbol.asyncIterator] === 'function'
+            ? wrapCompactionStream(resolved, session, requestTextChars)
+            : resolved)
+      }
+      return upstream
+    }
     const state = session && states.get(session)
     const paging = state?.paging
     if (paging?.unserved?.size && request.signal && request.signal === paging.signal && !request.signal.aborted) {
@@ -2122,7 +2566,14 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       if (turn.browseUnserved?.size) for (const message of request.messages) {
         const key = message.id ?? message.source?.callId
         const browse = turn.browseUnserved?.get(key)
-        if (browse && messageDigest(message) === browse.digest) { browse.trace.delivery = 'served'; turn.browseUnserved.delete(key) }
+        if (browse && messageDigest(message) === browse.digest) {
+          browse.trace.delivery = 'served'
+          turn.browseUnserved.delete(key)
+          if (episodeMode) {
+            const pending = state.pendingBrowse?.find(item => item.seq === browse.trace.seq)
+            if (pending) pending.delivered = true
+          }
+        }
       }
       if (!turn.ineligible && turn.sources?.some(source => !source.delivered)) {
         const messages = new Map(request.messages.filter(message => message.role === 'tool').map(message => [message.source?.callId, message]))
@@ -2138,9 +2589,10 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         if (expected && message.role === 'tool' && messageDigest(message) === expected.digest) {
           expected.trace.delivery = 'served'
           if (expected.reopen && !turn.keepReads) {
-            const { seq, digest, reopen, originDigest } = expected
+            const { seq, digest, reopen, originDigest, step, cardKey, estimatedTokens } = expected
             turn.reads ??= []
-            turn.reads.push({ seq, digest, reopen, originDigest })
+            turn.reads.push({ seq, digest, reopen, originDigest,
+              ...(episodeMode ? { step: step ?? turn.step, cardKey, estimatedTokens } : {}) })
           }
           outstanding.delete(message.id)
         }
@@ -2184,46 +2636,415 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       // The stop hook can still be followed by steering or cancellation. The
       // next turn's prepended pre-step checks the exact completed event before
       // replacing (ahead of compaction-basic pressure measurement).
-      try { save(retirementPath(session), { sessionId: session.id, turn, endSeq: session.seq, reads: pending.reads }) } catch (error) {
+      const remainingReads = episodeMode
+        ? pending.reads.map(({ seq, digest, reopen, originDigest }) => ({ seq, digest, reopen, originDigest }))
+        : pending.reads
+      if (remainingReads.length) try { save(retirementPath(session), { sessionId: session.id, turn, endSeq: session.seq, reads: remainingReads }) } catch (error) {
         ctx.logger?.warn('Context staging retained the historical readbacks', error)
       }
     }
+    if (episodeMode && episode.turnFold && approved.size > 0 && pending?.hadToolCalls === true &&
+        active && settings.enabled && settings.autoStage && states.get(session) === state && state?.turn === pending &&
+        pending?.id === turn && !pending.ended && !state.compacting && !signal?.aborted &&
+        !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length &&
+        pending.answer && pending.readReply !== undefined && pending.readReply === pending.closedStep &&
+        isObservation(pending.turnStartUserSeq ?? state.userSeq)) {
+      try {
+        save(turnFoldPath(session), {
+          sessionId: session.id, turn, endSeq: session.seq,
+          userSeq: pending.turnStartUserSeq ?? state.userSeq,
+          answerSeq: pending.answer.seq,
+          answerDigest: messageDigest(pending.answer.data.message),
+          retainedSeqs: [...(pending.retainedSeqs ?? [])],
+        })
+      } catch (error) {
+        ctx.logger?.warn('Context staging retained the turn-fold descriptor', error)
+      }
+    }
   })
-  async function stageFreshResults({ agent, turn, signal }, state, pending, settings) {
+  function recordPinned(turn, targetKey) {
+    if (!targetKey) return
+    turn.pinnedTargets ??= new Set()
+    if (turn.pinnedTargets.size < 256) turn.pinnedTargets.add(targetKey)
+  }
+  function pruneSealedHistory(turn, readingStep) {
+    if (turn.sealedTargets) {
+      for (const [key, step] of turn.sealedTargets.entries()) {
+        if (readingStep - step > episode.pinSteps) turn.sealedTargets.delete(key)
+      }
+      while (turn.sealedTargets.size > 256) turn.sealedTargets.delete(turn.sealedTargets.keys().next().value)
+    }
+    if (turn.sealedCardTargets) {
+      for (const [key, info] of turn.sealedCardTargets.entries()) {
+        if (readingStep - info.readingStep > episode.pinSteps) turn.sealedCardTargets.delete(key)
+      }
+      while (turn.sealedCardTargets.size > 256) turn.sealedCardTargets.delete(turn.sealedCardTargets.keys().next().value)
+    }
+  }
+  function observeEpisodeEvent(session, state, turn, event) {
+    const { type, data, surfaceOp } = event
+    if (type === 'plugin:timeline/tree' && data?.sessionId === session.id && data.tree) {
+      const { changed, next } = diffTimelineDone(state.timelineStatuses ?? new Map(), data.tree)
+      state.timelineStatuses = next
+      if (changed && turn) { turn.epTriggers ??= {}; turn.epTriggers.timelineDone = true; turn.epTriggers.b3Step = turn.step ?? 1 }
+      return
+    }
+    if (type === 'todo/write' && Array.isArray(data?.todos)) {
+      const { changed, next } = diffTodoCompleted(state.todoStatuses ?? new Map(), data.todos)
+      state.todoStatuses = next
+      if (changed && turn) { turn.epTriggers ??= {}; turn.epTriggers.todoCompleted = true; turn.epTriggers.b3Step = turn.step ?? 1 }
+      return
+    }
+    if (!turn) return
+    if (type === 'tool/result' && surfaceOp === 'append' && data.turn === turn.id &&
+        !data.interrupted && !data.error && !data.message?.isError) {
+      const callId = data.message.source?.callId
+      const call = turn.epCalls?.get(callId)
+      if (!call) return
+      turn.epCalls.delete(callId)
+      if (data.step !== call.step) return
+      const sshCmd = extractSshCommand(call.name, call.arguments)
+      if (sshCmd) {
+        turn.recentSshByServer ??= new Map()
+        turn.recentSshByServer.delete(sshCmd.server)
+        turn.recentSshByServer.set(sshCmd.server, sshCmd.command)
+        while (turn.recentSshByServer.size > 16) turn.recentSshByServer.delete(turn.recentSshByServer.keys().next().value)
+      }
+      const wrapper = isWrapperTool(call.name)
+      const unservedEntry = call.name === readToolName ? turn.unserved?.get(data.message.id) : undefined
+      const resolvedCard = unservedEntry?.reopen?.id ? { id: unservedEntry.reopen.id, part: unservedEntry.reopen.part } : undefined
+      const fullText = (data.message.content ?? []).filter(b => b?.type === 'text').map(b => b.text).join('\n')
+      const est = ctx.tokenMeter.estimateMessage(data.message)
+      if (isObservation(est)) turn.stepAddedHeuristic = (turn.stepAddedHeuristic ?? 0) + est
+      const target = wrapper ? null : parseReadTarget(call.name, call.arguments, data.meta, turn.recentSshByServer, resolvedCard)
+      const latest = turn.sources?.at(-1)
+      if (latest && latest.event.seq === event.seq) {
+        latest.seq = event.seq
+        latest.isWrapper = wrapper
+        if (wrapper) {
+          latest.skipStage = true
+        } else {
+          latest.targetKey = target?.targetKey ?? `tool:${latest.name}`
+          latest.label = target?.label ?? latest.name
+          latest.range = target?.range
+          latest.estimatedTokens = isObservation(est) ? est : 0
+          if (turn.lastReadingStep !== data.step) {
+            turn.readingStepCount = (turn.readingStepCount ?? 0) + 1
+            turn.lastReadingStep = data.step
+          }
+          if (latest.name === 'read' && target?.range) {
+            const editedAt = turn.editedStepByPath?.get(latest.targetKey)
+            for (const older of turn.sources) {
+              if (older === latest || older.sealed || older.name !== 'read' || older.targetKey !== latest.targetKey) continue
+              if (editedAt !== undefined && older.step < editedAt && latest.step >= editedAt) continue
+              if (rangesSupersede(older, latest)) {
+                older.superseded = true
+                older.supersededBySeq = latest.seq
+              }
+            }
+          }
+        }
+      } else if (call.name === readToolName && !wrapper && unservedEntry?.cardKey) {
+        if (turn.lastReadingStep !== data.step) {
+          turn.readingStepCount = (turn.readingStepCount ?? 0) + 1
+          turn.lastReadingStep = data.step
+        }
+      }
+      const readingStep = turn.readingStepCount ?? 0
+      // Re-read pinning: if a recently sealed target or card part is re-opened within pinSteps non-wrapper reading steps, pin for this turn.
+      if (call.name === 'read' && target?.targetKey && turn.sealedTargets?.has(target.targetKey)) {
+        if (readingStep - turn.sealedTargets.get(target.targetKey) <= episode.pinSteps) {
+          recordPinned(turn, target.targetKey)
+        }
+      } else if (call.name === readToolName && target?.targetKey?.startsWith('card:')) {
+        const lookupKey = target.targetKey.slice(5)
+        const mapped = turn.sealedCardTargets?.get(lookupKey) ?? (target.cardId ? turn.sealedCardTargets?.get(target.cardId) : undefined)
+        if (mapped && readingStep - mapped.readingStep <= episode.pinSteps) {
+          recordPinned(turn, mapped.targetKey)
+        }
+      }
+      if (isWriteTool(call.name)) {
+        turn.epTriggers ??= {}
+        if (data.step > (turn.epTriggers.b1Step ?? -1)) delete turn.epTriggers.verifySuccess
+        turn.epTriggers.writeSuccess = true
+        turn.epTriggers.b1Step = data.step
+        const editedPaths = extractEditedPaths(call.name, call.arguments)
+        if (!turn.epTriggers.verifySuccess && editedPaths.length) {
+          turn.epTriggers.editedPaths ??= new Set()
+          for (const p of editedPaths) turn.epTriggers.editedPaths.add(p)
+        }
+        // Clear superseded markers on edited files and record edit step so post-edit reads don't supersede pre-edit reads.
+        if (editedPaths.length) {
+          turn.editedStepByPath ??= new Map()
+          const editedSet = new Set(editedPaths.map(p => `path:${p}`))
+          for (const key of editedSet) turn.editedStepByPath.set(key, data.step)
+          for (const src of turn.sources ?? []) if (src.superseded && editedSet.has(src.targetKey)) { src.superseded = false; delete src.supersededBySeq }
+        }
+      } else if (call.name === 'bash' && isBashVerificationSuccess(call.arguments, fullText, episode.compiledVerifyPatterns)) {
+        turn.epTriggers ??= {}
+        turn.epTriggers.verifySuccess = true
+        turn.epTriggers.b1Step = data.step
+        delete turn.epTriggers.editedPaths
+      }
+    }
+  }
+  async function retireBrowsePages({ agent, turn, step, signal }, state) {
+    const session = agent.session
+    if (!state?.pendingBrowse?.length) return
+    const candidates = state.pendingBrowse.filter(item => {
+      if (item.retired || !item.consumed) return false
+      if (step === 1 && item.turn < turn) return true
+      const left = state.leftBrowseStep
+      return Boolean(left && (left.turn > item.turn || (left.turn === item.turn && left.step > item.step)))
+    })
+    if (!candidates.length) return
+    const seq = session.seq, generation = session.surface.contentGeneration
+    const current = () => active && states.get(session) === state && !isArchivedSession(session) && !state.compacting &&
+      !signal?.aborted && !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length &&
+      settingsFor(session).enabled && settingsFor(session).autoStage &&
+      session.seq === seq && Number.isSafeInteger(generation) && session.surface.contentGeneration === generation
+    if (!current()) return
+    try {
+      if (!await ctx.sessions.flush(session) || !current()) return
+      const outputs = []
+      const retiredItems = []
+      for (const item of candidates) {
+        const original = await readPoint(session, item.seq)
+        if (!current()) return
+        if (!matchesPoint(original, item.digest) || !matchesSurface(session, [{ event: original.event, displayDigest: item.digest }])) {
+          if (original) item.retired = true
+          continue
+        }
+        try {
+          const reopened = browseDirectory(session, item.reopen)
+          if (JSON.stringify(pageOutput(reopened)) !== JSON.stringify(original.projected.content)) {
+            item.retired = true
+            continue
+          }
+        } catch {
+          item.retired = true
+          continue
+        }
+        const replacement = { ...original.projected, content: pageOutput({ retired: true, reopen: item.reopen }) }
+        const before = ctx.tokenMeter.estimateMessage(original.projected)
+        const after = ctx.tokenMeter.estimateMessage(replacement)
+        if (isObservation(before) && isObservation(after) && after < before) {
+          outputs.push({ event: original.event, replacement, before, saved: before - after })
+          retiredItems.push(item)
+        } else if (isObservation(before) && isObservation(after)) {
+          item.retired = true
+        }
+      }
+      if (!outputs.length || !current()) {
+        state.pendingBrowse = state.pendingBrowse.filter(item => !item.retired)
+        return
+      }
+      const verified = replaceResults(session, outputs, generation, 'navigation retirement')
+      retiredItems.forEach((item, index) => {
+        if (verified?.[index] === true) {
+          item.retired = true
+          if (state.turn) state.turn.stepRemovedHeuristic = (state.turn.stepRemovedHeuristic ?? 0) + outputs[index].saved
+        }
+      })
+      state.pendingBrowse = state.pendingBrowse.filter(item => !item.retired)
+    } catch (error) { ctx.logger?.warn('Context staging retained the directory pages', error) }
+  }
+  async function runEpisodePreStep(payload) {
+    const { agent, turn, step, signal } = payload
     const session = agent?.session
-    if (!settings.enabled || !settings.autoStage || !pending || pending.id !== turn || !pending.reply || pending.ineligible || !pending.sources?.length) return
+    const state = session && states.get(session)
+    const preStepCurrent = () => {
+      if (!active || !session || !state || states.get(session) !== state) return false
+      if (state.compacting || signal?.aborted || isArchivedSession(session)) return false
+      if (agent.inbox?.nextStep?.length || agent.inbox?.nextTurn?.length) return false
+      const s = settingsFor(session)
+      return Boolean(s?.enabled && s?.autoStage)
+    }
+    if (!preStepCurrent()) return
+    await retireBrowsePages(payload, state)
+    if (!preStepCurrent()) return
+    const pending = state.turn
+    if (!pending || pending.id !== turn || pending.ended || step <= 1) return
+    const rawTriggers = pending.epTriggers
+    const triggers = rawTriggers ? {
+      ...rawTriggers,
+      ...(rawTriggers.editedPaths ? { editedPaths: new Set(rawTriggers.editedPaths) } : {}),
+    } : {}
+    const surfaceNodes = Array.isArray(session.surface?.nodes) ? new Set(session.surface.nodes) : null
+    if (surfaceNodes) {
+      for (const source of pending.sources ?? []) {
+        if (!source.sealed && !surfaceNodes.has(source.event.seq)) source.skipStage = true
+        if (source.superseded && source.supersededBySeq && !surfaceNodes.has(source.supersededBySeq)) {
+          source.superseded = false
+          delete source.supersededBySeq
+        }
+      }
+    }
+    const activeSources = !pending.ineligible && pending.sources?.length ? pending.sources : []
+    if (!activeSources.some(item => !item.sealed && !item.skipStage && !item.isWrapper)) {
+      if (pending.epTriggers === rawTriggers && rawTriggers) pending.epTriggers = {}
+      return
+    }
+    const route = session.requestContext?.()
+    const header = session.requestHeader?.()
+    let hostCompactionConfig
+    try { hostCompactionConfig = ctx.get?.('compaction')?.config } catch { /* ignore failing host compaction service lookup */ }
+    const hostPolicy = resolveHostCompactionPolicy(hostCompactionConfig, route)
+    const effectiveEpisode = {
+      ...episode,
+      ...(config.episode?.thresholdRatio === undefined && hostPolicy.thresholdRatio !== undefined ? { thresholdRatio: hostPolicy.thresholdRatio } : {}),
+      ...(config.episode?.headroomTokens === undefined && hostPolicy.headroomTokens !== undefined ? { headroomTokens: hostPolicy.headroomTokens } : {}),
+    }
+    const estThreshold = estimateThresholdTokens({ contextWindow: route?.contextWindow, maxTokens: header?.config?.maxTokens, settings: effectiveEpisode })
+    let measuredTotal = null
+    try {
+      const rawMeasured = ctx.tokenMeter.measure?.(session, header)?.totalTokens
+      if (isObservation(rawMeasured)) measuredTotal = rawMeasured
+    } catch { /* fallback to open-working-set cap without host pressure measurement */ }
+
+    // Explicit context_staging_read readbacks stay verbatim for the whole turn (readOnly occupancy only)
+    // and are retired on the next turn's step 1 by foldCompletedTurn / retireReadbacks, avoiding mid-turn thrashing.
+    const liveRead = item => item.cardKey && (!surfaceNodes || surfaceNodes.has(item.seq))
+    const activeReads = (pending.reads ?? []).filter(liveRead)
+    const unservedReads = Array.from(pending.unserved?.values() ?? []).filter(liveRead)
+    const unified = [
+      ...activeSources.map(item => (item.seq === undefined ? { ...item, seq: item.event.seq } : item)),
+      ...activeReads.map(item => ({ seq: item.seq, step: item.step ?? 0, targetKey: item.cardKey,
+        estimatedTokens: item.estimatedTokens ?? 0, sealed: false, readOnly: true, label: item.cardKey })),
+      ...unservedReads.map(item => ({ seq: item.seq, step: item.step ?? 0, targetKey: item.cardKey,
+        estimatedTokens: item.estimatedTokens ?? 0, sealed: false, readOnly: true, label: item.cardKey })),
+    ]
+    const { selected, reason } = selectEntriesToSeal({
+      entries: unified, currentStep: step, triggers,
+      pinnedTargets: pending.pinnedTargets ?? new Set(),
+      densityRatio: pending.densityRatio ?? 1, measuredTotal, estThreshold, settings: effectiveEpisode,
+    })
+    let stageOk = true
+    if (selected.length) {
+      const bySeq = new Map(activeSources.map(item => [item.event.seq, item]))
+      const chosenSources = []
+      const digestBySeq = new Map()
+      const labels = []
+      for (const pick of selected) {
+        const entry = bySeq.get(pick.seq)
+        if (!entry) continue
+        chosenSources.push(entry)
+        if (entry.label && !labels.includes(entry.label)) labels.push(entry.label)
+        if (pick.payload === 'c2') {
+          const msg = session.deriveEventMessage(entry.event)
+          const rawText = (msg?.content ?? []).filter(b => b?.type === 'text').map(b => b.text).join('\n')
+          const digest = buildC2Digest({ label: entry.label, meta: entry.event.data?.meta, rawText,
+            byteLength: contentTextBytes(msg?.content ?? []), maxBytes: episode.maxDigestBytes,
+            reason: pick.reason, isBash: entry.name === 'bash' })
+          if (digest) digestBySeq.set(pick.seq, digest)
+        }
+      }
+      const episodeMeta = { reason: reason ?? 'episode', label: sliceSafe(labels.slice(0, 3).join(', '), 120) || 'episode', step }
+      const sealed = await stageEntries({ agent, signal, state, pending, entries: chosenSources,
+        settings: settingsFor(session), requireReply: false, episodeMeta, digestBySeq })
+      if (sealed?.aborted) stageOk = false
+      if (sealed?.cardId) {
+        const readingStep = pending.readingStepCount ?? 0
+        pending.sealedTargets ??= new Map()
+        pending.sealedCardTargets ??= new Map()
+        for (const { entry, part, saved } of sealed.committed) {
+          entry.sealed = true
+          pending.stepRemovedHeuristic = (pending.stepRemovedHeuristic ?? 0) + Math.max(0, saved ?? 0)
+          if (entry.targetKey) {
+            pending.sealedTargets.delete(entry.targetKey)
+            pending.sealedTargets.set(entry.targetKey, readingStep)
+            const partKey = `${sealed.cardId}#${part}`
+            pending.sealedCardTargets.delete(partKey)
+            pending.sealedCardTargets.set(partKey, { targetKey: entry.targetKey, readingStep })
+            if (sealed.partCount === 1) {
+              pending.sealedCardTargets.delete(sealed.cardId)
+              pending.sealedCardTargets.set(sealed.cardId, { targetKey: entry.targetKey, readingStep })
+            }
+          }
+        }
+        pruneSealedHistory(pending, readingStep)
+      }
+    }
+    // Clear each consumed trigger only if pre-step completed without invalidation and no older source is still awaiting consumption.
+    if (stageOk && preStepCurrent() && pending.epTriggers === rawTriggers && rawTriggers) {
+      const hasUnconsumedBefore = cutoff => unified.some(entry =>
+        !entry.readOnly && !entry.sealed && !entry.skipStage && !entry.isWrapper && !entry.consumed && entry.step < cutoff)
+      const nextTriggers = { ...rawTriggers }
+      if ((triggers.writeSuccess || triggers.verifySuccess) &&
+          rawTriggers.b1Step === triggers.b1Step &&
+          !hasUnconsumedBefore(triggers.b1Step ?? step - 1)) {
+        delete nextTriggers.writeSuccess
+        delete nextTriggers.verifySuccess
+        delete nextTriggers.b1Step
+        delete nextTriggers.editedPaths
+      }
+      if ((triggers.timelineDone || triggers.todoCompleted || triggers.substantialText) &&
+          rawTriggers.b3Step === triggers.b3Step &&
+          !hasUnconsumedBefore(triggers.b3Step ?? step - 1)) {
+        delete nextTriggers.timelineDone
+        delete nextTriggers.todoCompleted
+        delete nextTriggers.substantialText
+        delete nextTriggers.b3Step
+      }
+      pending.epTriggers = nextTriggers
+    }
+  }
+  async function stageEntries({ agent, signal, state, pending, entries, settings, requireReply, episodeMeta, digestBySeq }) {
+    const session = agent?.session
+    if (!settings.enabled || !settings.autoStage || !pending || pending.ineligible || !entries?.length) return
+    if (requireReply && !pending.reply) return
     const userSeq = state.userSeq, seq = session.seq, generation = session.surface.contentGeneration
-    const current = () => active && states.get(session) === state && state.turn === pending && !pending.ended && !pending.ineligible && !signal?.aborted && !state.compacting && state.userSeq === userSeq && !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length && settingsFor(session).enabled && settingsFor(session).autoStage && session.seq === seq && Number.isSafeInteger(generation) && session.surface.contentGeneration === generation
+    const current = () => active && states.get(session) === state && state.turn === pending && !pending.ended && !pending.ineligible && !isArchivedSession(session) && !signal?.aborted && !state.compacting && state.userSeq === userSeq && !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length && settingsFor(session).enabled && settingsFor(session).autoStage && session.seq === seq && Number.isSafeInteger(generation) && session.surface.contentGeneration === generation
     const live = event => matchesSurface(session, [{ event, displayDigest: messageDigest(event.data.message) }])
     try {
-      if (!current() || !live(pending.reply)) return
+      if (!current() || (requireReply && !live(pending.reply))) return { aborted: true }
       const id = `cs-file-${randomUUID()}`
       const outputs = []
-      for (const [index, call] of pending.sources.entries()) {
+      for (const [index, call] of entries.entries()) {
         const { event, name, displayDigest } = call
-        if (!call.delivered || !live(call.owner) || !matchesSurface(session, [call])) {
+        if (call.sealed || !call.delivered || !live(call.owner) || !matchesSurface(session, [call])) {
+          if (!requireReply && call.delivered && (!live(call.owner) || !matchesSurface(session, [call]))) call.skipStage = true
           ctx.logger?.debug?.('Context staging kept a result without a verified live display')
           continue
         }
         const message = session.deriveEventMessage(event)
-        if (!message || message.role !== 'tool' || !message.content?.length || message.content.some(block => block.type !== 'text')) return
+        if (!message || message.role !== 'tool' || !message.content?.length || message.content.some(block => block.type !== 'text')) {
+          if (requireReply) return
+          continue
+        }
         const part = index + 1
         const { source, sourceKind } = sourceName(call, part)
-        const total = pending.sources.length
-        const replacement = replacementFor(message, event, name, id, part, total, source)
+        const total = entries.length
+        let summary = digestBySeq?.get(event.seq)
+        let replacement = replacementFor(message, event, name, id, part, total, source, summary)
         if (!replacement) {
+          if (!requireReply) call.skipStage = true
           ctx.logger?.debug?.('Context staging kept a result without valid declared retention ranges')
           continue
         }
-        if (readRoute(session, event.seq)) continue
+        if (readRoute(session, event.seq)) { if (!requireReply) call.skipStage = true; continue }
         const before = ctx.tokenMeter.estimateMessage(message)
-        const after = ctx.tokenMeter.estimateMessage(replacement)
-        if (!isObservation(before) || !isObservation(after) || after >= before) continue
+        const rawBytes = contentTextBytes(message.content)
+        let after = ctx.tokenMeter.estimateMessage(replacement)
+        // If a C2 digest is too large relative to the raw output, fall back to the compact C1 placeholder.
+        if (summary && (!isObservation(after) || after >= before || rawBytes - contentTextBytes(replacement.content) < minStageSavedBytes)) {
+          summary = undefined
+          replacement = replacementFor(message, event, name, id, part, total, source)
+          if (!replacement) { if (!requireReply) call.skipStage = true; continue }
+          after = ctx.tokenMeter.estimateMessage(replacement)
+        }
+        if (!isObservation(before) || !isObservation(after) || after >= before) {
+          if (!requireReply) call.skipStage = true
+          continue
+        }
         // Skip micro-savings that drop visible lines and create cards for tiny gains (#150);
         // explicit retry keeps only `after < before` so already-saved cards remain retryable.
-        if (contentTextBytes(message.content) - contentTextBytes(replacement.content) < minStageSavedBytes) continue
+        if (rawBytes - contentTextBytes(replacement.content) < minStageSavedBytes) {
+          if (!requireReply) call.skipStage = true
+          continue
+        }
         const point = matchesPoint(await readPoint(session, event.seq), displayDigest)
-        if (!current()) return
+        if (!current()) return { aborted: true }
         const bytes = Buffer.from(JSON.stringify(message.content))
         const digest = hash(bytes)
         if (!point) {
@@ -2237,26 +3058,40 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         }
         const result = { part, total, tool: name, source, seq: event.seq, digest, messageDigest: displayDigest,
           task: userSeq, displayBlocks: message.content.length, sourceKind,
-          replacementDigest: messageDigest(replacement), ...(point ? {} : { copy: true }) }
-        outputs.push({ event, replacement, before, result, copyBytes: point ? undefined : bytes })
+          replacementDigest: messageDigest(replacement), ...(point ? {} : { copy: true }),
+          ...(summary ? { summary } : {}) }
+        outputs.push({ event, replacement, before, saved: before - after, result, copyBytes: point ? undefined : bytes, entry: call })
       }
       if (!outputs.length) return
       const valid = () => current() && outputs.every(({ event, result }) => matchesSurface(session, [{ event, displayDigest: result.messageDigest }]))
       const results = outputs.map(output => output.result)
-      save(cardPath(session, id), { version: 2, id, sessionId: session.id, results })
+      // Keep version, id, sessionId as the first three keys within 1024 B for readOwner().
+      save(cardPath(session, id), { version: 2, id, sessionId: session.id, results, ...(episodeMeta ? { episode: episodeMeta } : {}) })
       const routes = results.map((result, index) => routeFor(session, id, result, index))
       for (const route of routes) claimObservation(session, route)
       await yieldToHost()
-      if (!valid() || JSON.stringify(load(session, id)) !== JSON.stringify(results)) return
+      if (!valid() || JSON.stringify(load(session, id)) !== JSON.stringify(results)) return { aborted: true }
       for (const { result, copyBytes } of outputs) {
         // The host can deny access after the first read, even when we have an exact copy.
         const original = await readPoint(session, result.seq)
-        if (!current()) return
-        if (copyBytes ? !readBytes(copyPath(session, result.digest)).equals(copyBytes) : !matchesPoint(original, result.messageDigest)) return
+        if (!current()) return { aborted: true }
+        if (copyBytes ? !readBytes(copyPath(session, result.digest)).equals(copyBytes) : !matchesPoint(original, result.messageDigest)) return { aborted: true }
       }
-      if (!valid()) return
-      await submit(session, outputs, routes, 0, generation, valid)
-    } catch (error) { ctx.logger?.warn('Context staging retained the original result or saved evidence', error) }
+      if (!valid()) return { aborted: true }
+      const status = await submit(session, outputs, routes, 0, generation, valid)
+      const mapCommitted = o => ({ entry: o.entry, part: o.result.part, saved: o.saved })
+      if (status === 'committed') return { cardId: id, partCount: outputs.length, committed: outputs.map(mapCommitted) }
+      const verifiedOutputs = outputs.filter(o => {
+        const route = readRoute(session, o.result.seq)
+        return route?.confirmed === true && route.id === id
+      })
+      return { cardId: id, partCount: outputs.length, committed: verifiedOutputs.map(mapCommitted), aborted: verifiedOutputs.length === 0 }
+    } catch (error) { ctx.logger?.warn('Context staging retained the original result or saved evidence', error); return { aborted: true } }
+  }
+  async function stageFreshResults({ agent, turn, signal }, state, pending, settings) {
+    if (!pending || pending.id !== turn || !pending.reply) return
+    const entries = episodeMode ? pending.sources?.filter(source => !source.sealed) : pending.sources
+    await stageEntries({ agent, signal, state, pending, entries, settings, requireReply: true })
   }
   if (advancedTools === true) {
     ctx.tools.register({
@@ -2392,7 +3227,8 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
             const point = await readPoint(session, result.seq)
             if (!stable() || !matchesLivePoint(session, result, point)) return unknown
             const { event, projected: message } = point
-            const replacement = replacementFor(message, event, result.tool, id, result.part, result.total, result.source)
+            const summary = typeof result.summary === 'string' ? result.summary : undefined
+            const replacement = replacementFor(message, event, result.tool, id, result.part, result.total, result.source, summary)
             if (!replacement || messageDigest(replacement) !== routes[index].replacementDigest) return unknown
             const before = ctx.tokenMeter.estimateMessage(message)
             if (ctx.tokenMeter.estimateMessage(replacement) >= before) return unknown
@@ -2495,7 +3331,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         const sibling = states.get(session)?.readBatch?.pending.get(exec.callId)
         const prepare = (output, trace, replay, next) => {
           if (sibling?.read && states.get(session)?.readBatch?.pending.get(exec.callId) === sibling) {
-            sibling.prepared = { display: hash(JSON.stringify(output)), trace, ...replay, next }
+            sibling.prepared = { display: hash(JSON.stringify(output)), trace, ...replay, next, ...(retain ? { retain: true } : {}) }
           }
           return output
         }
