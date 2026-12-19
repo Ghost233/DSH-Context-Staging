@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { applyFiles } from './session-files.js'
+import { bashNoticePattern, extractTrailingBashMarkers, resolveEpisodeSettings } from './episode-staging.js'
 import { MAX_TIMER_DELAY_MS, createDelegateSources } from './delegate-read.js'
 import { createDelegateReadTool } from './delegate-read-tool.js'
 import { resolveJevSettings } from './delegate-jev.js'
@@ -16,7 +17,7 @@ const isSequence = seq => Number.isSafeInteger(seq) && seq >= 0
 const isText = block => block.type === 'text'
 const displayedLines = text => text.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g) ?? ['']
 
-function extractDisplay(sourceSeq, content, selections) {
+function extractDisplay(sourceSeq, content, selections, toolName) {
   const blocks = new Map()
   function blockAt(index) {
     if (!blocks.has(index)) {
@@ -36,14 +37,33 @@ function extractDisplay(sourceSeq, content, selections) {
 
   // Preserve notices as displayed text. A locator in a notice is never read.
   for (const [index, block] of content.entries()) {
-    if (!isText(block) || !/Output was truncated|Full formatted result stored at:|tool result middle pruned/.test(block.text)) continue
+    const checkBashTail = toolName === 'bash'
+    if (!isText(block)) continue
+    const hasHostNotice = /Output was truncated|Full formatted result stored at:|tool result middle pruned/.test(block.text)
+    const hasBashTail = checkBashTail && extractTrailingBashMarkers(block.text).length > 0
+    if (!hasHostNotice && !hasBashTail) continue
     const { lines, ranges } = blockAt(index)
-    const spillNotice = lines.findLastIndex(line =>
-      /^\((?:(?:Omitted \d+ bytes\.|More bytes were omitted\.).*)? Full formatted result stored at: /.test(line))
+    const spillNotice = hasHostNotice ? lines.findLastIndex(line =>
+      /^\((?:(?:Omitted \d+ bytes\.|More bytes were omitted\.).*)? Full formatted result stored at: /.test(line)) : -1
     if (spillNotice >= 0) ranges.push([spillNotice + 1, lines.length])
-    for (const [offset, line] of lines.entries()) {
-      if (/^(?:Program completed\. )?Output was truncated\b|^\[\.\.\. tool result middle pruned \.\.\.\]/.test(line) ||
-        (offset < spillNotice && /^\[\.\.\.\][\r\n]*$/.test(line))) {
+    if (hasHostNotice) {
+      for (const [offset, line] of lines.entries()) {
+        if (/^(?:Program completed\. )?Output was truncated\b|^\[\.\.\. tool result middle pruned \.\.\.\]/.test(line) ||
+          (offset < spillNotice && /^\[\.\.\.\][\r\n]*$/.test(line))) {
+          ranges.push([offset + 1, offset + 1])
+        }
+      }
+    }
+    if (hasBashTail) {
+      let seen = false
+      let inspected = 0
+      const tailStart = spillNotice >= 0 ? spillNotice - 1 : lines.length - 1
+      for (let offset = tailStart; offset >= 0 && inspected < 12; offset--) {
+        const trimmed = lines[offset].trim()
+        if (!trimmed) { if (seen) break; continue }
+        inspected++
+        if (!bashNoticePattern.test(trimmed)) break
+        seen = true
         ranges.push([offset + 1, offset + 1])
       }
     }
@@ -204,6 +224,9 @@ export function resolveSettings(config = {}) {
     if (Object.hasOwn(override, 'advancedTools')) {
       throw new Error('advancedTools applies globally and cannot be overridden per workspace')
     }
+    if (Object.hasOwn(override, 'stageTiming') || Object.hasOwn(override, 'episode')) {
+      throw new Error('stageTiming and episode apply globally and cannot be overridden per workspace')
+    }
     if (!isAbsolute(path) || Object.keys(override).some(key => !Object.hasOwn(defaults, key) && !retiredSettings.has(key))) {
       throw new Error('Invalid context staging workspace override')
     }
@@ -224,7 +247,12 @@ function observeAnswer(turn, event, config, finalAnswerTools, ctx, ordinaryFailu
     ctx.logger?.debug?.(`Context staging kept the original answer evidence: ${reason}`)
     turn.calls = turn.sources = turn.reply = undefined
   }
-  if (type === 'compaction/start' || (type === 'agent/inbox/spliced' && turn.calls)) return reject('interrupted or native compaction')
+  const episodeMode = config.stageTiming === 'episode'
+  if (type === 'compaction/start') {
+    if (episodeMode) return
+    return reject('interrupted or native compaction')
+  }
+  if (type === 'agent/inbox/spliced' && turn.calls) return reject('interrupted or native compaction')
   if (type === 'tool/ptc-dispatch' && turn.calls) {
     const root = turn.calls.get(data.rootCallId)
     const call = turn.calls.get(data.parentCallId)
@@ -238,8 +266,23 @@ function observeAnswer(turn, event, config, finalAnswerTools, ctx, ordinaryFailu
   if (surfaceOp.op === 'replace') return
   if (!turn.calls && type !== 'assistant/message') return
   const { message, interrupted, step } = data
-  if (surfaceOp !== 'append' || interrupted || ((data.error || message?.isError) && !(type === 'tool/result' && ordinaryFailure)) || data.turn !== turn.id || turn.reply) return reject('interrupted, failed or unowned event')
+  if (surfaceOp !== 'append' || interrupted || ((data.error || message?.isError) && !(type === 'tool/result' && ordinaryFailure)) || data.turn !== turn.id || turn.reply) {
+    if (episodeMode && type === 'tool/result' && surfaceOp === 'append' && !turn.reply) {
+      if (data.turn === turn.id) {
+        const id = message?.source?.callId
+        if (typeof id === 'string') turn.calls?.delete(id)
+      }
+      ctx.logger?.debug?.('Context staging isolated a failed or mismatched tool result in episode mode')
+      return
+    }
+    return reject('interrupted, failed or unowned event')
+  }
   if (type === 'assistant/message') {
+    if (episodeMode && turn.calls?.size && Number.isSafeInteger(step)) {
+      for (const [pendingId, pendingCall] of turn.calls.entries()) {
+        if (Number.isSafeInteger(pendingCall.step) && pendingCall.step < step) turn.calls.delete(pendingId)
+      }
+    }
     if (message?.role !== 'assistant' || turn.calls?.size) return reject('assistant message or call ownership cannot be verified')
     const blocks = message.content.filter(block => block.type !== 'reasoning')
     const finish = data.stream?.at(-1)?.chunk
@@ -255,15 +298,22 @@ function observeAnswer(turn, event, config, finalAnswerTools, ctx, ordinaryFailu
         const ptc = config.finalAnswerBatch && block.name === 'run_code'
         if (typeof block.id !== 'string' || turn.calls.has(block.id)) return reject('unsupported or duplicate call')
         turn.calls.set(block.id, { name: block.name, step, ptc, owner: event,
-          readArguments: block.name === 'read' ? block.arguments : undefined })
+          readArguments: block.name === 'read' ? block.arguments : undefined,
+          ...(episodeMode ? { batchId: event.seq } : {}) })
       }
     }
   } else if (type === 'tool/result') {
     const id = message.source?.callId
     const call = turn.calls.get(id)
-    if (!call || step !== call.step || message.role !== 'tool') return reject('result ownership cannot be verified')
+    if (!call || step !== call.step || message.role !== 'tool') {
+      if (episodeMode) { if (typeof id === 'string') turn.calls?.delete(id); return }
+      return reject('result ownership cannot be verified')
+    }
     if (message.isError) {
-      if (!ordinaryFailure || message.isError !== true || call.ptc || !Array.isArray(message.content) || !message.content.length || !message.content.every(isText)) return reject('failed result cannot be verified')
+      if (!ordinaryFailure || message.isError !== true || call.ptc || !Array.isArray(message.content) || !message.content.length || !message.content.every(isText)) {
+        if (episodeMode) { turn.calls.delete(id); return }
+        return reject('failed result cannot be verified')
+      }
       turn.calls.delete(id)
       return
     }
@@ -275,7 +325,8 @@ function observeAnswer(turn, event, config, finalAnswerTools, ctx, ordinaryFailu
       return
     }
     turn.sources ??= []
-    turn.sources.push({ event, name, owner: call.owner, readArguments: call.readArguments, displayDigest: messageDigest(message) })
+    turn.sources.push({ event, name, owner: call.owner, readArguments: call.readArguments, displayDigest: messageDigest(message),
+      ...(episodeMode ? { step: call.step, batchId: call.batchId } : {}) })
   } else return reject('unexpected surface event')
 }
 
@@ -300,7 +351,12 @@ function answerSettings(config) {
       throw new Error('finalAnswerRetain requires approved tool names and valid displayed ranges')
     }
   }
-  return { finalAnswerTools, retainByTool, advancedTools: config.advancedTools === true }
+  const stageTiming = config.stageTiming === undefined ? 'turn-end' : config.stageTiming
+  if (stageTiming !== 'turn-end' && stageTiming !== 'episode') {
+    throw new Error("stageTiming must be 'turn-end' or 'episode'")
+  }
+  const episode = resolveEpisodeSettings(config.episode)
+  return { finalAnswerTools, retainByTool, advancedTools: config.advancedTools === true, stageTiming, episode }
 }
 
 // The file evidence directory is the only storage location. A legacy

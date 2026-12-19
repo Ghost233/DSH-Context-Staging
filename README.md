@@ -50,7 +50,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
     finalAnswerBatch: true
 ```
 
-`finalAnswerTools` 的默认名单为空。只配置明确获准在答复完成后归档的工具。自动压缩要求按工具声明 `finalAnswerRetain`。未声明时保留该工具的原结果。`[]` 表示无需额外保留原文范围，宿主的截断和外置提示仍保留。指定块或展示行号时，对应片段逐字留在上下文。
+`finalAnswerTools` 的默认名单为空。只配置明确获准在答复完成后归档的工具。自动压缩要求按工具声明 `finalAnswerRetain`。未声明时保留该工具的原结果。`[]` 表示无需额外保留原文范围，宿主的截断、外置提示以及 `bash` 工具输出末尾连续块中的独立状态标记行（如 `[exit code: N]`、`[output truncated; full output: ...]`、`[timed out after Nms]` 等，整行锚定且仅作用于 `bash`）仍保留。指定块或展示行号时，对应片段逐字留在上下文。
 
 正常结束的轮次可收起已进入模型请求、仍可在原位置核验的获准文本工具结果；仅当替换同时降低估算 token 且展示正文净节省至少 512 UTF-8 字节时才自动收起，净节省不足 512 字节的结果（包括本身较短或因 `finalAnswerRetain` 保留片段较多）直接保留原文（显式 `context_staging_retry`、历史回读退休与目录页 `retirePrevious` 仍仅要求替换后估算 token 严格变小）。对 `read` 结果，若原文以宿主 `<path>…</path>` / `<type>file</type>` / `<content>` 3 行包装开头、路径与尾部 `[Source "…", observation N]` 一致且未通过 `finalAnswerRetain` 显式保留第 1 块前 3 行起的内容，占位符预览会剥离该重复包装并保留首行有界预览（最多 120 UTF-16 码元，不截断代理对），同时保留完整原件供回读及尾部宿主省略/外置提示。启用 `finalAnswerBatch` 后，同一轮的多个结果共用一张卡片，结果位置保留各自的 `cs-file-…` 卡号、结果序号、来源和观察序号。PTC 的 `run_code` 仅在能够核实外层展示来自一次获准子调用时参与收起，保留范围按该子工具配置。回读取用当时送达的外层正文和宿主提示。通过 `context_staging_read({ id, part })` 恢复当时的展示。重开或关闭压缩后，同一会话仍可使用原引用。可核验的宿主已存展示使用定点引用，需要时保存展示副本。卡片保存失败时继续保留原结果。
 
@@ -58,7 +58,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 查到多项时，工具返回候选的 `id`、`part`、`source`、`version` 和 `observation`。同一来源同一展示的重复观察各有一项。换版后可以继续按原卡号及结果序号或观察序号回读。旧文件卡片继续支持原有的卡号和 `part: 1`。
 
-查询特定块或展示行时可用 `context_staging_read({ id, part: 1, selection: { block: 1, startLine: 3, endLine: 5 } })`。仅当选中的历史结果实际只有一个文本块时，行范围可省略 `block`。块号、行号和列号均从 1 开始。行范围含首尾行，默认保留末行的原换行符。`startColumn` 和 `endColumn` 指定行内 Unicode 码点位置，`endColumn` 排除指定位置。`selection: {}` 从结果首块开始分页。`maxBytes` 限制每页正文的 UTF-8 字节，普通分页在 JSON 包装后的总输出还会同时封顶为 `8192` 个 Unicode 码点（对齐宿主默认 `tool-result-pruner` 阈值），并受宿主余量限制。`pageBytes` 仅用于复现已退休的 `reopen` 分页，须同时提供 `id`、`part` 与 `selection`，且不超过 `selection.maxBytes`（默认上限 `8192`）；普通读取请改用 `selection.maxBytes`。
+查询特定块或展示行时可用 `context_staging_read({ id, part: 1, selection: { block: 1, startLine: 3, endLine: 5 } })`。仅当选中的历史结果实际只有一个文本块时，行范围可省略 `block`。块号、行号和列号均从 1 开始。行范围含首尾行，默认保留末行的原换行符。`startColumn` 和 `endColumn` 指定行内 Unicode 码点位置，`endColumn` 排除指定位置。`selection: {}` 从结果首块开始分页。`maxBytes` 限制每页正文的 UTF-8 字节，普通分页（未传 `pageBytes` 且该页正文超过 512 UTF-8 字节时）会在末尾最多回退 256 UTF-8 字节对齐到换行符或偶数反斜杠前缀的 JSON 转义 `\n`/`\r\n`（不拆断 UTF-16 代理对），减少把日志行腰斩；普通分页在 JSON 包装后的总输出还会同时封顶为 `8192` 个 Unicode 码点（对齐宿主默认 `tool-result-pruner` 阈值），并受宿主余量限制。`pageBytes` 仅用于复现已退休的 `reopen` 分页，须同时提供 `id`、`part` 与 `selection`，且不超过 `selection.maxBytes`（默认上限 `8192`）；普通读取请改用 `selection.maxBytes`。
 
 逐字恢复时按块拼接 `pieces[].text`，并原样传回 `unread.next`，直至其值为 `null`。同一会话的同一轮中，若模型请求已逐字收到该 `unread.next`，可仅传其中的 `cursor`，也可在 `cursor` 中传其原样 JSON 序列化。给出的 `id`、`part` 或 `retain` 必须一致。跨轮或重开后继续传完整参数。`pieces` 的结束坐标是排他位置，均指当时的展示。`sourceCoverage: 'unknown'` 表示原始工具对象或文件的覆盖范围未知，不能用当时未展示的内容填补。`delivery: 'prepared'` 表示插件已准备本页，实际进入模型请求的正文以宿主结果为准。余量或页尺寸不足时工具会明确提示。小结果在省略 `selection` 且宿主余量足够时仍按原格式返回。
 
@@ -69,6 +69,23 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 观察条目带来源、展示摘要、观察序号和可用的展示块数。`pending` 表示需要按需从宿主取回，或条目列出的副本有缺口。`readable` 表示同会话的展示副本可打开，回读时仍要验证原观察和内容。`unconfirmed` 表示目录尚无已确认的提交记录。旧记录没有展示块数时明确标记未知。按卡号和结果序号回读已选观察，分支名称仅供导航。目录浏览只检查插件元数据和文件可用状态。
 
 重开后，按来源或观察序号回读可从定点宿主回执核实已提交的替换。按历史条件找不到已提交结果时，工具可在 `pending` 中列出原文仍在、身份已核实的未提交卡号。若中断发生在首次写入观察路由之前，待核对的卡号可从插件证据目录下已保存的卡片文件名取得。
+
+### 片段级实时暂存（`stageTiming`，默认 `turn-end`）
+
+> `stageTiming`（`'turn-end' | 'episode'`）与可选的 `episode` 仅全局生效（不接受 `null`），不增加任何工具定义或参数，也不暴露在 Web 设置页中。在 `workspaceOverrides` 中配置会启动报错，设置 API `PUT` 传入会返回 `400`。默认值 `'turn-end'` 保持既有轮末调度与整轮隔离行为（上述 `bash` 尾部标记保留、普通分页换行对齐与已归档会话跳过保护在两种模式下共享）。多步 `episode` 轮次需同时开启 `finalAnswerBatch: true`。
+
+在单轮内连续阅读多份大文件或日志时，可将全局 `stageTiming` 设为 `'episode'`，在 `agent/pre-step`（`prepend: true`，早于宿主 `compaction-basic`）按「阅读片段」原位收起**已确认消费**的旧结果（须已通过 `llm/stream` 送达且后续同轮 `assistant/message` 具有 `finish.type === 'finish'`、`finish.reason.kind ∈ {'stop', 'tool-calls'}` 且无错误、未中断），并继续复用现有卡片/路由崩溃恢复与 `compaction/prune` 计量；轮末仍由 `agent/turn-stopping` 兜底收起剩余未收起结果。
+
+- **分组与保护**：新产生的工具结果与轮内 `context_staging_read` 回读共享同一开放工作集与钉住表；按目标聚类（`read` 路径、卡片部分、`grep`/`glob` 目录并自动跟随其后同目录文件读取、`bash` 与对应 MCP 服务器的 `ssh_read` 最近成功 `ssh_send` 命令推断路径，同步并列按 `seq` 降序决胜）；`context_staging_browse`、`*_mcp_resource*` 及 `ssh_send`/`ssh_send_keys`/`ssh_wait_for`/`ssh_list_sessions` 等包装调用不占用阅读步数或聚类窗口；同一并行调用批次仅在全部未选开放兄弟均满足资格且不受 B1 保护时原子收起（`superseded` 单独触发不拖累同批活跃兄弟）；最近 `pinSteps`（默认 `3`）个非包装阅读步内被重读的目标或单/多部分卡片（含仅传 `id`、游标或 `source`/`observation` 的回读）及其回读本身在本轮钉住（仅硬压力下解除）。
+- **触发条件**：
+  - `B1`：成功的 `edit`/`write`/`apply_patch`（含 `apply_patch` 多文件头与并行写入，保留各被改文件的最新一次读取多 1 步），或命中显式配置的 `verifyCommandPatterns` 且末尾连续状态块不含 `bash` 失败标记的 `bash` 命令。
+  - `B2`：目标聚类切换，保留最新 `keepRecentClusters`（默认 `2`）个聚类，旧聚类校准 token 合计达到 `minSealTokens`（默认 `3000`）时收起。
+  - `B3`：被动完成信号——`plugin:timeline/tree`（按 `tree.id` 隔离，支持轮间初始化）新转为 `done`、`todo/write` 新转为 `completed`，或带工具调用的 `assistant/message` 含 `>= minSummaryTextChars`（默认 `200`）字可见阶段总结（`200..299` 字且以 `:`/`：` 结尾的引导语除外）。
+  - `B6`：开放工作集校准硬上限 `min(maxOpenTokens, floor(estThreshold * openWindowRatio))`（滞回至 `60%`）与紧窗口启发式压力 `measuredTotal >= estThreshold - safetyReserveTokens` 各自按同口径扣减，结合运行期校准密度比 `[1.0, 3.0]` 控制单次收起量。
+- **确定性 C2 摘要（零 LLM）**：收起时生成最多 `maxDigestBytes`（默认 `1200`）UTF-8 字节的结构化摘要（日志时间跨度/级别计数/逐字错误锚点、代码大纲或首尾预览，对 `ssh_read` 完整或截断分页的 JSON 转义正文做线性只读解包而不改动已存原件与 SHA-256），保留 `client.js` 兼容的末尾两行引用及未与摘要整行重复的 `finalAnswerRetain`/宿主提示；若 C2 摘要无法满足 `minStageSavedBytes`（512 B）则自动回退到紧凑 C1 占位符。被后续更宽范围 `read` 覆盖的旧读、`B3` 纯文本总结与轮末兜底仍使用 C1。
+- **目录页与轮内回读退休**：仅在 `episode` 模式下，已消费、无 `missingRecords` 且无未确认观察的 `context_staging_browse` 在离开浏览或进入下一轮第 1 步且快照可重开时自动退休；轮内 `context_staging_read` 回读在统一调度选中且通过完整卡片可恢复性核验后，以 C2 摘要退休（轮内绝不发出裸 `{ retired: true }`），跨轮持久化 `completed-readbacks.json` 仅保留最小重放定位字段。
+- **单条失败隔离与原生压缩**：`episode` 模式下单条失败或 `callId`/`turn`/`step` 失配的 `tool/result` 仅隔离该条（跨步遗留未匹配 `call` 在下一步 `assistant/message` 时清理）；`compaction/start`、`agent/request-error` 与 `assistant/attempt` 不再整轮丢弃仍在 `surface` 上的记录或关闭本轮回读退休。
+- **当前边界**：多子调用 PTC 聚合收起、`context_staging_read` 的 `match` 搜索与跨轮 `reasoning_content` 剥离不在本阶段范围内。
 
 ### 高级手工工具（`advancedTools`，默认关闭）
 

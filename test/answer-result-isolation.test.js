@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { apply } from '../index.js'
 
-async function run(t, order, interrupted = false, mismatch, { failedTool = 'failed', error: toolError } = {}) {
+async function run(t, order, interrupted = false, mismatch, { failedTool = 'failed', error: toolError, configExtra = {}, resultText } = {}) {
   const root = await mkdtemp(join(import.meta.dirname, '.answer-isolation-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const listeners = new Map(), events = new Map(), replacements = []
@@ -23,7 +23,7 @@ async function run(t, order, interrupted = false, mismatch, { failedTool = 'fail
     tools: { register() {} }, logger: { warn(...args) { throw new Error(args.map(String).join(' ')) } },
     sessions: { get: () => session, flush: async () => true },
     tokenMeter: { measure: () => ({ totalTokens: 2048 }), estimateMessage: m => JSON.stringify(m.content).length } }
-  apply(ctx, { evidenceDir: root, enabled: true, autoStage: true, finalAnswerBatch: true, finalAnswerTools: ['read', 'grep', 'glob'], finalAnswerRetain: { read: [], grep: [], glob: [] } })
+  apply(ctx, { evidenceDir: root, enabled: true, autoStage: true, finalAnswerBatch: true, finalAnswerTools: ['read', 'grep', 'glob', 'bash'], finalAnswerRetain: { read: [], grep: [], glob: [], bash: [] }, ...configExtra })
   listeners.get('session/created')?.(session)
   const signal = new AbortController().signal, agent = { session, inbox: { nextStep: [], nextTurn: [] } }
   const emit = (type, data, surfaceOp) => { const e = { seq: session.seq++, type, data: { turn: 1, step: 1, ...data }, surfaceOp }; events.set(e.seq, e);
@@ -46,7 +46,7 @@ async function run(t, order, interrupted = false, mismatch, { failedTool = 'fail
       interrupted: interrupted && i === 0,
       message: { id: call.id, role: 'tool', source: { callId: failed && mismatch === 'call' ? 'unknown-call' : call.id },
         isError: failed && mismatch !== 'error-only',
-        content: [{ type: 'text', text: failed ? 'Exact failure body' : `${call.name} unique evidence `.repeat(300) }] },
+        content: [{ type: 'text', text: failed ? 'Exact failure body' : (resultText?.(call, i) ?? `${call.name} unique evidence `.repeat(300)) }] },
     }, 'append')
   })
   await listeners.get('agent/pre-step')({ agent, signal, turn: 1, step: 2 }, async () => ({ kind: 'enter', messages: [] }))
@@ -139,3 +139,41 @@ for (const mismatch of ['call', 'step', 'turn', 'error-only', 'assistant-error',
     assert.deepEqual(replacements, [])
   })
 }
+
+test('episode mode isolates failed, interrupted, or mismatched tool results without dropping successful siblings', async t => {
+  for (const mismatch of ['call', 'step', 'turn', 'error-only', 'AbortError']) {
+    const { replacements, results } = await run(t, ['read', 'failed'], false, mismatch, {
+      configExtra: { stageTiming: 'episode' },
+    })
+    assert.deepEqual(replacements.map(x => x.source), [results[0].seq], `mismatch=${mismatch}`)
+  }
+  const { replacements, results } = await run(t, ['failed', 'read'], true, undefined, {
+    configExtra: { stageTiming: 'episode' },
+  })
+  assert.deepEqual(replacements.map(x => x.source), [results[1].seq], 'interrupted failed sibling')
+})
+
+test('extractDisplay preserves trailing bash markers only for bash tool output', async t => {
+  const markers = [
+    '[output truncated; full output: /tmp/dsh-bash-1.log]',
+    '[exit code: 2]',
+    '[timed out after 5000ms]',
+    '[killed by signal: SIGTERM]',
+    '[stopped: user cancelled]',
+    '[still running after 3000ms; moved to background job bg-1]',
+  ]
+  for (const marker of markers) {
+    const { replacements } = await run(t, ['bash'], false, undefined, {
+      resultText: () => `${'normal stdout line\n'.repeat(200)}${marker}\n`,
+    })
+    assert.equal(replacements.length, 1)
+    assert.match(replacements[0].message.content[0].text, new RegExp(marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  }
+  // Non-bash read output containing literal [exit code: 1] must NOT be retained as a bash notice.
+  const nonBash = await run(t, ['read'], false, undefined, {
+    resultText: () => `${'doc line\n'.repeat(100)}[exit code: 1]\n${'doc line\n'.repeat(100)}[exit code: 2]\n`,
+  })
+  assert.equal(nonBash.replacements.length, 1)
+  assert.equal(nonBash.replacements[0].message.content[0].text.includes('[exit code: 1]'), false)
+  assert.equal(nonBash.replacements[0].message.content[0].text.includes('[exit code: 2]'), false)
+})
