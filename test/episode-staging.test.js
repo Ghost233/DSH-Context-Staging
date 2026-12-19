@@ -687,10 +687,25 @@ test('episode integration: browse auto-retire, in-turn readback retirement with 
   await h.preStep(2, 4, sig2)
   assert.equal(h.replacements.find(r => r.source === r1Evt.seq), undefined, 'readback stays verbatim outside hardPressure')
 
-  // Step 5 (hard pressure >= 49152 - floor(49152 * 0.18) = 40305): r1 retires in-turn WITH C2 summary preserving ALPHA_ANCHOR_TOKEN.
+  // Step 5 (hard pressure): first append several extra tool-call/result surface nodes so r1's replace node sits well
+  // before the append-tail scan window, verifying cross-turn folding never misses an earlier-slot replace node.
+  for (let pad = 0; pad < 6; pad++) {
+    const cid = `pad-${pad}`
+    const st = 5 + pad
+    h.emit('step/start', { turn: 2, step: st })
+    await h.preStep(2, st, sig2)
+    h.stream(sig2)
+    h.emit('assistant/message', {
+      turn: 2, step: st,
+      message: { role: 'assistant', content: [{ type: 'tool-call', id: cid, name: 'bash', arguments: '{"command":"true"}' }] },
+      stream: [{ chunk: { type: 'finish', reason: { kind: 'tool-calls' } } }],
+    }, 'append')
+    h.emit('tool/result', { turn: 2, step: st, message: { id: `pm-${pad}`, role: 'tool', source: { callId: cid }, isError: false, content: [{ type: 'text', text: 'ok' }] } }, 'append')
+    h.emit('step/end', { turn: 2, step: st })
+  }
   h.setMeasured(42000)
-  h.emit('step/start', { turn: 2, step: 5 })
-  await h.preStep(2, 5, sig2)
+  h.emit('step/start', { turn: 2, step: 11 })
+  await h.preStep(2, 11, sig2)
   const r1Retired = h.replacements.find(r => r.source === r1Evt.seq)
   assert.ok(r1Retired, 'part 1 readback retired in-turn under hardPressure')
   const r1Body = JSON.parse(r1Retired.message.content[0].text)
@@ -704,11 +719,11 @@ test('episode integration: browse auto-retire, in-turn readback retirement with 
   // Finish turn 2 and enter turn 3 step 1 -> C2-retired readback folds down to bare { retired: true, reopen }.
   h.stream(sig2)
   h.emit('assistant/message', {
-    turn: 2, step: 5,
+    turn: 2, step: 11,
     message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] },
     stream: [{ chunk: { type: 'finish', reason: { kind: 'stop' } } }],
   }, 'append')
-  h.emit('step/end', { turn: 2, step: 5 })
+  h.emit('step/end', { turn: 2, step: 11 })
   await h.listeners.get('agent/turn-stopping')({ agent: h.agent, signal: sig2, turn: 2 })
   h.emit('turn/end', { turn: 2, reason: { kind: 'completed' } })
   const sig3 = new AbortController().signal

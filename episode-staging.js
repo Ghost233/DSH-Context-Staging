@@ -704,11 +704,14 @@ export function selectEntriesToSeal({
       ? [[false, false, false], [true, false, false], [true, true, false], [false, false, true], [true, false, true], [true, true, true]]
       : [[false, false, false]]
     for (const [allowPinned, allowLatest, allowPressureOnly] of passes) {
-      if (allowPressureOnly ? savedRaw >= pressureNeededRaw : (savedCal >= capNeededCal && savedRaw >= pressureNeededRaw)) break
+      const done = () => (allowPinned || allowLatest || allowPressureOnly)
+        ? savedRaw >= pressureNeededRaw
+        : (savedCal >= capNeededCal && savedRaw >= pressureNeededRaw)
+      if (done()) break
       const pool = open.filter(entry => !chosen.has(entry.seq) && eligible(entry, allowPinned, allowLatest, allowPressureOnly))
         .sort((a, b) => a.seq - b.seq)
       for (const entry of pool) {
-        if (allowPressureOnly ? savedRaw >= pressureNeededRaw : (savedCal >= capNeededCal && savedRaw >= pressureNeededRaw)) break
+        if (done()) break
         const payload = confirmedSuperseded.has(entry.seq) ? 'c1' : 'c2'
         mark(entry, payload, 'b6-pressure')
         const delta = rawSavedFor(entry, payload)
@@ -745,8 +748,9 @@ export function selectEntriesToSeal({
     const allowLatest = hardPressure || info.reason === 'b1-write' || info.reason === 'b3-done'
     const unchosen = siblings.filter(entry => !chosen.has(entry.seq))
     if (!unchosen.length) continue
+    // Never pull pressureOnly (actively-read context_staging_read) siblings via batch atomicity unless specifically needed for pressure.
     const canFoldAll = unchosen.every(entry =>
-      eligible(entry, hardPressure, allowLatest, hardPressure) && (hardPressure || !latestEditedSeqs.has(entry.seq)))
+      eligible(entry, hardPressure, allowLatest, false) && (hardPressure || !latestEditedSeqs.has(entry.seq)))
     if (canFoldAll) {
       for (const entry of unchosen) {
         const payload = confirmedSuperseded.has(entry.seq) ? 'c1' : info.reason === 'b3-done' ? b3Payload : 'c2'

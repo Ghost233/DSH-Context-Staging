@@ -97,7 +97,11 @@ function surfacePosition(session, surface, seq) {
 
 function matchesSurface(session, entries) {
   const surface = session.surface.nodes
-  const start = surfacePosition(session, surface, entries[0].event.seq)
+  const first = entries[0].event
+  // A replace node sits in its replaced ancestor's earlier surface slot, not near the append tail.
+  const start = first.surfaceOp?.op === 'replace'
+    ? surface.indexOf(first.seq)
+    : surfacePosition(session, surface, first.seq)
   return start >= 0 && entries.every(({ event, displayDigest }, index) =>
     surface[start + index] === event.seq && messageDigest(session.deriveEventMessage(event)) === displayDigest)
 }

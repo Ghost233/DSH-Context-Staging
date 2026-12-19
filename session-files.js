@@ -1905,11 +1905,10 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
           const [c2Event] = await session.readEvents(c2Seq, c2Seq + 1)
           if (!current()) return
           const c2Projected = c2Event && session.deriveEventMessage(c2Event)
-          if (c2Event?.seq !== c2Seq || c2Event.type !== 'tool/result' ||
-              c2Event.surfaceOp?.op !== 'replace' || c2Event.surfaceOp.startSeq !== observation ||
-              c2Event.surfaceOp.endSeq !== observation || c2Event.data?.turn !== pending.turn ||
-              messageDigest(c2Event.data?.message) !== c2Digest || messageDigest(c2Projected) !== c2Digest ||
-              !matchesSurface(session, [{ event: c2Event, displayDigest: c2Digest }])) continue
+          if (c2Event?.seq !== c2Seq || c2Event.data?.turn !== pending.turn ||
+              messageDigest(c2Event.data?.message) !== c2Digest ||
+              !matchesReceipt(session, c2Event, observation, c2Digest) ||
+              !session.surface.nodes.includes(c2Seq)) continue
           targetEvent = c2Event
           targetMessage = c2Projected
         } else if (!matchesSurface(session, [{ event: original.event, displayDigest: digest }])) {
