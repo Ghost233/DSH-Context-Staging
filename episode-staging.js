@@ -144,11 +144,13 @@ function inferPathFromCommand(command) {
   }
 }
 
+const isObjectLike = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+
 export function resolveHostCompactionPolicy(compactionConfig, route) {
-  if (!isPlainObject(compactionConfig)) return {}
+  if (!isObjectLike(compactionConfig)) return {}
   const overrides = Array.isArray(compactionConfig.modelPolicies) && route?.provider && route?.model
     ? compactionConfig.modelPolicies.find(policy =>
-      isPlainObject(policy) && policy.provider === route.provider && policy.model === route.model)
+      isObjectLike(policy) && policy.provider === route.provider && policy.model === route.model)
     : undefined
   const thresholdRatio = isRatio(overrides?.thresholdRatio) ? overrides.thresholdRatio
     : isRatio(compactionConfig.thresholdRatio) ? compactionConfig.thresholdRatio : undefined
@@ -802,27 +804,34 @@ function summarizeCardRecords(records) {
   return byId
 }
 
-export function buildCompactionCardIndex({ records, summaryText = '', maxCards = 24, maxBytes = 1200 }) {
+export function buildCompactionCardIndex({ records, summaryText = '', seenIds, maxCards = 24, maxBytes = 1200 }) {
   const byId = summarizeCardRecords(records)
   const ordered = [...byId.values()].sort((a, b) => b.maxObs - a.maxObs)
-  const missing = ordered.filter(item => !summaryText.includes(item.id)).slice(0, maxCards)
+  const missing = ordered.filter(item => !seenIds?.has(item.id) && !summaryText.includes(item.id)).slice(0, maxCards)
   if (!missing.length) return ''
   const header = '[Active Context Staging Cards — exact IDs, reopen via context_staging_read]'
-  const lines = [header]
-  let used = Buffer.byteLength(header)
+  let used = Buffer.byteLength('\n\n' + header)
+  // Pass 1: fit as many bare exact UUID lines as possible.
+  const kept = []
   for (const item of missing) {
+    const bare = `- ${item.id}`
+    const cost = Buffer.byteLength('\n' + bare)
+    if (used + cost > maxBytes) break
     const detail = item.sources.length ? ` (${item.parts}p: ${item.sources.join(', ')})` : item.parts > 1 ? ` (${item.parts}p)` : ''
-    let line = `- ${item.id}${detail}`
-    let cost = Buffer.byteLength('\n' + line)
-    if (used + cost > maxBytes) {
-      line = `- ${item.id}`
-      cost = Buffer.byteLength('\n' + line)
-      if (used + cost > maxBytes) break
-    }
-    lines.push(line)
+    kept.push({ bare, detail })
     used += cost
   }
-  return lines.length > 1 ? `\n\n${lines.join('\n')}` : ''
+  if (!kept.length) return ''
+  // Pass 2: upgrade kept entries with source details while budget remains.
+  for (const entry of kept) {
+    if (!entry.detail) continue
+    const extra = Buffer.byteLength(entry.detail)
+    if (used + extra <= maxBytes) {
+      entry.bare += entry.detail
+      used += extra
+    }
+  }
+  return `\n\n${[header, ...kept.map(entry => entry.bare)].join('\n')}`
 }
 
 function isFoldableTextMessage(message) {
@@ -865,8 +874,9 @@ export function selectTurnFoldSpan({ surfaceEvents, turn, userSeq, answerSeq, re
     if (ev.type === 'user/message' || ev.type === 'developer/message' || ev.type === 'system/message') break
     if (ev.data?.turn !== undefined && ev.data.turn !== turn) break
     if (ev.type !== 'assistant/message' && ev.type !== 'tool/result') break
+    if (ev.data?.interrupted === true) break
     if (ev.type === 'tool/result') {
-      if (ev.data?.interrupted === true || retainedSeqs.has(ev.seq)) break
+      if (retainedSeqs.has(ev.seq)) break
       const content = ev.message?.content
       if (!Array.isArray(content) || content.some(b => b?.type !== 'text')) break
     } else if (!isFoldableTextMessage(ev.message)) {
@@ -880,6 +890,7 @@ export function selectTurnFoldSpan({ surfaceEvents, turn, userSeq, answerSeq, re
   while (startIdx <= endIdx) {
     const ev = surfaceEvents[startIdx]
     const prev = startIdx > 0 ? surfaceEvents[startIdx - 1] : undefined
+    // Fail closed so a replacement user/message never immediately follows a kept tool/result.
     if (ev.type === 'assistant/message' && prev?.type !== 'tool/result') break
     startIdx++
   }
@@ -972,7 +983,8 @@ export function buildTurnFoldManifest({ turn, events, cardRecords = [], maxBytes
         const firstLine = truncateUtf8((text.split(/\r?\n/).find(l => l.trim()) ?? 'error').trim(), 100)
         notices.push(`- ${call?.name ?? 'tool'} error: ${firstLine}`)
       } else if (call?.name === 'bash' && notices.length < 4) {
-        const markers = extractTrailingBashMarkers(text)
+        const stripped = text.replace(/\n\[[^\n]*omitted;[^\n]*\]\n\[Source [^\n]+\]\s*$/, '')
+        const markers = extractTrailingBashMarkers(stripped)
         if (markers.some(m => bashFailurePattern.test(m))) {
           notices.push(`- bash: ${truncateUtf8(markers.join(' '), 100)}`)
         }
@@ -981,37 +993,47 @@ export function buildTurnFoldManifest({ turn, events, cardRecords = [], maxBytes
   }
 
   const header = `[Turn ${turn} process archived: ${Math.max(1, steps.size)} steps, ${toolCallCount} tool calls folded; your final answer follows below.]`
-  const toolsLine = `Tools: ${[...toolCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([n, c]) => `${n}x${c}`).join(', ')}`
-  const cardLines = [...foundCardIds].map(id => {
+  const sortedTools = [...toolCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+  const shownTools = sortedTools.slice(0, 8).map(([n, c]) => `${n}x${c}`)
+  if (sortedTools.length > 8) shownTools.push(`+${sortedTools.length - 8} more`)
+  const toolsLine = truncateUtf8(`Tools: ${shownTools.join(', ')}`, Math.min(180, Math.floor(maxBytes * 0.25)))
+  const orderedIds = [
+    ...[...foundCardIds].filter(id => catalog.has(id)),
+    ...[...foundCardIds].filter(id => !catalog.has(id)),
+  ]
+  const cardItems = orderedIds.map(id => {
     const info = catalog.get(id)
-    if (!info) return `- ${id}`
-    const detail = info.sources.length ? ` (${info.parts}p: ${info.sources.join(', ')})` : info.parts > 1 ? ` (${info.parts}p)` : ''
-    return `- ${id}${detail}`
+    const detail = info
+      ? (info.sources.length ? ` (${info.parts}p: ${info.sources.join(', ')})` : info.parts > 1 ? ` (${info.parts}p)` : '')
+      : ''
+    return { bare: `- ${id}`, detail }
   })
 
-  // Prioritize header, tools, and full un-truncated card UUID lines; trim targets/notices if needed.
+  // Prioritize header, bounded tools, and full un-truncated card UUID lines; trim details/targets/notices if needed.
   const fixedLines = [header, toolsLine]
   const cardHeading = 'Archived cards (exact IDs, reopen via context_staging_read):'
   let used = fixedLines.reduce((sum, l, i) => sum + Buffer.byteLength((i ? '\n' : '') + l), 0)
   const keptCards = []
-  if (cardLines.length) {
+  if (cardItems.length) {
     const headCost = Buffer.byteLength('\n' + cardHeading)
-    const bareCost = Buffer.byteLength('\n' + cardLines[0].slice(0, cardLines[0].indexOf(' (') > 0 ? cardLines[0].indexOf(' (') : cardLines[0].length))
-    if (used + headCost + bareCost <= maxBytes) {
+    const firstBareCost = Buffer.byteLength('\n' + cardItems[0].bare)
+    if (used + headCost + firstBareCost <= maxBytes) {
       used += headCost
-      for (const line of cardLines) {
-        let chosen = line
-        let cost = Buffer.byteLength('\n' + chosen)
-        if (used + cost > maxBytes) {
-          const sp = line.indexOf(' (')
-          if (sp > 0) {
-            chosen = line.slice(0, sp)
-            cost = Buffer.byteLength('\n' + chosen)
-          }
-          if (used + cost > maxBytes) break
-        }
-        keptCards.push(chosen)
+      // Pass 1: fit as many bare exact UUID lines as possible.
+      for (const item of cardItems) {
+        const cost = Buffer.byteLength('\n' + item.bare)
+        if (used + cost > maxBytes) break
+        keptCards.push({ ...item })
         used += cost
+      }
+      // Pass 2: upgrade kept cards with source details while budget remains.
+      for (const item of keptCards) {
+        if (!item.detail) continue
+        const extra = Buffer.byteLength(item.detail)
+        if (used + extra <= maxBytes) {
+          item.bare += item.detail
+          used += extra
+        }
       }
     }
   }
@@ -1040,6 +1062,6 @@ export function buildTurnFoldManifest({ turn, events, cardRecords = [], maxBytes
       }
     }
   }
-  const out = [...fixedLines, ...optionalLines, ...(keptCards.length ? [cardHeading, ...keptCards] : [])].join('\n')
+  const out = [...fixedLines, ...optionalLines, ...(keptCards.length ? [cardHeading, ...keptCards.map(item => item.bare)] : [])].join('\n')
   return Buffer.byteLength(out) <= maxBytes ? out : truncateUtf8(out, maxBytes)
 }

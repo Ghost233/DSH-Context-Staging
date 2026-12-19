@@ -7,7 +7,7 @@ import {
   alignPageEnd, bashNoticePattern, buildC2Digest, buildCompactionCardIndex, buildTurnFoldManifest,
   diffTimelineDone, diffTodoCompleted, estimateThresholdTokens,
   extractEditedPaths, extractSshCommand, isBashVerificationSuccess, isSubstantialSummary,
-  isWrapperTool, isWriteTool, parseReadTarget, rangesSupersede, resolveHostCompactionPolicy,
+  isWrapperTool, isWriteTool, parseReadTarget, rangesSupersede, resolveEpisodeSettings, resolveHostCompactionPolicy,
   selectEntriesToSeal, selectTurnFoldSpan, sliceSafe,
 } from './episode-staging.js'
 
@@ -158,10 +158,18 @@ function readBatch({ turn, step, message }) {
         sibling.interval = boundedInterval(args)
       } catch { /* Invalid arguments cannot supply a reliable interval. */ }
     } else if (sibling.browse) {
+      sibling.browseBounded = false
       try {
         const args = JSON.parse(call.arguments)
-        sibling.browseLimit = args?.limit === undefined ? 10 : isPart(args.limit) && args.limit <= 20 ? args.limit : 20
-      } catch { sibling.browseLimit = 20 }
+        const parent = args?.parent
+        const boundedParent = parent === undefined || parent === 'root' || parent === 'tasks' ||
+          parent === 'versions' || parent === 'recent' ||
+          (typeof parent === 'string' && (parent.startsWith('tasks/') || parent.startsWith('versions/')))
+        if (args && typeof args === 'object' && !Array.isArray(args) && boundedParent) {
+          sibling.browseBounded = true
+          sibling.browseLimit = args.limit === undefined ? 10 : isPart(args.limit) && args.limit <= 20 ? args.limit : 20
+        }
+      } catch { /* Unparseable browse args cannot be safely bounded. */ }
     }
     pending.set(call.id, sibling)
   }
@@ -177,6 +185,26 @@ function promptTokens(tokenMeter, prompt) {
   if (!prompt.content.every(block => block.type === 'text')) return NaN
   const tokens = tokenMeter.estimateMessage(prompt)
   return isObservation(tokens) ? tokens : NaN
+}
+
+function worstCaseBrowsePage(limit) {
+  const count = Math.min(20, Math.max(1, limit))
+  const entries = Array.from({ length: count }, (_, i) => {
+    const hex = i.toString(16).padStart(2, '0')
+    const id = `cs-file-a1b2c3d4-e5f6-4789-9abc-def0123456${hex}`
+    const version = `${hex}9f3c7e1a5b8d2f4e6a0c9b7d5f3e1a8c6b4d2f0e9a7c5b3d1f8e6a4c2b0d${hex}`
+    const source = `/workspace/deep/nested/service-${hex}/module-${i}/logs/runtime-instance-${hex}/application-events-${hex}-archive.log`.padEnd(280, `_${hex}a9`)
+    return {
+      kind: 'observation', id, part: 1, observation: 10000 + i, source,
+      sourceKind: 'tool-result-meta', version, versionKind: 'display-digest',
+      range: { displayBlocks: 1 }, status: 'readable', gaps: ['source_extent_unknown'],
+    }
+  })
+  return JSON.stringify({
+    snapshot: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    parent: 'recent', entries, missingRecords: 0,
+    next: { snapshot: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', parent: 'recent', cursor: '20.fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210' },
+  })
 }
 
 function readAllowance(exec, batch, tokenMeter, explicit, knownLocator) {
@@ -202,8 +230,8 @@ function readAllowance(exec, batch, tokenMeter, explicit, knownLocator) {
       // The host commits native serial results before starting the next call.
       // Until a foreign result settles, its model-visible size has no safe bound here.
       if (!sibling.read) {
-        if (!sibling.browse) return
-        const bound = tokenMeter.estimateMessage(toolMessage(id, asText('x'.repeat(Math.min(20, sibling.browseLimit ?? 20) * 600 + 512))))
+        if (!sibling.browse || !sibling.browseBounded) return
+        const bound = tokenMeter.estimateMessage(toolMessage(id, asText(worstCaseBrowsePage(sibling.browseLimit ?? 20))))
         if (!isObservation(bound)) return
         reservedForPeers += bound
         continue
@@ -302,7 +330,8 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   const { resolveSettings, answerSettings, observeAnswer, matchesSurface, replaceAt, shortenedOutput, extractDisplay, messageDigest } = helpers
   if (!isAbsolute(config.evidenceDir ?? '')) throw new Error('An absolute evidenceDir is required for files mode')
   const evidenceDir = resolve(config.evidenceDir)
-  const { finalAnswerTools: approved, retainByTool, advancedTools = false, stageTiming = 'episode', episode } = answerSettings(config)
+  const { finalAnswerTools: approved, retainByTool, advancedTools = false, stageTiming = 'episode', episode: configuredEpisode } = answerSettings(config)
+  const episode = configuredEpisode ?? resolveEpisodeSettings()
   const episodeMode = stageTiming === 'episode'
   if (config.finalAnswerKeepLatest) throw new Error('File mode does not defer current results to later turns')
   const settingsFor = resolveSettings(config)
@@ -367,6 +396,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       if (index !== undefined) return
       if (sequenceFile.test(name) || /^conclusion-(0|[1-9]\d*)\.json$/.test(name) ||
           /^directory-[a-f0-9]{64}\.json$/.test(name) || name === 'completed-readbacks.json' ||
+          name === 'completed-turn-fold.json' ||
           (name.endsWith('.json') && mergeIdPattern.test(name.slice(0, -5)))) return 'file'
       const submission = /^(cs-file-[a-f0-9-]+)-submit-(0|[1-9]\d*)\.json$/.exec(name)
       if (submission && idPattern.test(submission[1])) return 'file'
@@ -1894,8 +1924,14 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     const [ev] = await session.readEvents(seq, seq + 1)
     return ev
   }
+  const projectSurfaceNode = (session, nodeSeq, ev) => {
+    const message = ev.type === 'assistant/message' || ev.type === 'tool/result' || ev.type === 'user/message' ||
+      ev.type === 'developer/message' || ev.type === 'system/message' ? session.deriveEventMessage(ev) : undefined
+    const tokens = message ? ctx.tokenMeter.estimateMessage(message) : 0
+    return { seq: nodeSeq, type: ev.type, data: ev.data, surfaceOp: ev.surfaceOp, message, tokens }
+  }
   async function foldCompletedTurn({ agent, turn, step, signal }) {
-    if (!episodeMode || !episode.turnFold || step !== 1) return
+    if (!episodeMode || !episode.turnFold || step !== 1 || !approved.size) return
     const { session } = agent
     if (!settingsFor(session).enabled || !settingsFor(session).autoStage) return
     const state = stateFor(session)
@@ -1908,30 +1944,79 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     try {
       const record = readOptional(turnFoldPath(session))
       if (record?.sessionId !== session.id || !isObservation(record.turn) || record.turn >= turn ||
-          !isObservation(record.endSeq) || !isObservation(record.answerSeq) || !digestPattern.test(record.answerDigest)) return
+          !isObservation(record.userSeq) || !isObservation(record.answerSeq) || !isObservation(record.endSeq) ||
+          record.userSeq >= record.answerSeq || record.answerSeq >= record.endSeq ||
+          !digestPattern.test(record.answerDigest)) return
+      if (state.lastFoldCheckedEndSeq === record.endSeq) return
       const nodes = session.surface?.nodes
       if (!Array.isArray(nodes)) return
       const answerIdx = nodes.indexOf(record.answerSeq)
-      if (answerIdx < 2) return
+      if (answerIdx < 2) {
+        if (answerIdx >= 0) state.lastFoldCheckedEndSeq = record.endSeq
+        return
+      }
+      const prevNode = await readEventForSurface(session, nodes[answerIdx - 1])
+      if (!current()) return
+      if (prevNode?.type === 'user/message' && prevNode.data?.source?.kind === 'context-staging' &&
+          prevNode.data?.source?.entry === 'turn-fold') {
+        state.lastFoldCheckedEndSeq = record.endSeq
+        return
+      }
       if (!await ctx.sessions.flush(session) || !current()) return
       const [endEv] = await session.readEvents(record.endSeq, record.endSeq + 1)
       if (!current() || endEv?.seq !== record.endSeq || endEv.type !== 'turn/end' ||
           endEv.data?.turn !== record.turn || endEv.data?.reason?.kind !== 'completed') return
-      const surfaceEvents = []
-      for (const nodeSeq of nodes) {
-        const ev = await readEventForSurface(session, nodeSeq)
+      const rawAnswer = await readEventForSurface(session, nodes[answerIdx])
+      if (!current() || !rawAnswer) return
+      const answerEv = projectSurfaceNode(session, nodes[answerIdx], rawAnswer)
+      if (answerEv.type !== 'assistant/message' || messageDigest(answerEv.message) !== record.answerDigest) return
+      const backward = []
+      for (let i = answerIdx - 1; i >= 0; i--) {
+        const nodeSeq = nodes[i]
+        const ev = i === answerIdx - 1 ? prevNode : await readEventForSurface(session, nodeSeq)
         if (!current()) return
         if (!ev) return
-        const message = ev.type === 'assistant/message' || ev.type === 'tool/result' || ev.type === 'user/message' ||
-          ev.type === 'developer/message' || ev.type === 'system/message' ? session.deriveEventMessage(ev) : undefined
-        const tokens = message ? ctx.tokenMeter.estimateMessage(message) : 0
-        surfaceEvents.push({ seq: nodeSeq, type: ev.type, data: ev.data, message, tokens })
+        const projected = projectSurfaceNode(session, nodeSeq, ev)
+        backward.push(projected)
+        const isBoundary = (i === 0 && ev.type === 'system/message') ||
+          ev.seq <= record.userSeq ||
+          ev.type === 'user/message' || ev.type === 'developer/message' || ev.type === 'system/message' ||
+          (ev.data?.turn !== undefined && ev.data.turn !== record.turn) ||
+          (ev.type !== 'assistant/message' && ev.type !== 'tool/result')
+        if (isBoundary) break
       }
-      const answerEv = surfaceEvents[answerIdx]
-      if (!answerEv || answerEv.type !== 'assistant/message' || messageDigest(answerEv.message) !== record.answerDigest) return
-      const retainedSeqs = new Set((Array.isArray(record.retainedSeqs) ? record.retainedSeqs : []).filter(isObservation))
-      const span = selectTurnFoldSpan({ surfaceEvents, turn: record.turn, userSeq: record.userSeq, answerSeq: record.answerSeq, retainedSeqs })
-      if (!span) return
+      backward.reverse()
+      const windowEvents = [...backward, answerEv]
+      const callNames = new Map()
+      for (const ev of windowEvents) {
+        if (ev.type !== 'assistant/message') continue
+        for (const block of ev.message?.content ?? []) {
+          if (block?.type === 'tool-call' && typeof block.id === 'string' && typeof block.name === 'string') {
+            callNames.set(block.id, block.name)
+          }
+        }
+      }
+      const protectedSeqs = new Set((Array.isArray(record.retainedSeqs) ? record.retainedSeqs : []).filter(isObservation))
+      for (const ev of windowEvents) {
+        if (ev.type !== 'tool/result') continue
+        const toolName = callNames.get(ev.message?.source?.callId ?? ev.data?.message?.source?.callId)
+        const hasDeclaredRetain = (toolName && (retainByTool.get(toolName)?.length ?? 0) > 0) ||
+          (toolName === 'run_code' && ev.surfaceOp?.op === 'replace' &&
+            (ev.message?.content ?? []).some(b => b?.type === 'text' && /^Session event \d+, displayed block \d+, lines /m.test(b.text)))
+        if (hasDeclaredRetain) {
+          protectedSeqs.add(ev.seq)
+          continue
+        }
+        if (ev.surfaceOp === 'append' && toolName !== readToolName && toolName !== browseToolName &&
+            contentTextBytes(ev.message?.content ?? []) > minStageSavedBytes) {
+          protectedSeqs.add(ev.seq)
+        }
+      }
+      const span = selectTurnFoldSpan({ surfaceEvents: windowEvents, turn: record.turn, userSeq: record.userSeq, answerSeq: record.answerSeq, retainedSeqs: protectedSeqs })
+      if (!span) {
+        state.lastFoldCheckedEndSeq = record.endSeq
+        return
+      }
       const pendingReadSeqs = new Set()
       try {
         const pendingReads = readOptional(retirementPath(session))
@@ -1954,27 +2039,48 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         source: { kind: 'context-staging', entry: 'turn-fold', turn: record.turn },
       }
       const cardTokens = ctx.tokenMeter.estimateMessage(userCard)
-      if (!isObservation(cardTokens) || span.shadowedTokenCount <= cardTokens) return
-      if (postRetirementSpanTokens - cardTokens < episode.minTurnFoldSavedTokens) return
+      if (!isObservation(cardTokens) || span.shadowedTokenCount <= cardTokens ||
+          postRetirementSpanTokens - cardTokens < episode.minTurnFoldSavedTokens) {
+        state.lastFoldCheckedEndSeq = record.endSeq
+        return
+      }
       if (record.turn < turn - 1) {
         let laterTurnsTokens = 0
-        for (let i = answerIdx + 1; i < surfaceEvents.length; i++) {
-          const ev = surfaceEvents[i]
+        for (let i = answerIdx + 1; i < nodes.length; i++) {
+          const ev = await readEventForSurface(session, nodes[i])
+          if (!current()) return
+          if (!ev) return
           if (ev.data?.turn !== undefined && ev.data.turn >= turn) continue
-          if (ev.type === 'user/message' && isRequirement(ev.data) && i === surfaceEvents.length - 1) continue
-          if (isObservation(ev.tokens)) laterTurnsTokens += ev.tokens
+          if (ev.seq === state.userSeq && i === nodes.length - 1) continue
+          const projected = projectSurfaceNode(session, nodes[i], ev)
+          if (isObservation(projected.tokens)) laterTurnsTokens += projected.tokens
         }
-        if (span.shadowedTokenCount - cardTokens < Math.ceil(2.5 * laterTurnsTokens)) return
+        if (postRetirementSpanTokens - cardTokens < Math.ceil(2.5 * laterTurnsTokens)) {
+          state.lastFoldCheckedEndSeq = record.endSeq
+          return
+        }
       }
       if (!current()) return
+      const minSeq = Math.min(...span.shadowedSeqs)
+      const maxSeq = Math.max(...span.shadowedSeqs)
       const firstSeq = session.seq + 1
       const appended = session.append([
-        ['compaction/prune', { shadowedRange: { start: span.startSeq, end: span.endSeq }, shadowedSeqs: [...span.shadowedSeqs], shadowedTokenCount: span.shadowedTokenCount }],
+        ['compaction/prune', { shadowedRange: { start: minSeq, end: maxSeq }, shadowedSeqs: [...span.shadowedSeqs], shadowedTokenCount: span.shadowedTokenCount }],
         ['user/message', userCard, { surfaceOp: { op: 'replace', startSeq: span.startSeq, endSeq: span.endSeq }, sourceEventSeqs: [...span.shadowedSeqs] }],
       ])
       const result = Array.isArray(appended) ? appended[1] : undefined
       const { nodes: afterNodes, contentGeneration } = session.surface
-      if (result?.seq === firstSeq && afterNodes.includes(result.seq) && !afterNodes.includes(span.startSeq) && contentGeneration !== generation) {
+      const confirmed = result?.seq === firstSeq &&
+        result.type === 'user/message' &&
+        result.surfaceOp?.op === 'replace' &&
+        result.surfaceOp.startSeq === span.startSeq &&
+        result.surfaceOp.endSeq === span.endSeq &&
+        messageDigest(session.deriveEventMessage(result)) === messageDigest(userCard) &&
+        afterNodes.includes(result.seq) &&
+        !span.shadowedSeqs.some(s => afterNodes.includes(s)) &&
+        contentGeneration !== generation
+      if (confirmed) {
+        state.lastFoldCheckedEndSeq = record.endSeq
         const folded = new Set(span.shadowedSeqs)
         if (state.pendingBrowse?.length) {
           for (const item of state.pendingBrowse) if (folded.has(item.seq)) item.retired = true
@@ -2172,7 +2278,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     }
     const settings = settingsFor(session)
     if (event.type === 'turn/start') state.turn = settings.enabled && settings.autoStage ? { id: event.data.turn, turnStartUserSeq: state.userSeq } : undefined
-    if (admitsRequirement && state.turn && state.turn.turnStartUserSeq === undefined &&
+    if (admitsRequirement && state.turn &&
         !state.turn.sources?.length && !state.turn.answer && state.turn.step === undefined) {
       state.turn.turnStartUserSeq = event.seq
     }
@@ -2222,6 +2328,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       }
       if (type === 'assistant/message' && surfaceOp === 'append') {
         const calls = data.message.content.filter(block => block.type === 'tool-call')
+        if (data.turn === turn.id && calls.length > 0) turn.hadToolCalls = true
         const finishChunk = data.stream?.at(-1)?.chunk
         const okMsg = data.turn === turn.id && data.message.role === 'assistant' &&
           !data.interrupted && !data.error && !data.message.isError &&
@@ -2370,38 +2477,69 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       }
     }
   })
+  const cardUuidScanPattern = /\bcs-file-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/g
+  async function* wrapCompactionStream(iter, session, requestTextChars) {
+    let maxIndex = -1
+    let hasNonWhitespace = false
+    let injected = false
+    const seenIds = new Set()
+    const seenDeltaBlocks = new Set()
+    const tails = new Map()
+    const scanText = (text, idx, isDelta) => {
+      if (typeof text !== 'string' || !text) return
+      if (!hasNonWhitespace && /\S/.test(text)) hasNonWhitespace = true
+      if (isDelta) {
+        const prev = tails.get(idx) ?? ''
+        const window = prev + text
+        if (window.includes('cs-file-')) {
+          for (const match of window.matchAll(cardUuidScanPattern)) seenIds.add(match[0])
+        }
+        tails.set(idx, window.length > 64 ? window.slice(-64) : window)
+      } else if (text.includes('cs-file-')) {
+        for (const match of text.matchAll(cardUuidScanPattern)) seenIds.add(match[0])
+      }
+    }
+    for await (const chunk of iter) {
+      if (typeof chunk?.index === 'number' && chunk.index > maxIndex) maxIndex = chunk.index
+      if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
+        seenDeltaBlocks.add(chunk.index)
+        scanText(chunk.text, chunk.index, true)
+      } else if (chunk?.type === 'block-end' && chunk.block?.type === 'text' && typeof chunk.block.text === 'string') {
+        if (!seenDeltaBlocks.has(chunk.index)) scanText(chunk.block.text, chunk.index, false)
+      } else if (chunk?.type === 'finish' && !injected && chunk.reason?.kind !== 'error' && chunk.reason?.kind !== 'aborted' && hasNonWhitespace) {
+        try {
+          const suffix = buildCompactionCardIndex({ records: captureDirectory(session).records, seenIds })
+          if (suffix && requestTextChars > 4 * Buffer.byteLength(suffix)) {
+            const nextIdx = maxIndex + 1
+            yield { type: 'block-start', index: nextIdx, blockType: 'text' }
+            yield { type: 'text-delta', index: nextIdx, text: suffix }
+            yield { type: 'block-end', index: nextIdx, block: { type: 'text', text: suffix } }
+            injected = true
+          }
+        } catch { /* never break host compaction on UUID guard errors */ }
+      }
+      yield chunk
+    }
+  }
   ctx.on('llm/stream', (request, next) => {
     const session = request.sessionId && ctx.sessions.get(request.sessionId)
     if (request?.purpose === 'compaction') {
       const upstream = next()
-      if (!session || !settingsFor(session).enabled || typeof upstream?.[Symbol.asyncIterator] !== 'function') return upstream
+      if (!session || !settingsFor(session).enabled) return upstream
       const requestTextChars = (request.messages ?? []).reduce((sum, msg) =>
         sum + (Array.isArray(msg?.content) ? msg.content.reduce((s, b) => s + (typeof b?.text === 'string' ? b.text.length : 0), 0)
           : typeof msg?.content === 'string' ? msg.content.length : 0), 0)
-      return (async function* () {
-        let maxIndex = -1
-        let collectedText = ''
-        let injected = false
-        for await (const chunk of upstream) {
-          if (typeof chunk?.index === 'number' && chunk.index > maxIndex) maxIndex = chunk.index
-          if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') collectedText += chunk.text
-          else if (chunk?.type === 'block-end' && chunk.block?.type === 'text' && typeof chunk.block.text === 'string') {
-            collectedText += '\n' + chunk.block.text
-          } else if (chunk?.type === 'finish' && !injected && chunk.reason?.kind !== 'error' && chunk.reason?.kind !== 'aborted' && collectedText.trim().length > 0) {
-            try {
-              const suffix = buildCompactionCardIndex({ records: captureDirectory(session).records, summaryText: collectedText })
-              if (suffix && requestTextChars > 4 * Buffer.byteLength(suffix)) {
-                const nextIdx = maxIndex + 1
-                yield { type: 'block-start', index: nextIdx, blockType: 'text' }
-                yield { type: 'text-delta', index: nextIdx, text: suffix }
-                yield { type: 'block-end', index: nextIdx, block: { type: 'text', text: suffix } }
-                injected = true
-              }
-            } catch { /* never break host compaction on UUID guard errors */ }
-          }
-          yield chunk
-        }
-      })()
+      if (typeof upstream?.[Symbol.asyncIterator] === 'function') {
+        return wrapCompactionStream(upstream, session, requestTextChars)
+      }
+      if (typeof upstream?.then === 'function') {
+        return (async function* () {
+          const resolved = await upstream
+          if (typeof resolved?.[Symbol.asyncIterator] !== 'function') return
+          yield* wrapCompactionStream(resolved, session, requestTextChars)
+        })()
+      }
+      return upstream
     }
     const state = session && states.get(session)
     const paging = state?.paging
@@ -2498,7 +2636,8 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         ctx.logger?.warn('Context staging retained the historical readbacks', error)
       }
     }
-    if (episodeMode && episode.turnFold && active && settings.enabled && settings.autoStage && states.get(session) === state && state?.turn === pending &&
+    if (episodeMode && episode.turnFold && approved.size > 0 && pending?.hadToolCalls === true &&
+        active && settings.enabled && settings.autoStage && states.get(session) === state && state?.turn === pending &&
         pending?.id === turn && !pending.ended && !state.compacting && !signal?.aborted &&
         !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length &&
         pending.answer && pending.readReply !== undefined && pending.readReply === pending.closedStep &&
@@ -2741,7 +2880,9 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     }
     const route = session.requestContext?.()
     const header = session.requestHeader?.()
-    const hostPolicy = resolveHostCompactionPolicy(ctx.get?.('compaction')?.config, route)
+    let hostCompactionConfig
+    try { hostCompactionConfig = ctx.get?.('compaction')?.config } catch { /* ignore failing host compaction service lookup */ }
+    const hostPolicy = resolveHostCompactionPolicy(hostCompactionConfig, route)
     const effectiveEpisode = {
       ...episode,
       ...(config.episode?.thresholdRatio === undefined && hostPolicy.thresholdRatio !== undefined ? { thresholdRatio: hostPolicy.thresholdRatio } : {}),

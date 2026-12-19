@@ -10,7 +10,7 @@
 dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 ```
 
-1. 正常使用工具。结果进入模型请求并形成结论后，插件在该轮正常结束时把它原位替换为带卡号的短提示；默认仅注册 `context_staging_read` 与 `context_staging_browse`（若在 profile 中设置全局 `advancedTools: true`，则额外注册 `context_staging_phase`、`context_staging_merge` 与 `context_staging_retry`，用于显式登记引用、合并父卡和手动重试）。
+1. 正常使用工具。默认 `episode` 模式下，插件在阅读片段满足触发条件时轮内原位收起已消费的获准结果，并在配置了 `finalAnswerTools` 且本轮包含工具调用时，于下一轮第 1 步将重型已完成轮次的过程折叠为紧凑过程清单卡（显式设 `stageTiming: 'turn-end'` 可恢复旧版轮末原位替换）；默认仅注册 `context_staging_read` 与 `context_staging_browse`（若在 profile 中设置全局 `advancedTools: true`，则额外注册 `context_staging_phase`、`context_staging_merge` 与 `context_staging_retry`，用于显式登记引用、合并父卡和手动重试）。
 2. 用返回的 `id` 调用 `context_staging_read`。PTC 中直接 `inspect(await tools.context_staging_read({ id }))` 可沿用宿主原有输出渲染和截断规则。
 
 默认开启。卡片、来源和必要副本以标准文件保存在 `DSH_HOME/storages/context-staging/evidence`。把 `enabled` 设为 `false` 可停止新替换，保留按 ID 回读。插件从本次启用开始观察新结果，回读按当前会话隔离。已保存内容来自最终工具结果的纯文本块，保留块边界和空白。旧版 SQLite 数据库不读取、不迁移、不覆盖、不清理，也不计入用量；需要旧数据时用原版本插件打开。
@@ -50,7 +50,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
     finalAnswerBatch: true
 ```
 
-`finalAnswerTools` 的默认名单为空。只配置明确获准在答复完成后归档的工具。自动压缩要求按工具声明 `finalAnswerRetain`。未声明时保留该工具的原结果。`[]` 表示无需额外保留原文范围，宿主的截断、外置提示以及 `bash` 工具输出末尾连续块中的独立状态标记行（如 `[exit code: N]`、`[output truncated; full output: ...]`、`[timed out after Nms]` 等，整行锚定且仅作用于 `bash`）仍保留。指定块或展示行号时，对应片段逐字留在上下文。
+`finalAnswerTools` 的默认名单为空（此时自动收起与 L1 轮末过程折叠均不生效）。只配置明确获准在答复完成后归档的工具。自动压缩要求按工具声明 `finalAnswerRetain`。未声明时保留该工具的原结果。`[]` 表示无需额外保留原文范围，宿主的截断、外置提示以及 `bash` 工具输出末尾连续块中的独立状态标记行（如 `[exit code: N]`、`[output truncated; full output: ...]`、`[timed out after Nms]` 等，整行锚定且仅作用于 `bash`）仍保留。指定块或展示行号时，对应片段逐字留在上下文，且对应工具结果同时免于 L1 轮末过程折叠。
 
 正常结束的轮次可收起已进入模型请求、仍可在原位置核验的获准文本工具结果；仅当替换同时降低估算 token 且展示正文净节省至少 512 UTF-8 字节时才自动收起，净节省不足 512 字节的结果（包括本身较短或因 `finalAnswerRetain` 保留片段较多）直接保留原文（显式 `context_staging_retry`、历史回读退休与目录页 `retirePrevious` 仍仅要求替换后估算 token 严格变小）。对 `read` 结果，若原文以宿主 `<path>…</path>` / `<type>file</type>` / `<content>` 3 行包装开头、路径与尾部 `[Source "…", observation N]` 一致且未通过 `finalAnswerRetain` 显式保留第 1 块前 3 行起的内容，占位符预览会剥离该重复包装并保留首行有界预览（最多 120 UTF-16 码元，不截断代理对），同时保留完整原件供回读及尾部宿主省略/外置提示。启用 `finalAnswerBatch` 后，同一轮的多个结果共用一张卡片，结果位置保留各自的 `cs-file-…` 卡号、结果序号、来源和观察序号。PTC 的 `run_code` 仅在能够核实外层展示来自一次获准子调用时参与收起，保留范围按该子工具配置。回读取用当时送达的外层正文和宿主提示。通过 `context_staging_read({ id, part })` 恢复当时的展示。重开或关闭压缩后，同一会话仍可使用原引用。可核验的宿主已存展示使用定点引用，需要时保存展示副本。卡片保存失败时继续保留原结果。
 
@@ -72,7 +72,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 ### 片段级实时暂存与轮末过程折叠（`stageTiming`，默认 `episode`）
 
-> `stageTiming`（`'turn-end' | 'episode'`，默认 `'episode'`）与可选的 `episode` 仅全局生效（不接受 `null`），不增加任何工具定义或参数，也不暴露在 Web 设置页中。在 `workspaceOverrides` 中配置会启动报错，设置 API `PUT` 传入会返回 `400`。显式设为 `'turn-end'` 可恢复旧版轮末调度与整轮隔离行为（上述 `bash` 尾部标记保留、普通分页换行对齐与已归档会话跳过保护在两种模式下共享）。多步 `episode` 轮次需同时开启 `finalAnswerBatch: true`。
+> `stageTiming`（`'turn-end' | 'episode'`，默认 `'episode'`）与可选的 `episode` 仅全局生效（不接受 `null`），不增加任何工具定义或参数，也不暴露在 Web 设置页中。在 `workspaceOverrides` 中配置会启动报错，设置 API `PUT` 传入会返回 `400`。显式设为 `'turn-end'` 可恢复旧版轮末调度与整轮隔离行为（上述 `bash` 尾部标记保留、普通分页换行对齐、原生压缩 UUID 守护与已归档会话跳过保护在两种模式下共享）。多步 `episode` 轮次需同时开启 `finalAnswerBatch: true`。
 
 在单轮内连续阅读多份大文件或日志时，`episode` 模式在 `agent/pre-step`（`prepend: true`，早于宿主 `compaction-basic`）按「阅读片段」原位收起**已确认消费**的旧结果（须已通过 `llm/stream` 送达且后续同轮 `assistant/message` 具有 `finish.type === 'finish'`、`finish.reason.kind ∈ {'stop', 'tool-calls'}` 且无错误、未中断），并继续复用现有卡片/路由崩溃恢复与 `compaction/prune` 计量；轮末仍由 `agent/turn-stopping` 兜底收起剩余未收起结果。
 
@@ -83,7 +83,7 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
   - `B3`：被动完成信号——`plugin:timeline/tree`（按 `tree.id` 隔离，支持轮间初始化）新转为 `done`、`todo/write` 新转为 `completed`，或带工具调用的 `assistant/message` 含 `>= minSummaryTextChars`（默认 `200`）字可见阶段总结（`200..299` 字且以 `:`/`：` 结尾的引导语除外）。
   - `B6`：开放工作集校准硬上限 `min(maxOpenTokens, floor(estThreshold * openWindowRatio))`（滞回至 `60%`）与紧窗口启发式压力 `measuredTotal >= estThreshold - safetyReserveTokens` 各自按同口径扣减，未显式覆盖 `thresholdRatio`/`headroomTokens` 时自动同步宿主 `compaction.config`（含 `modelPolicies`），并结合运行期校准密度比 `[1.0, 3.0]` 控制单次收起量。
 - **确定性 C2 摘要（零 LLM）**：收起时生成最多 `maxDigestBytes`（默认 `1200`）UTF-8 字节的结构化摘要（日志时间跨度/级别计数/逐字错误锚点、代码大纲或首尾预览，对 `ssh_read` 完整或截断分页的 JSON 转义正文做线性只读解包而不改动已存原件与 SHA-256），保留 `client.js` 兼容的末尾两行引用及未与摘要整行重复的 `finalAnswerRetain`/宿主提示，并明确提示该输出已在本轮早些时候完整查阅并归档、仅在需要被省略的精确行时再重读；若 C2 摘要无法满足 `minStageSavedBytes`（512 B）则自动回退到紧凑 C1 占位符。被后续更宽范围 `read` 覆盖的旧读、`B3` 纯文本总结与轮末兜底仍使用 C1。
-- **轮末过程清单卡（L1，零 LLM，默认开启 `turnFold: true`）**：已完成轮次进入后续轮第 1 步时（早于 `retireReadbacks` 与原生压缩计量），若中间连续 `[assistant..tool]` 配对平衡区间不含 `system/message`、`user/message`、`developer/message`、中断结果、非文本块或 `retain: true` 回读，且扣除待退休回读/目录页后仍净省 `>= minTurnFoldSavedTokens`（默认 `1500`；延迟补折时还须满足 KV 缓存回本门禁），则经 `compaction/prune` + `user/message`（`source.kind === 'context-staging'`、`entry: 'turn-fold'`）原子折叠为 `<= maxTurnFoldBytes`（默认 `1800`）UTF-8 字节的确定性过程清单卡，保留 `user` 与 `assistant_final` 正文及全部完整 `cs-file-<uuid>` 卡号索引。未触发 L1 的小轮次仍由 `retireReadbacks` 退休为裸 `{ retired: true, reopen }` 定位符（放宽为任意 `pending.turn < turn`，避免中间跳过 `step 1` 滞留）。
+- **轮末过程清单卡（L1，零 LLM，默认开启 `turnFold: true`）**：仅在配置了 `finalAnswerTools` 且已完成轮次包含工具调用时生效；进入后续轮第 1 步（早于 `retireReadbacks` 与原生压缩计量），若中间连续 `[assistant..tool]` 配对平衡区间不含 `system/message`、`user/message`、`developer/message`、中断消息/结果、非文本块、显式 `finalAnswerRetain` / `retain: true` 回读或大于 `512` UTF-8 字节的未归档工具输出（`context_staging_read`/`context_staging_browse` 除外），且扣除待退休回读/目录页后仍净省 `>= minTurnFoldSavedTokens`（默认 `1500`；延迟补折时还须满足 KV 缓存回本门禁），则经 `compaction/prune`（`shadowedRange` 覆盖 `[minSeq, maxSeq]`）+ `user/message`（`source.kind === 'context-staging'`、`entry: 'turn-fold'`）原子折叠为 `<= maxTurnFoldBytes`（默认 `1800`）UTF-8 字节的确定性过程清单卡，保留 `user` 与 `assistant_final` 正文，并优先在预算内保留最多已确认的完整 `cs-file-<uuid>` 卡号索引（先排裸卡号再补详情；`Tools` 行有界截断，避免长工具名或日志内嵌伪造卡号挤占真实卡号）。未触发 L1 的小轮次仍由 `retireReadbacks` 退休为裸 `{ retired: true, reopen }` 定位符（放宽为任意 `pending.turn < turn`，避免中间跳过 `step 1` 滞留）。
 - **目录页与回读退休**：仅在 `episode` 模式下，已消费、无 `missingRecords` 且无未确认观察的 `context_staging_browse` 在离开浏览或进入下一轮第 1 步且快照可重开时自动退休；并行 `context_staging_browse` 与 `context_staging_read` 共享保守的固定容量预留，避免误报 `insufficient_capacity`。模型显式调用的 `context_staging_read` 回读在当前轮内**永不退休**（避免打断跨页逐字引用或触发「读—退—重读」抖动），待轮次正常结束后由下一轮第 1 步的 L1 清单卡或 `retireReadbacks` 统一收起（`completed-readbacks.json` 仅保留 4 个最小重放字段）。
 - **原生压缩 UUID 守护**：宿主触发 `purpose === 'compaction'` 摘要流时，若摘要正文遗漏了本会话活跃的已确认 `cs-file-<uuid>` 卡号且输入足够大，则在 `finish` 前确定性补锚完整卡号索引（最多 24 张卡、`<= 1200` UTF-8 字节，绝不截断 UUID），避免原生压缩丢失卡号。
 - **单条失败隔离与原生压缩**：`episode` 模式下单条失败或 `callId`/`turn`/`step` 失配的 `tool/result` 仅隔离该条（跨步遗留未匹配 `call` 在下一步 `assistant/message` 时清理）；`compaction/start`、`agent/request-error` 与 `assistant/attempt` 不再整轮丢弃仍在 `surface` 上的记录或关闭本轮回读的跨轮退休。

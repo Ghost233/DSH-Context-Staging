@@ -95,7 +95,7 @@ function surfacePosition(session, surface, seq) {
   return surface.indexOf(seq, Math.max(0, surface.length - (session.seq - seq)))
 }
 
-function matchesSurface(session, entries) {
+export function matchesSurface(session, entries) {
   const surface = session.surface.nodes
   const first = entries[0].event
   // A replace node sits in its replaced ancestor's earlier surface slot, not near the append tail.
