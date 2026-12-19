@@ -1892,13 +1892,30 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       if (!current() || end?.seq !== pending.endSeq || end.type !== 'turn/end' ||
           end.data.turn !== pending.turn || end.data.reason.kind !== 'completed') return
       const outputs = []
-      for (const { seq: observation, digest, reopen, originDigest } of pending.reads) {
+      for (const { seq: observation, digest, reopen, originDigest, c2Seq, c2Digest } of pending.reads) {
         if (!isObservation(observation) || observation >= pending.endSeq || !digestPattern.test(digest)) return
+        const hasC2 = c2Seq !== undefined || c2Digest !== undefined
+        if (hasC2 && (!isObservation(c2Seq) || c2Seq <= observation || c2Seq >= pending.endSeq || !digestPattern.test(c2Digest))) return
         const original = await readPoint(session, observation)
         if (!current()) return
-        if (!matchesPoint(original, digest) || original.event.data.turn !== pending.turn ||
-            !matchesSurface(session, [{ event: original.event, displayDigest: digest }])) continue
-        const { event, projected: message } = original
+        if (!matchesPoint(original, digest) || original.event.data.turn !== pending.turn) continue
+        let targetEvent = original.event
+        let targetMessage = original.projected
+        if (hasC2) {
+          const [c2Event] = await session.readEvents(c2Seq, c2Seq + 1)
+          if (!current()) return
+          const c2Projected = c2Event && session.deriveEventMessage(c2Event)
+          if (c2Event?.seq !== c2Seq || c2Event.type !== 'tool/result' ||
+              c2Event.surfaceOp?.op !== 'replace' || c2Event.surfaceOp.startSeq !== observation ||
+              c2Event.surfaceOp.endSeq !== observation || c2Event.data?.turn !== pending.turn ||
+              messageDigest(c2Event.data?.message) !== c2Digest || messageDigest(c2Projected) !== c2Digest ||
+              !matchesSurface(session, [{ event: c2Event, displayDigest: c2Digest }])) continue
+          targetEvent = c2Event
+          targetMessage = c2Projected
+        } else if (!matchesSurface(session, [{ event: original.event, displayDigest: digest }])) {
+          continue
+        }
+        const { projected: message } = original
         const result = load(session, reopen.id).find(item => item.part === reopen.part)
         if (!result) continue
         const origin = locator(reopen.id, result)
@@ -1908,10 +1925,10 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         const exact = reopen.pageBytes === undefined ? content : displayPage(keyFor(session), origin,
           content, reopen.selection, reopen.cursor, () => true, { pageBytes: reopen.pageBytes })
         if (messageDigest({ ...message, content: exact }) !== digest) continue
-        const replacement = { ...message, content: pageOutput({ retired: true, reopen }) }
-        const before = ctx.tokenMeter.estimateMessage(message)
+        const replacement = { ...targetMessage, content: pageOutput({ retired: true, reopen }) }
+        const before = ctx.tokenMeter.estimateMessage(targetMessage)
         const after = ctx.tokenMeter.estimateMessage(replacement)
-        if (isObservation(before) && isObservation(after) && before > after) outputs.push({ event, replacement, before })
+        if (isObservation(before) && isObservation(after) && before > after) outputs.push({ event: targetEvent, replacement, before })
       }
       if (!outputs.length || !current()) return
       replaceResults(session, outputs, generation, 'readback retirement')
@@ -2339,7 +2356,10 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       // next turn's prepended pre-step checks the exact completed event before
       // replacing (ahead of compaction-basic pressure measurement).
       const remainingReads = episodeMode
-        ? pending.reads.filter(item => !item.retiredInTurn).map(({ seq, digest, reopen, originDigest }) => ({ seq, digest, reopen, originDigest }))
+        ? pending.reads
+          .filter(item => !item.retiredInTurn || (isObservation(item.c2Seq) && typeof item.c2Digest === 'string'))
+          .map(({ seq, digest, reopen, originDigest, retiredInTurn, c2Seq, c2Digest }) =>
+            retiredInTurn ? { seq, digest, reopen, originDigest, c2Seq, c2Digest } : { seq, digest, reopen, originDigest })
         : pending.reads
       if (remainingReads.length) try { save(retirementPath(session), { sessionId: session.id, turn, endSeq: session.seq, reads: remainingReads }) } catch (error) {
         ctx.logger?.warn('Context staging retained the historical readbacks', error)
@@ -2608,6 +2628,9 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       chosen.forEach((item, index) => {
         if (verified?.[index] === true) {
           item.retiredInTurn = true
+          // Record the C2 replacement coordinates so next turn's step 1 can fold it down to a bare reopen locator.
+          item.c2Seq = seq + 1 + index * 2
+          item.c2Digest = messageDigest(outputs[index].replacement)
           pending.stepRemovedHeuristic = (pending.stepRemovedHeuristic ?? 0) + outputs[index].saved
           pending.sealedTargets ??= new Map()
           pending.sealedCardTargets ??= new Map()
@@ -2686,7 +2709,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       ...activeSources.map(item => ({ ...(item.seq === undefined ? { ...item, seq: item.event.seq } : item), kind: 'source' })),
       ...activeReads.map(item => ({ seq: item.seq, step: item.step ?? 0, targetKey: item.cardKey, sourcePath: item.sourcePath,
         batchId: item.batchId, consumed: Boolean(item.consumed), estimatedTokens: item.estimatedTokens ?? 0,
-        sealed: false, label: item.cardKey, kind: 'read' })),
+        sealed: false, pressureOnly: true, label: item.cardKey, kind: 'read' })),
       ...unservedReads.map(item => ({ seq: item.seq, step: item.step ?? 0, targetKey: item.cardKey, sourcePath: item.sourcePath,
         batchId: item.batchId, consumed: false, estimatedTokens: item.estimatedTokens ?? 0,
         sealed: false, label: item.cardKey, kind: 'unserved-read' })),

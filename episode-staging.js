@@ -457,7 +457,7 @@ export function buildC2Digest({ label, source, meta, rawText, byteLength, maxByt
   }
 
   const parts = [truncateUtf8(header, maxBytes)]
-  const footer = 'Coverage: deterministic summary only; call context_staging_read for exact lines.'
+  const footer = 'Coverage: deterministic summary only; full output is already archived. Call context_staging_read only if you need exact lines now.'
   const footerBytes = Buffer.byteLength('\n' + footer)
   const budget = Math.max(0, maxBytes - footerBytes)
   let used = Buffer.byteLength(parts[0])
@@ -561,11 +561,15 @@ export function selectEntriesToSeal({
   }
   const openStepsDesc = [...new Set(open.map(entry => entry.step))].sort((a, b) => b - a)
   const protectedSteps = new Set(openStepsDesc.slice(0, settings.keepRecentSteps))
+  const effectiveReserve = estThreshold !== null
+    ? Math.min(settings.safetyReserveTokens, Math.floor(estThreshold * 0.18))
+    : settings.safetyReserveTokens
   const hardPressure = estThreshold !== null && measuredTotal !== null &&
-    measuredTotal >= estThreshold - settings.safetyReserveTokens
+    measuredTotal >= estThreshold - effectiveReserve
 
-  const eligible = (entry, allowPinned = false, allowLatest = false) => {
+  const eligible = (entry, allowPinned = false, allowLatest = false, allowPressureOnly = false) => {
     if (!entry.consumed) return false
+    if (entry.pressureOnly && !allowPressureOnly) return false
     if (!allowPinned && entry.targetKey && pinnedTargets.has(entry.targetKey)) return false
     if (entry.step >= currentStep) return false
     return allowLatest || !protectedSteps.has(entry.step)
@@ -683,7 +687,7 @@ export function selectEntriesToSeal({
   const capNeededCal = openTokensCal > openCap ? openTokensCal - Math.floor(openCap * 0.6) : 0
   let pressureNeededRaw = 0
   if (hardPressure) {
-    const target = Math.max(0, estThreshold - settings.safetyReserveTokens - Math.floor(settings.safetyReserveTokens * 0.3))
+    const target = Math.max(0, estThreshold - effectiveReserve - Math.floor(effectiveReserve * 0.3))
     pressureNeededRaw = Math.max(1, measuredTotal - target)
   }
   if (capNeededCal > 0 || pressureNeededRaw > 0) {
@@ -695,15 +699,16 @@ export function selectEntriesToSeal({
       savedCal += rawSavedFor(entry, payload) * ratio
       savedRaw += rawSavedFor(entry, payload)
     }
+    // Actively-read entries (pressureOnly, e.g. context_staging_read) are only retired under hardPressure after normal sources.
     const passes = hardPressure
-      ? [[false, false], [true, false], [true, true]]
-      : [[false, false]]
-    for (const [allowPinned, allowLatest] of passes) {
-      if (savedCal >= capNeededCal && savedRaw >= pressureNeededRaw) break
-      const pool = open.filter(entry => !chosen.has(entry.seq) && eligible(entry, allowPinned, allowLatest))
+      ? [[false, false, false], [true, false, false], [true, true, false], [false, false, true], [true, false, true], [true, true, true]]
+      : [[false, false, false]]
+    for (const [allowPinned, allowLatest, allowPressureOnly] of passes) {
+      if (allowPressureOnly ? savedRaw >= pressureNeededRaw : (savedCal >= capNeededCal && savedRaw >= pressureNeededRaw)) break
+      const pool = open.filter(entry => !chosen.has(entry.seq) && eligible(entry, allowPinned, allowLatest, allowPressureOnly))
         .sort((a, b) => a.seq - b.seq)
       for (const entry of pool) {
-        if (savedCal >= capNeededCal && savedRaw >= pressureNeededRaw) break
+        if (allowPressureOnly ? savedRaw >= pressureNeededRaw : (savedCal >= capNeededCal && savedRaw >= pressureNeededRaw)) break
         const payload = confirmedSuperseded.has(entry.seq) ? 'c1' : 'c2'
         mark(entry, payload, 'b6-pressure')
         const delta = rawSavedFor(entry, payload)
@@ -741,7 +746,7 @@ export function selectEntriesToSeal({
     const unchosen = siblings.filter(entry => !chosen.has(entry.seq))
     if (!unchosen.length) continue
     const canFoldAll = unchosen.every(entry =>
-      eligible(entry, hardPressure, allowLatest) && (hardPressure || !latestEditedSeqs.has(entry.seq)))
+      eligible(entry, hardPressure, allowLatest, hardPressure) && (hardPressure || !latestEditedSeqs.has(entry.seq)))
     if (canFoldAll) {
       for (const entry of unchosen) {
         const payload = confirmedSuperseded.has(entry.seq) ? 'c1' : info.reason === 'b3-done' ? b3Payload : 'c2'

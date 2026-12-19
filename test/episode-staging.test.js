@@ -682,17 +682,43 @@ test('episode integration: browse auto-retire, in-turn readback retirement with 
   h.emit('tool/result', { turn: 2, step: 3, message: { id: 'rm2', role: 'tool', source: { callId: 'r2' }, isError: false, content: r2Out } }, 'append')
   h.emit('step/end', { turn: 2, step: 3 })
 
-  // Step 4: keepRecentClusters=1 switches from card#1 to card#2 -> r1 retired WITH C2 summary preserving ALPHA_ANCHOR_TOKEN!
+  // Step 4 (soft pressure): context_staging_read stays verbatim on B2 switch to avoid dropping cross-page quotes mid-turn.
   h.emit('step/start', { turn: 2, step: 4 })
   await h.preStep(2, 4, sig2)
+  assert.equal(h.replacements.find(r => r.source === r1Evt.seq), undefined, 'readback stays verbatim outside hardPressure')
+
+  // Step 5 (hard pressure >= 49152 - floor(49152 * 0.18) = 40305): r1 retires in-turn WITH C2 summary preserving ALPHA_ANCHOR_TOKEN.
+  h.setMeasured(42000)
+  h.emit('step/start', { turn: 2, step: 5 })
+  await h.preStep(2, 5, sig2)
   const r1Retired = h.replacements.find(r => r.source === r1Evt.seq)
-  assert.ok(r1Retired, 'part 1 readback retired in-turn on cluster switch')
+  assert.ok(r1Retired, 'part 1 readback retired in-turn under hardPressure')
   const r1Body = JSON.parse(r1Retired.message.content[0].text)
   assert.equal(r1Body.retired, true)
   assert.ok(typeof r1Body.summary === 'string' && r1Body.summary.includes('ALPHA_ANCHOR_TOKEN'), 'C2 summary preserves inner unwrapped ssh_read anchor')
   assert.match(r1Body.summary, /emerg=1/, 'truncated JSON ssh_read page chunk is unwrapped into logical lines')
+  assert.match(r1Body.summary, /already archived/, 'footer clarifies full output is already archived')
   assert.equal(r1Body.reopen.id, cardId)
   assert.equal(r1Body.reopen.part, 1)
+
+  // Finish turn 2 and enter turn 3 step 1 -> C2-retired readback folds down to bare { retired: true, reopen }.
+  h.stream(sig2)
+  h.emit('assistant/message', {
+    turn: 2, step: 5,
+    message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] },
+    stream: [{ chunk: { type: 'finish', reason: { kind: 'stop' } } }],
+  }, 'append')
+  h.emit('step/end', { turn: 2, step: 5 })
+  await h.listeners.get('agent/turn-stopping')({ agent: h.agent, signal: sig2, turn: 2 })
+  h.emit('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  const sig3 = new AbortController().signal
+  h.emit('turn/start', { turn: 3 })
+  h.emit('step/start', { turn: 3, step: 1 })
+  await h.preStep(3, 1, sig3)
+  const folded = h.replacements.find(r => r.source === r1Retired.event.seq)
+  assert.ok(folded, 'next turn step 1 folds in-turn C2 readback summary down to bare reopen locator')
+  const foldedBody = JSON.parse(folded.message.content[0].text)
+  assert.deepEqual(foldedBody, { retired: true, reopen: r1Body.reopen })
 })
 
 test('episode integration: C2 falls back to C1 when digest fails minStageSavedBytes and skips retry loop', async t => {
