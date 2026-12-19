@@ -8,6 +8,8 @@ import { apply } from '../index.js'
 import {
   alignPageEnd,
   buildC2Digest,
+  buildCompactionCardIndex,
+  buildTurnFoldManifest,
   diffTimelineDone,
   diffTodoCompleted,
   episodeDefaults,
@@ -22,7 +24,9 @@ import {
   parseReadTarget,
   rangesSupersede,
   resolveEpisodeSettings,
+  resolveHostCompactionPolicy,
   selectEntriesToSeal,
+  selectTurnFoldSpan,
 } from '../episode-staging.js'
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -158,7 +162,8 @@ test('buildC2Digest unwraps JSON ssh_read read-only, extracts log/code/plain sum
   assert.match(digest, /Time: 2026\/02\/15 03:10:00 \.\. 2026\/02\/15 03:15:00/)
   assert.match(digest, /emerg=1 error=40 warn=1 notice=1/)
   assert.match(digest, /bind\(\) to 0\.0\.0\.0:80 failed/)
-  assert.match(digest, /deterministic summary only/)
+  assert.match(digest, /Archived after you viewed the full output earlier in this turn/)
+  assert.equal(digest.includes('deterministic summary only'), false)
   // Deduplicated repeated *N connection refused errors
   assert.equal((digest.match(/Connection refused/g) ?? []).length, 1)
 
@@ -357,6 +362,8 @@ function createHarness(t, configExtra = {}) {
     const replacements = []
     const prunes = []
     let measuredTotal = 10000
+    const userFolds = []
+    let compactionConfig = undefined
     const session = {
       id: 'ep-session-1',
       seq: 1,
@@ -366,7 +373,7 @@ function createHarness(t, configExtra = {}) {
       requestContext: () => ({ provider: 'local', model: 'summarymodel', contextWindow: 131072 }),
       requestHeader: () => ({ config: { provider: 'local', model: 'summarymodel', maxTokens: 16384 } }),
       deriveMessages() { return this.messages },
-      deriveEventMessage: e => e.data.message,
+      deriveEventMessage: e => e.type === 'user/message' ? e.data : e.data.message,
       async readEvents(start, end = start + 1) {
         const out = []
         for (let s = start; s < end; s++) if (events.has(s)) out.push(events.get(s))
@@ -385,6 +392,13 @@ function createHarness(t, configExtra = {}) {
             if (msgIdx >= 0) this.messages[msgIdx] = data.message
             replacements.push({ source: options.surfaceOp.startSeq, event: e, message: data.message })
           }
+          if (type === 'user/message' && options?.surfaceOp?.op === 'replace') {
+            const startIdx = this.surface.nodes.indexOf(options.surfaceOp.startSeq)
+            const endIdx = this.surface.nodes.indexOf(options.surfaceOp.endSeq)
+            assert(startIdx >= 0 && endIdx >= startIdx, `invalid span replace ${options.surfaceOp.startSeq}..${options.surfaceOp.endSeq}`)
+            this.surface.nodes.splice(startIdx, endIdx - startIdx + 1, e.seq)
+            userFolds.push({ start: options.surfaceOp.startSeq, end: options.surfaceOp.endSeq, event: e, message: data })
+          }
           return e
         })
         this.surface.contentGeneration++
@@ -398,7 +412,7 @@ function createHarness(t, configExtra = {}) {
         listeners.set(name, fn)
       },
       effect: fn => fn(),
-      get: () => undefined,
+      get: name => name === 'compaction' ? (compactionConfig ? { config: compactionConfig } : undefined) : undefined,
       inject(deps, fn) {
         if (deps.includes('webServer')) {
           fn({ effect: f => f(), webServer: { register: r => { routes.set(r.path, r); return () => routes.delete(r.path) } } })
@@ -430,7 +444,7 @@ function createHarness(t, configExtra = {}) {
       if (surfaceOp === 'append') {
         session.surface.nodes.push(e.seq)
         session.surface.contentGeneration++
-        session.messages.push(e.data.message)
+        session.messages.push(e.type === 'user/message' && !e.data.message ? e.data : e.data.message)
       }
       listeners.get('session/event')(session, e)
       return e
@@ -447,9 +461,10 @@ function createHarness(t, configExtra = {}) {
     const stream = signal => listeners.get('llm/stream')({ sessionId: session.id, signal, messages: session.messages }, () => ({}))
     const execCtx = callId => ({ agent, session, signal: new AbortController().signal, ...(callId ? { callId } : {}) })
     return {
-      evidenceDir, session, agent, listeners, tools, routes, events, replacements, prunes,
+      evidenceDir, session, agent, listeners, tools, routes, events, replacements, prunes, userFolds,
       emit, preStep, stream, execCtx,
       setMeasured: v => { measuredTotal = v },
+      setCompactionConfig: c => { compactionConfig = c },
     }
   })
 }
@@ -682,7 +697,7 @@ test('episode integration: browse auto-retire, explicit readbacks stay verbatim 
   h.emit('tool/result', { turn: 2, step: 3, message: { id: 'rm2', role: 'tool', source: { callId: 'r2' }, isError: false, content: r2Out } }, 'append')
   h.emit('step/end', { turn: 2, step: 3 })
 
-  // Step 4 (soft) and Step 11 (hard pressure): explicit context_staging_read stays verbatim mid-turn (never thrashes).
+  // Step 4 (soft) and Step 5 (hard pressure): explicit context_staging_read stays verbatim mid-turn (never thrashes).
   h.emit('step/start', { turn: 2, step: 4 })
   await h.preStep(2, 4, sig2)
   assert.equal(h.replacements.find(r => r.source === r1Evt.seq), undefined, 'readback stays verbatim outside hardPressure')
@@ -1038,21 +1053,266 @@ test('episode integration: sparse single-part card pins via bare id and replacem
   const rrEvt = h.emit('tool/result', { turn: 1, step: 3, message: { id: 'm4', role: 'tool', source: { callId: 'c4' }, isError: false, content: rr } }, 'append')
   h.emit('step/end', { turn: 1, step: 3 })
 
-  // Step 4: switch to /tmp/third.log (native read) -> pinned readback rrEvt MUST stay unretired despite keepRecentClusters=1!
+  // Step 4: native read /tmp/big.log + switch to /tmp/third.log -> bare-id card readback pinned /tmp/big.log so native read stays unsealed despite keepRecentClusters=1!
   h.emit('step/start', { turn: 1, step: 4 })
   await h.preStep(1, 4, sig)
   h.stream(sig)
   h.emit('assistant/message', {
     turn: 1, step: 4,
-    message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c5', name: 'read', arguments: '{"file_path":"/tmp/third.log"}' }] },
+    message: { role: 'assistant', content: [
+      { type: 'tool-call', id: 'c5', name: 'read', arguments: '{"file_path":"/tmp/big.log"}' },
+      { type: 'tool-call', id: 'c6', name: 'read', arguments: '{"file_path":"/tmp/third.log"}' },
+    ] },
     stream: [{ chunk: { type: 'finish', reason: { kind: 'tool-calls' } } }],
   }, 'append')
-  h.emit('tool/result', { turn: 1, step: 4, meta: { path: '/tmp/third.log' }, message: { id: 'm5', role: 'tool', source: { callId: 'c5' }, isError: false, content: [{ type: 'text', text: 'third '.repeat(1000) }] } }, 'append')
+  const rereadNative = h.emit('tool/result', { turn: 1, step: 4, meta: { path: '/tmp/big.log' }, message: { id: 'm5', role: 'tool', source: { callId: 'c5' }, isError: false, content: [{ type: 'text', text: big }] } }, 'append')
+  h.emit('tool/result', { turn: 1, step: 4, meta: { path: '/tmp/third.log' }, message: { id: 'm6', role: 'tool', source: { callId: 'c6' }, isError: false, content: [{ type: 'text', text: 'third '.repeat(1000) }] } }, 'append')
   h.emit('step/end', { turn: 1, step: 4 })
 
+  // Step 5: switch cluster to /tmp/fourth.log so /tmp/big.log is outside keepRecentClusters=1.
   h.emit('step/start', { turn: 1, step: 5 })
   await h.preStep(1, 5, sig)
-  assert.equal(h.replacements.some(r => r.source === rrEvt.seq), false, 'sparse single-part card readback pinned by bare id')
+  h.stream(sig)
+  h.emit('assistant/message', {
+    turn: 1, step: 5,
+    message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c7', name: 'read', arguments: '{"file_path":"/tmp/fourth.log"}' }] },
+    stream: [{ chunk: { type: 'finish', reason: { kind: 'tool-calls' } } }],
+  }, 'append')
+  h.emit('tool/result', { turn: 1, step: 5, meta: { path: '/tmp/fourth.log' }, message: { id: 'm7', role: 'tool', source: { callId: 'c7' }, isError: false, content: [{ type: 'text', text: 'fourth '.repeat(1000) }] } }, 'append')
+  h.emit('step/end', { turn: 1, step: 5 })
+
+  h.emit('step/start', { turn: 1, step: 6 })
+  await h.preStep(1, 6, sig)
+  assert.equal(h.replacements.some(r => r.source === rrEvt.seq), false, 'readOnly readback never retires mid-turn')
+  assert.equal(h.replacements.some(r => r.source === rereadNative.seq), false, 'sparse single-part bare id pinned underlying /tmp/big.log native read')
+})
+
+test('readOnly readbacks do not mask B1, block batch atomicity, or get selected under hardPressure', () => {
+  const settings = resolveEpisodeSettings({ keepRecentClusters: 1, minSealTokens: 100, keepRecentSteps: 1 })
+  // 1) B1: readOnly entry with same targetKey/sourcePath must NOT mask earlier native read.
+  const b1 = selectEntriesToSeal({
+    entries: [
+      { seq: 10, step: 1, targetKey: 'path:/app.js', consumed: true, estimatedTokens: 4000 },
+      { seq: 20, step: 2, targetKey: 'path:/app.js', sourcePath: '/app.js', readOnly: true, estimatedTokens: 4000 },
+    ],
+    currentStep: 4,
+    triggers: { writeSuccess: true, b1Step: 3, editedPaths: new Set(['/app.js']) },
+    settings,
+  })
+  assert.deepEqual(b1.selected, [], 'real latest read seq 10 remains protected by B1 despite later readOnly entry')
+
+  // 2) Batch atomicity: readOnly sibling sharing batchId must NOT block sealable sibling.
+  const batch = selectEntriesToSeal({
+    entries: [
+      { seq: 1, step: 1, batchId: 100, targetKey: 'path:/a.log', consumed: true, estimatedTokens: 4000 },
+      { seq: 2, step: 1, batchId: 100, targetKey: 'path:/b.log', consumed: true, estimatedTokens: 500 },
+      { seq: 3, step: 1, batchId: 100, targetKey: 'card:c1#1', readOnly: true, estimatedTokens: 1000 },
+      { seq: 4, step: 2, targetKey: 'path:/c.log', consumed: true, estimatedTokens: 4000 },
+    ],
+    currentStep: 3,
+    settings,
+  })
+  assert.deepEqual(batch.selected.map(x => x.seq), [1, 2], 'sealable batch siblings fold atomically without readOnly blocking')
+
+  // 3) hardPressure: readOnly occupancy pushes older normal source out, readOnly itself is never selected, and pinned/latest stop at pressureNeededRaw.
+  const hp = selectEntriesToSeal({
+    entries: [
+      { seq: 1, step: 1, targetKey: 'path:/old.log', consumed: true, estimatedTokens: 2000 },
+      { seq: 2, step: 2, targetKey: 'path:/pin.log', consumed: true, estimatedTokens: 2000 },
+      { seq: 3, step: 3, targetKey: 'card:c1#1', readOnly: true, estimatedTokens: 6000 },
+    ],
+    currentStep: 4,
+    pinnedTargets: new Set(['path:/pin.log']),
+    measuredTotal: 40000,
+    estThreshold: 49000,
+    settings: resolveEpisodeSettings({ keepRecentClusters: 5, minSealTokens: 100, safetyReserveTokens: 14000 }),
+  })
+  assert.equal(hp.selected.some(x => x.seq === 3), false, 'readOnly never selected even under hardPressure')
+  assert.equal(hp.selected.some(x => x.seq === 1), true, 'older source sealed under pressure')
+})
+
+test('resolveHostCompactionPolicy resolves modelPolicies and fallback defaults', () => {
+  const cfg = {
+    thresholdRatio: 0.75,
+    headroomTokens: 32768,
+    modelPolicies: [
+      { provider: 'anthropic', model: 'claude-sonnet', thresholdRatio: 0.9, headroomTokens: 16384 },
+    ],
+  }
+  assert.deepEqual(resolveHostCompactionPolicy(cfg, { provider: 'anthropic', model: 'claude-sonnet' }), {
+    thresholdRatio: 0.9, headroomTokens: 16384,
+  })
+  assert.deepEqual(resolveHostCompactionPolicy(cfg, { provider: 'local', model: 'summarymodel' }), {
+    thresholdRatio: 0.75, headroomTokens: 32768,
+  })
+  assert.deepEqual(resolveHostCompactionPolicy(undefined, { provider: 'local', model: 'summarymodel' }), {})
+  assert.throws(() => resolveEpisodeSettings({ turnFold: 'yes' }), /boolean/)
+  assert.throws(() => resolveEpisodeSettings({ maxTurnFoldBytes: 256 }), />= 512/)
+  assert.throws(() => resolveEpisodeSettings({ minTurnFoldSavedTokens: 0 }), /positive integer/)
+})
+
+test('selectTurnFoldSpan and buildTurnFoldManifest preserve boundaries and exact UUIDs', () => {
+  const id1 = 'cs-file-11111111-1111-4111-8111-111111111111'
+  const id2 = 'cs-file-22222222-2222-4222-8222-222222222222'
+  const base = [
+    { seq: 1, type: 'system/message', data: {}, message: { role: 'system', content: [{ type: 'text', text: 'sys' }] }, tokens: 10 },
+    { seq: 2, type: 'user/message', data: { turn: 1 }, message: { role: 'user', content: [{ type: 'text', text: 'go' }] }, tokens: 20 },
+    { seq: 3, type: 'assistant/message', data: { turn: 1, step: 1 }, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{"file_path":"/tmp/a.log"}' }] }, tokens: 50 },
+    { seq: 4, type: 'tool/result', data: { turn: 1, step: 1, meta: { path: '/tmp/a.log' } }, message: { role: 'tool', source: { callId: 'c1' }, content: [{ type: 'text', text: `see ${id1}` }] }, tokens: 1000 },
+    { seq: 5, type: 'assistant/message', data: { turn: 1, step: 2 }, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c2', name: 'context_staging_read', arguments: JSON.stringify({ id: id2, part: 1 }) }] }, tokens: 50 },
+    { seq: 6, type: 'tool/result', data: { turn: 1, step: 2 }, message: { role: 'tool', source: { callId: 'c2' }, content: [{ type: 'text', text: 'payload' }] }, tokens: 1500 },
+    { seq: 7, type: 'assistant/message', data: { turn: 1, step: 3 }, message: { role: 'assistant', content: [{ type: 'text', text: 'Final.' }] }, tokens: 30 },
+  ]
+  const span = selectTurnFoldSpan({ surfaceEvents: base, turn: 1, userSeq: 2, answerSeq: 7 })
+  assert.deepEqual(span.shadowedSeqs, [3, 4, 5, 6])
+  assert.equal(span.shadowedTokenCount, 2600)
+  const manifest = buildTurnFoldManifest({
+    turn: 1,
+    events: span.events,
+    cardRecords: [{ id: id1, confirmed: true, observation: 4, source: '/tmp/a.log' }],
+    maxBytes: 1800,
+  })
+  assert.ok(Buffer.byteLength(manifest) <= 1800)
+  assert.ok(manifest.includes(id1))
+  assert.ok(manifest.includes(id2))
+  assert.match(manifest, /readx1/)
+  assert.match(manifest, /a\.log/)
+
+  // Preserves retained, interrupted, image, developer/message, and unbalanced spans.
+  assert.equal(selectTurnFoldSpan({ surfaceEvents: base, turn: 1, userSeq: 2, answerSeq: 7, retainedSeqs: new Set([6]) }), null)
+  const withImage = base.map(e => e.seq === 6 ? { ...e, message: { ...e.message, content: [{ type: 'image', data: 'x' }] } } : e)
+  assert.equal(selectTurnFoldSpan({ surfaceEvents: withImage, turn: 1, userSeq: 2, answerSeq: 7 }), null)
+  const withInterrupt = base.map(e => e.seq === 6 ? { ...e, data: { ...e.data, interrupted: true } } : e)
+  assert.equal(selectTurnFoldSpan({ surfaceEvents: withInterrupt, turn: 1, userSeq: 2, answerSeq: 7 }), null)
+  const withDev = [...base.slice(0, 4), { seq: 4.5, type: 'developer/message', data: { turn: 1 }, message: { role: 'developer', content: [{ type: 'text', text: 'tools' }] }, tokens: 10 }, ...base.slice(4)]
+  assert.deepEqual(selectTurnFoldSpan({ surfaceEvents: withDev, turn: 1, userSeq: 2, answerSeq: 7 }).shadowedSeqs, [5, 6], 'developer/message stays intact and only trailing balanced span folds')
+})
+
+test('episode integration: L1 turn-fold, browse+read allowance, delayed retireReadbacks, and compaction UUID guard', async t => {
+  const h = await createHarness(t, { episode: { keepRecentClusters: 1, minSealTokens: 100, minTurnFoldSavedTokens: 500 } })
+  const sig1 = new AbortController().signal
+  h.emit('user/message', { turn: 1, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'investigate' }] }, 'append')
+  h.emit('turn/start', { turn: 1 })
+  h.emit('step/start', { turn: 1, step: 1 })
+  await h.preStep(1, 1, sig1)
+  h.emit('assistant/message', {
+    turn: 1, step: 1,
+    message: { role: 'assistant', content: [
+      { type: 'reasoning', text: 'Analyzing first log source carefully. '.repeat(60) },
+      { type: 'tool-call', id: 'f1', name: 'read', arguments: '{"file_path":"/tmp/one.log"}' },
+    ] },
+    stream: [{ chunk: { type: 'finish', reason: { kind: 'tool-calls' } } }],
+  }, 'append')
+  const big = 'logline '.repeat(1200)
+  h.emit('tool/result', { turn: 1, step: 1, meta: { path: '/tmp/one.log' }, message: { id: 'fm1', role: 'tool', source: { callId: 'f1' }, isError: false, content: [{ type: 'text', text: big }] } }, 'append')
+  h.emit('step/end', { turn: 1, step: 1 })
+  h.emit('step/start', { turn: 1, step: 2 })
+  await h.preStep(1, 2, sig1)
+  h.stream(sig1)
+  h.emit('assistant/message', {
+    turn: 1, step: 2,
+    message: { role: 'assistant', content: [
+      { type: 'reasoning', text: 'Cross-checking second command output. '.repeat(60) },
+      { type: 'tool-call', id: 'f2', name: 'bash', arguments: '{"command":"cat /tmp/two.log"}' },
+    ] },
+    stream: [{ chunk: { type: 'finish', reason: { kind: 'tool-calls' } } }],
+  }, 'append')
+  h.emit('tool/result', { turn: 1, step: 2, message: { id: 'fm2', role: 'tool', source: { callId: 'f2' }, isError: false, content: [{ type: 'text', text: 'out '.repeat(1200) }] } }, 'append')
+  h.emit('step/end', { turn: 1, step: 2 })
+  h.emit('step/start', { turn: 1, step: 3 })
+  await h.preStep(1, 3, sig1)
+  h.stream(sig1)
+  h.emit('assistant/message', {
+    turn: 1, step: 3,
+    message: { role: 'assistant', content: [{ type: 'text', text: 'Turn 1 done.' }] },
+    stream: [{ chunk: { type: 'finish', reason: { kind: 'stop' } } }],
+  }, 'append')
+  h.emit('step/end', { turn: 1, step: 3 })
+  await h.listeners.get('agent/turn-stopping')({ agent: h.agent, signal: sig1, turn: 1 })
+  h.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  const cardMatch = clientPreviewPattern.exec(h.replacements[0].message.content[0].text)
+  assert.ok(cardMatch)
+  const cardId = cardMatch[1]
+
+  // Turn 2 step 1 triggers L1 foldCompletedTurn!
+  const sig2 = new AbortController().signal
+  h.emit('user/message', { turn: 2, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'followup' }] }, 'append')
+  h.emit('turn/start', { turn: 2 })
+  h.emit('step/start', { turn: 2, step: 1 })
+  await h.preStep(2, 1, sig2)
+  assert.equal(h.userFolds.length, 1, 'heavy completed turn folded into 1 user/message process card')
+  assert.equal(h.userFolds[0].message.source.kind, 'context-staging')
+  assert.equal(h.userFolds[0].message.source.entry, 'turn-fold')
+  assert.ok(h.userFolds[0].message.content[0].text.includes(cardId), 'folded card includes exact cs-file UUID')
+  // Card remains 100% readable after turn fold.
+  const readBack = await h.tools.get('context_staging_read').execute({ id: cardId, part: 1, selection: { maxBytes: 1000 } }, h.execCtx())
+  assert.ok(readBack[0].text.includes('logline'))
+
+  // Parallel context_staging_browse + context_staging_read succeeds without spurious insufficient_capacity.
+  h.emit('assistant/message', {
+    turn: 2, step: 1,
+    message: { role: 'assistant', content: [
+      { type: 'tool-call', id: 'pb', name: 'context_staging_browse', arguments: '{}' },
+      { type: 'tool-call', id: 'pr', name: 'context_staging_read', arguments: JSON.stringify({ id: cardId, part: 1, selection: { maxBytes: 500 } }) },
+    ] },
+    stream: [{ chunk: { type: 'finish', reason: { kind: 'tool-calls' } } }],
+  }, 'append')
+  const prOut = await h.tools.get('context_staging_read').execute({ id: cardId, part: 1, selection: { maxBytes: 500 } }, h.execCtx('pr'))
+  assert.equal(prOut[0].text.includes('insufficient_capacity'), false, 'browse sibling reserves bounded capacity instead of vetoing read')
+  const pbOut = h.tools.get('context_staging_browse').output.render({}, h.tools.get('context_staging_browse').execute({}, h.execCtx('pb')))
+  h.emit('tool/result', { turn: 2, step: 1, message: { id: 'pm1', role: 'tool', source: { callId: 'pb' }, isError: false, content: pbOut } }, 'append')
+  const prEvt = h.emit('tool/result', { turn: 2, step: 1, message: { id: 'pm2', role: 'tool', source: { callId: 'pr' }, isError: false, content: prOut } }, 'append')
+  h.emit('step/end', { turn: 2, step: 1 })
+  h.emit('step/start', { turn: 2, step: 2 })
+  await h.preStep(2, 2, sig2)
+  h.stream(sig2)
+  h.emit('assistant/message', {
+    turn: 2, step: 2,
+    message: { role: 'assistant', content: [{ type: 'text', text: 'Read done.' }] },
+    stream: [{ chunk: { type: 'finish', reason: { kind: 'stop' } } }],
+  }, 'append')
+  h.emit('step/end', { turn: 2, step: 2 })
+  await h.listeners.get('agent/turn-stopping')({ agent: h.agent, signal: sig2, turn: 2 })
+  h.emit('turn/end', { turn: 2, reason: { kind: 'completed' } })
+
+  // Turn 3 skipped step 1 -> Turn 4 step 1 STILL retires Turn 2's readback (and skips L1 fold because post-retirement gain < 500).
+  const sig4 = new AbortController().signal
+  h.emit('turn/start', { turn: 4 })
+  h.emit('step/start', { turn: 4, step: 1 })
+  await h.preStep(4, 1, sig4)
+  assert.equal(h.replacements.some(r => r.source === prEvt.seq), true, 'delayed retireReadbacks retires turn 2 readback on turn 4 step 1')
+  assert.equal(h.userFolds.length, 1, 'tiny post-retirement turn does not fold into a process card')
+
+  // Compaction UUID guard injects missing active cs-file-<uuid> before finish.
+  const streamChunks = async function* () {
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'text-delta', index: 0, text: 'Summary without ids.' }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Summary without ids.' } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+  const outChunks = []
+  const wrapped = h.listeners.get('llm/stream')(
+    { sessionId: h.session.id, purpose: 'compaction', messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(5000) }] }] },
+    () => streamChunks(),
+  )
+  for await (const ch of wrapped) outChunks.push(ch)
+  const injectedText = outChunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+  assert.ok(injectedText.includes('[Active Context Staging Cards') && injectedText.includes(cardId), 'compaction guard injects missing UUID')
+  // Non-iterable mock still returns cleanly.
+  assert.deepEqual(h.listeners.get('llm/stream')({ sessionId: h.session.id, purpose: 'compaction', messages: [] }, () => ({ ok: true })), { ok: true })
+  // Compaction guard skips error finish.
+  const errChunks = async function* () {
+    yield { type: 'text-delta', index: 0, text: 'partial' }
+    yield { type: 'finish', reason: { kind: 'error', message: 'boom' } }
+  }
+  const errOut = []
+  for await (const ch of h.listeners.get('llm/stream')(
+    { sessionId: h.session.id, purpose: 'compaction', messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(5000) }] }] },
+    () => errChunks(),
+  )) errOut.push(ch)
+  assert.equal(errOut.some(c => c.text?.includes('[Active Context Staging Cards')), false)
+  // buildCompactionCardIndex skips already-present IDs.
+  assert.equal(buildCompactionCardIndex({ records: [{ id: cardId, confirmed: true, observation: 1, source: '/tmp/one.log' }], summaryText: cardId }), '')
 })
 
 test('npm pack allowlist includes episode-staging.js', async () => {

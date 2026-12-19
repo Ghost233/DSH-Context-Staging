@@ -13,6 +13,9 @@ export const episodeDefaults = Object.freeze({
   thresholdRatio: 0.8,
   headroomTokens: 65536,
   thresholdTokens: undefined,
+  turnFold: true,
+  minTurnFoldSavedTokens: 1500,
+  maxTurnFoldBytes: 1800,
   verifyCommandPatterns: Object.freeze([]),
 })
 
@@ -33,8 +36,14 @@ export function resolveEpisodeSettings(value = {}) {
   const unknown = Object.keys(value).find(key => !episodeKeys.has(key))
   if (unknown) throw new Error(`Unknown episode setting: ${unknown}`)
   const settings = { ...episodeDefaults, ...value }
-  for (const key of ['keepRecentClusters', 'minSealTokens', 'maxOpenTokens', 'pinSteps', 'minSummaryTextChars', 'maxDigestBytes']) {
+  for (const key of ['keepRecentClusters', 'minSealTokens', 'maxOpenTokens', 'pinSteps', 'minSummaryTextChars', 'maxDigestBytes', 'minTurnFoldSavedTokens']) {
     if (!isPosInt(settings[key])) throw new Error(`episode.${key} must be a positive integer`)
+  }
+  if (!isPosInt(settings.maxTurnFoldBytes) || settings.maxTurnFoldBytes < 512) {
+    throw new Error('episode.maxTurnFoldBytes must be an integer >= 512')
+  }
+  if (typeof settings.turnFold !== 'boolean') {
+    throw new Error('episode.turnFold must be a boolean')
   }
   for (const key of ['safetyReserveTokens', 'keepRecentSteps', 'headroomTokens']) {
     if (!isNonNegInt(settings[key])) throw new Error(`episode.${key} must be a non-negative integer`)
@@ -135,6 +144,22 @@ function inferPathFromCommand(command) {
   }
 }
 
+export function resolveHostCompactionPolicy(compactionConfig, route) {
+  if (!isPlainObject(compactionConfig)) return {}
+  const overrides = Array.isArray(compactionConfig.modelPolicies) && route?.provider && route?.model
+    ? compactionConfig.modelPolicies.find(policy =>
+      isPlainObject(policy) && policy.provider === route.provider && policy.model === route.model)
+    : undefined
+  const thresholdRatio = isRatio(overrides?.thresholdRatio) ? overrides.thresholdRatio
+    : isRatio(compactionConfig.thresholdRatio) ? compactionConfig.thresholdRatio : undefined
+  const headroomTokens = isNonNegInt(overrides?.headroomTokens) ? overrides.headroomTokens
+    : isNonNegInt(compactionConfig.headroomTokens) ? compactionConfig.headroomTokens : undefined
+  return {
+    ...(thresholdRatio === undefined ? {} : { thresholdRatio }),
+    ...(headroomTokens === undefined ? {} : { headroomTokens }),
+  }
+}
+
 export function extractEditedPaths(name, argsText) {
   if (!isWriteTool(name)) return []
   const args = safeJson(argsText)
@@ -162,8 +187,6 @@ export function extractEditedPaths(name, argsText) {
   }
   return paths
 }
-
-export const extractEditedPath = (name, argsText) => extractEditedPaths(name, argsText)[0]
 
 export function parseReadTarget(name, argsText, meta, recentSsh, resolvedCard) {
   if (isWrapperTool(name)) return null
@@ -457,7 +480,7 @@ export function buildC2Digest({ label, source, meta, rawText, byteLength, maxByt
   }
 
   const parts = [truncateUtf8(header, maxBytes)]
-  const footer = 'Coverage: deterministic summary only; full output is already archived. Call context_staging_read only if you need exact lines now.'
+  const footer = 'Archived after you viewed the full output earlier in this turn; do not re-read unless exact omitted lines are needed now.'
   const footerBytes = Buffer.byteLength('\n' + footer)
   const budget = Math.max(0, maxBytes - footerBytes)
   let used = Buffer.byteLength(parts[0])
@@ -595,13 +618,12 @@ export function selectEntriesToSeal({
   const latestEditedSeqs = new Set()
   if (triggers.writeSuccess || triggers.verifySuccess) {
     const b1Step = triggers.b1Step ?? currentStep - 1
-    const editedList = triggers.editedPaths ? [...triggers.editedPaths]
-      : triggers.editedPath ? [triggers.editedPath] : []
+    const editedList = triggers.editedPaths ? [...triggers.editedPaths] : []
     for (const editedPath of editedList) {
       const key = `path:${editedPath}`
       let newestSeq
       for (const entry of open) {
-        if ((entry.targetKey === key || entry.sourcePath === editedPath) && entry.step < b1Step) {
+        if (!entry.readOnly && entry.targetKey === key && entry.step < b1Step) {
           newestSeq = newestSeq === undefined ? entry.seq : Math.max(newestSeq, entry.seq)
         }
       }
@@ -733,7 +755,7 @@ export function selectEntriesToSeal({
   }
   const byBatch = new Map()
   for (const entry of open) {
-    if (entry.batchId === undefined || !touchedBatches.has(entry.batchId)) continue
+    if (entry.readOnly || entry.batchId === undefined || !touchedBatches.has(entry.batchId)) continue
     let list = byBatch.get(entry.batchId)
     if (!list) { list = []; byBatch.set(entry.batchId, list) }
     list.push(entry)
@@ -758,4 +780,266 @@ export function selectEntriesToSeal({
 
   const selected = [...chosen.values()].sort((a, b) => a.seq - b.seq)
   return { selected, reason: primaryReason, hardPressure }
+}
+
+const cardUuidPattern = /\bcs-file-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/g
+
+function summarizeCardRecords(records) {
+  const byId = new Map()
+  for (const record of records ?? []) {
+    if (!record?.id || record.confirmed !== true) continue
+    let entry = byId.get(record.id)
+    if (!entry) {
+      entry = { id: record.id, maxObs: record.observation ?? -1, parts: 0, sources: [] }
+      byId.set(record.id, entry)
+    }
+    if ((record.observation ?? -1) > entry.maxObs) entry.maxObs = record.observation ?? -1
+    entry.parts++
+    const raw = typeof record.source === 'string' ? record.source.trim() : ''
+    const short = raw ? truncateUtf8(raw.startsWith('/') ? basename(raw) : raw.replace(/\s+/g, ' '), 28) : ''
+    if (short && !entry.sources.includes(short) && entry.sources.length < 3) entry.sources.push(short)
+  }
+  return byId
+}
+
+export function buildCompactionCardIndex({ records, summaryText = '', maxCards = 24, maxBytes = 1200 }) {
+  const byId = summarizeCardRecords(records)
+  const ordered = [...byId.values()].sort((a, b) => b.maxObs - a.maxObs)
+  const missing = ordered.filter(item => !summaryText.includes(item.id)).slice(0, maxCards)
+  if (!missing.length) return ''
+  const header = '[Active Context Staging Cards — exact IDs, reopen via context_staging_read]'
+  const lines = [header]
+  let used = Buffer.byteLength(header)
+  for (const item of missing) {
+    const detail = item.sources.length ? ` (${item.parts}p: ${item.sources.join(', ')})` : item.parts > 1 ? ` (${item.parts}p)` : ''
+    let line = `- ${item.id}${detail}`
+    let cost = Buffer.byteLength('\n' + line)
+    if (used + cost > maxBytes) {
+      line = `- ${item.id}`
+      cost = Buffer.byteLength('\n' + line)
+      if (used + cost > maxBytes) break
+    }
+    lines.push(line)
+    used += cost
+  }
+  return lines.length > 1 ? `\n\n${lines.join('\n')}` : ''
+}
+
+function isFoldableTextMessage(message) {
+  const content = message?.content
+  return Array.isArray(content) && content.every(block =>
+    block?.type === 'text' || block?.type === 'reasoning' || block?.type === 'tool-call')
+}
+
+function isToolPairingBalancedSlice(slice) {
+  if (slice.length < 2) return false
+  const openCalls = new Set()
+  for (const ev of slice) {
+    if (ev.type === 'assistant/message') {
+      const calls = (ev.message?.content ?? []).filter(b => b?.type === 'tool-call')
+      if (!calls.length) return false
+      for (const call of calls) {
+        if (typeof call.id !== 'string' || !call.id || openCalls.has(call.id)) return false
+        openCalls.add(call.id)
+      }
+    } else if (ev.type === 'tool/result') {
+      const callId = ev.message?.source?.callId ?? ev.data?.message?.source?.callId
+      if (typeof callId !== 'string' || !openCalls.delete(callId)) return false
+    } else {
+      return false
+    }
+  }
+  return openCalls.size === 0
+}
+
+export function selectTurnFoldSpan({ surfaceEvents, turn, userSeq, answerSeq, retainedSeqs = new Set() }) {
+  if (!Array.isArray(surfaceEvents) || !surfaceEvents.length) return null
+  const answerIdx = surfaceEvents.findIndex(ev => ev?.seq === answerSeq)
+  if (answerIdx < 2 || surfaceEvents[answerIdx]?.type !== 'assistant/message') return null
+  let firstIdx = answerIdx
+  for (let i = answerIdx - 1; i >= 0; i--) {
+    const ev = surfaceEvents[i]
+    if (!ev) break
+    if (i === 0 && ev.type === 'system/message') break
+    if (userSeq !== undefined && userSeq !== null && ev.seq <= userSeq) break
+    if (ev.type === 'user/message' || ev.type === 'developer/message' || ev.type === 'system/message') break
+    if (ev.data?.turn !== undefined && ev.data.turn !== turn) break
+    if (ev.type !== 'assistant/message' && ev.type !== 'tool/result') break
+    if (ev.type === 'tool/result') {
+      if (ev.data?.interrupted === true || retainedSeqs.has(ev.seq)) break
+      const content = ev.message?.content
+      if (!Array.isArray(content) || content.some(b => b?.type !== 'text')) break
+    } else if (!isFoldableTextMessage(ev.message)) {
+      break
+    }
+    firstIdx = i
+  }
+  if (firstIdx >= answerIdx) return null
+  let startIdx = firstIdx
+  let endIdx = answerIdx - 1
+  while (startIdx <= endIdx) {
+    const ev = surfaceEvents[startIdx]
+    const prev = startIdx > 0 ? surfaceEvents[startIdx - 1] : undefined
+    if (ev.type === 'assistant/message' && prev?.type !== 'tool/result') break
+    startIdx++
+  }
+  while (endIdx >= startIdx && surfaceEvents[endIdx].type !== 'tool/result') endIdx--
+  if (startIdx >= endIdx) return null
+  const events = surfaceEvents.slice(startIdx, endIdx + 1)
+  if (!isToolPairingBalancedSlice(events)) return null
+  let shadowedTokenCount = 0
+  for (const ev of events) {
+    if (!isNonNegInt(ev.tokens)) return null
+    shadowedTokenCount += ev.tokens
+  }
+  return {
+    startSeq: events[0].seq,
+    endSeq: events.at(-1).seq,
+    startIdx,
+    endIdx,
+    events,
+    shadowedSeqs: events.map(ev => ev.seq),
+    shadowedTokenCount,
+  }
+}
+
+function extractTargetLabel(name, argsText, meta) {
+  if (name === 'edit' || name === 'write' || name === 'apply_patch') {
+    const edited = extractEditedPaths(name, argsText)
+    return edited.length ? edited.map(p => basename(p)).join(', ') : ''
+  }
+  const args = safeJson(argsText)
+  if (name === 'read') {
+    const p = (typeof meta?.path === 'string' && meta.path) || args?.file_path || args?.path
+    return typeof p === 'string' && p ? basename(p) : ''
+  }
+  if (name === 'grep' || name === 'glob') {
+    const pat = typeof args?.pattern === 'string' ? truncateUtf8(args.pattern.replace(/\s+/g, ' '), 24) : ''
+    const dir = typeof args?.path === 'string' && args.path ? basename(args.path) : ''
+    return [dir, pat].filter(Boolean).join(':')
+  }
+  if (name === 'bash') {
+    const cmd = typeof args?.command === 'string' ? args.command : typeof args?.cmd === 'string' ? args.cmd : ''
+    return cmd ? truncateUtf8(cmd.replace(/\s+/g, ' ').trim(), 36) : ''
+  }
+  const ssh = extractSshCommand(name, argsText)
+  if (ssh) return truncateUtf8(ssh.command.replace(/\s+/g, ' ').trim(), 36)
+  return ''
+}
+
+export function buildTurnFoldManifest({ turn, events, cardRecords = [], maxBytes = 1800 }) {
+  const toolCounts = new Map()
+  const targets = []
+  const seenTargets = new Set()
+  const notices = []
+  const callMeta = new Map()
+  const foundCardIds = new Set()
+  const steps = new Set()
+  let toolCallCount = 0
+  const catalog = summarizeCardRecords(cardRecords)
+
+  const addTarget = value => {
+    const trimmed = typeof value === 'string' ? value.trim() : ''
+    if (!trimmed || seenTargets.has(trimmed) || targets.length >= 10) return
+    seenTargets.add(trimmed)
+    targets.push(trimmed)
+  }
+  const collectCardIds = text => {
+    if (typeof text !== 'string' || !text.includes('cs-file-')) return
+    for (const match of text.matchAll(cardUuidPattern)) foundCardIds.add(match[0])
+  }
+
+  for (const ev of events) {
+    if (ev.data?.step !== undefined) steps.add(ev.data.step)
+    if (ev.type === 'assistant/message') {
+      for (const block of ev.message?.content ?? []) {
+        if (block?.type === 'tool-call') {
+          toolCallCount++
+          const name = typeof block.name === 'string' && block.name ? block.name : 'tool'
+          toolCounts.set(name, (toolCounts.get(name) ?? 0) + 1)
+          callMeta.set(block.id, { name, args: block.arguments })
+          addTarget(extractTargetLabel(name, block.arguments, undefined))
+          collectCardIds(block.arguments)
+        }
+      }
+    } else if (ev.type === 'tool/result') {
+      const callId = ev.message?.source?.callId ?? ev.data?.message?.source?.callId
+      const call = callMeta.get(callId)
+      const text = (ev.message?.content ?? []).filter(b => b?.type === 'text').map(b => b.text).join('\n')
+      collectCardIds(text)
+      if (call?.name === 'read' && ev.data?.meta?.path) addTarget(extractTargetLabel(call.name, call.args, ev.data.meta))
+      if (ev.message?.isError === true && notices.length < 4) {
+        const firstLine = truncateUtf8((text.split(/\r?\n/).find(l => l.trim()) ?? 'error').trim(), 100)
+        notices.push(`- ${call?.name ?? 'tool'} error: ${firstLine}`)
+      } else if (call?.name === 'bash' && notices.length < 4) {
+        const markers = extractTrailingBashMarkers(text)
+        if (markers.some(m => bashFailurePattern.test(m))) {
+          notices.push(`- bash: ${truncateUtf8(markers.join(' '), 100)}`)
+        }
+      }
+    }
+  }
+
+  const header = `[Turn ${turn} process archived: ${Math.max(1, steps.size)} steps, ${toolCallCount} tool calls folded; your final answer follows below.]`
+  const toolsLine = `Tools: ${[...toolCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([n, c]) => `${n}x${c}`).join(', ')}`
+  const cardLines = [...foundCardIds].map(id => {
+    const info = catalog.get(id)
+    if (!info) return `- ${id}`
+    const detail = info.sources.length ? ` (${info.parts}p: ${info.sources.join(', ')})` : info.parts > 1 ? ` (${info.parts}p)` : ''
+    return `- ${id}${detail}`
+  })
+
+  // Prioritize header, tools, and full un-truncated card UUID lines; trim targets/notices if needed.
+  const fixedLines = [header, toolsLine]
+  const cardHeading = 'Archived cards (exact IDs, reopen via context_staging_read):'
+  let used = fixedLines.reduce((sum, l, i) => sum + Buffer.byteLength((i ? '\n' : '') + l), 0)
+  const keptCards = []
+  if (cardLines.length) {
+    const headCost = Buffer.byteLength('\n' + cardHeading)
+    const bareCost = Buffer.byteLength('\n' + cardLines[0].slice(0, cardLines[0].indexOf(' (') > 0 ? cardLines[0].indexOf(' (') : cardLines[0].length))
+    if (used + headCost + bareCost <= maxBytes) {
+      used += headCost
+      for (const line of cardLines) {
+        let chosen = line
+        let cost = Buffer.byteLength('\n' + chosen)
+        if (used + cost > maxBytes) {
+          const sp = line.indexOf(' (')
+          if (sp > 0) {
+            chosen = line.slice(0, sp)
+            cost = Buffer.byteLength('\n' + chosen)
+          }
+          if (used + cost > maxBytes) break
+        }
+        keptCards.push(chosen)
+        used += cost
+      }
+    }
+  }
+  const optionalLines = []
+  if (targets.length) {
+    const line = `Targets: ${targets.join(', ')}`
+    const cost = Buffer.byteLength('\n' + line)
+    if (used + cost <= maxBytes) { optionalLines.push(line); used += cost }
+    else {
+      const compact = truncateUtf8(line, Math.max(20, maxBytes - used - 1))
+      const compactCost = Buffer.byteLength('\n' + compact)
+      if (maxBytes - used > 24 && compactCost <= maxBytes - used) { optionalLines.push(compact); used += compactCost }
+    }
+  }
+  if (notices.length) {
+    const nHead = 'Notices:'
+    const firstCost = Buffer.byteLength('\n' + nHead + '\n' + notices[0])
+    if (used + firstCost <= maxBytes) {
+      optionalLines.push(nHead)
+      used += Buffer.byteLength('\n' + nHead)
+      for (const note of notices) {
+        const cost = Buffer.byteLength('\n' + note)
+        if (used + cost > maxBytes) break
+        optionalLines.push(note)
+        used += cost
+      }
+    }
+  }
+  const out = [...fixedLines, ...optionalLines, ...(keptCards.length ? [cardHeading, ...keptCards] : [])].join('\n')
+  return Buffer.byteLength(out) <= maxBytes ? out : truncateUtf8(out, maxBytes)
 }

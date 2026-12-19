@@ -4,9 +4,11 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { setImmediate as yieldToHost } from 'node:timers/promises'
 import { localCheckDay, scheduleDailyCheck } from './session-daily-check.js'
 import {
-  alignPageEnd, bashNoticePattern, buildC2Digest, diffTimelineDone, diffTodoCompleted, estimateThresholdTokens,
+  alignPageEnd, bashNoticePattern, buildC2Digest, buildCompactionCardIndex, buildTurnFoldManifest,
+  diffTimelineDone, diffTodoCompleted, estimateThresholdTokens,
   extractEditedPaths, extractSshCommand, isBashVerificationSuccess, isSubstantialSummary,
-  isWrapperTool, isWriteTool, parseReadTarget, rangesSupersede, selectEntriesToSeal, sliceSafe,
+  isWrapperTool, isWriteTool, parseReadTarget, rangesSupersede, resolveHostCompactionPolicy,
+  selectEntriesToSeal, selectTurnFoldSpan, sliceSafe,
 } from './episode-staging.js'
 
 const hash = value => createHash('sha256').update(value).digest('hex')
@@ -148,13 +150,18 @@ function readBatch({ turn, step, message }) {
   const pending = new Map()
   for (const call of message.content) {
     if (call.type !== 'tool-call') continue
-    const sibling = { read: call.name === readToolName, weight: 1 }
+    const sibling = { read: call.name === readToolName, browse: call.name === browseToolName, weight: 1 }
     if (sibling.read) {
       try {
         const args = JSON.parse(call.arguments)
         sibling.weight = requestedRange(args) ? 2 : 1
         sibling.interval = boundedInterval(args)
       } catch { /* Invalid arguments cannot supply a reliable interval. */ }
+    } else if (sibling.browse) {
+      try {
+        const args = JSON.parse(call.arguments)
+        sibling.browseLimit = args?.limit === undefined ? 10 : isPart(args.limit) && args.limit <= 20 ? args.limit : 20
+      } catch { sibling.browseLimit = 20 }
     }
     pending.set(call.id, sibling)
   }
@@ -194,7 +201,13 @@ function readAllowance(exec, batch, tokenMeter, explicit, knownLocator) {
       if (id === callId) continue
       // The host commits native serial results before starting the next call.
       // Until a foreign result settles, its model-visible size has no safe bound here.
-      if (!sibling.read) return
+      if (!sibling.read) {
+        if (!sibling.browse) return
+        const bound = tokenMeter.estimateMessage(toolMessage(id, asText('x'.repeat(Math.min(20, sibling.browseLimit ?? 20) * 600 + 512))))
+        if (!isObservation(bound)) return
+        reservedForPeers += bound
+        continue
+      }
       const notice = tokenMeter.estimateMessage(toolMessage(id, capacityNotice()))
       if (!isObservation(notice)) return
       reservedForPeers += notice
@@ -289,7 +302,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   const { resolveSettings, answerSettings, observeAnswer, matchesSurface, replaceAt, shortenedOutput, extractDisplay, messageDigest } = helpers
   if (!isAbsolute(config.evidenceDir ?? '')) throw new Error('An absolute evidenceDir is required for files mode')
   const evidenceDir = resolve(config.evidenceDir)
-  const { finalAnswerTools: approved, retainByTool, advancedTools = false, stageTiming = 'turn-end', episode } = answerSettings(config)
+  const { finalAnswerTools: approved, retainByTool, advancedTools = false, stageTiming = 'episode', episode } = answerSettings(config)
   const episodeMode = stageTiming === 'episode'
   if (config.finalAnswerKeepLatest) throw new Error('File mode does not defer current results to later turns')
   const settingsFor = resolveSettings(config)
@@ -310,6 +323,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   const snapshotPath = (session, id) => join(routesPath(session), `directory-${id}.json`)
   const copyPath = (session, digest) => join(evidenceDir, `${keyFor(session)}-copy-${digest}.json`)
   const retirementPath = session => join(routesPath(session), 'completed-readbacks.json')
+  const turnFoldPath = session => join(routesPath(session), 'completed-turn-fold.json')
   const conclusionPath = (session, seq) => join(routesPath(session), `conclusion-${seq}.json`)
   const conclusionId = (session, seq) => `conclusion-${seq}-${keyFor(session)}`
   const mergeIdPattern = /^merge-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
@@ -1874,6 +1888,105 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     }
     return false
   }
+  async function readEventForSurface(session, seq) {
+    const sync = session.eventAt?.(seq)
+    if (sync) return sync
+    const [ev] = await session.readEvents(seq, seq + 1)
+    return ev
+  }
+  async function foldCompletedTurn({ agent, turn, step, signal }) {
+    if (!episodeMode || !episode.turnFold || step !== 1) return
+    const { session } = agent
+    if (!settingsFor(session).enabled || !settingsFor(session).autoStage) return
+    const state = stateFor(session)
+    const seq = session.seq, generation = session.surface.contentGeneration
+    const current = () => active && states.get(session) === state && !isArchivedSession(session) && !state.compacting && !signal?.aborted &&
+      !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length && settingsFor(session).enabled &&
+      settingsFor(session).autoStage && session.seq === seq && Number.isSafeInteger(generation) &&
+      session.surface.contentGeneration === generation
+    if (!current()) return
+    try {
+      const record = readOptional(turnFoldPath(session))
+      if (record?.sessionId !== session.id || !isObservation(record.turn) || record.turn >= turn ||
+          !isObservation(record.endSeq) || !isObservation(record.answerSeq) || !digestPattern.test(record.answerDigest)) return
+      const nodes = session.surface?.nodes
+      if (!Array.isArray(nodes)) return
+      const answerIdx = nodes.indexOf(record.answerSeq)
+      if (answerIdx < 2) return
+      if (!await ctx.sessions.flush(session) || !current()) return
+      const [endEv] = await session.readEvents(record.endSeq, record.endSeq + 1)
+      if (!current() || endEv?.seq !== record.endSeq || endEv.type !== 'turn/end' ||
+          endEv.data?.turn !== record.turn || endEv.data?.reason?.kind !== 'completed') return
+      const surfaceEvents = []
+      for (const nodeSeq of nodes) {
+        const ev = await readEventForSurface(session, nodeSeq)
+        if (!current()) return
+        if (!ev) return
+        const message = ev.type === 'assistant/message' || ev.type === 'tool/result' || ev.type === 'user/message' ||
+          ev.type === 'developer/message' || ev.type === 'system/message' ? session.deriveEventMessage(ev) : undefined
+        const tokens = message ? ctx.tokenMeter.estimateMessage(message) : 0
+        surfaceEvents.push({ seq: nodeSeq, type: ev.type, data: ev.data, message, tokens })
+      }
+      const answerEv = surfaceEvents[answerIdx]
+      if (!answerEv || answerEv.type !== 'assistant/message' || messageDigest(answerEv.message) !== record.answerDigest) return
+      const retainedSeqs = new Set((Array.isArray(record.retainedSeqs) ? record.retainedSeqs : []).filter(isObservation))
+      const span = selectTurnFoldSpan({ surfaceEvents, turn: record.turn, userSeq: record.userSeq, answerSeq: record.answerSeq, retainedSeqs })
+      if (!span) return
+      const pendingReadSeqs = new Set()
+      try {
+        const pendingReads = readOptional(retirementPath(session))
+        if (pendingReads?.sessionId === session.id && Array.isArray(pendingReads.reads)) {
+          for (const r of pendingReads.reads) if (isObservation(r?.seq)) pendingReadSeqs.add(r.seq)
+        }
+      } catch { /* ignore unreadable pending readbacks during pricing */ }
+      for (const item of state.pendingBrowse ?? []) {
+        if (!item.retired && isObservation(item.seq)) pendingReadSeqs.add(item.seq)
+      }
+      const postRetirementSpanTokens = span.events.reduce((sum, ev) =>
+        sum + (pendingReadSeqs.has(ev.seq) ? Math.min(ev.tokens, 60) : ev.tokens), 0)
+      let cardRecords = []
+      try { cardRecords = captureDirectory(session).records } catch { /* manifest still preserves inline UUIDs */ }
+      const manifestText = buildTurnFoldManifest({ turn: record.turn, events: span.events, cardRecords, maxBytes: episode.maxTurnFoldBytes })
+      const userCard = {
+        id: `cs-turn-fold-${randomUUID()}`,
+        role: 'user',
+        content: asText(manifestText),
+        source: { kind: 'context-staging', entry: 'turn-fold', turn: record.turn },
+      }
+      const cardTokens = ctx.tokenMeter.estimateMessage(userCard)
+      if (!isObservation(cardTokens) || span.shadowedTokenCount <= cardTokens) return
+      if (postRetirementSpanTokens - cardTokens < episode.minTurnFoldSavedTokens) return
+      if (record.turn < turn - 1) {
+        let laterTurnsTokens = 0
+        for (let i = answerIdx + 1; i < surfaceEvents.length; i++) {
+          const ev = surfaceEvents[i]
+          if (ev.data?.turn !== undefined && ev.data.turn >= turn) continue
+          if (ev.type === 'user/message' && isRequirement(ev.data) && i === surfaceEvents.length - 1) continue
+          if (isObservation(ev.tokens)) laterTurnsTokens += ev.tokens
+        }
+        if (span.shadowedTokenCount - cardTokens < Math.ceil(2.5 * laterTurnsTokens)) return
+      }
+      if (!current()) return
+      const firstSeq = session.seq + 1
+      const appended = session.append([
+        ['compaction/prune', { shadowedRange: { start: span.startSeq, end: span.endSeq }, shadowedSeqs: [...span.shadowedSeqs], shadowedTokenCount: span.shadowedTokenCount }],
+        ['user/message', userCard, { surfaceOp: { op: 'replace', startSeq: span.startSeq, endSeq: span.endSeq }, sourceEventSeqs: [...span.shadowedSeqs] }],
+      ])
+      const result = Array.isArray(appended) ? appended[1] : undefined
+      const { nodes: afterNodes, contentGeneration } = session.surface
+      if (result?.seq === firstSeq && afterNodes.includes(result.seq) && !afterNodes.includes(span.startSeq) && contentGeneration !== generation) {
+        const folded = new Set(span.shadowedSeqs)
+        if (state.pendingBrowse?.length) {
+          for (const item of state.pendingBrowse) if (folded.has(item.seq)) item.retired = true
+          state.pendingBrowse = state.pendingBrowse.filter(item => !item.retired)
+        }
+        const stats = statsFor(session, true)
+        if (stats) recordStatsEffect(stats.management, span.shadowedTokenCount - cardTokens)
+      } else {
+        ctx.logger?.warn('Context staging could not confirm turn-fold replacement; evidence retained')
+      }
+    } catch (error) { ctx.logger?.warn('Context staging retained the completed turn process', error) }
+  }
   async function retireReadbacks({ agent, turn, step, signal }) {
     const { session } = agent
     if (step !== 1 || !settingsFor(session).enabled || !settingsFor(session).autoStage) return
@@ -1886,7 +1999,11 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     if (!current()) return
     try {
       const pending = readOptional(retirementPath(session))
-      if (pending?.sessionId !== session.id || pending.turn + 1 !== turn || !isObservation(pending.endSeq) || !pending.reads?.length) return
+      if (pending?.sessionId !== session.id || !isObservation(pending.turn) || pending.turn >= turn || !isObservation(pending.endSeq) || !pending.reads?.length) return
+      if (Array.isArray(session.surface?.nodes)) {
+        const live = new Set(session.surface.nodes)
+        if (!pending.reads.some(r => isObservation(r?.seq) && live.has(r.seq))) return
+      }
       if (!await ctx.sessions.flush(session) || !current()) return
       const [end] = await session.readEvents(pending.endSeq, pending.endSeq + 1)
       if (!current() || end?.seq !== pending.endSeq || end.type !== 'turn/end' ||
@@ -1971,6 +2088,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   // identity, and archive status (including subagent ancestors) across awaits.
   ctx.on('agent/pre-step', async (payload, next) => {
     const { agent, signal } = payload
+    await foldCompletedTurn(payload)
     await retireReadbacks(payload)
     if (episodeMode) await runEpisodePreStep(payload)
     const decision = await next()
@@ -2002,7 +2120,6 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     if (event.type === 'turn/end' && state.paging && state.paging.id === event.data.turn) state.paging = undefined
     if (event.type === 'assistant/message' && event.surfaceOp === 'append') {
       state.readBatch = readBatch(event.data)
-      if (state.readBatch && episodeMode) state.readBatch.ownerSeq = event.seq
     }
     const batch = state.readBatch
     if (batch && batch.turn === event.data.turn && batch.step === event.data.step) {
@@ -2020,16 +2137,18 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
             paging.unserved.set(message.id, { digest, next: prepared.next })
           }
           if (turn) {
+            if (prepared.retain) {
+              turn.retainedSeqs ??= new Set()
+              turn.retainedSeqs.add(event.seq)
+            }
             turn.unserved ??= new Map()
             const { trace: details, reopen, originDigest } = prepared
             const trace = { ...details, seq: event.seq, delivery: 'unserved' }
             turn.trace ??= []
             turn.trace.push(trace)
-            const originSource = typeof details?.origin?.source === 'string' && details.origin.source.startsWith('/') ? details.origin.source : undefined
             turn.unserved.set(message.id, { seq: event.seq, digest, trace, reopen, originDigest,
-              ...(episodeMode ? { step: batch.step, batchId: batch.ownerSeq,
+              ...(episodeMode ? { step: batch.step,
                 cardKey: reopen?.id ? `card:${reopen.id}#${reopen.part}` : undefined,
-                sourcePath: originSource,
                 estimatedTokens: ctx.tokenMeter.estimateMessage(message) } : {}) })
           }
         }
@@ -2052,7 +2171,11 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       state.noHistory = false
     }
     const settings = settingsFor(session)
-    if (event.type === 'turn/start') state.turn = settings.enabled && settings.autoStage ? { id: event.data.turn } : undefined
+    if (event.type === 'turn/start') state.turn = settings.enabled && settings.autoStage ? { id: event.data.turn, turnStartUserSeq: state.userSeq } : undefined
+    if (admitsRequirement && state.turn && state.turn.turnStartUserSeq === undefined &&
+        !state.turn.sources?.length && !state.turn.answer && state.turn.step === undefined) {
+      state.turn.turnStartUserSeq = event.seq
+    }
     const turn = state.turn
     let ordinaryFailure = false
     if (turn) {
@@ -2181,7 +2304,6 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         if (turn.readReply !== undefined) turn.answer = event
         if (episodeMode && okFinish) {
           for (const source of turn.sources ?? []) if (source.delivered && !source.consumed) source.consumed = true
-          for (const read of turn.reads ?? []) if (!read.consumed) read.consumed = true
           for (const browse of state.pendingBrowse ?? []) if (browse.delivered && !browse.consumed) browse.consumed = true
           const hasCalls = blocks.some(block => block.type === 'tool-call')
           if (hasCalls) {
@@ -2214,7 +2336,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         if (episodeMode) { turn.epCalls?.clear(); turn.browseArgs?.clear() }
       }
     }
-    if (settings.enabled && settings.autoStage) observeAnswer(state.turn, event, config, approved, ctx, ordinaryFailure)
+    if (settings.enabled && settings.autoStage) observeAnswer(state.turn, event, config, approved, ctx, ordinaryFailure, episodeMode)
     else state.turn = undefined
     if (episodeMode && settings.enabled && settings.autoStage) observeEpisodeEvent(session, state, state.turn, event)
     if (event.type === 'turn/end' && state.turn?.id === event.data.turn) {
@@ -2250,6 +2372,37 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
   })
   ctx.on('llm/stream', (request, next) => {
     const session = request.sessionId && ctx.sessions.get(request.sessionId)
+    if (request?.purpose === 'compaction') {
+      const upstream = next()
+      if (!session || !settingsFor(session).enabled || typeof upstream?.[Symbol.asyncIterator] !== 'function') return upstream
+      const requestTextChars = (request.messages ?? []).reduce((sum, msg) =>
+        sum + (Array.isArray(msg?.content) ? msg.content.reduce((s, b) => s + (typeof b?.text === 'string' ? b.text.length : 0), 0)
+          : typeof msg?.content === 'string' ? msg.content.length : 0), 0)
+      return (async function* () {
+        let maxIndex = -1
+        let collectedText = ''
+        let injected = false
+        for await (const chunk of upstream) {
+          if (typeof chunk?.index === 'number' && chunk.index > maxIndex) maxIndex = chunk.index
+          if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') collectedText += chunk.text
+          else if (chunk?.type === 'block-end' && chunk.block?.type === 'text' && typeof chunk.block.text === 'string') {
+            collectedText += '\n' + chunk.block.text
+          } else if (chunk?.type === 'finish' && !injected && chunk.reason?.kind !== 'error' && chunk.reason?.kind !== 'aborted' && collectedText.trim().length > 0) {
+            try {
+              const suffix = buildCompactionCardIndex({ records: captureDirectory(session).records, summaryText: collectedText })
+              if (suffix && requestTextChars > 4 * Buffer.byteLength(suffix)) {
+                const nextIdx = maxIndex + 1
+                yield { type: 'block-start', index: nextIdx, blockType: 'text' }
+                yield { type: 'text-delta', index: nextIdx, text: suffix }
+                yield { type: 'block-end', index: nextIdx, block: { type: 'text', text: suffix } }
+                injected = true
+              }
+            } catch { /* never break host compaction on UUID guard errors */ }
+          }
+          yield chunk
+        }
+      })()
+    }
     const state = session && states.get(session)
     const paging = state?.paging
     if (paging?.unserved?.size && request.signal && request.signal === paging.signal && !request.signal.aborted) {
@@ -2291,10 +2444,10 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         if (expected && message.role === 'tool' && messageDigest(message) === expected.digest) {
           expected.trace.delivery = 'served'
           if (expected.reopen && !turn.keepReads) {
-            const { seq, digest, reopen, originDigest, step, batchId, cardKey, sourcePath, estimatedTokens } = expected
+            const { seq, digest, reopen, originDigest, step, cardKey, estimatedTokens } = expected
             turn.reads ??= []
             turn.reads.push({ seq, digest, reopen, originDigest,
-              ...(episodeMode ? { step: step ?? turn.step, batchId, cardKey, sourcePath, estimatedTokens, consumed: false, retiredInTurn: false } : {}) })
+              ...(episodeMode ? { step: step ?? turn.step, cardKey, estimatedTokens } : {}) })
           }
           outstanding.delete(message.id)
         }
@@ -2343,6 +2496,23 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         : pending.reads
       if (remainingReads.length) try { save(retirementPath(session), { sessionId: session.id, turn, endSeq: session.seq, reads: remainingReads }) } catch (error) {
         ctx.logger?.warn('Context staging retained the historical readbacks', error)
+      }
+    }
+    if (episodeMode && episode.turnFold && active && settings.enabled && settings.autoStage && states.get(session) === state && state?.turn === pending &&
+        pending?.id === turn && !pending.ended && !state.compacting && !signal?.aborted &&
+        !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length &&
+        pending.answer && pending.readReply !== undefined && pending.readReply === pending.closedStep &&
+        isObservation(pending.turnStartUserSeq ?? state.userSeq)) {
+      try {
+        save(turnFoldPath(session), {
+          sessionId: session.id, turn, endSeq: session.seq,
+          userSeq: pending.turnStartUserSeq ?? state.userSeq,
+          answerSeq: pending.answer.seq,
+          answerDigest: messageDigest(pending.answer.data.message),
+          retainedSeqs: [...(pending.retainedSeqs ?? [])],
+        })
+      } catch (error) {
+        ctx.logger?.warn('Context staging retained the turn-fold descriptor', error)
       }
     }
   })
@@ -2443,12 +2613,8 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       } else if (call.name === readToolName && target?.targetKey?.startsWith('card:')) {
         const lookupKey = target.targetKey.slice(5)
         const mapped = turn.sealedCardTargets?.get(lookupKey) ?? (target.cardId ? turn.sealedCardTargets?.get(target.cardId) : undefined)
-        const directSealed = turn.sealedTargets?.get(target.targetKey)
         if (mapped && readingStep - mapped.readingStep <= episode.pinSteps) {
           recordPinned(turn, mapped.targetKey)
-          recordPinned(turn, unservedEntry?.cardKey ?? target.targetKey)
-        } else if (directSealed !== undefined && readingStep - directSealed <= episode.pinSteps) {
-          recordPinned(turn, target.targetKey)
         }
       }
       if (isWriteTool(call.name)) {
@@ -2473,7 +2639,6 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         turn.epTriggers.verifySuccess = true
         turn.epTriggers.b1Step = data.step
         delete turn.epTriggers.editedPaths
-        delete turn.epTriggers.editedPath
       }
     }
   }
@@ -2576,7 +2741,13 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     }
     const route = session.requestContext?.()
     const header = session.requestHeader?.()
-    const estThreshold = estimateThresholdTokens({ contextWindow: route?.contextWindow, maxTokens: header?.config?.maxTokens, settings: episode })
+    const hostPolicy = resolveHostCompactionPolicy(ctx.get?.('compaction')?.config, route)
+    const effectiveEpisode = {
+      ...episode,
+      ...(config.episode?.thresholdRatio === undefined && hostPolicy.thresholdRatio !== undefined ? { thresholdRatio: hostPolicy.thresholdRatio } : {}),
+      ...(config.episode?.headroomTokens === undefined && hostPolicy.headroomTokens !== undefined ? { headroomTokens: hostPolicy.headroomTokens } : {}),
+    }
+    const estThreshold = estimateThresholdTokens({ contextWindow: route?.contextWindow, maxTokens: header?.config?.maxTokens, settings: effectiveEpisode })
     let measuredTotal = null
     try {
       const rawMeasured = ctx.tokenMeter.measure?.(session, header)?.totalTokens
@@ -2584,23 +2755,21 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
     } catch { /* fallback to open-working-set cap without host pressure measurement */ }
 
     // Explicit context_staging_read readbacks stay verbatim for the whole turn (readOnly occupancy only)
-    // and are retired on the next turn's step 1 by retireReadbacks, avoiding mid-turn read/retire thrashing.
+    // and are retired on the next turn's step 1 by foldCompletedTurn / retireReadbacks, avoiding mid-turn thrashing.
     const liveRead = item => item.cardKey && (!surfaceNodes || surfaceNodes.has(item.seq))
     const activeReads = (pending.reads ?? []).filter(liveRead)
     const unservedReads = Array.from(pending.unserved?.values() ?? []).filter(liveRead)
     const unified = [
       ...activeSources.map(item => (item.seq === undefined ? { ...item, seq: item.event.seq } : item)),
-      ...activeReads.map(item => ({ seq: item.seq, step: item.step ?? 0, targetKey: item.cardKey, sourcePath: item.sourcePath,
-        batchId: item.batchId, consumed: Boolean(item.consumed), estimatedTokens: item.estimatedTokens ?? 0,
-        sealed: false, readOnly: true, label: item.cardKey })),
-      ...unservedReads.map(item => ({ seq: item.seq, step: item.step ?? 0, targetKey: item.cardKey, sourcePath: item.sourcePath,
-        batchId: item.batchId, consumed: false, estimatedTokens: item.estimatedTokens ?? 0,
-        sealed: false, readOnly: true, label: item.cardKey })),
+      ...activeReads.map(item => ({ seq: item.seq, step: item.step ?? 0, targetKey: item.cardKey,
+        estimatedTokens: item.estimatedTokens ?? 0, sealed: false, readOnly: true, label: item.cardKey })),
+      ...unservedReads.map(item => ({ seq: item.seq, step: item.step ?? 0, targetKey: item.cardKey,
+        estimatedTokens: item.estimatedTokens ?? 0, sealed: false, readOnly: true, label: item.cardKey })),
     ]
     const { selected, reason } = selectEntriesToSeal({
       entries: unified, currentStep: step, triggers,
       pinnedTargets: pending.pinnedTargets ?? new Set(),
-      densityRatio: pending.densityRatio ?? 1, measuredTotal, estThreshold, settings: episode,
+      densityRatio: pending.densityRatio ?? 1, measuredTotal, estThreshold, settings: effectiveEpisode,
     })
     let stageOk = true
     if (selected.length) {
@@ -2660,7 +2829,6 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         delete nextTriggers.verifySuccess
         delete nextTriggers.b1Step
         delete nextTriggers.editedPaths
-        delete nextTriggers.editedPath
       }
       if ((triggers.timelineDone || triggers.todoCompleted || triggers.substantialText) &&
           rawTriggers.b3Step === triggers.b3Step &&
@@ -3015,7 +3183,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         const sibling = states.get(session)?.readBatch?.pending.get(exec.callId)
         const prepare = (output, trace, replay, next) => {
           if (sibling?.read && states.get(session)?.readBatch?.pending.get(exec.callId) === sibling) {
-            sibling.prepared = { display: hash(JSON.stringify(output)), trace, ...replay, next }
+            sibling.prepared = { display: hash(JSON.stringify(output)), trace, ...replay, next, ...(retain ? { retain: true } : {}) }
           }
           return output
         }

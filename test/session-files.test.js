@@ -1576,10 +1576,10 @@ test('unverified failures and phase failures retain delivered reads', async t =>
     ['phase registration', { name: 'context_staging_phase' }],
   ]) await t.test(label, async t => {
     const { mount } = await fixture(t)
-    const first = mount()
+    const first = mount(undefined, { stageTiming: 'turn-end' })
     const id = await first.publish()
     await first.readTurn({ id, part: 1, selection: { maxBytes: 400 } }, { sibling: 'after', failure })
-    const reopened = mount(first.session)
+    const reopened = mount(first.session, { stageTiming: 'turn-end' })
     await reopened.enter([], 'enter', { turn: 3, step: 1 })
     assert.equal(reopened.session.replacements.length, 0)
   })

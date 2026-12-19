@@ -70,22 +70,24 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
 
 重开后，按来源或观察序号回读可从定点宿主回执核实已提交的替换。按历史条件找不到已提交结果时，工具可在 `pending` 中列出原文仍在、身份已核实的未提交卡号。若中断发生在首次写入观察路由之前，待核对的卡号可从插件证据目录下已保存的卡片文件名取得。
 
-### 片段级实时暂存（`stageTiming`，默认 `turn-end`）
+### 片段级实时暂存与轮末过程折叠（`stageTiming`，默认 `episode`）
 
-> `stageTiming`（`'turn-end' | 'episode'`）与可选的 `episode` 仅全局生效（不接受 `null`），不增加任何工具定义或参数，也不暴露在 Web 设置页中。在 `workspaceOverrides` 中配置会启动报错，设置 API `PUT` 传入会返回 `400`。默认值 `'turn-end'` 保持既有轮末调度与整轮隔离行为（上述 `bash` 尾部标记保留、普通分页换行对齐与已归档会话跳过保护在两种模式下共享）。多步 `episode` 轮次需同时开启 `finalAnswerBatch: true`。
+> `stageTiming`（`'turn-end' | 'episode'`，默认 `'episode'`）与可选的 `episode` 仅全局生效（不接受 `null`），不增加任何工具定义或参数，也不暴露在 Web 设置页中。在 `workspaceOverrides` 中配置会启动报错，设置 API `PUT` 传入会返回 `400`。显式设为 `'turn-end'` 可恢复旧版轮末调度与整轮隔离行为（上述 `bash` 尾部标记保留、普通分页换行对齐与已归档会话跳过保护在两种模式下共享）。多步 `episode` 轮次需同时开启 `finalAnswerBatch: true`。
 
-在单轮内连续阅读多份大文件或日志时，可将全局 `stageTiming` 设为 `'episode'`，在 `agent/pre-step`（`prepend: true`，早于宿主 `compaction-basic`）按「阅读片段」原位收起**已确认消费**的旧结果（须已通过 `llm/stream` 送达且后续同轮 `assistant/message` 具有 `finish.type === 'finish'`、`finish.reason.kind ∈ {'stop', 'tool-calls'}` 且无错误、未中断），并继续复用现有卡片/路由崩溃恢复与 `compaction/prune` 计量；轮末仍由 `agent/turn-stopping` 兜底收起剩余未收起结果。
+在单轮内连续阅读多份大文件或日志时，`episode` 模式在 `agent/pre-step`（`prepend: true`，早于宿主 `compaction-basic`）按「阅读片段」原位收起**已确认消费**的旧结果（须已通过 `llm/stream` 送达且后续同轮 `assistant/message` 具有 `finish.type === 'finish'`、`finish.reason.kind ∈ {'stop', 'tool-calls'}` 且无错误、未中断），并继续复用现有卡片/路由崩溃恢复与 `compaction/prune` 计量；轮末仍由 `agent/turn-stopping` 兜底收起剩余未收起结果。
 
-- **分组与保护**：新产生的工具结果与轮内 `context_staging_read` 回读共享同一开放工作集与钉住表；按目标聚类（`read` 路径、卡片部分、`grep`/`glob` 目录并自动跟随其后同目录文件读取、`bash` 与对应 MCP 服务器的 `ssh_read` 最近成功 `ssh_send` 命令推断路径，同步并列按 `seq` 降序决胜）；`context_staging_browse`、`*_mcp_resource*` 及 `ssh_send`/`ssh_send_keys`/`ssh_wait_for`/`ssh_list_sessions` 等包装调用不占用阅读步数或聚类窗口；同一并行调用批次仅在全部未选开放兄弟均满足资格且不受 B1 保护时原子收起（`superseded` 单独触发不拖累同批活跃兄弟）；最近 `pinSteps`（默认 `3`）个非包装阅读步内被重读的目标或单/多部分卡片（含仅传 `id`、游标或 `source`/`observation` 的回读）及其回读本身在本轮钉住（仅硬压力下解除）。
+- **分组与保护**：新产生的工具结果与轮内 `context_staging_read` 回读共享同一开放工作集（显式回读仅作为只读占位参与工作集占用与聚类切换，促使旧的新输出先收起，**永不参与**轮内收起、B1 `latestEditedSeqs` 或并行批折叠）；按目标聚类（`read` 路径、卡片部分、`grep`/`glob` 目录并自动跟随其后同目录文件读取、`bash` 与对应 MCP 服务器的 `ssh_read` 最近成功 `ssh_send` 命令推断路径，同步并列按 `seq` 降序决胜）；`context_staging_browse`、`*_mcp_resource*` 及 `ssh_send`/`ssh_send_keys`/`ssh_wait_for`/`ssh_list_sessions` 等包装调用不占用阅读步数或聚类窗口；同一并行调用批次仅在全部未选开放兄弟均满足资格且不受 B1 保护时原子收起（`superseded` 单独触发不拖累同批活跃兄弟）；最近 `pinSteps`（默认 `3`）个非包装阅读步内被重读的目标或已封存卡片（含仅传 `id`、游标或 `source`/`observation` 的回读）会钉住其底层目标（`read` 原路径），仅硬压力下解除。
 - **触发条件**：
   - `B1`：成功的 `edit`/`write`/`apply_patch`（含 `apply_patch` 多文件头与并行写入，保留各被改文件的最新一次读取多 1 步），或命中显式配置的 `verifyCommandPatterns` 且末尾连续状态块不含 `bash` 失败标记的 `bash` 命令。
   - `B2`：目标聚类切换，保留最新 `keepRecentClusters`（默认 `2`）个聚类，旧聚类校准 token 合计达到 `minSealTokens`（默认 `3000`）时收起。
   - `B3`：被动完成信号——`plugin:timeline/tree`（按 `tree.id` 隔离，支持轮间初始化）新转为 `done`、`todo/write` 新转为 `completed`，或带工具调用的 `assistant/message` 含 `>= minSummaryTextChars`（默认 `200`）字可见阶段总结（`200..299` 字且以 `:`/`：` 结尾的引导语除外）。
-  - `B6`：开放工作集校准硬上限 `min(maxOpenTokens, floor(estThreshold * openWindowRatio))`（滞回至 `60%`）与紧窗口启发式压力 `measuredTotal >= estThreshold - safetyReserveTokens` 各自按同口径扣减，结合运行期校准密度比 `[1.0, 3.0]` 控制单次收起量。
-- **确定性 C2 摘要（零 LLM）**：收起时生成最多 `maxDigestBytes`（默认 `1200`）UTF-8 字节的结构化摘要（日志时间跨度/级别计数/逐字错误锚点、代码大纲或首尾预览，对 `ssh_read` 完整或截断分页的 JSON 转义正文做线性只读解包而不改动已存原件与 SHA-256），保留 `client.js` 兼容的末尾两行引用及未与摘要整行重复的 `finalAnswerRetain`/宿主提示；若 C2 摘要无法满足 `minStageSavedBytes`（512 B）则自动回退到紧凑 C1 占位符。被后续更宽范围 `read` 覆盖的旧读、`B3` 纯文本总结与轮末兜底仍使用 C1。
-- **目录页与轮内回读退休**：仅在 `episode` 模式下，已消费、无 `missingRecords` 且无未确认观察的 `context_staging_browse` 在离开浏览或进入下一轮第 1 步且快照可重开时自动退休；模型显式调用的 `context_staging_read` 回读在当前轮内**永不退休**（仅作为只读占位计入开放工作集与聚类切换，促使旧的原始工具输出先收起，避免打断跨页逐字引用或触发「读—退—重读」抖动），待轮次正常结束后由下一轮第 1 步的既有 `retireReadbacks` 退休为裸 `{ retired: true, reopen }` 定位符（`completed-readbacks.json` 仅保留 4 个最小重放字段）。
-- **单条失败隔离与原生压缩**：`episode` 模式下单条失败或 `callId`/`turn`/`step` 失配的 `tool/result` 仅隔离该条（跨步遗留未匹配 `call` 在下一步 `assistant/message` 时清理）；`compaction/start`、`agent/request-error` 与 `assistant/attempt` 不再整轮丢弃仍在 `surface` 上的记录或关闭本轮回读退休。
-- **当前边界**：多子调用 PTC 聚合收起、`context_staging_read` 的 `match` 搜索与跨轮 `reasoning_content` 剥离不在本阶段范围内。
+  - `B6`：开放工作集校准硬上限 `min(maxOpenTokens, floor(estThreshold * openWindowRatio))`（滞回至 `60%`）与紧窗口启发式压力 `measuredTotal >= estThreshold - safetyReserveTokens` 各自按同口径扣减，未显式覆盖 `thresholdRatio`/`headroomTokens` 时自动同步宿主 `compaction.config`（含 `modelPolicies`），并结合运行期校准密度比 `[1.0, 3.0]` 控制单次收起量。
+- **确定性 C2 摘要（零 LLM）**：收起时生成最多 `maxDigestBytes`（默认 `1200`）UTF-8 字节的结构化摘要（日志时间跨度/级别计数/逐字错误锚点、代码大纲或首尾预览，对 `ssh_read` 完整或截断分页的 JSON 转义正文做线性只读解包而不改动已存原件与 SHA-256），保留 `client.js` 兼容的末尾两行引用及未与摘要整行重复的 `finalAnswerRetain`/宿主提示，并明确提示该输出已在本轮早些时候完整查阅并归档、仅在需要被省略的精确行时再重读；若 C2 摘要无法满足 `minStageSavedBytes`（512 B）则自动回退到紧凑 C1 占位符。被后续更宽范围 `read` 覆盖的旧读、`B3` 纯文本总结与轮末兜底仍使用 C1。
+- **轮末过程清单卡（L1，零 LLM，默认开启 `turnFold: true`）**：已完成轮次进入后续轮第 1 步时（早于 `retireReadbacks` 与原生压缩计量），若中间连续 `[assistant..tool]` 配对平衡区间不含 `system/message`、`user/message`、`developer/message`、中断结果、非文本块或 `retain: true` 回读，且扣除待退休回读/目录页后仍净省 `>= minTurnFoldSavedTokens`（默认 `1500`；延迟补折时还须满足 KV 缓存回本门禁），则经 `compaction/prune` + `user/message`（`source.kind === 'context-staging'`、`entry: 'turn-fold'`）原子折叠为 `<= maxTurnFoldBytes`（默认 `1800`）UTF-8 字节的确定性过程清单卡，保留 `user` 与 `assistant_final` 正文及全部完整 `cs-file-<uuid>` 卡号索引。未触发 L1 的小轮次仍由 `retireReadbacks` 退休为裸 `{ retired: true, reopen }` 定位符（放宽为任意 `pending.turn < turn`，避免中间跳过 `step 1` 滞留）。
+- **目录页与回读退休**：仅在 `episode` 模式下，已消费、无 `missingRecords` 且无未确认观察的 `context_staging_browse` 在离开浏览或进入下一轮第 1 步且快照可重开时自动退休；并行 `context_staging_browse` 与 `context_staging_read` 共享保守的固定容量预留，避免误报 `insufficient_capacity`。模型显式调用的 `context_staging_read` 回读在当前轮内**永不退休**（避免打断跨页逐字引用或触发「读—退—重读」抖动），待轮次正常结束后由下一轮第 1 步的 L1 清单卡或 `retireReadbacks` 统一收起（`completed-readbacks.json` 仅保留 4 个最小重放字段）。
+- **原生压缩 UUID 守护**：宿主触发 `purpose === 'compaction'` 摘要流时，若摘要正文遗漏了本会话活跃的已确认 `cs-file-<uuid>` 卡号且输入足够大，则在 `finish` 前确定性补锚完整卡号索引（最多 24 张卡、`<= 1200` UTF-8 字节，绝不截断 UUID），避免原生压缩丢失卡号。
+- **单条失败隔离与原生压缩**：`episode` 模式下单条失败或 `callId`/`turn`/`step` 失配的 `tool/result` 仅隔离该条（跨步遗留未匹配 `call` 在下一步 `assistant/message` 时清理）；`compaction/start`、`agent/request-error` 与 `assistant/attempt` 不再整轮丢弃仍在 `surface` 上的记录或关闭本轮回读的跨轮退休。
+- **当前边界**：轮内 L2 小模型合成高压卡、多子调用 PTC 聚合收起、`context_staging_read` 的 `match` 搜索与跨轮 `reasoning_content` 剥离不在本阶段范围内。
 
 ### 高级手工工具（`advancedTools`，默认关闭）
 

@@ -242,7 +242,7 @@ export function resolveSettings(config = {}) {
 }
 
 // Only explicitly designated tools. Observe the current turn in order, never scan history.
-function observeAnswer(turn, event, config, finalAnswerTools, ctx, ordinaryFailure = false) {
+function observeAnswer(turn, event, config, finalAnswerTools, ctx, ordinaryFailure = false, episodeMode = (config.stageTiming ?? 'episode') === 'episode') {
   if (!turn || turn.ended || turn.ineligible || !finalAnswerTools.size ||
     (config.finalAnswerKeepFirst && turn.id === 1)) return
   const { type, data, surfaceOp } = event
@@ -251,7 +251,6 @@ function observeAnswer(turn, event, config, finalAnswerTools, ctx, ordinaryFailu
     ctx.logger?.debug?.(`Context staging kept the original answer evidence: ${reason}`)
     turn.calls = turn.sources = turn.reply = undefined
   }
-  const episodeMode = config.stageTiming === 'episode'
   if (type === 'compaction/start') {
     if (episodeMode) return
     return reject('interrupted or native compaction')
@@ -355,7 +354,7 @@ function answerSettings(config) {
       throw new Error('finalAnswerRetain requires approved tool names and valid displayed ranges')
     }
   }
-  const stageTiming = config.stageTiming === undefined ? 'turn-end' : config.stageTiming
+  const stageTiming = config.stageTiming === undefined ? 'episode' : config.stageTiming
   if (stageTiming !== 'turn-end' && stageTiming !== 'episode') {
     throw new Error("stageTiming must be 'turn-end' or 'episode'")
   }

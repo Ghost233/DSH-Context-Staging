@@ -97,7 +97,7 @@ for (const [label, failedTool, error, interrupted, mismatch] of [
   ['unpaired invalid pattern', 'grep', invalidSearch, false, 'call'],
 ]) {
   test(`${label} prevents replacement`, async t => {
-    const { replacements } = await run(t, ['failed', 'read'], interrupted, mismatch, { failedTool, error })
+    const { replacements } = await run(t, ['failed', 'read'], interrupted, mismatch, { failedTool, error, configExtra: { stageTiming: 'turn-end' } })
     assert.deepEqual(replacements, [])
   })
 }
@@ -128,17 +128,26 @@ for (const [label, failedTool, error, interrupted] of [
   ['interrupted MCP tool error', 'mcp__termius__ssh_send', mcpToolError, true],
 ]) {
   test(`${label} prevents replacement`, async t => {
-    const { replacements } = await run(t, ['failed', 'read'], Boolean(interrupted), undefined, { failedTool, error })
+    const { replacements } = await run(t, ['failed', 'read'], Boolean(interrupted), undefined, { failedTool, error, configExtra: { stageTiming: 'turn-end' } })
     assert.deepEqual(replacements, [])
   })
 }
 
 for (const mismatch of ['call', 'step', 'turn', 'error-only', 'assistant-error', 'AbortError']) {
   test(`unowned failure (${mismatch}) prevents replacement`, async t => {
-    const { replacements } = await run(t, ['read', 'failed'], false, mismatch)
+    const { replacements } = await run(t, ['read', 'failed'], false, mismatch, { configExtra: { stageTiming: 'turn-end' } })
     assert.deepEqual(replacements, [])
   })
 }
+
+test('default omitted stageTiming resolves to episode and isolates failed, interrupted, or mismatched tool results', async t => {
+  for (const mismatch of ['call', 'step', 'turn', 'error-only', 'AbortError']) {
+    const { replacements, results } = await run(t, ['read', 'failed'], false, mismatch)
+    assert.deepEqual(replacements.map(x => x.source), [results[0].seq], `default omitted mismatch=${mismatch}`)
+  }
+  const { replacements, results } = await run(t, ['failed', 'read'], true, undefined)
+  assert.deepEqual(replacements.map(x => x.source), [results[1].seq], 'default omitted interrupted failed sibling')
+})
 
 test('episode mode isolates failed, interrupted, or mismatched tool results without dropping successful siblings', async t => {
   for (const mismatch of ['call', 'step', 'turn', 'error-only', 'AbortError']) {
