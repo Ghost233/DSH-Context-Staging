@@ -1952,7 +1952,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       if (!Array.isArray(nodes)) return
       const answerIdx = nodes.indexOf(record.answerSeq)
       if (answerIdx < 2) {
-        if (answerIdx >= 0) state.lastFoldCheckedEndSeq = record.endSeq
+        state.lastFoldCheckedEndSeq = record.endSeq
         return
       }
       const prevNode = await readEventForSurface(session, nodes[answerIdx - 1])
@@ -1973,7 +1973,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       const backward = []
       for (let i = answerIdx - 1; i >= 0; i--) {
         const nodeSeq = nodes[i]
-        const ev = i === answerIdx - 1 ? prevNode : await readEventForSurface(session, nodeSeq)
+        const ev = i === answerIdx - 1 && prevNode ? prevNode : await readEventForSurface(session, nodeSeq)
         if (!current()) return
         if (!ev) return
         const projected = projectSurfaceNode(session, nodeSeq, ev)
@@ -2000,9 +2000,14 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       for (const ev of windowEvents) {
         if (ev.type !== 'tool/result') continue
         const toolName = callNames.get(ev.message?.source?.callId ?? ev.data?.message?.source?.callId)
-        const hasDeclaredRetain = (toolName && (retainByTool.get(toolName)?.length ?? 0) > 0) ||
-          (toolName === 'run_code' && ev.surfaceOp?.op === 'replace' &&
-            (ev.message?.content ?? []).some(b => b?.type === 'text' && /^Session event \d+, displayed block \d+, lines /m.test(b.text)))
+        let hasDeclaredRetain = Boolean(toolName && (retainByTool.get(toolName)?.length ?? 0) > 0)
+        if (!hasDeclaredRetain && toolName === 'run_code' && ev.surfaceOp?.op === 'replace' && isObservation(ev.surfaceOp.startSeq)) {
+          try {
+            const route = readRoute(session, ev.surfaceOp.startSeq)
+            const stagedTool = route && load(session, route.id).find(item => item.part === route.part)?.tool
+            if (stagedTool && (retainByTool.get(stagedTool)?.length ?? 0) > 0) hasDeclaredRetain = true
+          } catch { /* unreadable route/card leaves normal safety checks in force */ }
+        }
         if (hasDeclaredRetain) {
           protectedSeqs.add(ev.seq)
           continue
@@ -2504,8 +2509,11 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
         seenDeltaBlocks.add(chunk.index)
         scanText(chunk.text, chunk.index, true)
-      } else if (chunk?.type === 'block-end' && chunk.block?.type === 'text' && typeof chunk.block.text === 'string') {
-        if (!seenDeltaBlocks.has(chunk.index)) scanText(chunk.block.text, chunk.index, false)
+      } else if (chunk?.type === 'block-end') {
+        tails.delete(chunk.index)
+        if (chunk.block?.type === 'text' && typeof chunk.block.text === 'string' && !seenDeltaBlocks.has(chunk.index)) {
+          scanText(chunk.block.text, chunk.index, false)
+        }
       } else if (chunk?.type === 'finish' && !injected && chunk.reason?.kind !== 'error' && chunk.reason?.kind !== 'aborted' && hasNonWhitespace) {
         try {
           const suffix = buildCompactionCardIndex({ records: captureDirectory(session).records, seenIds })
@@ -2533,11 +2541,10 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         return wrapCompactionStream(upstream, session, requestTextChars)
       }
       if (typeof upstream?.then === 'function') {
-        return (async function* () {
-          const resolved = await upstream
-          if (typeof resolved?.[Symbol.asyncIterator] !== 'function') return
-          yield* wrapCompactionStream(resolved, session, requestTextChars)
-        })()
+        return upstream.then(resolved =>
+          typeof resolved?.[Symbol.asyncIterator] === 'function'
+            ? wrapCompactionStream(resolved, session, requestTextChars)
+            : resolved)
       }
       return upstream
     }

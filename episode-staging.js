@@ -792,16 +792,31 @@ function summarizeCardRecords(records) {
     if (!record?.id || record.confirmed !== true) continue
     let entry = byId.get(record.id)
     if (!entry) {
-      entry = { id: record.id, maxObs: record.observation ?? -1, parts: 0, sources: [] }
+      entry = { id: record.id, maxObs: record.observation ?? -1, parts: 0, partNums: [], sources: [] }
       byId.set(record.id, entry)
     }
     if ((record.observation ?? -1) > entry.maxObs) entry.maxObs = record.observation ?? -1
     entry.parts++
+    if (Number.isSafeInteger(record.part) && record.part > 0 && !entry.partNums.includes(record.part)) {
+      entry.partNums.push(record.part)
+    }
     const raw = typeof record.source === 'string' ? record.source.trim() : ''
     const short = raw ? truncateUtf8(raw.startsWith('/') ? basename(raw) : raw.replace(/\s+/g, ' '), 28) : ''
     if (short && !entry.sources.includes(short) && entry.sources.length < 3) entry.sources.push(short)
   }
+  for (const entry of byId.values()) entry.partNums.sort((a, b) => a - b)
   return byId
+}
+
+function formatCardDetail(item) {
+  const isSparse = item.partNums.length > 0 && !item.partNums.every((p, idx) => p === idx + 1)
+  if (isSparse) {
+    const tag = item.partNums.length === 1
+      ? `part=${item.partNums[0]}`
+      : `parts=[${item.partNums.slice(0, 6).join(',')}${item.partNums.length > 6 ? ',...' : ''}]`
+    return item.sources.length ? ` (${tag}: ${item.sources.join(', ')})` : ` (${tag})`
+  }
+  return item.sources.length ? ` (${item.parts}p: ${item.sources.join(', ')})` : item.parts > 1 ? ` (${item.parts}p)` : ''
 }
 
 export function buildCompactionCardIndex({ records, summaryText = '', seenIds, maxCards = 24, maxBytes = 1200 }) {
@@ -817,8 +832,7 @@ export function buildCompactionCardIndex({ records, summaryText = '', seenIds, m
     const bare = `- ${item.id}`
     const cost = Buffer.byteLength('\n' + bare)
     if (used + cost > maxBytes) break
-    const detail = item.sources.length ? ` (${item.parts}p: ${item.sources.join(', ')})` : item.parts > 1 ? ` (${item.parts}p)` : ''
-    kept.push({ bare, detail })
+    kept.push({ bare, detail: formatCardDetail(item) })
     used += cost
   }
   if (!kept.length) return ''
@@ -1003,10 +1017,7 @@ export function buildTurnFoldManifest({ turn, events, cardRecords = [], maxBytes
   ]
   const cardItems = orderedIds.map(id => {
     const info = catalog.get(id)
-    const detail = info
-      ? (info.sources.length ? ` (${info.parts}p: ${info.sources.join(', ')})` : info.parts > 1 ? ` (${info.parts}p)` : '')
-      : ''
-    return { bare: `- ${id}`, detail }
+    return { bare: `- ${id}`, detail: info ? formatCardDetail(info) : '' }
   })
 
   // Prioritize header, bounded tools, and full un-truncated card UUID lines; trim details/targets/notices if needed.

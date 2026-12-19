@@ -1774,7 +1774,7 @@ test('buildCompactionCardIndex, buildTurnFoldManifest, selectTurnFoldSpan, resol
     yield { type: 'finish', reason: { kind: 'stop' } }
   }
   const splitOut = []
-  for await (const ch of h.listeners.get('llm/stream')(
+  for await (const ch of await h.listeners.get('llm/stream')(
     { sessionId: h.session.id, purpose: 'compaction', messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(5000) }] }] },
     () => Promise.resolve(splitChunks()),
   )) splitOut.push(ch)
@@ -1785,11 +1785,195 @@ test('buildCompactionCardIndex, buildTurnFoldManifest, selectTurnFoldSpan, resol
     yield { type: 'finish', reason: { kind: 'stop' } }
   }
   const missOut = []
-  for await (const ch of h.listeners.get('llm/stream')(
+  for await (const ch of await h.listeners.get('llm/stream')(
     { sessionId: h.session.id, purpose: 'compaction', messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(5000) }] }] },
     () => Promise.resolve(missingChunks()),
   )) missOut.push(ch)
   assert.ok(missOut.some(c => c.text?.includes(realCardId)), 'Promise<AsyncIterable> injects missing UUID')
+
+  // Non-iterable Promise resolves untouched, and rejected Promise rejects immediately without unhandled rejection.
+  assert.deepEqual(
+    await h.listeners.get('llm/stream')(
+      { sessionId: h.session.id, purpose: 'compaction', messages: [] },
+      () => Promise.resolve({ ok: true }),
+    ),
+    { ok: true },
+  )
+  await assert.rejects(
+    () => h.listeners.get('llm/stream')(
+      { sessionId: h.session.id, purpose: 'compaction', messages: [] },
+      () => Promise.reject(new Error('upstream-boom')),
+    ),
+    /upstream-boom/,
+  )
+})
+
+test('sparse card parts format explicitly as part=N or parts=[...] while contiguous stays Np', () => {
+  const idSingle = 'cs-file-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+  const idMulti = 'cs-file-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+  const idContig = 'cs-file-cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+  const records = [
+    { id: idSingle, part: 2, confirmed: true, observation: 10, source: 'mcp__termius__ssh_read #2' },
+    { id: idMulti, part: 3, confirmed: true, observation: 9, source: 'mcp__termius__ssh_read #3' },
+    { id: idMulti, part: 2, confirmed: true, observation: 8, source: 'mcp__termius__ssh_read #2' },
+    { id: idContig, part: 1, confirmed: true, observation: 7, source: '/tmp/a.log' },
+    { id: idContig, part: 2, confirmed: true, observation: 6, source: '/tmp/b.log' },
+  ]
+  const idx = buildCompactionCardIndex({ records, maxBytes: 1200 })
+  assert.ok(idx.includes(`- ${idSingle} (part=2: mcp__termius__ssh_read #2)`), `got: ${idx}`)
+  assert.ok(idx.includes(`- ${idMulti} (parts=[2,3]: mcp__termius__ssh_read #3, mcp__termius__ssh_read #2)`), `got: ${idx}`)
+  assert.ok(idx.includes(`- ${idContig} (2p: a.log, b.log)`), `got: ${idx}`)
+
+  const noSourceIdx = buildCompactionCardIndex({
+    records: [{ id: idSingle, part: 2, confirmed: true, observation: 10 }],
+    maxBytes: 1200,
+  })
+  assert.ok(noSourceIdx.includes(`- ${idSingle} (part=2)`), `got: ${noSourceIdx}`)
+
+  const manifest = buildTurnFoldManifest({
+    turn: 1,
+    events: [{
+      seq: 2, type: 'assistant/message', data: { turn: 1, step: 1 },
+      message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }] },
+      tokens: 10,
+    }, {
+      seq: 3, type: 'tool/result', data: { turn: 1, step: 1 },
+      message: { role: 'tool', source: { callId: 'c1' }, content: [{ type: 'text', text: `${idSingle} ${idMulti} ${idContig}` }] },
+      tokens: 10,
+    }],
+    cardRecords: records,
+    maxBytes: 1800,
+  })
+  assert.ok(manifest.includes(`- ${idSingle} (part=2: mcp__termius__ssh_read #2)`), `got: ${manifest}`)
+  assert.ok(manifest.includes(`- ${idMulti} (parts=[2,3]: mcp__termius__ssh_read #3, mcp__termius__ssh_read #2)`), `got: ${manifest}`)
+  assert.ok(manifest.includes(`- ${idContig} (2p: a.log, b.log)`), `got: ${manifest}`)
+})
+
+test('foldCompletedTurn protects staged PTC run_code with explicit finalAnswerRetain and folds when retain is empty', async t => {
+  for (const [label, retain, expectFold] of [
+    ['with explicit retain', { read: [{ block: 1, startLine: 1, endLine: 2 }] }, false],
+    ['with empty retain', { read: [] }, true],
+  ]) {
+    const h = await createHarness(t, {
+      finalAnswerTools: ['read'],
+      finalAnswerRetain: retain,
+      episode: { keepRecentClusters: 1, minSealTokens: 100, minTurnFoldSavedTokens: 100 },
+    })
+    const sig1 = new AbortController().signal
+    const content = [{ type: 'text', text: 'header1\nheader2\n' + 'ptc payload '.repeat(400) }]
+    h.emit('user/message', { turn: 1, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }, 'append')
+    h.emit('turn/start', { turn: 1 })
+    h.emit('step/start', { turn: 1, step: 1 })
+    await h.preStep(1, 1, sig1)
+    h.emit('assistant/message', {
+      turn: 1, step: 1,
+      message: { role: 'assistant', content: [
+        { type: 'reasoning', text: 'Running PTC read. '.repeat(200) },
+        { type: 'tool-call', id: 'rc1', name: 'run_code', arguments: '{"code":"await tools.read({ file_path: \\"/tmp/ptc.log\\" })"}' },
+      ] },
+      stream: [{ chunk: { type: 'finish', reason: { kind: 'tool-calls' } } }],
+    }, 'append')
+    const parentToken = Symbol('ptc')
+    h.emit('tool/ptc-dispatch', { rootCallId: 'rc1', parentCallId: 'rc1', subCallId: 'sub1', name: 'read', isError: false })
+    await h.listeners.get('tools/post-execute')({ agent: h.agent, rootCallId: 'rc1', callId: 'sub1', name: 'read', parent: { token: parentToken } }, { content, isError: false }, async () => {})
+    await h.listeners.get('tools/post-execute')({ agent: h.agent, rootCallId: 'rc1', callId: 'rc1', name: 'run_code', token: parentToken }, { content, isError: false }, async () => {})
+    h.listeners.get('tools/result')({ agent: h.agent, callId: 'rc1', name: 'run_code' }, { content, isError: false })
+    h.emit('tool/result', { turn: 1, step: 1, message: { id: 'pm1', role: 'tool', source: { callId: 'rc1' }, isError: false, content } }, 'append')
+    h.emit('step/end', { turn: 1, step: 1 })
+    h.emit('step/start', { turn: 1, step: 2 })
+    await h.preStep(1, 2, sig1)
+    h.stream(sig1)
+    h.emit('assistant/message', { turn: 1, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] }, stream: [{ chunk: { type: 'finish', reason: { kind: 'stop' } } }] }, 'append')
+    h.emit('step/end', { turn: 1, step: 2 })
+    await h.listeners.get('agent/turn-stopping')({ agent: h.agent, signal: sig1, turn: 1 })
+    h.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    assert.equal(h.replacements.length, 1, `${label}: PTC run_code staged`)
+
+    h.emit('user/message', { turn: 2, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'next' }] }, 'append')
+    h.emit('turn/start', { turn: 2 })
+    h.emit('step/start', { turn: 2, step: 1 })
+    await h.preStep(2, 1, new AbortController().signal)
+    assert.equal(h.userFolds.length, expectFold ? 1 : 0, `${label}: expected userFolds=${expectFold ? 1 : 0}`)
+  }
+})
+
+test('foldCompletedTurn memoizes compacted-off answerIdx === -1 and re-reads pre-flush undefined prevNode', async t => {
+  const h = await createHarness(t, { episode: { keepRecentClusters: 1, minSealTokens: 100, minTurnFoldSavedTokens: 100 } })
+  const sig1 = new AbortController().signal
+  h.emit('user/message', { turn: 1, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 't1' }] }, 'append')
+  h.emit('turn/start', { turn: 1 })
+  h.emit('step/start', { turn: 1, step: 1 })
+  await h.preStep(1, 1, sig1)
+  h.emit('assistant/message', {
+    turn: 1, step: 1,
+    message: { role: 'assistant', content: [
+      { type: 'reasoning', text: 'Think. '.repeat(200) },
+      { type: 'tool-call', id: 'pf1', name: 'read', arguments: '{"file_path":"/tmp/pf.log"}' },
+    ] },
+    stream: [{ chunk: { type: 'finish', reason: { kind: 'tool-calls' } } }],
+  }, 'append')
+  h.emit('tool/result', { turn: 1, step: 1, meta: { path: '/tmp/pf.log' }, message: { id: 'pfm1', role: 'tool', source: { callId: 'pf1' }, isError: false, content: [{ type: 'text', text: 'pf '.repeat(800) }] } }, 'append')
+  h.emit('step/end', { turn: 1, step: 1 })
+  h.emit('step/start', { turn: 1, step: 2 })
+  await h.preStep(1, 2, sig1)
+  h.stream(sig1)
+  const ans = h.emit('assistant/message', { turn: 1, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'Done 1.' }] }, stream: [{ chunk: { type: 'finish', reason: { kind: 'stop' } } }] }, 'append')
+  h.emit('step/end', { turn: 1, step: 2 })
+  await h.listeners.get('agent/turn-stopping')({ agent: h.agent, signal: sig1, turn: 1 })
+  h.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+  // Simulate host without eventAt where prevNode is unavailable before flush(session) and becomes readable after flush.
+  h.agent.session.eventAt = undefined
+  const origReadEvents = h.session.readEvents.bind(h.session)
+  let prevReads = 0
+  const prevSeq = h.session.surface.nodes[h.session.surface.nodes.indexOf(ans.seq) - 1]
+  h.session.readEvents = async (start, end) => {
+    if (start === prevSeq) {
+      prevReads++
+      if (prevReads === 1) return []
+    }
+    return origReadEvents(start, end)
+  }
+  h.emit('turn/start', { turn: 2 })
+  h.emit('step/start', { turn: 2, step: 1 })
+  await h.preStep(2, 1, new AbortController().signal)
+  assert.ok(prevReads >= 2, 're-read prevNode after flush when pre-flush read returned undefined')
+  assert.equal(h.userFolds.length, 1, 'turn 1 folded cleanly after re-reading prevNode')
+
+  // Separate harness: once answerSeq is compacted off surface (answerIdx === -1), turn 3+ must memoize and skip re-reading.
+  const h2 = await createHarness(t, { episode: { keepRecentClusters: 1, minSealTokens: 100, minTurnFoldSavedTokens: 100 } })
+  const s1 = new AbortController().signal
+  h2.emit('user/message', { turn: 1, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 't1' }] }, 'append')
+  h2.emit('turn/start', { turn: 1 })
+  h2.emit('step/start', { turn: 1, step: 1 })
+  await h2.preStep(1, 1, s1)
+  h2.emit('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'm1', name: 'read', arguments: '{"file_path":"/tmp/m.log"}' }] }, stream: [{ chunk: { type: 'finish', reason: { kind: 'tool-calls' } } }] }, 'append')
+  h2.emit('tool/result', { turn: 1, step: 1, meta: { path: '/tmp/m.log' }, message: { id: 'mm1', role: 'tool', source: { callId: 'm1' }, isError: false, content: [{ type: 'text', text: 'm '.repeat(800) }] } }, 'append')
+  h2.emit('step/end', { turn: 1, step: 1 })
+  h2.emit('step/start', { turn: 1, step: 2 })
+  await h2.preStep(1, 2, s1)
+  h2.stream(s1)
+  h2.emit('assistant/message', { turn: 1, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] }, stream: [{ chunk: { type: 'finish', reason: { kind: 'stop' } } }] }, 'append')
+  h2.emit('step/end', { turn: 1, step: 2 })
+  await h2.listeners.get('agent/turn-stopping')({ agent: h2.agent, signal: s1, turn: 1 })
+  h2.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  // Remove answerSeq from surface.nodes to simulate native compaction dropping it.
+  h2.session.surface.nodes = []
+  let readCalls = 0
+  const origR2 = h2.session.readEvents.bind(h2.session)
+  h2.session.readEvents = async (...args) => { readCalls++; return origR2(...args) }
+  const origIdx = h2.session.surface.nodes.indexOf.bind(h2.session.surface.nodes)
+  let indexChecks = 0
+  h2.session.surface.nodes.indexOf = (...args) => { indexChecks++; return origIdx(...args) }
+  h2.emit('turn/start', { turn: 2 })
+  h2.emit('step/start', { turn: 2, step: 1 })
+  await h2.preStep(2, 1, new AbortController().signal)
+  assert.equal(indexChecks, 1, 'turn 2 checks surface.nodes once and memoizes answerIdx === -1')
+  h2.emit('turn/start', { turn: 3 })
+  h2.emit('step/start', { turn: 3, step: 1 })
+  await h2.preStep(3, 1, new AbortController().signal)
+  assert.equal(indexChecks, 1, 'turn 3 short-circuits via lastFoldCheckedEndSeq without re-checking surface.nodes')
+  assert.equal(readCalls, 0)
 })
 
 test('matchesSurface finds surfaceOp replace node placed earlier than append tail', () => {
