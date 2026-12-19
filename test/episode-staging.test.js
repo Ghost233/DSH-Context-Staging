@@ -591,7 +591,7 @@ test('episode integration: consumed invariant, B1 mid-turn C2 seal before next()
   assert.equal(h.replacements.length, 1)
 })
 
-test('episode integration: browse auto-retire, in-turn readback retirement with C2 digest, request-error and compaction resilience', async t => {
+test('episode integration: browse auto-retire, explicit readbacks stay verbatim mid-turn and retire cross-turn, request-error and compaction resilience', async t => {
   const h = await createHarness(t, { episode: { keepRecentClusters: 1, minSealTokens: 100 } })
   const sig1 = new AbortController().signal
   h.emit('user/message', { turn: 1, message: { role: 'user', content: [{ type: 'text', text: 'read ssh' }] } }, 'append')
@@ -682,58 +682,36 @@ test('episode integration: browse auto-retire, in-turn readback retirement with 
   h.emit('tool/result', { turn: 2, step: 3, message: { id: 'rm2', role: 'tool', source: { callId: 'r2' }, isError: false, content: r2Out } }, 'append')
   h.emit('step/end', { turn: 2, step: 3 })
 
-  // Step 4 (soft pressure): context_staging_read stays verbatim on B2 switch to avoid dropping cross-page quotes mid-turn.
+  // Step 4 (soft) and Step 11 (hard pressure): explicit context_staging_read stays verbatim mid-turn (never thrashes).
   h.emit('step/start', { turn: 2, step: 4 })
   await h.preStep(2, 4, sig2)
   assert.equal(h.replacements.find(r => r.source === r1Evt.seq), undefined, 'readback stays verbatim outside hardPressure')
 
-  // Step 5 (hard pressure): first append several extra tool-call/result surface nodes so r1's replace node sits well
-  // before the append-tail scan window, verifying cross-turn folding never misses an earlier-slot replace node.
-  for (let pad = 0; pad < 6; pad++) {
-    const cid = `pad-${pad}`
-    const st = 5 + pad
-    h.emit('step/start', { turn: 2, step: st })
-    await h.preStep(2, st, sig2)
-    h.stream(sig2)
-    h.emit('assistant/message', {
-      turn: 2, step: st,
-      message: { role: 'assistant', content: [{ type: 'tool-call', id: cid, name: 'bash', arguments: '{"command":"true"}' }] },
-      stream: [{ chunk: { type: 'finish', reason: { kind: 'tool-calls' } } }],
-    }, 'append')
-    h.emit('tool/result', { turn: 2, step: st, message: { id: `pm-${pad}`, role: 'tool', source: { callId: cid }, isError: false, content: [{ type: 'text', text: 'ok' }] } }, 'append')
-    h.emit('step/end', { turn: 2, step: st })
-  }
   h.setMeasured(42000)
-  h.emit('step/start', { turn: 2, step: 11 })
-  await h.preStep(2, 11, sig2)
-  const r1Retired = h.replacements.find(r => r.source === r1Evt.seq)
-  assert.ok(r1Retired, 'part 1 readback retired in-turn under hardPressure')
-  const r1Body = JSON.parse(r1Retired.message.content[0].text)
-  assert.equal(r1Body.retired, true)
-  assert.ok(typeof r1Body.summary === 'string' && r1Body.summary.includes('ALPHA_ANCHOR_TOKEN'), 'C2 summary preserves inner unwrapped ssh_read anchor')
-  assert.match(r1Body.summary, /emerg=1/, 'truncated JSON ssh_read page chunk is unwrapped into logical lines')
-  assert.match(r1Body.summary, /already archived/, 'footer clarifies full output is already archived')
-  assert.equal(r1Body.reopen.id, cardId)
-  assert.equal(r1Body.reopen.part, 1)
+  h.emit('step/start', { turn: 2, step: 5 })
+  await h.preStep(2, 5, sig2)
+  assert.equal(h.replacements.find(r => r.source === r1Evt.seq), undefined, 'explicit readback stays verbatim even under hardPressure')
 
-  // Finish turn 2 and enter turn 3 step 1 -> C2-retired readback folds down to bare { retired: true, reopen }.
+  // Finish turn 2 and enter turn 3 step 1 -> readback retires cleanly to bare { retired: true, reopen }.
   h.stream(sig2)
   h.emit('assistant/message', {
-    turn: 2, step: 11,
+    turn: 2, step: 5,
     message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] },
     stream: [{ chunk: { type: 'finish', reason: { kind: 'stop' } } }],
   }, 'append')
-  h.emit('step/end', { turn: 2, step: 11 })
+  h.emit('step/end', { turn: 2, step: 5 })
   await h.listeners.get('agent/turn-stopping')({ agent: h.agent, signal: sig2, turn: 2 })
   h.emit('turn/end', { turn: 2, reason: { kind: 'completed' } })
   const sig3 = new AbortController().signal
   h.emit('turn/start', { turn: 3 })
   h.emit('step/start', { turn: 3, step: 1 })
   await h.preStep(3, 1, sig3)
-  const folded = h.replacements.find(r => r.source === r1Retired.event.seq)
-  assert.ok(folded, 'next turn step 1 folds in-turn C2 readback summary down to bare reopen locator')
-  const foldedBody = JSON.parse(folded.message.content[0].text)
-  assert.deepEqual(foldedBody, { retired: true, reopen: r1Body.reopen })
+  const retired = h.replacements.find(r => r.source === r1Evt.seq)
+  assert.ok(retired, 'next turn step 1 retires prior-turn readback to bare reopen locator')
+  const retiredBody = JSON.parse(retired.message.content[0].text)
+  assert.equal(retiredBody.retired, true)
+  assert.equal(retiredBody.reopen.id, cardId)
+  assert.equal(retiredBody.reopen.part, 1)
 })
 
 test('episode integration: C2 falls back to C1 when digest fails minStageSavedBytes and skips retry loop', async t => {

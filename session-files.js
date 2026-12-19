@@ -1892,29 +1892,13 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       if (!current() || end?.seq !== pending.endSeq || end.type !== 'turn/end' ||
           end.data.turn !== pending.turn || end.data.reason.kind !== 'completed') return
       const outputs = []
-      for (const { seq: observation, digest, reopen, originDigest, c2Seq, c2Digest } of pending.reads) {
+      for (const { seq: observation, digest, reopen, originDigest } of pending.reads) {
         if (!isObservation(observation) || observation >= pending.endSeq || !digestPattern.test(digest)) return
-        const hasC2 = c2Seq !== undefined || c2Digest !== undefined
-        if (hasC2 && (!isObservation(c2Seq) || c2Seq <= observation || c2Seq >= pending.endSeq || !digestPattern.test(c2Digest))) return
         const original = await readPoint(session, observation)
         if (!current()) return
-        if (!matchesPoint(original, digest) || original.event.data.turn !== pending.turn) continue
-        let targetEvent = original.event
-        let targetMessage = original.projected
-        if (hasC2) {
-          const [c2Event] = await session.readEvents(c2Seq, c2Seq + 1)
-          if (!current()) return
-          const c2Projected = c2Event && session.deriveEventMessage(c2Event)
-          if (c2Event?.seq !== c2Seq || c2Event.data?.turn !== pending.turn ||
-              messageDigest(c2Event.data?.message) !== c2Digest ||
-              !matchesReceipt(session, c2Event, observation, c2Digest) ||
-              !session.surface.nodes.includes(c2Seq)) continue
-          targetEvent = c2Event
-          targetMessage = c2Projected
-        } else if (!matchesSurface(session, [{ event: original.event, displayDigest: digest }])) {
-          continue
-        }
-        const { projected: message } = original
+        if (!matchesPoint(original, digest) || original.event.data.turn !== pending.turn ||
+            !matchesSurface(session, [{ event: original.event, displayDigest: digest }])) continue
+        const { event, projected: message } = original
         const result = load(session, reopen.id).find(item => item.part === reopen.part)
         if (!result) continue
         const origin = locator(reopen.id, result)
@@ -1924,10 +1908,10 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         const exact = reopen.pageBytes === undefined ? content : displayPage(keyFor(session), origin,
           content, reopen.selection, reopen.cursor, () => true, { pageBytes: reopen.pageBytes })
         if (messageDigest({ ...message, content: exact }) !== digest) continue
-        const replacement = { ...targetMessage, content: pageOutput({ retired: true, reopen }) }
-        const before = ctx.tokenMeter.estimateMessage(targetMessage)
+        const replacement = { ...message, content: pageOutput({ retired: true, reopen }) }
+        const before = ctx.tokenMeter.estimateMessage(message)
         const after = ctx.tokenMeter.estimateMessage(replacement)
-        if (isObservation(before) && isObservation(after) && before > after) outputs.push({ event: targetEvent, replacement, before })
+        if (isObservation(before) && isObservation(after) && before > after) outputs.push({ event, replacement, before })
       }
       if (!outputs.length || !current()) return
       replaceResults(session, outputs, generation, 'readback retirement')
@@ -2355,10 +2339,7 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       // next turn's prepended pre-step checks the exact completed event before
       // replacing (ahead of compaction-basic pressure measurement).
       const remainingReads = episodeMode
-        ? pending.reads
-          .filter(item => !item.retiredInTurn || (isObservation(item.c2Seq) && typeof item.c2Digest === 'string'))
-          .map(({ seq, digest, reopen, originDigest, retiredInTurn, c2Seq, c2Digest }) =>
-            retiredInTurn ? { seq, digest, reopen, originDigest, c2Seq, c2Digest } : { seq, digest, reopen, originDigest })
+        ? pending.reads.map(({ seq, digest, reopen, originDigest }) => ({ seq, digest, reopen, originDigest }))
         : pending.reads
       if (remainingReads.length) try { save(retirementPath(session), { sessionId: session.id, turn, endSeq: session.seq, reads: remainingReads }) } catch (error) {
         ctx.logger?.warn('Context staging retained the historical readbacks', error)
@@ -2557,100 +2538,6 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       state.pendingBrowse = state.pendingBrowse.filter(item => !item.retired)
     } catch (error) { ctx.logger?.warn('Context staging retained the directory pages', error) }
   }
-  async function retireReadbacksInTurn({ agent, signal }, state, pending, reads, selected) {
-    const session = agent.session
-    if (!selected?.length || pending.keepReads) return { ok: true }
-    const seq = session.seq, generation = session.surface.contentGeneration
-    const current = () => active && states.get(session) === state && state.turn === pending && !pending.ended &&
-      !pending.keepReads && !isArchivedSession(session) && !state.compacting && !signal?.aborted &&
-      !agent.inbox?.nextStep?.length && !agent.inbox?.nextTurn?.length &&
-      settingsFor(session).enabled && settingsFor(session).autoStage &&
-      session.seq === seq && Number.isSafeInteger(generation) && session.surface.contentGeneration === generation
-    if (!current()) return { ok: false }
-    try {
-      if (!await ctx.sessions.flush(session) || !current()) return { ok: false }
-      const bySeq = new Map(reads.map(item => [item.seq, item]))
-      const outputs = []
-      const chosen = []
-      for (const pick of selected) {
-        const item = bySeq.get(pick.seq)
-        if (!item) continue
-        try {
-          const original = await readPoint(session, item.seq)
-          if (!current()) return { ok: false }
-          if (!matchesPoint(original, item.digest) || !matchesSurface(session, [{ event: original.event, displayDigest: item.digest }])) {
-            if (original) item.retiredInTurn = true
-            continue
-          }
-          const cardResults = load(session, item.reopen.id)
-          const result = cardResults.find(entry => entry.part === item.reopen.part)
-          if (!result) { item.skipStage = true; continue }
-          const origin = locator(item.reopen.id, result)
-          if (hash(JSON.stringify(origin)) !== item.originDigest) { item.skipStage = true; continue }
-          const content = await restoreDisplay(session, result)
-          if (!current()) return { ok: false }
-          const exact = item.reopen.pageBytes === undefined ? content : displayPage(keyFor(session), origin,
-            content, item.reopen.selection, item.reopen.cursor, () => true, { pageBytes: item.reopen.pageBytes })
-          if (messageDigest({ ...original.projected, content: exact }) !== item.digest) { item.skipStage = true; continue }
-          const rawText = (original.projected.content ?? []).filter(b => b?.type === 'text').map(b => b.text).join('\n')
-          let pieceText = rawText
-          if (item.reopen.pageBytes !== undefined) {
-            try {
-              const parsed = JSON.parse(rawText)
-              if (Array.isArray(parsed?.pieces) && parsed.pieces.some(p => typeof p?.text === 'string')) {
-                pieceText = parsed.pieces.map(p => typeof p?.text === 'string' ? p.text : '').join('\n')
-              }
-            } catch { /* fallback to rawText */ }
-          }
-          // Keep a deterministic C2 summary mid-turn; never emit bare { retired: true } before turn end.
-          const summary = buildC2Digest({ label: item.cardKey, rawText: pieceText,
-            byteLength: Buffer.byteLength(pieceText), maxBytes: episode.maxDigestBytes,
-            reason: pick.reason, isBash: result.tool === 'bash' })
-          if (!summary) { item.skipStage = true; continue }
-          const replacement = { ...original.projected, content: pageOutput({ retired: true, summary, reopen: item.reopen }) }
-          const before = ctx.tokenMeter.estimateMessage(original.projected)
-          const after = ctx.tokenMeter.estimateMessage(replacement)
-          if (isObservation(before) && isObservation(after) && after < before) {
-            outputs.push({ event: original.event, replacement, before, saved: before - after, singlePart: cardResults.length === 1 })
-            chosen.push(item)
-          } else if (isObservation(before) && isObservation(after)) {
-            item.skipStage = true
-          }
-        } catch (error) {
-          item.skipStage = true
-          ctx.logger?.warn('Context staging skipped an unverifiable in-turn readback', error)
-        }
-      }
-      if (!outputs.length || !current()) return { ok: current() }
-      const verified = replaceResults(session, outputs, generation, 'readback retirement')
-      const readingStep = pending.readingStepCount ?? 0
-      chosen.forEach((item, index) => {
-        if (verified?.[index] === true) {
-          item.retiredInTurn = true
-          // Record the C2 replacement coordinates so next turn's step 1 can fold it down to a bare reopen locator.
-          item.c2Seq = seq + 1 + index * 2
-          item.c2Digest = messageDigest(outputs[index].replacement)
-          pending.stepRemovedHeuristic = (pending.stepRemovedHeuristic ?? 0) + outputs[index].saved
-          pending.sealedTargets ??= new Map()
-          pending.sealedCardTargets ??= new Map()
-          pending.sealedTargets.delete(item.cardKey)
-          pending.sealedTargets.set(item.cardKey, readingStep)
-          const cardKey = `${item.reopen.id}#${item.reopen.part}`
-          pending.sealedCardTargets.delete(cardKey)
-          pending.sealedCardTargets.set(cardKey, { targetKey: item.cardKey, readingStep })
-          if (outputs[index].singlePart) {
-            pending.sealedCardTargets.delete(item.reopen.id)
-            pending.sealedCardTargets.set(item.reopen.id, { targetKey: item.cardKey, readingStep })
-          }
-          pruneSealedHistory(pending, readingStep)
-        }
-      })
-      return { ok: Array.isArray(verified) && verified.length === outputs.length && verified.every(v => v === true) }
-    } catch (error) {
-      ctx.logger?.warn('Context staging retained the in-turn readbacks', error)
-      return { ok: false }
-    }
-  }
   async function runEpisodePreStep(payload) {
     const { agent, turn, step, signal } = payload
     const session = agent?.session
@@ -2681,14 +2568,11 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
           delete source.supersededBySeq
         }
       }
-      for (const read of pending.reads ?? []) {
-        if (!read.retiredInTurn && !surfaceNodes.has(read.seq)) read.retiredInTurn = true
-      }
-      if (pending.unserved?.size) {
-        for (const [key, item] of pending.unserved.entries()) {
-          if (!surfaceNodes.has(item.seq)) pending.unserved.delete(key)
-        }
-      }
+    }
+    const activeSources = !pending.ineligible && pending.sources?.length ? pending.sources : []
+    if (!activeSources.some(item => !item.sealed && !item.skipStage && !item.isWrapper)) {
+      if (pending.epTriggers === rawTriggers && rawTriggers) pending.epTriggers = {}
+      return
     }
     const route = session.requestContext?.()
     const header = session.requestHeader?.()
@@ -2699,39 +2583,32 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
       if (isObservation(rawMeasured)) measuredTotal = rawMeasured
     } catch { /* fallback to open-working-set cap without host pressure measurement */ }
 
-    const activeSources = !pending.ineligible && pending.sources?.length ? pending.sources : []
-    const activeReads = !pending.keepReads && pending.reads?.length
-      ? pending.reads.filter(item => !item.retiredInTurn && !item.skipStage && item.cardKey) : []
-    const unservedReads = !pending.keepReads
-      ? Array.from(pending.unserved?.values() ?? []).filter(item => item.cardKey) : []
+    // Explicit context_staging_read readbacks stay verbatim for the whole turn (readOnly occupancy only)
+    // and are retired on the next turn's step 1 by retireReadbacks, avoiding mid-turn read/retire thrashing.
+    const liveRead = item => item.cardKey && (!surfaceNodes || surfaceNodes.has(item.seq))
+    const activeReads = (pending.reads ?? []).filter(liveRead)
+    const unservedReads = Array.from(pending.unserved?.values() ?? []).filter(liveRead)
     const unified = [
-      ...activeSources.map(item => ({ ...(item.seq === undefined ? { ...item, seq: item.event.seq } : item), kind: 'source' })),
+      ...activeSources.map(item => (item.seq === undefined ? { ...item, seq: item.event.seq } : item)),
       ...activeReads.map(item => ({ seq: item.seq, step: item.step ?? 0, targetKey: item.cardKey, sourcePath: item.sourcePath,
         batchId: item.batchId, consumed: Boolean(item.consumed), estimatedTokens: item.estimatedTokens ?? 0,
-        sealed: false, pressureOnly: true, label: item.cardKey, kind: 'read' })),
+        sealed: false, readOnly: true, label: item.cardKey })),
       ...unservedReads.map(item => ({ seq: item.seq, step: item.step ?? 0, targetKey: item.cardKey, sourcePath: item.sourcePath,
         batchId: item.batchId, consumed: false, estimatedTokens: item.estimatedTokens ?? 0,
-        sealed: false, label: item.cardKey, kind: 'unserved-read' })),
+        sealed: false, readOnly: true, label: item.cardKey })),
     ]
-    if (!unified.length) {
-      if (pending.epTriggers === rawTriggers && rawTriggers) pending.epTriggers = {}
-      return
-    }
-    const kindBySeq = new Map(unified.map(item => [item.seq, item.kind]))
     const { selected, reason } = selectEntriesToSeal({
       entries: unified, currentStep: step, triggers,
       pinnedTargets: pending.pinnedTargets ?? new Set(),
       densityRatio: pending.densityRatio ?? 1, measuredTotal, estThreshold, settings: episode,
     })
-    const sourcePicks = selected.filter(pick => kindBySeq.get(pick.seq) === 'source')
-    const readPicks = selected.filter(pick => kindBySeq.get(pick.seq) === 'read')
     let stageOk = true
-    if (sourcePicks.length) {
+    if (selected.length) {
       const bySeq = new Map(activeSources.map(item => [item.event.seq, item]))
       const chosenSources = []
       const digestBySeq = new Map()
       const labels = []
-      for (const pick of sourcePicks) {
+      for (const pick of selected) {
         const entry = bySeq.get(pick.seq)
         if (!entry) continue
         chosenSources.push(entry)
@@ -2771,17 +2648,10 @@ export function applyFiles(ctx, config, helpers, deletionEvidence) {
         pruneSealedHistory(pending, readingStep)
       }
     }
-    let readOk = true
-    if (readPicks.length && preStepCurrent()) {
-      const res = await retireReadbacksInTurn(payload, state, pending, activeReads, readPicks)
-      readOk = res.ok
-    } else if (readPicks.length) {
-      readOk = false
-    }
-    // Clear each consumed trigger only if pre-step completed without invalidation and no older entry is still awaiting consumption.
-    if (stageOk && readOk && preStepCurrent() && pending.epTriggers === rawTriggers && rawTriggers) {
+    // Clear each consumed trigger only if pre-step completed without invalidation and no older source is still awaiting consumption.
+    if (stageOk && preStepCurrent() && pending.epTriggers === rawTriggers && rawTriggers) {
       const hasUnconsumedBefore = cutoff => unified.some(entry =>
-        !entry.sealed && !entry.skipStage && !entry.isWrapper && !entry.consumed && entry.step < cutoff)
+        !entry.readOnly && !entry.sealed && !entry.skipStage && !entry.isWrapper && !entry.consumed && entry.step < cutoff)
       const nextTriggers = { ...rawTriggers }
       if ((triggers.writeSuccess || triggers.verifySuccess) &&
           rawTriggers.b1Step === triggers.b1Step &&

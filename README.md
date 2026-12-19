@@ -81,9 +81,9 @@ dsh plugin --profile headless add "link:$PWD" --offline --ignore-scripts
   - `B1`：成功的 `edit`/`write`/`apply_patch`（含 `apply_patch` 多文件头与并行写入，保留各被改文件的最新一次读取多 1 步），或命中显式配置的 `verifyCommandPatterns` 且末尾连续状态块不含 `bash` 失败标记的 `bash` 命令。
   - `B2`：目标聚类切换，保留最新 `keepRecentClusters`（默认 `2`）个聚类，旧聚类校准 token 合计达到 `minSealTokens`（默认 `3000`）时收起。
   - `B3`：被动完成信号——`plugin:timeline/tree`（按 `tree.id` 隔离，支持轮间初始化）新转为 `done`、`todo/write` 新转为 `completed`，或带工具调用的 `assistant/message` 含 `>= minSummaryTextChars`（默认 `200`）字可见阶段总结（`200..299` 字且以 `:`/`：` 结尾的引导语除外）。
-  - `B6`：开放工作集校准硬上限 `min(maxOpenTokens, floor(estThreshold * openWindowRatio))`（滞回至 `60%`）与紧窗口启发式压力 `measuredTotal >= estThreshold - min(safetyReserveTokens, floor(estThreshold * 0.18))` 各自按同口径扣减，结合运行期校准密度比 `[1.0, 3.0]` 控制单次收起量。
+  - `B6`：开放工作集校准硬上限 `min(maxOpenTokens, floor(estThreshold * openWindowRatio))`（滞回至 `60%`）与紧窗口启发式压力 `measuredTotal >= estThreshold - safetyReserveTokens` 各自按同口径扣减，结合运行期校准密度比 `[1.0, 3.0]` 控制单次收起量。
 - **确定性 C2 摘要（零 LLM）**：收起时生成最多 `maxDigestBytes`（默认 `1200`）UTF-8 字节的结构化摘要（日志时间跨度/级别计数/逐字错误锚点、代码大纲或首尾预览，对 `ssh_read` 完整或截断分页的 JSON 转义正文做线性只读解包而不改动已存原件与 SHA-256），保留 `client.js` 兼容的末尾两行引用及未与摘要整行重复的 `finalAnswerRetain`/宿主提示；若 C2 摘要无法满足 `minStageSavedBytes`（512 B）则自动回退到紧凑 C1 占位符。被后续更宽范围 `read` 覆盖的旧读、`B3` 纯文本总结与轮末兜底仍使用 C1。
-- **目录页与轮内回读退休**：仅在 `episode` 模式下，已消费、无 `missingRecords` 且无未确认观察的 `context_staging_browse` 在离开浏览或进入下一轮第 1 步且快照可重开时自动退休；轮内 `context_staging_read` 回读在常规聚类切换或软上限下保持逐字可见（避免打断当前轮的跨页逐字引用），仅在紧窗口硬压力下（且排在普通工具结果之后）经完整卡片可恢复性核验以 C2 摘要退休（轮内绝不发出裸 `{ retired: true }`）；轮次正常结束后，下一轮第 1 步的 `retireReadbacks` 会将已验证的轮内 C2 摘要进一步折叠为裸 `{ retired: true, reopen }` 定位符（`completed-readbacks.json` 仅对这类条目附加 `c2Seq`/`c2Digest`）。
+- **目录页与轮内回读退休**：仅在 `episode` 模式下，已消费、无 `missingRecords` 且无未确认观察的 `context_staging_browse` 在离开浏览或进入下一轮第 1 步且快照可重开时自动退休；模型显式调用的 `context_staging_read` 回读在当前轮内**永不退休**（仅作为只读占位计入开放工作集与聚类切换，促使旧的原始工具输出先收起，避免打断跨页逐字引用或触发「读—退—重读」抖动），待轮次正常结束后由下一轮第 1 步的既有 `retireReadbacks` 退休为裸 `{ retired: true, reopen }` 定位符（`completed-readbacks.json` 仅保留 4 个最小重放字段）。
 - **单条失败隔离与原生压缩**：`episode` 模式下单条失败或 `callId`/`turn`/`step` 失配的 `tool/result` 仅隔离该条（跨步遗留未匹配 `call` 在下一步 `assistant/message` 时清理）；`compaction/start`、`agent/request-error` 与 `assistant/attempt` 不再整轮丢弃仍在 `surface` 上的记录或关闭本轮回读退休。
 - **当前边界**：多子调用 PTC 聚合收起、`context_staging_read` 的 `match` 搜索与跨轮 `reasoning_content` 剥离不在本阶段范围内。
 
